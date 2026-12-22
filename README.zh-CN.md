@@ -255,6 +255,8 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 ## 下载与验真
 
+**同步上游**：[Sync upstream](https://github.com/youfak/kuku-remote/actions/workflows/sync-upstream.yml) 每 6 小时检查 `kukuvm/kuku-remote:main`，也可手动运行。无更新不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止，需人工处理。同步成功后自动触发社区打包，下载包名末尾附带 `VERSION` 中的四段版本号（如 `-v0.1.9.029`）。自动同步构建只用测试签名，不读取长期 Android 签名密钥，不创建正式 Release。
+
 **本仓库社区版**：每次推送到 `main` 自动打包，也可在 [Actions → Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml) 手动选择 **Run workflow**。登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载并解压对应平台的包（保留 14 天，附 `SHA256SUMS`）。
 
 - `kuku-remote-windows-x64`：NSIS 安装程序、MSI、Lite 和 CLI。

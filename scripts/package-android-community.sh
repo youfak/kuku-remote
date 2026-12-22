@@ -19,6 +19,9 @@ fi
 apk="${candidates[0]}"
 badging="$("$tools/aapt2" dump badging "$apk")"
 grep -Fq "package: name='$package'" <<<"$badging" || { echo "Unexpected Android application ID" >&2; exit 1; }
+version=$(tr -d '\r' < VERSION)
+[[ "$version" =~ ^[0-9]+([.][0-9]+){3}$ ]] || exit 1
+grep -Fq "versionName='$version'" <<<"$badging" || { echo "APK version does not match VERSION ($version)" >&2; exit 1; }
 grep -Fq "native-code: 'arm64-v8a'" <<<"$badging" || { echo "ARM64 libraries missing" >&2; exit 1; }
 if [[ "$flavor" == controller ]]; then
   perms="$("$tools/aapt2" dump permissions "$apk")"
@@ -52,7 +55,7 @@ else
 fi
 unset OSS_KEYSTORE_B64
 mkdir -p out
-dest="out/kuku-remote-$flavor-android-arm64-$signing.apk"
+dest="out/kuku-remote-$flavor-android-arm64-v$version-$signing.apk"
 "$tools/zipalign" -P 16 -f 4 "$apk" "$work/aligned.apk"
 "$tools/apksigner" sign --ks "$store" --ks-key-alias "$OSS_KEY_ALIAS" \
   --ks-pass env:OSS_STORE_PASS --key-pass env:OSS_KEY_PASS \

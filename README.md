@@ -255,6 +255,8 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 ## Download & verify
 
+**Upstream sync:** [Sync upstream](https://github.com/youfak/kuku-remote/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-remote:main` every six hours or on demand. It skips unchanged revisions and stops for review on conflicts, downgrades or changes to GitHub automation. A successful merge starts community packaging. Download names include the four-part `VERSION` suffix (e.g. `-v0.1.9.029`). Auto-sync builds use test signatures only, without long-term Android keys or official releases.
+
 **Community builds:** Pushes to `main` trigger [Actions → Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml). You can also select **Run workflow**. Sign in, open a successful run and download the matching **Artifact** (14 days, includes `SHA256SUMS`).
 
 - `kuku-remote-windows-x64`: NSIS installer, MSI, Lite and CLI.

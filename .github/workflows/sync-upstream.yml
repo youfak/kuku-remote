@@ -1,0 +1,87 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'youfak/kuku-remote' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge upstream without replacing fork commits
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/kukuvm/kuku-remote.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already contains $upstream" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # 只信任固定的版本格式；不能把上游文件内容当成 shell 命令。
+          old=$(git show HEAD:VERSION | tr -d '\r')
+          next=$(git show "$upstream:VERSION" | tr -d '\r')
+          for v in "$old" "$next"; do
+            if [[ ! "$v" =~ ^[0-9]+([.][0-9]+){3}$ ]]; then
+              echo "::error::Expected four decimal components in VERSION"
+              exit 1
+            fi
+          done
+          if ! python3 -c 'import sys; v=lambda s: tuple(map(int,s.split("."))); sys.exit(v(sys.argv[1]) > v(sys.argv[2]))' "$old" "$next"; then
+            echo "::error::Refusing version downgrade from $old to $next"
+            exit 1
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --no-ff --no-commit "$upstream"; then
+            echo "::error::Upstream merge conflicted; main was not changed. Resolve manually."
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          if ! git diff --cached --quiet -- .github/workflows .github/actions; then
+            echo "::error::Upstream changed GitHub automation. Review and merge manually."
+            exit 1
+          fi
+          if [[ "$(git rev-parse :VERSION)" != "$(git rev-parse "$upstream:VERSION")" ]]; then
+            echo "::error::Merged VERSION differs from upstream"
+            exit 1
+          fi
+          git commit -m "merge: sync kukuvm/kuku-remote v$next ($upstream)"
+          git push origin HEAD:refs/heads/main
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "Merged $upstream: $old → $next (commit $(git rev-parse HEAD))" >> "$GITHUB_STEP_SUMMARY"
+
+  packages:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # GITHUB_TOKEN 推送不会触发普通 push 工作流，显式派发社区构建。
+      - name: Build synchronized main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run community-build.yml --repo "$GITHUB_REPOSITORY" --ref main -f android_only=false -f upstream_sync=true
