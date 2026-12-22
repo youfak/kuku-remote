@@ -4,12 +4,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      android_only:
+        description: Build only Android APKs and their shared frontend
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: community-${{ github.ref }}
+  group: community-${{ github.workflow }}-${{ github.ref }}-${{ inputs.android_only || false }}
   cancel-in-progress: true
 
 env:
@@ -34,14 +39,17 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - name: Build the shared frontend and web controller
+      - name: Build the shared frontend
         run: |
           bash scripts/build-web-wasm.sh
           pnpm install --frozen-lockfile
           pnpm run i18n:check
           pnpm run build
-          pnpm run build:web
           test -s dist/index.html
+      - name: Build web controller
+        if: ${{ !inputs.android_only }}
+        run: |
+          pnpm run build:web
           test -s dist-web/index.html
           mkdir -p out
           tar -czf out/kuku-remote-web.tar.gz -C dist-web .
@@ -53,6 +61,7 @@ jobs:
           if-no-files-found: error
           retention-days: 2
       - uses: actions/upload-artifact@v7
+        if: ${{ !inputs.android_only }}
         with:
           name: kuku-remote-web
           path: out/
@@ -62,6 +71,7 @@ jobs:
   desktop:
     name: Desktop + Lite (${{ matrix.platform }})
     needs: frontend
+    if: ${{ !inputs.android_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -145,4 +155,86 @@ jobs:
           name: kuku-remote-${{ matrix.platform }}
           path: out/
           if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android ARM64 (${{ matrix.flavor }})
+    needs: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [full, controller, agent]
+    env:
+      KUKU_ANDROID_FLAVOR: ${{ matrix.flavor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          ndk=27.0.12077973
+          packages=()
+          for component in platform-tools platforms/android-{35,36} build-tools/{35,36}.0.0 "ndk/$ndk"; do
+            if [[ ! -d "$sdk/$component" ]]; then
+              packages+=("${component/\//;}")
+            fi
+          done
+          if (( ${#packages[@]} )); then
+            (yes || true) | "$manager" --sdk_root="$sdk" "${packages[@]}"
+          fi
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$sdk/ndk/$ndk" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: community-android-${{ matrix.flavor }}
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-frontend
+          path: dist
+      - name: Build community APK
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          pnpm install --frozen-lockfile
+          pnpm exec tauri android init --ci
+          pnpm exec tauri icon src-tauri/icons/brand-fullbleed.svg
+          python3 scripts/ci_setup_android_flavors.py "$KUKU_ANDROID_FLAVOR"
+          pnpm exec tauri android build --apk --split-per-abi --target aarch64 \
+            --config '{"build":{"beforeBuildCommand":""}}'
+      - name: Check package identity, sign and verify
+        env:
+          OSS_KEYSTORE_B64: ${{ github.ref == 'refs/heads/main' && secrets.OSS_ANDROID_KEYSTORE_B64 || '' }}
+          OSS_STORE_PASS: ${{ github.ref == 'refs/heads/main' && secrets.OSS_ANDROID_STORE_PASS || '' }}
+          OSS_KEY_ALIAS: ${{ github.ref == 'refs/heads/main' && secrets.OSS_ANDROID_KEY_ALIAS || '' }}
+          OSS_KEY_PASS: ${{ github.ref == 'refs/heads/main' && secrets.OSS_ANDROID_KEY_PASS || '' }}
+        run: bash scripts/package-android-community.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kuku-remote-android-arm64-${{ matrix.flavor }}
+          path: |
+            out/*.apk
+            out/SHA256SUMS
+            out/certificate.txt
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14

@@ -259,7 +259,12 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 - `kuku-remote-windows-x64`：NSIS 安装程序、MSI、Lite 和 CLI。
 - `kuku-remote-linux-x64`：DEB、Lite 和 CLI；`kuku-remote-macos-arm64`：Apple Silicon 的应用包、Lite 和 CLI。
+- `kuku-remote-android-arm64-full`（完整版）、`kuku-remote-android-arm64-controller`（主控版）、`kuku-remote-android-arm64-agent`（被控版）：Android 10+ ARM64 APK、证书信息与校验文件。
 - `kuku-remote-web`：Web 主控静态站点。`desktop-frontend` 是构建中间文件，不是安装包。
+
+**只打包 Android**：在 **Run workflow** 勾选 `android_only`。三个版本使用独立的 `.oss` 包名，与上游官方版分开安装。工作流未配置签名时自动生成一次性测试签名（`*-test.apk`）。不同构建的测试包不能覆盖升级，卸载旧包前请先保存数据。
+
+**需要覆盖升级**：在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 设置独立的社区签名密钥：`OSS_ANDROID_KEYSTORE_B64`（单行 Base64 编码的密钥库）、`OSS_ANDROID_STORE_PASS`、`OSS_ANDROID_KEY_ALIAS`，以及可选的 `OSS_ANDROID_KEY_PASS`（默认同密钥库密码）。仅 `main` 使用这些密钥生成 `*-community.apk`。保持同一签名和包名并使用不低于原包的版本号。不要提交密钥库或私钥。
 
 社区包不使用官方签名或公证凭证，不自动发布到 Releases。以下下载和验真步骤仅针对**上游官方版**。
 

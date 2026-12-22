@@ -259,7 +259,12 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 - `kuku-remote-windows-x64`: NSIS installer, MSI, Lite and CLI.
 - `kuku-remote-linux-x64`: DEB, Lite and CLI. `kuku-remote-macos-arm64`: Apple Silicon app, Lite and CLI.
+- `kuku-remote-android-arm64-full`, `kuku-remote-android-arm64-controller` and `kuku-remote-android-arm64-agent`: Android 10+ ARM64 APKs with certificate details and checksums.
 - `kuku-remote-web`: static web controller. The separate `desktop-frontend` artifact is an intermediate build, not an installer.
+
+**Android only:** select `android_only` under **Run workflow**. The three editions use separate `.oss` IDs and can coexist with official builds. Without signing secrets, each build uses a temporary test signature (`*-test.apk`). Test builds cannot update one another in place. Save your data before uninstalling an older build.
+
+**For in-place updates:** configure a dedicated community keystore under **Settings → Secrets and variables → Actions**: `OSS_ANDROID_KEYSTORE_B64` (single-line Base64), `OSS_ANDROID_STORE_PASS`, `OSS_ANDROID_KEY_ALIAS` and optionally `OSS_ANDROID_KEY_PASS` (defaults to the store password). Only `main` uses these secrets to produce `*-community.apk`. Keep the same signing key and application ID and do not lower the version code. Never commit private keys or keystores.
 
 Community builds do not use official signing or notarization credentials or publish to Releases. The instructions below are for **upstream releases**.
 
