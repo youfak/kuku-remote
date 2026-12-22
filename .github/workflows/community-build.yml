@@ -200,6 +200,10 @@ jobs:
         with:
           key: community-android-${{ matrix.flavor }}
       - uses: gradle/actions/setup-gradle@v4
+      - name: Prioritize the Maven Central mirror for buildSrc Kotlin dependencies
+        run: |
+          install -Dm644 scripts/android-buildsrc.init.gradle \
+            "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/kuku-android-buildsrc.gradle"
       - uses: pnpm/action-setup@v4
         with:
           version: 9
@@ -211,7 +215,7 @@ jobs:
         with:
           name: desktop-frontend
           path: dist
-      - name: Build community APK
+      - name: Prepare Android project
         run: |
           set -euo pipefail
           test -s dist/index.html
@@ -219,8 +223,10 @@ jobs:
           pnpm exec tauri android init --ci
           pnpm exec tauri icon src-tauri/icons/brand-fullbleed.svg
           python3 scripts/ci_setup_android_flavors.py "$KUKU_ANDROID_FLAVOR"
-          pnpm exec tauri android build --apk --split-per-abi --target aarch64 \
-            --config '{"build":{"beforeBuildCommand":""}}'
+      - name: Build community APK
+        run: |
+          bash scripts/retry-android-build.sh pnpm exec tauri android build \
+            --apk --split-per-abi --target aarch64 --config '{"build":{"beforeBuildCommand":""}}'
       - name: Check package identity, sign and verify
         env:
           OSS_KEYSTORE_B64: ${{ github.ref == 'refs/heads/main' && secrets.OSS_ANDROID_KEYSTORE_B64 || '' }}

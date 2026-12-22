@@ -1,0 +1,24 @@
+// Tauri 生成的 buildSrc 是独立构建；只改 app 的 repositories 无法影响插件类路径。
+if (System.getenv('KUKU_GRADLE_SOURCE') == 'upstream') return
+
+def addKotlinMirror = { repos ->
+    repos.maven {
+        name = 'KuKuCentralMirror'
+        url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+        // 仅从镜像解析 JetBrains 依赖，Gradle 插件本身仍由 Plugin Portal 提供。
+        content { includeGroupByRegex 'org[.]jetbrains([.].*)?' }
+    }
+}
+
+gradle.beforeSettings { settings ->
+    if (settings.settingsDir.name != 'buildSrc') return
+    def repos = settings.pluginManagement.repositories
+    addKotlinMirror(repos)
+    repos.gradlePluginPortal()
+    repos.mavenCentral()
+}
+
+// Kotlin 插件的 classpath 和编译 buildSrc 自身用的是不同的仓库集合。
+gradle.beforeProject { project ->
+    if (project.rootDir.name == 'buildSrc') addKotlinMirror(project.repositories)
+}
