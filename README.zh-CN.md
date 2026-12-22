@@ -9,7 +9,7 @@
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
-> **为什么开源客户端？** 远控软件需要录屏、无障碍触控、系统服务与终端等最高级别权限，“敢不敢装”取决于透明度。我们将**全平台客户端**、底层协议库与 **[`kuku-relay` 中继服务端](https://github.com/kukuvm/kuku-relay)** 完整开源，所有官方安装包都由本仓库通过 GitHub Actions 从公开源码编译，并附带可校验的 **GitHub 构建溯源证明（Artifact Attestation）**。
+> **分支说明**：这是 [youfak/kuku-remote](https://github.com/youfak/kuku-remote) 的 Cloudflare 自建中继适配版，基于 [kukuvm/kuku-remote](https://github.com/kukuvm/kuku-remote)。上方徽章及下文官方下载、验真和更新说明指向上游。使用本分支的原生端改动需从本分支构建，不要把上游发布包当成本分支构建。
 
 <p align="center">
   <img src="./assets/readme/zh/home.png" alt="KuKu 远程桌面端首页（全景工作台）" width="900" />
@@ -26,6 +26,7 @@
 - [功能导览](#功能导览)
 - [KuKu 远程 Lite 版](#kuku-远程-lite-版)
 - [连接方式与私有化部署](#连接方式与私有化部署)
+- [Cloudflare 自建中继](#cloudflare-自建中继)
 - [安全模型](#安全模型)
 - [下载与验真](#下载与验真)
 - [版本更新](#版本更新)
@@ -221,10 +222,26 @@
 </p>
 
 1. **Tier 0 局域网 / 公网 P2P（`KRP-UDP`，永久免费不限速）**：并发竞速、UPnP / PCP / NAT-PMP、XOR 前向纠错与 NACK / TLP 尾包重传，局域网延迟通常 3–15 ms。
-2. **Tier 1 私有自建中继（永久免费不限速）**：一行命令在 VPS、软路由或 NAS 部署 [`kuku-relay`](https://github.com/kukuvm/kuku-relay)（systemd / Docker / compose，客户端内置部署向导自动生成命令），最多 16 条并行条带通道 + KRP-UDP 转发，内置 STUN 支持免登录 P2P 打洞。
+2. **Tier 1 私有自建中继**：有 VPS、软路由或 NAS 时，可部署 [Rust 版 kuku-relay](https://github.com/kukuvm/kuku-relay)，使用原生 KRP-UDP 转发和同端口 STUN。没有服务器时，可用下方的 Cloudflare 方案，受平台免费额度限制。
 3. **Tier 2 官方设备网格**：登录账号即可跨网自动穿透，并由多通道中继兜底（闲置 VPS 也可接入控制中心成为社区贡献节点）。
 
 自建中继可通过**加密分享码**（`kuku-relay://enc1/…`）一键导入，并可选在你的设备间同步（端到端加密或仅元数据）。当自建中继不可达时，客户端会**先征得你的同意**再回落到官方中继。
+
+### Cloudflare 自建中继
+
+1. 在配套的 [youfak/kuku-relay](https://github.com/youfak/kuku-relay) 源码中，按 `cloudflare/README.md` 部署 Worker 和 Durable Objects。使用包含 `cloudflare/` 目录的版本，不需要 VPS。
+2. 在控制端和被控端添加同一私有节点。填写 `wss://<节点>.<子域>.workers.dev` 和共享密钥，或导入部署工具生成的 `kuku-relay://v1/…`。这种导入码包含密钥，请勿公开；它不同于加密分享码。
+3. 中继传输选择**自动**，先测试节点密钥，再按设备码连接。若要验证中继而非直连，可临时选择仅中继路由。健康检查成功不代表两端已经配对。
+
+原生端在已配置的自建 WSS 数据通道升级超时、响应前断开或遇到部分代理错误时，尝试同一节点的 KRP-HTTP v1（HTTPS 批量上行、长轮询下行）。不会因 401、403、TLS 验证失败或升级后的握手失败切换。强制 TCP/WS 模式不触发此回退。浏览器另有 HTTPS 流式下行；信令仍需 WebSocket。
+
+免费 Worker 不监听 UDP。节点声明 `supports_stun_udp=false` 后，客户端跳过该节点的同端口 STUN；外部提示只调整内置且本机策略允许的 STUN 服务器优先级。UDP 直连由两端完成，打洞应答不代表直连成功。HTTP 按请求消耗额度，建议优先 WSS。
+
+在客户端仓库验证相关逻辑：
+
+```sh
+cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
+```
 
 ---
 
@@ -232,7 +249,7 @@
 
 - **全链路强制端到端加密**：`X25519` 密钥交换 + `HKDF-SHA256` + `ChaCha20-Poly1305`，并以 `Ed25519` 钉扎被控端身份；中继只能看到密文，被控端身份变更必须显式重新信任。
 - **默认拒绝**：未绑定账号且未设置强凭据时被控端拒绝监听；未加密会话一律拒绝输入、文件、剪贴板与终端指令。
-- **透明构建**：安装包由本仓库编译并附带签名溯源，固定签名身份保证升级后系统权限不丢失。详细说明与签名指纹见 [`SECURITY.md`](./SECURITY.md)。
+- **透明构建**：上游官方安装包的构建溯源与签名指纹见 [`SECURITY.md`](./SECURITY.md)，不适用于本地自行编译的安装包。
 
 ---
 
@@ -254,7 +271,7 @@
 | Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md) |
 | iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | 未签名，适用于自签工具安装 |
 
-使用 GitHub 官方 CLI 校验安装包确由本仓库源码编译生成：
+使用 GitHub 官方 CLI 校验上游发布包的构建来源：
 
 ```bash
 gh attestation verify <下载的安装包路径> --repo kukuvm/kuku-remote

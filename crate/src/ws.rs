@@ -163,6 +163,7 @@ pub fn extract_relay_base_session_and_role(url: &str) -> Option<(String, &'stati
 /// Unified WebSocket byte stream supporting plain `ws://` TCP, `wss://` TLS, and NAT-punched `udp://` connections.
 pub enum WsStream {
     Plain(TcpStream),
+    HttpTunnel(tokio::io::DuplexStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Udp(crate::udp_stream::UdpReliableStream),
     Metered {
@@ -183,6 +184,7 @@ impl WsStream {
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         match self {
             WsStream::Plain(tcp) => tcp.peer_addr().ok(),
+            WsStream::HttpTunnel(_) => None,
             WsStream::Tls(tls) => tls.get_ref().0.peer_addr().ok(),
             WsStream::Udp(udp) => Some(udp.peer_addr),
             WsStream::Metered { inner, .. } => inner.peer_addr(),
@@ -192,6 +194,7 @@ impl WsStream {
     pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
         match self {
             WsStream::Plain(tcp) => tcp.local_addr().ok(),
+            WsStream::HttpTunnel(_) => None,
             WsStream::Tls(tls) => tls.get_ref().0.local_addr().ok(),
             WsStream::Udp(udp) => udp.shared_client_udp()?.socket.local_addr().ok(),
             WsStream::Metered { inner, .. } => inner.local_addr(),
@@ -207,6 +210,7 @@ impl AsyncRead for WsStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            WsStream::HttpTunnel(s) => Pin::new(s).poll_read(cx, buf),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             WsStream::Udp(s) => Pin::new(s).poll_read(cx, buf),
             WsStream::Metered { inner, guard } => {
@@ -232,6 +236,7 @@ impl AsyncWrite for WsStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            WsStream::HttpTunnel(s) => Pin::new(s).poll_write(cx, buf),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             WsStream::Udp(s) => Pin::new(s).poll_write(cx, buf),
             WsStream::Metered { inner, guard } => {
@@ -253,6 +258,7 @@ impl AsyncWrite for WsStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            WsStream::HttpTunnel(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_write_vectored(cx, bufs),
             WsStream::Udp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             WsStream::Metered { inner, guard } => {
@@ -270,6 +276,7 @@ impl AsyncWrite for WsStream {
     fn is_write_vectored(&self) -> bool {
         match self {
             WsStream::Plain(s) => s.is_write_vectored(),
+            WsStream::HttpTunnel(s) => s.is_write_vectored(),
             WsStream::Tls(s) => s.is_write_vectored(),
             WsStream::Udp(s) => s.is_write_vectored(),
             WsStream::Metered { inner, .. } => inner.is_write_vectored(),
@@ -279,6 +286,7 @@ impl AsyncWrite for WsStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            WsStream::HttpTunnel(s) => Pin::new(s).poll_flush(cx),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             WsStream::Udp(s) => Pin::new(s).poll_flush(cx),
             WsStream::Metered { inner, .. } => Pin::new(&mut **inner).poll_flush(cx),
@@ -288,6 +296,7 @@ impl AsyncWrite for WsStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            WsStream::HttpTunnel(s) => Pin::new(s).poll_shutdown(cx),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             WsStream::Udp(s) => Pin::new(s).poll_shutdown(cx),
             WsStream::Metered { inner, .. } => Pin::new(&mut **inner).poll_shutdown(cx),
@@ -1146,6 +1155,7 @@ fn abort_losing_tcp_stream(stream: TcpStream) {
 fn abort_losing_ws_reader(reader: BufReader<WsStream>) {
     match reader.into_inner() {
         WsStream::Plain(tcp) => abort_losing_tcp_stream(tcp),
+        WsStream::HttpTunnel(pipe) => drop(pipe),
         WsStream::Tls(tls) => {
             let (tcp, _) = tls.into_inner();
             abort_losing_tcp_stream(tcp);
@@ -2276,8 +2286,17 @@ pub(crate) async fn client_ws_connect_with_route(
         }
 
         let mut status_line = String::new();
+        let allow_http = !reject_non_global_dns
+            && (use_tls || (cfg!(test) && trimmed_target.starts_with("ws://127.0.0.1:")))
+            && path.starts_with("/v1/relay/")
+            && crate::p2p_config::active_relay_transport_mode() == crate::p2p_config::RelayTransportMode::Auto
+            && crate::cloud::is_trusted_local_self_hosted_authority(trimmed_target);
         let status_n = match tokio::time::timeout(
-            Duration::from_secs(10),
+            if allow_http {
+                Duration::from_millis(2600)
+            } else {
+                Duration::from_secs(10)
+            },
             read_bounded_line(reader, &mut status_line),
         )
         .await
@@ -2287,6 +2306,7 @@ pub(crate) async fn client_ws_connect_with_route(
                 invalidate_dns_cache_host(&tcp_addr);
                 return Err(e);
             }
+            Err(_) if allow_http => 0,
             Err(_) => {
                 invalidate_dns_cache_host(&tcp_addr);
                 return Err(io::Error::new(
@@ -2295,7 +2315,17 @@ pub(crate) async fn client_ws_connect_with_route(
                 ));
             }
         };
-        if status_n == 0 || !status_line.contains("101") {
+        let status = status_line.split_whitespace().nth(1);
+        // 仅自建 WSS 数据通道可回退；不重试认证失败、证书错误或升级后的协议错误。
+        if allow_http
+            && (status_n == 0
+                || matches!(status, Some("400" | "405" | "426" | "501" | "502" | "503" | "504")))
+        {
+            drop(reader_guard);
+            let upgrade = crate::http_relay::connect(trimmed_target, via_proxy).await?;
+            return Ok((meter_upgrade(trimmed_target, upgrade), via_proxy));
+        }
+        if status_n == 0 || status != Some("101") {
             invalidate_dns_cache_host(&tcp_addr);
             let trimmed_status = status_line.trim();
             let err_msg = if status_n == 0 || trimmed_status.is_empty() {
@@ -2365,25 +2395,24 @@ pub(crate) async fn client_ws_connect_with_route(
         let finished_reader = reader_guard.take();
         let leftover = finished_reader.buffer().to_vec();
         let raw = finished_reader.into_inner();
-        let stream = if let Some((base_sid, role)) =
-            extract_relay_base_session_and_role(trimmed_target)
-            && let Some(meter) = lookup_relay_byte_meter(&base_sid, role)
-        {
-            if !leftover.is_empty() {
-                meter
-                    .rx_bytes
-                    .fetch_add(leftover.len() as u64, Ordering::Relaxed);
-            }
-            WsStream::Metered {
-                inner: Box::new(raw),
-                guard: RelayByteMeterGuard::new(meter),
-            }
-        } else {
-            raw
-        };
-        Ok(((stream, leftover, relay_caps), via_proxy))
+        Ok((meter_upgrade(trimmed_target, (raw, leftover, relay_caps)), via_proxy))
     })
     .await
+}
+
+fn meter_upgrade(target: &str, (raw, leftover, caps): WsUpgrade) -> WsUpgrade {
+    let stream = if let Some((base_sid, role)) = extract_relay_base_session_and_role(target)
+        && let Some(meter) = lookup_relay_byte_meter(&base_sid, role)
+    {
+        meter.rx_bytes.fetch_add(leftover.len() as u64, Ordering::Relaxed);
+        WsStream::Metered {
+            inner: Box::new(raw),
+            guard: RelayByteMeterGuard::new(meter),
+        }
+    } else {
+        raw
+    };
+    (stream, leftover, caps)
 }
 
 /// Writes an unmasked server-to-client WebSocket frame or CSPRNG-masked client-to-server frame.

@@ -611,7 +611,7 @@ pub fn clear_cloud_session(dir: &Path) {
 
 static TRUSTED_SELF_HOSTED_AUTHORITIES: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
 
-fn extract_ws_authority(ws_url: &str) -> String {
+pub(crate) fn extract_ws_authority(ws_url: &str) -> String {
     let trimmed = ws_url.trim();
     let without_scheme = trimmed
         .strip_prefix("wss://")
@@ -787,8 +787,7 @@ fn self_hosted_peer_to_mesh_summary(
     }
 }
 
-#[cfg(any(feature = "cloud", test))]
-fn is_trusted_local_self_hosted_authority(ws_url: &str) -> bool {
+pub(crate) fn is_trusted_local_self_hosted_authority(ws_url: &str) -> bool {
     let auth = extract_ws_authority(ws_url);
     if auth.is_empty() {
         return false;
@@ -1116,9 +1115,11 @@ pub async fn probe_self_hosted_node(
     let mut relay_mode: Option<String> = None;
     let mut server_pubkey_hex: Option<String> = None;
 
+    let mut health_caps = None;
     if hz_resp.status().is_success()
         && let Ok(hz) = hz_resp.json::<serde_json::Value>().await
     {
+        health_caps = hz.get("capabilities").cloned();
         server_version = hz
             .get("version")
             .and_then(|v| v.as_str())
@@ -1214,17 +1215,23 @@ pub async fn probe_self_hosted_node(
         let text = resp.text().await.unwrap_or_default();
         return Err(extract_http_err_message(status, &text));
     }
-    let observed_ip = resp
-        .json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|v| {
-            v.get("observed_ip")
-                .and_then(|s| s.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+    // 仅在公钥及访问密钥检查通过后采纳能力；优先使用已鉴权响应。
+    let peers = resp.json::<serde_json::Value>().await.ok();
+    if let Some(caps) = peers
+        .as_ref()
+        .and_then(|v| v.get("capabilities"))
+        .filter(|v| v.is_object())
+        .or(health_caps.as_ref())
+    {
+        crate::preflight::record_self_hosted_stun_capabilities(&clean_ws, caps);
+    }
+    let observed_ip = peers
+        .as_ref()
+        .and_then(|v| v.get("observed_ip"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if let Some(ref obs) = observed_ip {
         record_self_hosted_observed_ip(obs);
     }
@@ -1542,6 +1549,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
     {
         let http_base_meta = http_base.clone();
         let ws_meta = clean_ws.clone();
+        let expected_pk = cfg.server_pubkey_hex.clone();
         let tel_meta = Arc::clone(&telemetry);
         let mut shut_rx_meta = shut_rx.clone();
         crate::spawn_detached("kuku-self-hosted-meta", async move {
@@ -1576,6 +1584,12 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                 .or_else(|| val.get("node_pubkey_hex").and_then(|v| v.as_str()))
                                 .map(|s| s.trim().to_ascii_lowercase())
                                 .filter(|s| !s.is_empty());
+                            if let Some(caps) = val.get("capabilities")
+                                && expected_pk.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                    .is_none_or(|pin| pk.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(pin)))
+                            {
+                                crate::preflight::record_self_hosted_stun_capabilities(&ws_meta, caps);
+                            }
                         }
                         if let Ok(mut t) = tel_meta.write() {
                             if let Some(r) = rtt {
@@ -1717,7 +1731,6 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
             let mut net_wake_rx = global_network_wake_sender().subscribe();
             let mut power_suspend_rx = global_host_power_suspended_sender().subscribe();
             let sig_full_url = format!("{clean_ws_sig}/v1/self-hosted/signal?token={tok_enc_sig}");
-            let extra_stun = crate::preflight::ws_url_to_stun_host_port(&clean_ws_sig);
             let relay_is_private_or_local = is_ws_endpoint_private_or_local(&clean_ws_sig);
             let relay_is_loopback = is_ws_endpoint_loopback(&clean_ws_sig);
             let mut backoff_ms = 0u64;
@@ -1981,6 +1994,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                         }
                                                     }
                                                     if allow_udp_punch {
+                                                        let extra_stun = crate::preflight::ws_url_to_stun_host_port(&clean_ws_sig);
                                                         for u in crate::udp_fast::active_host_discover_wan_udp_addrs_with_extra(
                                                             true,
                                                             extra_stun.as_deref(),
@@ -2461,6 +2475,14 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
     }
     if !resp.status().is_success() {
         return Err(format!("self-hosted punch HTTP {}", resp.status()));
+    }
+    // 常规控制端的首个请求是定向查询，复用响应头，无需额外 /healthz 往返。
+    if let Some(caps) = resp
+        .headers()
+        .get("x-kuku-relay-caps")
+        .and_then(|h| serde_json::from_slice::<serde_json::Value>(h.as_bytes()).ok())
+    {
+        crate::preflight::record_self_hosted_stun_capabilities(&clean_ws, &caps);
     }
     let parsed = resp
         .json::<SelfHostedPunchResponse>()
@@ -14536,6 +14558,45 @@ mod tests {
         assert!(real_calls.load(Ordering::SeqCst) >= 1);
         cli.disconnect();
         let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn self_hosted_stun_probe_prefers_authenticated_caps_over_health() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut lines = BufReader::new(&mut stream).lines();
+                let request = lines.next_line().await.unwrap().unwrap();
+                let mut authenticated = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    authenticated |= line.eq_ignore_ascii_case("x-kuku-relay-key: test-private-key");
+                }
+                let body = if request.starts_with("GET /v1/self-hosted/peers ") && authenticated {
+                    r#"{"capabilities":{"supports_stun_udp":false,"stun_servers":["stun:stun.cloudflare.com:3478"]}}"#
+                } else {
+                    r#"{"capabilities":{"supports_stun_udp":true}}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            probe_self_hosted_node(&ws_url, Some("test-private-key"), None),
+        )
+        .await;
+        server.abort();
+        assert!(result.unwrap().unwrap().reachable);
+        assert_eq!(crate::preflight::ws_url_to_stun_host_port(&ws_url), None);
     }
 
     #[tokio::test]

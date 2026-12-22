@@ -3337,7 +3337,10 @@ impl KrpRemoteClient {
         let ((stream, leftover, relay_caps), via_proxy) =
             crate::ws::client_ws_connect_with_route(endpoint, "/krp", false)
                 .await
-                .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
+                .map_err(|err| {
+                    let safe_endpoint = endpoint.split('?').next().unwrap_or_default();
+                    format!("failed to connect to {safe_endpoint}: {err}")
+                })?;
         let peer = ConnectedPeer {
             addr: ws_stream_peer_addr(&stream),
             local_ip: stream

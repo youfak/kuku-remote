@@ -9,7 +9,7 @@
 
 **KuKu Remote** is an open-source, end-to-end encrypted remote desktop for **Windows, macOS, Linux, Android, iOS/iPadOS and the browser**, written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.28 Linux) in the fleet.
 
-Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) is built from this repository on GitHub-hosted runners and carries a **GitHub Artifact Attestation** you can verify.
+> **Fork notice:** This is the Cloudflare relay adaptation in [youfak/kuku-remote](https://github.com/youfak/kuku-remote), based on [kukuvm/kuku-remote](https://github.com/kukuvm/kuku-remote). The badges, official downloads, attestation and update instructions refer to upstream. Build this branch from source to use its native client changes.
 
 <p align="center">
   <img src="./assets/readme/en/home.png" alt="KuKu Remote desktop home (Bento workbench)" width="900" />
@@ -26,6 +26,7 @@ Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-rem
 - [Feature tour](#feature-tour)
 - [KuKu Remote Lite](#kuku-remote-lite)
 - [Connectivity & self-hosting](#connectivity--self-hosting)
+- [Cloudflare relay](#cloudflare-relay)
 - [Security model](#security-model)
 - [Download & verify](#download--verify)
 - [Updates](#updates)
@@ -221,10 +222,26 @@ Light / Dark / System appearance, accent palettes with a custom color picker, fi
 </p>
 
 1. **Tier 0 — LAN / WAN P2P (`KRP-UDP`)**: Happy-Eyeballs racing, UPnP / PCP / NAT-PMP, XOR FEC with NACK/TLP tail recovery; typical LAN latency 3–15 ms.
-2. **Tier 1 — Your own relay, free and unrestricted**: deploy [`kuku-relay`](https://github.com/kukuvm/kuku-relay) on a VPS, router or NAS with one command (systemd / Docker / compose; the in-app wizard generates the commands). Up to 16 striped lanes plus KRP-UDP forwarding and built-in STUN for zero-login P2P.
+2. **Tier 1 — Your own relay**: deploy the [native Rust server](https://github.com/kukuvm/kuku-relay) on a VPS, router or NAS for KRP-UDP forwarding and same-port STUN. Without a server, use the Cloudflare option below, subject to platform quotas.
 3. **Tier 2 — Official cloud mesh**: sign in to connect across NATs with multi-lane relays.
 
 Relays are shared with **encrypted share codes** (`kuku-relay://enc1/…`) and can optionally sync across your devices (end-to-end encrypted or metadata-only). If your own relay is unreachable, KuKu Remote **asks before** falling back to official relays.
+
+### Cloudflare relay
+
+1. Follow `cloudflare/README.md` in a revision of [youfak/kuku-relay](https://github.com/youfak/kuku-relay) that contains the Worker and Durable Objects. No VPS is required.
+2. Configure both devices with the same `wss://<worker>.<subdomain>.workers.dev` endpoint and access key, or import the generated `kuku-relay://v1/…` code. **Keep it private:** unlike encrypted share codes, it contains the access key.
+3. Set relay transport to **Auto**, test the key and connect by device code. Temporarily select relay-only routing to test the relay rather than a direct connection. A healthy endpoint alone does not verify pairing.
+
+For configured private WSS data channels, native clients can fall back to same-node KRP-HTTP v1 (HTTPS batch uploads and long polling) on an upgrade timeout, EOF before a response or selected proxy errors. Authentication failures (401/403), invalid TLS certificates and post-upgrade handshake failures do not trigger this fallback. TCP/WS-only mode disables it. The browser also supports HTTP streaming. Signaling still needs WebSockets.
+
+The free Worker has no UDP listener. When a node advertises `supports_stun_udp=false`, the client skips same-port STUN on that node. External hints only prioritize built-in STUN servers permitted by local policy. UDP is peer-to-peer; a punch reply does not prove connectivity. Prefer WSS to conserve HTTP request quotas.
+
+Run the relevant native tests from the client repository:
+
+```sh
+cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
+```
 
 ---
 
@@ -232,7 +249,7 @@ Relays are shared with **encrypted share codes** (`kuku-relay://enc1/…`) and c
 
 - **Mandatory end-to-end encryption** on every route: `X25519` key exchange, `HKDF-SHA256`, `ChaCha20-Poly1305`, with `Ed25519` host identity pinning. Relays only see ciphertext; a changed host key requires explicit re-trust.
 - **Fail-closed hosting**: a host refuses to listen without an account binding or a strong credential; unencrypted sessions get no input, files, clipboard or terminal.
-- **Transparent builds**: installers are built from this repository with signed provenance; pinned signing identities keep OS permissions across updates. Details and fingerprints: [`SECURITY.md`](./SECURITY.md).
+- **Transparent builds**: see [`SECURITY.md`](./SECURITY.md) for upstream installer provenance and signing fingerprints. These do not attest to local fork builds.
 
 ---
 
@@ -254,7 +271,7 @@ Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-r
 | Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | Signing fingerprint in [`SECURITY.md`](./SECURITY.md) |
 | iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | Unsigned, for sideloading tools |
 
-Verify that a file was built from this repository:
+Verify the provenance of an upstream release:
 
 ```bash
 gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote

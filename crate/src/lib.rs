@@ -16,6 +16,7 @@ pub mod gfx_hybrid;
 pub mod h264_vt;
 pub mod host_totp;
 pub mod hw_fingerprint;
+mod http_relay;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_enc;
 pub mod mcp_core;

@@ -757,7 +757,8 @@ static STUN_CACHE: OnceLock<RwLock<Option<StunCacheEntry>>> = OnceLock::new();
 static STUN_DNS_CACHE: OnceLock<RwLock<Option<StunDnsCacheValue>>> = OnceLock::new();
 static STUN_SINGLEFLIGHT: OnceLock<StunFlightSlot> = OnceLock::new();
 static STUN_FLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static SELF_HOSTED_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+static SELF_HOSTED_STUN: RwLock<SelfHostedStunRegistry> =
+    RwLock::new(SelfHostedStunRegistry(Vec::new()));
 static OFFICIAL_RELAY_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 
 type NatReportCacheSlot = RwLock<Option<(u64, NatProbeReport, Instant)>>;
@@ -880,17 +881,11 @@ pub async fn probe_udp_hairpin_on_socket(
 /// self-hosted relay URL when an explicit UDP/TCP port is present, so `kuku-relay`'s built-in
 /// RFC 5389 STUN responder can be queried directly over the same port without public port 3478.
 pub fn ws_url_to_stun_host_port(ws_url: &str) -> Option<String> {
-    let trimmed = ws_url.trim();
-    let without_scheme = trimmed
-        .strip_prefix("wss://")
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split(['/', '?']).next()?.trim();
-    if authority.is_empty() {
-        return None;
-    }
+    let authority = crate::cloud::extract_ws_authority(ws_url);
+    SELF_HOSTED_STUN.read().ok()?.same_port(&authority)
+}
+
+fn explicit_stun_host_port(authority: &str) -> Option<String> {
     if let Some(after_bracket) = authority.strip_prefix('[') {
         let (v6_host, rest) = after_bracket.split_once("]:")?;
         let port: u16 = rest.parse().ok().filter(|&p| p > 0)?;
@@ -946,32 +941,124 @@ pub fn ws_url_to_official_relay_stun_host_port(ws_url: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// Registers configured self-hosted `kuku-relay` endpoints as auxiliary RFC 5389 STUN servers.
+#[derive(Default)]
+struct SelfHostedStunNode {
+    authority: String,
+    configured: bool,
+    supports_stun_udp: Option<bool>,
+    public_hints: Vec<String>,
+}
+
+#[derive(Default)]
+struct SelfHostedStunRegistry(Vec<SelfHostedStunNode>);
+
+impl SelfHostedStunRegistry {
+    fn node(&mut self, ws_url: &str) -> Option<&mut SelfHostedStunNode> {
+        let authority = crate::cloud::extract_ws_authority(ws_url);
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        if let Some(i) = self.0.iter().position(|n| n.authority == authority) {
+            return self.0.get_mut(i);
+        }
+        if self.0.len() >= 8 {
+            self.0.remove(0);
+        }
+        self.0.push(SelfHostedStunNode {
+            authority,
+            ..Default::default()
+        });
+        self.0.last_mut()
+    }
+
+    fn same_port(&self, authority: &str) -> Option<String> {
+        if self
+            .0
+            .iter()
+            .any(|n| n.authority == authority && n.supports_stun_udp == Some(false))
+        {
+            return None;
+        }
+        explicit_stun_host_port(authority)
+    }
+
+    fn record(&mut self, ws_url: &str, caps: &serde_json::Value) {
+        let supports = caps.get("supports_stun_udp").and_then(|v| v.as_bool());
+        let hints = caps.get("stun_servers").and_then(|v| v.as_array());
+        if supports.is_none() && hints.is_none() {
+            return;
+        }
+        let Some(node) = self.node(ws_url) else {
+            return;
+        };
+        if supports.is_some() {
+            node.supports_stun_udp = supports;
+        }
+        // 节点只能调整内置公网 STUN 的优先级，不能指定任意 DNS、内网或本地地址。
+        node.public_hints.clear();
+        if let Some(hints) = hints {
+            let allowed = kuku_proto::DynamicNetworkProfile::default().stun_servers;
+            for hint in hints.iter().take(6) {
+                if let Some(host) = hint.as_str().and_then(|s| s.strip_prefix("stun:"))
+                    && let Some(server) = allowed.iter().find(|s| s.eq_ignore_ascii_case(host))
+                    && !node.public_hints.contains(server)
+                {
+                    node.public_hints.push(server.clone());
+                }
+            }
+        }
+    }
+
+    fn candidates(&self, profile: &kuku_proto::DynamicNetworkProfile) -> Vec<String> {
+        let mut hosts = Vec::new();
+        // 每次探测重新检查热更新策略；公网提示只走带公网 IP 过滤的解析路径。
+        if profile.enable_stun_discovery {
+            for node in self.0.iter().filter(|n| n.configured) {
+                for host in &node.public_hints {
+                    if profile.stun_servers.contains(host) && !hosts.contains(host) {
+                        hosts.push(host.clone());
+                    }
+                }
+            }
+        }
+        for node in &self.0 {
+            if node.configured
+                && node.supports_stun_udp != Some(false)
+                && let Some(host) = explicit_stun_host_port(&node.authority)
+                && !hosts.contains(&host)
+            {
+                hosts.push(host);
+            }
+        }
+        hosts
+    }
+}
+
+pub(crate) fn record_self_hosted_stun_capabilities(ws_url: &str, caps: &serde_json::Value) {
+    if let Ok(mut registry) = SELF_HOSTED_STUN.write() {
+        registry.record(ws_url, caps);
+    }
+}
+
+/// Registers configured self-hosted nodes without overwriting previously learned capabilities.
 pub fn register_self_hosted_stun_ws_urls<'a, I>(urls: I)
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let lock = SELF_HOSTED_STUN_ENDPOINTS.get_or_init(|| RwLock::new(Vec::new()));
-    let Ok(mut guard) = lock.write() else {
-        return;
-    };
-    for u in urls {
-        if let Some(hp) = ws_url_to_stun_host_port(u)
-            && !guard.contains(&hp)
-        {
-            if guard.len() >= 8 {
-                guard.remove(0);
+    if let Ok(mut registry) = SELF_HOSTED_STUN.write() {
+        for url in urls {
+            if let Some(node) = registry.node(url) {
+                node.configured = true;
             }
-            guard.push(hp);
         }
     }
 }
 
 pub fn registered_self_hosted_stun_servers() -> Vec<String> {
-    SELF_HOSTED_STUN_ENDPOINTS
-        .get()
-        .and_then(|lk| lk.read().ok())
-        .map(|g| g.clone())
+    let profile = crate::net_profile::active_network_profile();
+    SELF_HOSTED_STUN
+        .read()
+        .map(|g| g.candidates(&profile))
         .unwrap_or_default()
 }
 
@@ -1805,6 +1892,61 @@ mod tests {
             ],
             "Fake-IP 198.18.0.0/15, RFC1918, CGNAT, and loopback must never enter STUN_DNS_CACHE"
         );
+    }
+
+    #[test]
+    fn self_hosted_stun_hints_follow_live_policy_and_never_use_extra_resolver() {
+        let mut nodes = SelfHostedStunRegistry::default();
+        let worker = "wss://Worker.example:443";
+        let vps = "ws://vps.example:17690";
+        let mut policy = kuku_proto::DynamicNetworkProfile::default();
+        nodes.node(vps).unwrap().configured = true;
+        nodes.node(worker).unwrap().configured = true;
+        nodes.record("wss://worker.example:443/v1/self-hosted/signal?token=ignored", &serde_json::json!({
+            "supports_stun_udp": false,
+            "stun_servers": [
+                "stun:127.0.0.1:3478", "stun:attacker.example:3478", "stun:stun.cloudflare.com:80",
+                "turn:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:3478"
+            ]
+        }));
+        nodes.node(worker).unwrap().configured = true;
+        assert_eq!(nodes.same_port("worker.example:443"), None);
+        assert_eq!(
+            nodes.same_port("vps.example:17690").as_deref(),
+            Some("vps.example:17690")
+        );
+        assert_eq!(
+            nodes.candidates(&policy),
+            ["stun.cloudflare.com:3478", "vps.example:17690"]
+        );
+        policy.enable_stun_discovery = false;
+        assert_eq!(nodes.candidates(&policy), ["vps.example:17690"]);
+        policy.enable_stun_discovery = true;
+        policy.stun_servers = vec!["stun.qq.com:3478".to_owned()];
+        assert_eq!(nodes.candidates(&policy), ["vps.example:17690"]);
+        nodes.record(worker, &serde_json::json!({"supports_stun_udp": true}));
+        assert_eq!(
+            nodes.same_port("worker.example:443").as_deref(),
+            Some("worker.example:443")
+        );
+    }
+
+    #[test]
+    fn self_hosted_stun_portless_node_learns_hints_before_registration() {
+        let mut nodes = SelfHostedStunRegistry::default();
+        let ws = "wss://worker.example";
+        let policy = kuku_proto::DynamicNetworkProfile::default();
+        nodes.record(
+            ws,
+            &serde_json::json!({
+                "supports_stun_udp": false,
+                "stun_servers": ["stun:stun.cloudflare.com:3478"]
+            }),
+        );
+        assert!(nodes.candidates(&policy).is_empty());
+        nodes.node(ws).unwrap().configured = true;
+        assert_eq!(nodes.candidates(&policy), ["stun.cloudflare.com:3478"]);
+        assert_eq!(nodes.same_port("worker.example"), None);
     }
 
     #[test]
