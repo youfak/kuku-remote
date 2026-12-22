@@ -1,24 +1,34 @@
 // Tauri 生成的 buildSrc 是独立构建；只改 app 的 repositories 无法影响插件类路径。
 if (System.getenv('KUKU_GRADLE_SOURCE') == 'upstream') return
 
-def addKotlinMirror = { repos ->
+def addMirror = { repos ->
+    if (repos.findByName('KuKuCentralMirror') != null) return
     repos.maven {
         name = 'KuKuCentralMirror'
         url = 'https://maven-central.storage-download.googleapis.com/maven2/'
-        // 仅从镜像解析 JetBrains 依赖，Gradle 插件本身仍由 Plugin Portal 提供。
-        content { includeGroupByRegex 'org[.]jetbrains([.].*)?' }
+        // Gradle 和 Android 专有组件保持原来的插件/Google 仓库。
+        content {
+            excludeGroupByRegex 'org[.]gradle([.].*)?'
+            excludeGroupByRegex 'com[.]android([.].*)?'
+            excludeGroupByRegex 'androidx([.].*)?'
+        }
     }
 }
 
 gradle.beforeSettings { settings ->
-    if (settings.settingsDir.name != 'buildSrc') return
     def repos = settings.pluginManagement.repositories
-    addKotlinMirror(repos)
+    addMirror(repos)
+    repos.google()
     repos.gradlePluginPortal()
     repos.mavenCentral()
+    addMirror(settings.dependencyResolutionManagement.repositories)
 }
 
-// Kotlin 插件的 classpath 和编译 buildSrc 自身用的是不同的仓库集合。
-gradle.beforeProject { project ->
-    if (project.rootDir.name == 'buildSrc') addKotlinMirror(project.repositories)
+// 避免向只允许 settings 仓库的项目注入 project 仓库。
+gradle.settingsEvaluated { settings ->
+    def projectRepos = settings.dependencyResolutionManagement.repositoriesMode.get().name() == 'PREFER_PROJECT'
+    gradle.beforeProject { project ->
+        addMirror(project.buildscript.repositories)
+        if (projectRepos) addMirror(project.repositories)
+    }
 }
