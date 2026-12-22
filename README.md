@@ -255,12 +255,15 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 ## Download & verify
 
-**Upstream sync:** [Sync upstream](https://github.com/youfak/kuku-remote/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-remote:main` every six hours or on demand. It skips unchanged revisions and stops for review on conflicts, downgrades or changes to GitHub automation. A successful merge starts community packaging. Download names include the four-part `VERSION` suffix (e.g. `-v0.1.9.029`). Auto-sync builds use test signatures only, without long-term Android keys or official releases.
+**[Latest complete community release](https://github.com/youfak/kuku-remote/releases/latest):** Successful full builds of `main` publish verified assets and `SHA256SUMS` under `community-v<four-part-version>-r<run-number>-a<attempt>`. When a platform is missing, verified packages can appear as a [prerelease](https://github.com/youfak/kuku-remote/releases) without replacing Latest. Cancelled, Android-only and checksum-failing runs do not publish.
+
+**Upstream sync:** [Sync upstream](https://github.com/youfak/kuku-remote/actions/workflows/sync-upstream.yml) checks `kukuvm/kuku-remote:main` every six hours or on demand. It skips unchanged revisions and stops for review on conflicts, downgrades or changes to GitHub automation. A successful merge starts community packaging and publication using the upstream four-part `VERSION`. Auto-sync builds use Android test signatures only.
 
 **Community builds:** Pushes to `main` trigger [Actions → Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml). You can also select **Run workflow**. Sign in, open a successful run and download the matching **Artifact** (14 days, includes `SHA256SUMS`).
 
 - `kuku-remote-windows-x64`: NSIS installer, MSI, Lite and CLI.
-- `kuku-remote-linux-x64`: DEB, Lite and CLI. `kuku-remote-macos-arm64`: Apple Silicon app, Lite and CLI.
+- Linux (x64 and ARM64): DEB, Lite and CLI. macOS (Intel and Apple Silicon): archived app, Lite and CLI.
+- iOS / iPadOS (ARM64): universal IPA, requires local signing and a valid provisioning profile before installation.
 - `kuku-remote-android-arm64-full`, `kuku-remote-android-arm64-controller` and `kuku-remote-android-arm64-agent`: Android 10+ ARM64 APKs with certificate details and checksums.
 - `kuku-remote-web`: static web controller. The separate `desktop-frontend` artifact is an intermediate build, not an installer.
 
@@ -268,7 +271,7 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 **For in-place updates:** configure a dedicated community keystore under **Settings → Secrets and variables → Actions**: `OSS_ANDROID_KEYSTORE_B64` (single-line Base64), `OSS_ANDROID_STORE_PASS`, `OSS_ANDROID_KEY_ALIAS` and optionally `OSS_ANDROID_KEY_PASS` (defaults to the store password). Only `main` uses these secrets to produce `*-community.apk`. Keep the same signing key and application ID and do not lower the version code. Never commit private keys or keystores.
 
-Community builds do not use official signing or notarization credentials or publish to Releases. The instructions below are for **upstream releases**.
+Community builds do not use upstream signing or notarization credentials. The instructions below are for **upstream releases**.
 
 Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** (mainland China mirror: **[yc.kukuvm.com](https://yc.kukuvm.com)**).
 

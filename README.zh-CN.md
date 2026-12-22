@@ -255,12 +255,15 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 ## 下载与验真
 
-**同步上游**：[Sync upstream](https://github.com/youfak/kuku-remote/actions/workflows/sync-upstream.yml) 每 6 小时检查 `kukuvm/kuku-remote:main`，也可手动运行。无更新不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止，需人工处理。同步成功后自动触发社区打包，下载包名末尾附带 `VERSION` 中的四段版本号（如 `-v0.1.9.029`）。自动同步构建只用测试签名，不读取长期 Android 签名密钥，不创建正式 Release。
+**[下载最新完整社区版](https://github.com/youfak/kuku-remote/releases/latest)**：`main` 全平台打包并校验通过后自动发布，标签为 `community-v<四段版本>-r<构建序号>-a<尝试次数>`。部分平台缺失时，已验证的包可在 [Releases](https://github.com/youfak/kuku-remote/releases) 中作为预发布下载，不替换 Latest。校验失败、任务取消或仅打包 Android 时不发布。下载后可用 `SHA256SUMS` 验证文件。
+
+**同步上游**：[Sync upstream](https://github.com/youfak/kuku-remote/actions/workflows/sync-upstream.yml) 每 6 小时检查 `kukuvm/kuku-remote:main`，也可手动运行。无更新不重复构建；合并冲突、版本倒退或上游修改 Actions 配置时停止，需人工处理。同步成功后自动触发社区打包与发布，使用上游 `VERSION` 的四段版本号。自动同步构建仅使用 Android 测试签名。
 
 **本仓库社区版**：每次推送到 `main` 自动打包，也可在 [Actions → Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml) 手动选择 **Run workflow**。登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载并解压对应平台的包（保留 14 天，附 `SHA256SUMS`）。
 
 - `kuku-remote-windows-x64`：NSIS 安装程序、MSI、Lite 和 CLI。
-- `kuku-remote-linux-x64`：DEB、Lite 和 CLI；`kuku-remote-macos-arm64`：Apple Silicon 的应用包、Lite 和 CLI。
+- Linux（x64 / ARM64）：DEB、Lite 和 CLI；macOS（Intel / Apple Silicon）：APP 压缩包、Lite 和 CLI。
+- iOS / iPadOS（ARM64）：通用 IPA，需自行签名并配置有效的设备描述文件后安装。
 - `kuku-remote-android-arm64-full`（完整版）、`kuku-remote-android-arm64-controller`（主控版）、`kuku-remote-android-arm64-agent`（被控版）：Android 10+ ARM64 APK、证书信息与校验文件。
 - `kuku-remote-web`：Web 主控静态站点。`desktop-frontend` 是构建中间文件，不是安装包。
 
@@ -268,7 +271,7 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 **需要覆盖升级**：在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 设置独立的社区签名密钥：`OSS_ANDROID_KEYSTORE_B64`（单行 Base64 编码的密钥库）、`OSS_ANDROID_STORE_PASS`、`OSS_ANDROID_KEY_ALIAS`，以及可选的 `OSS_ANDROID_KEY_PASS`（默认同密钥库密码）。仅 `main` 使用这些密钥生成 `*-community.apk`。保持同一签名和包名并使用不低于原包的版本号。不要提交密钥库或私钥。
 
-社区包不使用官方签名或公证凭证，不自动发布到 Releases。以下下载和验真步骤仅针对**上游官方版**。
+社区包不使用上游官方签名或公证凭证。以下下载和验真步骤仅针对**上游官方版**。
 
 前往 **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** 下载（国内推荐高速镜像 **[yc.kukuvm.com](https://yc.kukuvm.com)**）：
 
