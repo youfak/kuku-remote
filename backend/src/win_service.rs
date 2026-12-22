@@ -46,6 +46,9 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
     if !src_dir.join("cloud_session.json").is_file() {
         let _ = fs::remove_file(dst_dir.join("cloud_session.json"));
     }
+    if !src_dir.join("dynamic_net_profile_override.json").is_file() {
+        let _ = fs::remove_file(dst_dir.join("dynamic_net_profile_override.json"));
+    }
 }
 
 pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, String> {
@@ -1069,11 +1072,18 @@ pub fn run_headless_loginwindow_agent() {
                     "被控端正在关机，远程连接已自动断开",
                 );
             }
-            let _ = is_os_shutdown;
             sync_cloud_session_back_to_user_dir(&sys_dir);
             let _ = crate::desktop_host::set_privacy_blackout(false);
             crate::desktop_host::restore_all_display_resolutions();
             crate::desktop_host::release_all_modifiers();
+            if is_os_shutdown {
+                let _ = tokio::task::spawn_blocking(|| {
+                    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                        std::time::Duration::from_millis(350),
+                    );
+                })
+                .await;
+            }
             state.shutdown_cloud();
             if let Ok(mut sh) = state.standby_sh_shutdown.lock()
                 && let Some(prev) = sh.take()
@@ -2054,7 +2064,10 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         }
 
         report_scm_state(SERVICE_STOP_PENDING, 0);
-        let _ = fs::write(&yield_flag, b"stop");
+        let existing_yield = fs::read_to_string(&yield_flag).ok();
+        if should_overwrite_yield_flag_with_stop(existing_yield.as_deref()) {
+            let _ = fs::write(&yield_flag, b"stop");
+        }
         if let Some((h, _, _)) = worker_proc.take() {
             unsafe {
                 if WaitForSingleObject(h, 1500) == WAIT_TIMEOUT {
@@ -4884,6 +4897,11 @@ pub fn is_uac_privacy_blackout_active() -> Option<bool> {
     Some(reply[0] != 0)
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_overwrite_yield_flag_with_stop(existing_content: Option<&str>) -> bool {
+    existing_content.is_none_or(|s| s.trim() != "service_shutdown")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5246,5 +5264,15 @@ mod tests {
             )),
             Ok(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION)
         );
+    }
+
+    #[test]
+    fn yield_flag_stop_preserves_service_shutdown_marker() {
+        assert!(!should_overwrite_yield_flag_with_stop(Some("service_shutdown")));
+        assert!(!should_overwrite_yield_flag_with_stop(Some("service_shutdown\n")));
+        assert!(should_overwrite_yield_flag_with_stop(Some("service_stop")));
+        assert!(should_overwrite_yield_flag_with_stop(Some("user_logged_in")));
+        assert!(should_overwrite_yield_flag_with_stop(Some("")));
+        assert!(should_overwrite_yield_flag_with_stop(None));
     }
 }

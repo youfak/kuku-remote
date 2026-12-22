@@ -587,20 +587,21 @@ class AccessibilitySlotSynthesizer(
                 }
             }
         }
-        // Global actions interrupt Android's active gesture pipeline; reset local slots first
-        // so subsequent touches never inherit a stale in-flight or held slot state.
-        releaseAllPointers()
+        // Global actions interrupt Android's active gesture pipeline; reset local slots without
+        // posting a racing async continueStroke that could fire after performGlobalAction.
+        releaseAllPointers(dispatchClosingGesture = false)
         return runCatching { service.performGlobalAction(sysAction) }.getOrDefault(false)
     }
 
-    fun releaseAllPointers() {
+    fun releaseAllPointers(dispatchClosingGesture: Boolean = true) {
         gestureHandler.removeCallbacks(pumpRunnable)
         gestureHandler.removeCallbacks(scrollIdleReleaseRunnable)
         gestureHandler.removeCallbacks(safetyResetRunnable)
         var closingGesture: GestureDescription? = null
+        val myEpoch: Long
         synchronized(lock) {
-            gestureEpoch++
-            closingGesture = collectClosingStrokesLocked()
+            myEpoch = ++gestureEpoch
+            closingGesture = if (dispatchClosingGesture) collectClosingStrokesLocked() else null
             if (closingGesture != null) {
                 lastClosingGestureEndMs = SystemClock.uptimeMillis() + FINAL_SLICE_MS
             }
@@ -613,9 +614,15 @@ class AccessibilitySlotSynthesizer(
                 s.clearAll()
             }
         }
-        if (closingGesture != null) {
-            synchronized(dispatchLock) {
-                runCatching { service.dispatchGesture(closingGesture, null, gestureHandler) }
+        val gestureToDispatch = closingGesture
+        if (gestureToDispatch != null) {
+            gestureHandler.post {
+                synchronized(dispatchLock) {
+                    val epochValid = synchronized(lock) { gestureEpoch == myEpoch }
+                    if (epochValid) {
+                        runCatching { service.dispatchGesture(gestureToDispatch, null, gestureHandler) }
+                    }
+                }
             }
         }
     }

@@ -44,6 +44,7 @@ import {
   ratioToExpandedMousePos,
   ratioToSilentButtonPos,
   resolveCursorTipRemoteNorm,
+  resolveSilentFabBounds,
   resolveWheelCrossLocalPoint,
   saveTouchVirtualMouseLayout,
   silentButtonPosToRatio,
@@ -404,15 +405,18 @@ export function TouchVirtualMouseOverlay({
       safeLeft = parseFloat(cs.paddingLeft) || 0;
     }
 
-    let rightRailWidth = isLandscapeStage ? 68 : 0;
+    let rightRailWidth = isLandscapeStage ? 46 : 0;
     let bottomBarHeight = isLandscapeStage ? 0 : 54;
     if (typeof document !== "undefined") {
       const stageMain =
         wrapEl?.closest(".kr-stage-main") ?? document.querySelector(".kr-stage-main");
-      const barEl = stageMain?.querySelector(".kr-kuku-bottom-bar");
+      const barEl = stageMain?.querySelector<HTMLElement>(".kr-kuku-bottom-bar");
       if (!barEl || barEl.classList.contains("auto-hidden")) {
-        rightRailWidth = isLandscapeStage ? 28 : 0;
+        const revealTab = stageMain?.querySelector<HTMLElement>(".kr-kuku-rail-reveal-tab");
+        rightRailWidth = isLandscapeStage ? (revealTab?.offsetWidth || 24) : 0;
         bottomBarHeight = isLandscapeStage ? 0 : 8;
+      } else if (isLandscapeStage) {
+        rightRailWidth = barEl.offsetWidth || 46;
       }
     }
     if (bottomObstaclePx > 0) {
@@ -495,7 +499,7 @@ export function TouchVirtualMouseOverlay({
   );
 
   const saveCurrentSilentRatio = useCallback(() => {
-    const bounds = readContainerBounds();
+    const bounds = resolveSilentFabBounds(readContainerBounds(), isLandscapeStage);
     const ratio = silentButtonPosToRatio(
       silentPosRef.current.leftPx,
       silentPosRef.current.topPx,
@@ -510,7 +514,7 @@ export function TouchVirtualMouseOverlay({
     };
     layoutRef.current = nextLayout;
     saveTouchVirtualMouseLayout(nextLayout);
-  }, [readContainerBounds, orientKey]);
+  }, [readContainerBounds, isLandscapeStage, orientKey]);
 
   const saveCurrentExpandedRatio = useCallback(() => {
     const bounds = readContainerBounds();
@@ -831,7 +835,7 @@ export function TouchVirtualMouseOverlay({
     const bounds = readContainerBounds();
     silentPosRef.current = ratioToSilentButtonPos(
       layoutRef.current[orientKey].silent,
-      bounds
+      resolveSilentFabBounds(bounds, isLandscapeStage)
     );
     mousePosRef.current = ratioToExpandedMousePos(
       layoutRef.current[orientKey].expanded,
@@ -843,6 +847,7 @@ export function TouchVirtualMouseOverlay({
     visible,
     orientKey,
     cssRotated90,
+    isLandscapeStage,
     readContainerBounds,
     syncDomTransforms,
     syncAndroidExclusionNow,
@@ -891,7 +896,7 @@ export function TouchVirtualMouseOverlay({
       silentPosRef.current = clampSilentButtonPos(
         silentPosRef.current.leftPx,
         silentPosRef.current.topPx,
-        bounds
+        resolveSilentFabBounds(bounds, isLandscapeStage)
       );
       mousePosRef.current = clampExpandedMousePos(
         mousePosRef.current.leftPx,
@@ -1061,7 +1066,7 @@ export function TouchVirtualMouseOverlay({
       triggerHapticSafe("light");
     }
     if (g.repositioning) {
-      const bounds = readContainerBounds();
+      const bounds = resolveSilentFabBounds(readContainerBounds(), isLandscapeStage);
       const clamped = clampSilentButtonPos(
         g.startLeft + delta.dx,
         g.startTop + delta.dy,

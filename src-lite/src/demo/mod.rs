@@ -233,7 +233,7 @@ fn wait_for_streaming_session(
     loop {
         std::thread::sleep(Duration::from_millis(25));
         render_step(ctx, target, app, now, Duration::from_millis(25));
-        let ready = app.state.active_remote.as_ref().is_some_and(|s| {
+        let ready = app.state.active_remote().is_some_and(|s| {
             s.video_buf.latest().is_some() && (!require_fps || s.video_buf.fps() > 0)
         });
         if ready && started.elapsed() >= min_elapsed {
@@ -251,16 +251,7 @@ fn reset_to_remote_hub(
     app: &mut KuKuLiteApp,
     now: &mut Instant,
 ) {
-    if let Some(prev) = app.state.active_remote.take() {
-        prev.shutdown();
-    }
-    app.state.remote_fullscreen = false;
-    app.state.remote_hud_hidden = false;
-    app.state.remote_hud_hover_revealed = false;
-    app.state.remote_hud_bottom_px = None;
-    app.state.prev_mouse_buttons = 0;
-    app.state.prev_mouse_norm = None;
-    app.state.remote_needs_focus = false;
+    app.state.shutdown_all_remotes();
     app.state.pending_toasts.clear();
     app.state.busy_flags.insert("remote_connect", false);
     app.state.tab = Tab::Remote;
@@ -402,7 +393,7 @@ pub fn run_headless_demo() -> Result<(), String> {
     let mut lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
     fixtures::apply_demo_fixtures(&mut lite_state, lang, krp_port);
 
-    let mut app = KuKuLiteApp::new(lite_state, rx, instance);
+    let mut app = KuKuLiteApp::new(lite_state, rx, Some(instance), false);
 
     let mut fonts = FontSet::default();
     fonts.cjk_language = Some(lang.cjk_tag().to_owned());
@@ -556,9 +547,7 @@ pub fn run_headless_demo() -> Result<(), String> {
     gif.hold(&mut ctx, &mut target, &mut app, &mut now, 12)?;
 
     // Clean shutdown
-    if let Some(prev) = app.state.active_remote.take() {
-        prev.shutdown();
-    }
+    app.state.shutdown_all_remotes();
     mock_host.stop();
     let _ = stop_tx.send(true);
     Ok(())

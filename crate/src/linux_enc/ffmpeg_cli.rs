@@ -1251,7 +1251,7 @@ pub(crate) mod imp {
             .unwrap_or_default();
         if !exited_ok || out_bytes.is_empty() {
             kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
+                kuku_proto::DiagLevel::Info,
                 "video.encoder",
                 &format!(
                     "Linux ffmpeg probe failed for {codec:?}: timed_out={timed_out} rc={exit_code:?} out={}B stderr={stderr_tail:?}",
@@ -1270,7 +1270,7 @@ pub(crate) mod imp {
         };
         if aus.is_empty() {
             kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
+                kuku_proto::DiagLevel::Info,
                 "video.encoder",
                 &format!(
                     "Linux ffmpeg probe yielded no valid AUs for {codec:?}: out={}B stderr={stderr_tail:?}",
@@ -1337,6 +1337,18 @@ pub(crate) mod imp {
         cand: LinuxFfmpegCodec,
     ) -> Option<(LinuxFfmpegCodec, Option<String>)> {
         if cache.ffmpeg_missing || super::is_linux_ffmpeg_codec_demoted(cand) {
+            return None;
+        }
+        // Intel Quick Sync (*_qsv) is x86/x86_64-only; skip on ARM/other targets so
+        // discovery does not spawn doomed ffmpeg subprocesses on Kylin/RPi hosts.
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        if matches!(
+            cand,
+            LinuxFfmpegCodec::H264Qsv
+                | LinuxFfmpegCodec::HevcQsv
+                | LinuxFfmpegCodec::Av1Qsv
+                | LinuxFfmpegCodec::Vp9Qsv
+        ) {
             return None;
         }
         if let Some((_, works, node)) = cache.results.iter().find(|(c, _, _)| *c == cand) {
@@ -2046,6 +2058,8 @@ pub(crate) mod imp {
             self.frames_sent = 0;
             self.emitted_from_child = 0;
             self.empty_streak = 0;
+            self.persistent_empty_streak = 0;
+            self.no_output_since = None;
             self.last_restarted_at = Instant::now();
             Ok(())
         }

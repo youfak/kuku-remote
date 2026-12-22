@@ -487,7 +487,8 @@ pub fn normalize_direct_endpoint_candidate(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let stripped = if lower.starts_with("udp://") || lower.starts_with("tcp://") {
+    let is_udp = lower.starts_with("udp://");
+    let stripped = if is_udp || lower.starts_with("tcp://") {
         trimmed[6..].trim()
     } else {
         trimmed
@@ -497,6 +498,11 @@ pub fn normalize_direct_endpoint_candidate(raw: &str) -> Option<String> {
         || stripped.contains('?')
         || stripped.contains('#')
     {
+        return None;
+    }
+    // Never strip `udp://` from a public WAN / ephemeral STUN-mapped (Custom-scope) UDP address
+    // and persist it as a bare TCP endpoint in `SavedHostBookmark.endpoints`.
+    if is_udp && classify_endpoint_scope(stripped) == SavedHostEndpointScope::Custom {
         return None;
     }
     if let Ok(sa) = stripped.parse::<std::net::SocketAddr>() {
@@ -1392,6 +1398,16 @@ mod network_proxy_vault_tests {
         assert!(normalize_direct_endpoint_candidate("peer:123456789").is_none());
         assert!(normalize_direct_endpoint_candidate("[fd7a::1").is_none());
         assert!(normalize_direct_endpoint_candidate("192.168.1.999").is_none());
+        // Public WAN / ephemeral STUN-mapped UDP endpoints must never become bare TCP bookmarks.
+        assert!(normalize_direct_endpoint_candidate("udp://183.253.1.2:44968").is_none());
+        assert_eq!(
+            normalize_direct_endpoint_candidate("192.168.1.5:17582").as_deref(),
+            Some("192.168.1.5:17582")
+        );
+        assert_eq!(
+            normalize_direct_endpoint_candidate("tcp://192.168.1.5:17582").as_deref(),
+            Some("192.168.1.5:17582")
+        );
 
         // 12 verified LocalLan endpoints + 1 unverified OverlayMesh endpoint must still preserve the overlay.
         let existing: Vec<SavedHostEndpoint> = (1..=12)

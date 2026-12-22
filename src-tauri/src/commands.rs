@@ -750,6 +750,43 @@ fn format_bookmark_addr_for_connection(
     }
 }
 
+fn is_terminal_or_auth_connect_error(err: &str) -> bool {
+    if is_peer_connect_auth_error(err) {
+        return true;
+    }
+    let low = err.to_ascii_lowercase();
+    low.contains("host_identity_mismatch")
+        || low.contains("auth_host_key_mismatch")
+        || low.contains("host_key_changed")
+        || low.contains("kicked_by_host_user")
+        || low.contains("self_connection_forbidden")
+        || low.contains("mobile_self_account_only")
+        || low.contains("mobile_self_hosted_disabled")
+        || low.contains("rate_limited")
+        || low.contains("remote_control_disabled")
+        || low.contains("shield_paused")
+        || low.contains("token_expired")
+        || low.contains("dynamic_token")
+        || low.contains("pin_or_token_required")
+        || low.contains("password")
+        || low.contains("totp")
+        || low.contains("rejected")
+        || low.contains("cancel")
+        || low.contains("拒绝")
+        || low.contains("密码")
+        || low.contains("安全码")
+        || low.contains("令牌")
+        || low.contains("暂停")
+}
+
+fn strip_udp_scheme_ci(addr: &str) -> &str {
+    if addr.len() >= 6 && addr[..6].eq_ignore_ascii_case("udp://") {
+        &addr[6..]
+    } else {
+        addr
+    }
+}
+
 fn is_peer_connect_auth_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("invalid_pin_or_token")
@@ -802,6 +839,7 @@ fn finalize_peer_id_connect(
         .flatten();
     let mut candidate_addrs = client.peer_candidate_addrs().to_vec();
     if transport_kind == TransportPathKind::DirectP2p
+        && !client.addr.trim().to_ascii_lowercase().starts_with("udp://")
         && let Some(direct_norm) =
             kuku_remote::vault::normalize_direct_endpoint_candidate(&client.addr)
         && !candidate_addrs
@@ -1160,6 +1198,18 @@ async fn connect_private_cloud_peer_id_inner(
     res
 }
 
+#[cfg(feature = "cloud")]
+fn is_resolve_mesh_peer_not_found_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.starts_with("resolve peer failed:") || lower.contains("http 5") {
+        return false;
+    }
+    lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("peer_not_found")
+        || err.contains("未找到")
+}
+
 async fn connect_private_cloud_peer_id_attempt(
     raw_trimmed: &str,
     is_host_id: bool,
@@ -1194,18 +1244,48 @@ async fn connect_private_cloud_peer_id_attempt(
         cloud_tok_opt.filter(|s| !s.trim().is_empty()),
     ) {
         let cloud_client = CloudClient::new(&c_url);
-        let lookup_key = if is_host_id || clean_code.is_empty() {
-            raw_trimmed.to_owned()
+        let cached_live_match = live_cloud_mesh_nodes_snapshot(state).and_then(|nodes| {
+            nodes.into_iter().find(|n| {
+                (n.online || !n.lan_addrs.is_empty())
+                    && (n.device_id.eq_ignore_ascii_case(raw_trimmed)
+                        || (!clean_code.is_empty()
+                            && kuku_proto::derive_peer_code(&n.device_id) == clean_code))
+            })
+        });
+        let used_cached_live_hit = cached_live_match.is_some();
+        let resolved_mesh = if let Some(hit) = cached_live_match {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.connect",
+                &format!(
+                    "connect_private_cloud_peer_id cache-first hit peer={} device_id={} online={} lan={}",
+                    raw_trimmed,
+                    hit.device_id,
+                    hit.online,
+                    hit.lan_addrs.len()
+                ),
+            );
+            Ok(hit)
         } else {
-            clean_code.to_owned()
-        };
-        let resolved_mesh = match cloud_client.resolve_mesh_peer(&c_tok, &lookup_key).await {
-            Ok(m) => Ok(m),
-            Err(primary_err) if is_host_id && clean_code != lookup_key => cloud_client
-                .resolve_mesh_peer(&c_tok, clean_code)
-                .await
-                .map_err(|_| primary_err),
-            Err(err) => Err(err),
+            let lookup_key = if is_host_id || clean_code.is_empty() {
+                raw_trimmed.to_owned()
+            } else {
+                clean_code.to_owned()
+            };
+            match cloud_client.resolve_mesh_peer(&c_tok, &lookup_key).await {
+                Ok(m) => Ok(m),
+                Err(primary_err)
+                    if is_host_id
+                        && clean_code != lookup_key
+                        && is_resolve_mesh_peer_not_found_error(&primary_err) =>
+                {
+                    cloud_client
+                        .resolve_mesh_peer(&c_tok, clean_code)
+                        .await
+                        .map_err(|_| primary_err)
+                }
+                Err(err) => Err(err),
+            }
         };
         if let Ok(mut matched) = resolved_mesh {
             if matched.lan_addrs.is_empty() {
@@ -1235,7 +1315,7 @@ async fn connect_private_cloud_peer_id_attempt(
             } else {
                 active_sh_opt.clone()
             };
-            let (client, transport_kind) = core_smart_connect(
+            let connect_res = core_smart_connect(
                 Some(&cloud_client),
                 Some(&c_tok),
                 self_uid_opt.as_deref(),
@@ -1247,7 +1327,55 @@ async fn connect_private_cloud_peer_id_attempt(
                 chosen_sh.as_ref(),
                 None,
             )
-            .await?;
+            .await;
+            let (client, transport_kind) = match connect_res {
+                Ok(ok) => ok,
+                Err(cache_err)
+                    if used_cached_live_hit && !is_terminal_or_auth_connect_error(&cache_err) =>
+                {
+                    let lookup_key = if is_host_id || clean_code.is_empty() {
+                        raw_trimmed.to_owned()
+                    } else {
+                        clean_code.to_owned()
+                    };
+                    let refreshed = match cloud_client.resolve_mesh_peer(&c_tok, &lookup_key).await {
+                        Ok(m) => Ok(m),
+                        Err(primary_err)
+                            if is_host_id
+                                && clean_code != lookup_key
+                                && is_resolve_mesh_peer_not_found_error(&primary_err) =>
+                        {
+                            cloud_client
+                                .resolve_mesh_peer(&c_tok, clean_code)
+                                .await
+                                .map_err(|_| primary_err)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let Ok(refreshed_node) = refreshed else {
+                        return Err(cache_err);
+                    };
+                    let refreshed_sh = if is_mobile_mesh_target(&refreshed_node) {
+                        None
+                    } else {
+                        active_sh_opt.clone()
+                    };
+                    core_smart_connect(
+                        Some(&cloud_client),
+                        Some(&c_tok),
+                        self_uid_opt.as_deref(),
+                        &state.device_id,
+                        &local_client_name,
+                        current_os_label(),
+                        &refreshed_node,
+                        pin_opt.clone(),
+                        refreshed_sh.as_ref(),
+                        None,
+                    )
+                    .await?
+                }
+                Err(err) => return Err(err),
+            };
             return finalize_peer_id_connect(
                 state,
                 app,
@@ -1752,6 +1880,7 @@ async fn smart_connect_mesh_node_inner(
         );
         let mut candidate_addrs = client.peer_candidate_addrs().to_vec();
         if transport_kind == TransportPathKind::DirectP2p
+            && !client.addr.trim().to_ascii_lowercase().starts_with("udp://")
             && let Some(direct_norm) =
                 kuku_remote::vault::normalize_direct_endpoint_candidate(&client.addr)
             && !candidate_addrs
@@ -1778,7 +1907,11 @@ async fn smart_connect_mesh_node_inner(
     if transport_kind == TransportPathKind::DirectP2p {
         state.clear_silent_upgrade_backoff(&client.host_id);
     } else {
-        record_silent_upgrade_failure(&state, &client.host_id);
+        let was_recently_direct = existing_live_for_clone
+            .as_ref()
+            .is_some_and(|c| c.transport_kind == TransportPathKind::DirectP2p)
+            || kuku_remote::cloud::has_recent_direct_p2p_hint(&client.host_id);
+        record_initial_relay_fallback_backoff(&state, &client.host_id, was_recently_direct);
     }
     if let Some(ref prev_cli) = existing_live_for_clone
         && !Arc::ptr_eq(prev_cli, &client)
@@ -2093,12 +2226,24 @@ pub async fn connect_remote_host(
         app,
     ))
     .await;
-    if let Err(ref err) = res {
-        kuku_proto::record_diag(
-            kuku_proto::DiagLevel::Warn,
-            "net.connect",
-            &format!("connect_remote_host failed addr={diag_addr}: {err}"),
-        );
+    match res {
+        Ok(ref view) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.connect",
+                &format!(
+                    "connect_remote_host ok addr={diag_addr} host={} transport={:?}",
+                    view.host_id, view.transport_kind
+                ),
+            );
+        }
+        Err(ref err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "net.connect",
+                &format!("connect_remote_host failed addr={diag_addr}: {err}"),
+            );
+        }
     }
     res
 }
@@ -2288,10 +2433,50 @@ async fn connect_remote_host_inner(
         });
     }
 
+    let has_cloud_account = {
+        #[cfg(feature = "cloud")]
+        {
+            state.account.read().ok().is_some_and(|a| {
+                a.cloud_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                    && a.access_token
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+            })
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            false
+        }
+    };
+    let has_smart_connect_route = !state.is_lan_only_mode()
+        && (resolve_preferred_self_hosted_relay(&state, None).is_some() || has_cloud_account);
+    let can_smart_connect_fallback = has_smart_connect_route
+        && (known_hid_for_addr.as_deref().is_some_and(|h| !h.trim().is_empty())
+            || {
+                let bare = strip_udp_scheme_ci(&clean_addr);
+                let udp = format!("udp://{bare}");
+                let matches_addr = |cand: &str| -> bool {
+                    let t = cand.trim();
+                    t.eq_ignore_ascii_case(&clean_addr)
+                        || t.eq_ignore_ascii_case(bare)
+                        || t.eq_ignore_ascii_case(&udp)
+                };
+                state.bookmarks.read().ok().is_some_and(|bms| {
+                    bms.iter().any(|b| {
+                        (matches_addr(&b.addr)
+                            || b.endpoints.iter().any(|ep| matches_addr(&ep.addr)))
+                            && (b.peer_code.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || !b.host_id.trim().is_empty())
+                    })
+                })
+            });
+
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let mut effective_addr = clean_addr.clone();
     let expected_hid = known_hid_for_addr.clone().unwrap_or_default();
-    let mut connect_res = if ordered_candidates.len() <= 1 {
+    let mut connect_res = if ordered_candidates.len() <= 1
+        && !(is_auto && can_smart_connect_fallback)
+    {
         let single_target = ordered_candidates
             .first()
             .cloned()
@@ -2322,10 +2507,16 @@ async fn connect_remote_host_inner(
                     && (kuku_remote::parse_endpoint_ip(c).is_some_and(|ip| ip.is_loopback())
                         || kuku_remote::is_endpoint_on_local_lan(c, false))
             });
+        let auto_fast_fallback = is_auto && can_smart_connect_fallback;
         let stagger_tier2_ms: u64 = if tier1_lan.is_empty() { 0 } else { 350 };
         let mut dial_order: Vec<String> = Vec::with_capacity(ordered_candidates.len());
         let mut tcp_probe_addrs: Vec<(String, u64)> = Vec::new();
-        for addr_s in tier1_lan.iter().chain(tier2_other.iter()) {
+        let probe_pool: Box<dyn Iterator<Item = &String>> = if auto_fast_fallback {
+            Box::new(tier1_lan.iter())
+        } else {
+            Box::new(tier1_lan.iter().chain(tier2_other.iter()))
+        };
+        for addr_s in probe_pool {
             let lower = addr_s.to_ascii_lowercase();
             if lower.starts_with("udp://")
                 || lower.starts_with("ws://")
@@ -2333,14 +2524,23 @@ async fn connect_remote_host_inner(
             {
                 continue;
             }
-            let delay = if tier1_lan.contains(addr_s) {
+            let delay = if auto_fast_fallback || tier1_lan.contains(addr_s) {
                 0
             } else {
                 stagger_tier2_ms
             };
             tcp_probe_addrs.push((addr_s.clone(), delay));
         }
-        if !tcp_probe_addrs.is_empty() {
+        let ran_tcp_probe = !tcp_probe_addrs.is_empty();
+        if ran_tcp_probe {
+            let per_sock_timeout_ms = if auto_fast_fallback { 700 } else { 2400 };
+            let overall_timeout_ms = if auto_fast_fallback {
+                900
+            } else if stagger_tier2_ms > 0 {
+                2800
+            } else {
+                2450
+            };
             let (tx_p, mut rx_p) = tokio::sync::mpsc::unbounded_channel::<String>();
             let mut probe_handles = Vec::with_capacity(tcp_probe_addrs.len());
             for (addr_s, delay_ms) in tcp_probe_addrs {
@@ -2351,7 +2551,7 @@ async fn connect_remote_host_inner(
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
                     if let Ok(Ok(_stream)) = tokio::time::timeout(
-                        std::time::Duration::from_millis(2400),
+                        std::time::Duration::from_millis(per_sock_timeout_ms),
                         tokio::net::TcpStream::connect(&dial_target),
                     )
                     .await
@@ -2362,7 +2562,7 @@ async fn connect_remote_host_inner(
             }
             drop(tx_p);
             if let Ok(Some(first_tcp)) = tokio::time::timeout(
-                std::time::Duration::from_millis(if stagger_tier2_ms > 0 { 2800 } else { 2450 }),
+                std::time::Duration::from_millis(overall_timeout_ms),
                 rx_p.recv(),
             )
             .await
@@ -2378,9 +2578,39 @@ async fn connect_remote_host_inner(
                 h.abort();
             }
         }
-        for c in tier1_lan.into_iter().chain(tier2_other) {
-            if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
-                dial_order.push(c);
+        let has_unprobed_non_tcp = tier1_lan.iter().chain(tier2_other.iter()).any(|addr_s| {
+            let lower = addr_s.to_ascii_lowercase();
+            lower.starts_with("udp://") || lower.starts_with("ws://") || lower.starts_with("wss://")
+        });
+        let skip_failed_redial = (auto_fast_fallback && dial_order.is_empty())
+            || (ran_tcp_probe
+                && dial_order.is_empty()
+                && can_smart_connect_fallback
+                && (auto_fast_fallback || !has_unprobed_non_tcp));
+        if skip_failed_redial {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.connect",
+                &format!(
+                    "connect_remote_host TCP pre-probe found 0 reachable candidates (is_auto={is_auto}); skipping dead redial for smart_connect addr={clean_addr}"
+                ),
+            );
+        } else if ran_tcp_probe && dial_order.is_empty() && has_unprobed_non_tcp {
+            for c in tier1_lan.into_iter().chain(tier2_other) {
+                let lower = c.to_ascii_lowercase();
+                if (lower.starts_with("udp://")
+                    || lower.starts_with("ws://")
+                    || lower.starts_with("wss://"))
+                    && !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c))
+                {
+                    dial_order.push(c);
+                }
+            }
+        } else {
+            for c in tier1_lan.into_iter().chain(tier2_other) {
+                if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
+                    dial_order.push(c);
+                }
             }
         }
 
@@ -2517,37 +2747,20 @@ async fn connect_remote_host_inner(
                     kuku_remote_backend::ops::clear_stale_bookmark_pin(&state, bm_hid, used_bm_pin);
                 }
             } else {
-                let has_cloud_account = {
-                    #[cfg(feature = "cloud")]
-                    {
-                        state.account.read().ok().is_some_and(|a| {
-                            a.cloud_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                                && a.access_token
-                                    .as_deref()
-                                    .is_some_and(|t| !t.trim().is_empty())
-                        })
-                    }
-                    #[cfg(not(feature = "cloud"))]
-                    {
-                        false
-                    }
-                };
-                let can_smart_connect_fallback = !state.is_lan_only_mode()
+                let can_smart_connect_fallback = has_smart_connect_route
                     && !is_peer_connect_auth_error(&err)
                     && !err.contains("pin_or_token_required")
                     && !err.contains("HOST_IDENTITY_MISMATCH")
                     && !err.contains("AUTH_HOST_KEY_MISMATCH")
                     && !err.contains("self_connection_forbidden")
                     && !err.contains("kicked_by_host_user")
-                    && !err.contains("mobile_self_account_only")
-                    && (resolve_preferred_self_hosted_relay(&state, None).is_some()
-                        || has_cloud_account);
+                    && !err.contains("mobile_self_account_only");
                 if can_smart_connect_fallback {
                     let fallback_peer = known_hid_for_addr
                         .clone()
                         .filter(|h| !h.trim().is_empty())
                         .or_else(|| {
-                            let bare = clean_addr.strip_prefix("udp://").unwrap_or(&clean_addr);
+                            let bare = strip_udp_scheme_ci(&clean_addr);
                             let udp = format!("udp://{bare}");
                             let matches_addr = |cand: &str| -> bool {
                                 let t = cand.trim();
@@ -2585,6 +2798,72 @@ async fn connect_remote_host_inner(
                             clean_pin
                         };
                         drop(_connect_guard);
+                        let target_trimmed = peer_target.trim();
+                        let target_code = if is_host_device_id(target_trimmed) {
+                            kuku_proto::derive_peer_code(target_trimmed)
+                        } else {
+                            kuku_proto::normalize_peer_code(target_trimmed)
+                        };
+                        let matches_node = |n: &MeshNodeSummary| -> bool {
+                            (n.online || !n.lan_addrs.is_empty())
+                                && (n.device_id.eq_ignore_ascii_case(target_trimmed)
+                                    || (!target_code.is_empty()
+                                        && kuku_proto::derive_peer_code(&n.device_id) == target_code)
+                                    || (!n.device_id.trim().is_empty()
+                                        && known_hid_for_addr
+                                            .as_deref()
+                                            .is_some_and(|hid| {
+                                                n.device_id.eq_ignore_ascii_case(hid)
+                                            })))
+                        };
+                        let cached_node =
+                            kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&state)
+                                .and_then(|nodes| nodes.into_iter().find(matches_node))
+                            .or_else(|| {
+                                kuku_remote_backend::ops::load_cached_mesh_peers(&state)
+                                    .into_iter()
+                                    .find(matches_node)
+                            });
+                        if let Some(node) = cached_node {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "net.connect",
+                                &format!(
+                                    "connect_remote_host direct TCP unreachable addr={clean_addr} ({err}); falling back to cached smart_connect device_id={} online={} is_auto={is_auto}",
+                                    node.device_id, node.online
+                                ),
+                            );
+                            match Box::pin(smart_connect_mesh_node_inner(
+                                node,
+                                fallback_pin.clone(),
+                                None,
+                                None,
+                                None,
+                                Some(is_auto),
+                                None,
+                                None,
+                                None,
+                                None,
+                                state.clone(),
+                                app.clone(),
+                            ))
+                            .await
+                            {
+                                Ok(ok) => return Ok(ok),
+                                Err(cache_err) => {
+                                    if is_terminal_or_auth_connect_error(&cache_err) {
+                                        return Err(cache_err);
+                                    }
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "net.connect",
+                                        &format!(
+                                            "cached smart_connect failed ({cache_err}); refreshing via resolve_mesh_peer peer={peer_target}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Info,
                             "net.connect",
@@ -2672,9 +2951,10 @@ async fn connect_remote_host_inner(
         clean_pin.as_deref(),
     );
     state.clear_silent_upgrade_backoff(&client.host_id);
-    install_connected_client(&state, &app, &client);
 
-    // Persist bookmark ONLY after handshake & identity verification succeed (`docs/11` §8.4).
+    // Persist bookmark BEFORE `install_connected_client` emits `remote-hosts-transport-updated`
+    // so synchronous disk I/O never widens the race between event-driven `refreshHosts()` and
+    // IPC return (matching `smart_connect_mesh_node`, regression for fb_f3e4fc42).
     // Never retain transient 5-minute dynamic tokens once `Ed25519` controller pairing is enrolled!
     let bookmark_pin = if client.trusted_device_enrolled {
         if let Some(mut p) = clean_pin {
@@ -2714,6 +2994,8 @@ async fn connect_remote_host_inner(
         kuku_remote::zeroize_string(bm_pin);
     }
 
+    install_connected_client(&state, &app, &client);
+
     Ok(view)
 }
 
@@ -2723,6 +3005,11 @@ pub async fn disconnect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!("disconnect_remote_host host={host_id}"),
+    );
     state.record_recently_kicked_host(&host_id, "本地用户已主动断开本次远程连接");
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
@@ -3124,8 +3411,47 @@ pub async fn reconnect_host_via_relay(
 
 const DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(180);
+const SILENT_UPGRADE_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(60);
+const SILENT_UPGRADE_BLACKHOLE_STRIKE_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(120);
+const SILENT_UPGRADE_BLACKHOLE_STRIKE_THRESHOLD: u32 = 2;
+const SILENT_UPGRADE_BLACKHOLE_FORCE_CLEAR_MIN_AGE: std::time::Duration =
+    std::time::Duration::from_secs(15);
+const FORCE_RESUME_PROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const INITIAL_RELAY_FALLBACK_RECENT_DIRECT_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug)]
+struct DirectP2pBlackholeEntry {
+    marked_at: std::time::Instant,
+    until: std::time::Instant,
+    silent_upgrade_only: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SilentUpgradeFrameStrike {
+    count: u32,
+    last_at: std::time::Instant,
+}
 
 fn blackholed_direct_hosts_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, DirectP2pBlackholeEntry>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, DirectP2pBlackholeEntry>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn silent_upgrade_frame_strikes_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, SilentUpgradeFrameStrike>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, SilentUpgradeFrameStrike>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn force_resume_probe_last_map()
 -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
     static MAP: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
@@ -3133,14 +3459,158 @@ fn blackholed_direct_hosts_map()
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn try_consume_force_resume_probe_slot_in(
+    map: &mut std::collections::HashMap<String, std::time::Instant>,
+    host_id: &str,
+    now: std::time::Instant,
+) -> bool {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    map.retain(|_, &mut last| {
+        now.saturating_duration_since(last) < std::time::Duration::from_secs(300)
+    });
+    if let Some(&last) = map.get(clean)
+        && now.saturating_duration_since(last) < FORCE_RESUME_PROBE_MIN_INTERVAL
+    {
+        return false;
+    }
+    map.insert(clean.to_owned(), now);
+    true
+}
+
+fn try_consume_force_resume_probe_slot(host_id: &str, now: std::time::Instant) -> bool {
+    let Ok(mut g) = force_resume_probe_last_map().lock() else {
+        return false;
+    };
+    try_consume_force_resume_probe_slot_in(&mut g, host_id, now)
+}
+
+fn clear_silent_upgrade_frame_strikes(host_id: &str) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = silent_upgrade_frame_strikes_map().lock() {
+        g.remove(clean);
+    }
+}
+
+fn record_silent_upgrade_initial_frame_timeout_in(
+    strikes: &mut std::collections::HashMap<String, SilentUpgradeFrameStrike>,
+    blackholes: &mut std::collections::HashMap<String, DirectP2pBlackholeEntry>,
+    host_id: &str,
+    now: std::time::Instant,
+) -> bool {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    strikes.retain(|_, st| {
+        now.saturating_duration_since(st.last_at) < SILENT_UPGRADE_BLACKHOLE_STRIKE_WINDOW
+    });
+    let next_count = match strikes.get(clean) {
+        Some(prev)
+            if now.saturating_duration_since(prev.last_at)
+                < SILENT_UPGRADE_BLACKHOLE_STRIKE_WINDOW =>
+        {
+            prev.count.saturating_add(1)
+        }
+        _ => 1,
+    };
+    if next_count >= SILENT_UPGRADE_BLACKHOLE_STRIKE_THRESHOLD {
+        strikes.remove(clean);
+        let new_until = now + SILENT_UPGRADE_MEDIA_BLACKHOLE_COOLDOWN;
+        let preserve_live = blackholes.get(clean).is_some_and(|entry| {
+            !entry.silent_upgrade_only && now < entry.until && entry.until >= new_until
+        });
+        if !preserve_live {
+            blackholes.insert(
+                clean.to_owned(),
+                DirectP2pBlackholeEntry {
+                    marked_at: now,
+                    until: new_until,
+                    silent_upgrade_only: true,
+                },
+            );
+        }
+        true
+    } else {
+        strikes.insert(
+            clean.to_owned(),
+            SilentUpgradeFrameStrike {
+                count: next_count,
+                last_at: now,
+            },
+        );
+        false
+    }
+}
+
+fn record_silent_upgrade_initial_frame_timeout(host_id: &str) -> bool {
+    let now = std::time::Instant::now();
+    let (Ok(mut strikes), Ok(mut blackholes)) = (
+        silent_upgrade_frame_strikes_map().lock(),
+        blackholed_direct_hosts_map().lock(),
+    ) else {
+        return false;
+    };
+    record_silent_upgrade_initial_frame_timeout_in(&mut strikes, &mut blackholes, host_id, now)
+}
+
+fn clear_direct_p2p_blackhole_if_older_than_in(
+    blackholes: &mut std::collections::HashMap<String, DirectP2pBlackholeEntry>,
+    strikes: &mut std::collections::HashMap<String, SilentUpgradeFrameStrike>,
+    host_id: &str,
+    min_age: std::time::Duration,
+    now: std::time::Instant,
+) -> bool {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    blackholes.retain(|_, entry| now < entry.until);
+    if let Some(entry) = blackholes.get(clean)
+        && entry.silent_upgrade_only
+        && now.saturating_duration_since(entry.marked_at) >= min_age
+    {
+        blackholes.remove(clean);
+        strikes.remove(clean);
+        return true;
+    }
+    false
+}
+
+fn clear_direct_p2p_blackhole_if_older_than(
+    host_id: &str,
+    min_age: std::time::Duration,
+    now: std::time::Instant,
+) -> bool {
+    let (Ok(mut strikes), Ok(mut blackholes)) = (
+        silent_upgrade_frame_strikes_map().lock(),
+        blackholed_direct_hosts_map().lock(),
+    ) else {
+        return false;
+    };
+    clear_direct_p2p_blackhole_if_older_than_in(&mut blackholes, &mut strikes, host_id, min_age, now)
+}
+
 fn mark_direct_p2p_media_blackholed(host_id: &str) {
     let clean = host_id.trim();
     if clean.is_empty() {
         return;
     }
-    let until = std::time::Instant::now() + DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN;
+    let now = std::time::Instant::now();
     if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
-        g.insert(clean.to_owned(), until);
+        g.insert(
+            clean.to_owned(),
+            DirectP2pBlackholeEntry {
+                marked_at: now,
+                until: now + DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN,
+                silent_upgrade_only: false,
+            },
+        );
     }
 }
 
@@ -3152,6 +3622,7 @@ fn clear_direct_p2p_media_blackholed(host_id: &str) {
     if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
         g.remove(clean);
     }
+    clear_silent_upgrade_frame_strikes(clean);
 }
 
 fn is_direct_p2p_media_blackholed(host_id: &str) -> bool {
@@ -3161,8 +3632,8 @@ fn is_direct_p2p_media_blackholed(host_id: &str) -> bool {
     }
     let now = std::time::Instant::now();
     if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
-        g.retain(|_, &mut until| now < until);
-        return g.get(clean).is_some_and(|&until| now < until);
+        g.retain(|_, entry| now < entry.until);
+        return g.get(clean).is_some_and(|entry| now < entry.until);
     }
     false
 }
@@ -3172,6 +3643,40 @@ fn should_skip_silent_upgrade_for_blackhole(host_id: &str, did_nic_change: bool)
         clear_direct_p2p_media_blackholed(host_id);
     }
     is_direct_p2p_media_blackholed(host_id)
+}
+
+fn silent_upgrade_initial_frame_timeout(is_lan: bool) -> std::time::Duration {
+    if is_lan {
+        std::time::Duration::from_millis(1200)
+    } else {
+        std::time::Duration::from_millis(2200)
+    }
+}
+
+fn collect_silent_upgrade_bookmark_addrs(
+    bm: &kuku_remote::vault::SavedHostBookmark,
+) -> (Vec<String>, Vec<String>) {
+    let mut lan_addrs = Vec::new();
+    let mut wan_addrs = Vec::new();
+    for ep in &bm.endpoints {
+        let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(&ep.addr) else {
+            continue;
+        };
+        match ep.scope {
+            kuku_remote::vault::SavedHostEndpointScope::LocalLan
+            | kuku_remote::vault::SavedHostEndpointScope::OverlayMesh => {
+                if !lan_addrs.iter().any(|a: &String| a.eq_ignore_ascii_case(&norm)) {
+                    lan_addrs.push(norm);
+                }
+            }
+            kuku_remote::vault::SavedHostEndpointScope::Custom => {
+                if !wan_addrs.iter().any(|a: &String| a.eq_ignore_ascii_case(&norm)) {
+                    wan_addrs.push(norm);
+                }
+            }
+        }
+    }
+    (lan_addrs, wan_addrs)
 }
 
 fn recovered_direct_p2p_view_if_superseded(
@@ -3665,6 +4170,30 @@ pub(crate) fn udp_rebind_backoff_duration(rebind_failures: u32) -> std::time::Du
     std::time::Duration::from_secs(secs)
 }
 
+fn record_initial_relay_fallback_backoff(
+    state: &RemoteAppState,
+    host_id: &str,
+    was_recently_direct: bool,
+) {
+    if was_recently_direct {
+        let now = std::time::Instant::now();
+        if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
+            let entry = g
+                .entry(host_id.to_owned())
+                .or_insert(crate::SilentUpgradeBackoffState {
+                    failures: 0,
+                    next_allowed_at: now,
+                    last_udp_rebind_at: None,
+                    udp_rebind_failures: 0,
+                });
+            entry.failures = 0;
+            entry.next_allowed_at = now + INITIAL_RELAY_FALLBACK_RECENT_DIRECT_GRACE;
+        }
+    } else {
+        record_silent_upgrade_failure(state, host_id);
+    }
+}
+
 fn record_silent_upgrade_failure(state: &RemoteAppState, host_id: &str) {
     let now = std::time::Instant::now();
     if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
@@ -3747,6 +4276,7 @@ pub async fn try_silent_upgrade_connection(
     security_pin: Option<String>,
     force_safe_relay: Option<bool>,
     nic_changed: Option<bool>,
+    force_resume_probe: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
@@ -3757,6 +4287,7 @@ pub async fn try_silent_upgrade_connection(
             security_pin,
             force_safe_relay,
             nic_changed,
+            force_resume_probe,
             state,
             app,
         ),
@@ -3769,6 +4300,7 @@ async fn try_silent_upgrade_connection_inner(
     security_pin: Option<String>,
     force_safe_relay: Option<bool>,
     nic_changed: Option<bool>,
+    force_resume_probe: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
@@ -3922,12 +4454,25 @@ async fn try_silent_upgrade_connection_inner(
     // Case B: Currently on Official Cloud Relay or Self-Hosted Relay -> silently probe LAN + WAN P2P
     // under strict per-host exponential backoff (`8s -> 20s -> 45s -> 120s -> 300s` cap) so blocked
     // NAT/firewall environments never experience 5-second HTTPS/UDP/smart_connect storms!
+    let now = std::time::Instant::now();
+    let force_resume_allowed =
+        force_resume_probe.unwrap_or(false) && try_consume_force_resume_probe_slot(clean_hid, now);
+    let mut cleared_blackhole_on_resume = false;
+    if !did_nic_change && force_resume_allowed {
+        cleared_blackhole_on_resume = clear_direct_p2p_blackhole_if_older_than(
+            clean_hid,
+            SILENT_UPGRADE_BLACKHOLE_FORCE_CLEAR_MIN_AGE,
+            now,
+        );
+        if cleared_blackhole_on_resume {
+            kuku_remote::invalidate_udp_preflight_cache();
+        }
+    }
     if should_skip_silent_upgrade_for_blackhole(clean_hid, did_nic_change) {
         maybe_rebind_udp_throttled(&state, clean_hid, &existing, false);
         return Ok(None);
     }
-    let now = std::time::Instant::now();
-    if did_nic_change {
+    if did_nic_change || force_resume_allowed {
         if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
             let entry = g
                 .entry(clean_hid.to_owned())
@@ -3940,7 +4485,9 @@ async fn try_silent_upgrade_connection_inner(
             entry.failures = 0;
             entry.next_allowed_at = now;
         }
-        kuku_remote::invalidate_udp_preflight_cache();
+        if did_nic_change && !cleared_blackhole_on_resume {
+            kuku_remote::invalidate_udp_preflight_cache();
+        }
     } else {
         let blocked_by_backoff = state
             .silent_upgrade_backoff
@@ -4000,25 +4547,42 @@ async fn try_silent_upgrade_connection_inner(
     #[cfg(not(feature = "cloud"))]
     let _ = (&url_opt, &token_opt);
 
-    let probe_node = fresh_node_opt.unwrap_or_else(|| MeshNodeSummary {
-        device_id: clean_hid.to_owned(),
-        user_id: effective_uid.clone().unwrap_or_default(),
-        display_name: existing.current_host_name(),
-        os_platform: existing.host_platform.clone(),
-        node_kind: RemoteNodeKind::WindowsDesktop,
-        apk_flavor: None,
-        public_key_hex: existing.host_identity_pubkey_hex.clone(),
-        online: true,
-        krp_port: kuku_proto::DEFAULT_KRP_PORT,
-        lan_addrs: Vec::new(),
-        wan_addrs: Vec::new(),
-        wol_enabled: false,
-        wol_macs: Vec::new(),
-        wol_broadcast_addrs: Vec::new(),
-        requires_pin: pin_opt.is_some(),
-        targets: existing.cached_targets(),
-        last_seen_ms: 0,
-        ext: kuku_proto::KrpExtBag::new(),
+    if fresh_node_opt.is_none() {
+        fresh_node_opt = kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&state)
+            .and_then(|nodes| nodes.into_iter().find(|n| n.device_id == clean_hid));
+    }
+
+    let probe_node = fresh_node_opt.unwrap_or_else(|| {
+        let (fallback_lan_addrs, fallback_wan_addrs) = state
+            .bookmarks
+            .read()
+            .ok()
+            .and_then(|bms| {
+                bms.iter()
+                    .find(|b| b.host_id == clean_hid)
+                    .map(collect_silent_upgrade_bookmark_addrs)
+            })
+            .unwrap_or_default();
+        MeshNodeSummary {
+            device_id: clean_hid.to_owned(),
+            user_id: effective_uid.clone().unwrap_or_default(),
+            display_name: existing.current_host_name(),
+            os_platform: existing.host_platform.clone(),
+            node_kind: RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: existing.host_identity_pubkey_hex.clone(),
+            online: true,
+            krp_port: kuku_proto::DEFAULT_KRP_PORT,
+            lan_addrs: fallback_lan_addrs,
+            wan_addrs: fallback_wan_addrs,
+            wol_enabled: false,
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
+            requires_pin: pin_opt.is_some(),
+            targets: existing.cached_targets(),
+            last_seen_ms: 0,
+            ext: kuku_proto::KrpExtBag::new(),
+        }
     });
 
     let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay).then(|| {
@@ -4108,15 +4672,28 @@ async fn try_silent_upgrade_connection_inner(
 
     let require_initial_frame =
         existing.is_stream_subscribed() || existing.frames.has_decodable_initial_frame();
+    let initial_frame_timeout = silent_upgrade_initial_frame_timeout(
+        direct_client
+            .direct_network()
+            .is_some_and(kuku_remote::DirectNetwork::is_lan),
+    );
     // Pre-subscribe stream & verify a real decodable initial IDR/video frame arrives BEFORE cutting
     // over so media-blackholed Direct-P2P paths never kill a working Relay stream!
     direct_client.clone_stream_state_from(&existing).await;
     if require_initial_frame
         && !direct_client
-            .wait_for_initial_video_frame(std::time::Duration::from_millis(950))
+            .wait_for_initial_video_frame(initial_frame_timeout)
             .await
     {
-        mark_direct_p2p_media_blackholed(clean_hid);
+        let blackholed = record_silent_upgrade_initial_frame_timeout(clean_hid);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.p2p",
+            &format!(
+                "silent_upgrade initial video frame timed out target={clean_hid} timeout={}ms blackholed={blackholed}",
+                initial_frame_timeout.as_millis()
+            ),
+        );
         direct_client.disconnect();
         record_silent_upgrade_failure(&state, clean_hid);
         return Ok(None);
@@ -4155,6 +4732,7 @@ async fn try_silent_upgrade_connection_inner(
             None,
         );
         state.clear_silent_upgrade_backoff(clean_hid);
+        clear_direct_p2p_media_blackholed(clean_hid);
         let prev_kind = existing.transport_kind;
         existing.disconnect();
         spawn_port_mapping_reconcile_and_disconnect_watch(&app, &direct_client);
@@ -5262,6 +5840,10 @@ pub async fn set_window_fullscreen(
     }
     #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(target_os = "macos")))]
     {
+        #[cfg(target_os = "windows")]
+        if fullscreen && window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        }
         window
             .set_fullscreen(fullscreen)
             .map_err(|e| e.to_string())?;
@@ -9260,9 +9842,24 @@ pub fn take_pending_package_paths(state: State<'_, RemoteAppState>) -> Vec<Strin
 
 #[tauri::command]
 pub async fn get_agent_host_status(
+    app: tauri::AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
-    Ok(kuku_remote_backend::ops::get_agent_host_status_inner(&state))
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        tokio::task::spawn_blocking(move || {
+            let st = app.state::<RemoteAppState>();
+            kuku_remote_backend::ops::get_agent_host_status_inner(&st)
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(kuku_remote_backend::ops::get_agent_host_status_inner(&state))
+    }
 }
 
 #[tauri::command]
@@ -10890,12 +11487,23 @@ pub fn set_local_network_profile_override(
     lan_auto_bitrate_kbps: Option<u32>,
     wan_p2p_auto_bitrate_kbps: Option<u32>,
     relay_auto_bitrate_kbps: Option<u32>,
+    state: State<'_, RemoteAppState>,
 ) -> kuku_proto::DynamicNetworkProfile {
-    kuku_remote::set_local_network_profile_override(kuku_remote::LocalNetworkProfileOverride {
-        lan_auto_bitrate_kbps,
-        wan_p2p_auto_bitrate_kbps,
-        relay_auto_bitrate_kbps,
-    })
+    let profile =
+        kuku_remote::set_local_network_profile_override(kuku_remote::LocalNetworkProfileOverride {
+            lan_auto_bitrate_kbps,
+            wan_p2p_auto_bitrate_kbps,
+            relay_auto_bitrate_kbps,
+        });
+    #[cfg(target_os = "windows")]
+    {
+        let _ = kuku_remote_backend::win_service::request_sync_user_host_profile_via_service(
+            &state.data_dir,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = state;
+    profile
 }
 
 #[tauri::command]
@@ -12229,6 +12837,22 @@ pub async fn export_remote_host_diagnostic_logs_zip(
 }
 
 #[tauri::command]
+pub async fn fetch_remote_host_diagnostic_log_summary(
+    host_id: String,
+    max_lines: Option<usize>,
+    state: tauri::State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ops::RemoteHostDiagnosticLogSummary, String> {
+    Box::pin(
+        kuku_remote_backend::ops::fetch_remote_host_diagnostic_log_summary(
+            &state,
+            &host_id,
+            max_lines,
+        ),
+    )
+    .await
+}
+
+#[tauri::command]
 pub fn get_ui_preferences(state: State<'_, RemoteAppState>) -> crate::UiPreferencesView {
     kuku_remote_backend::ops::get_ui_preferences(&state)
 }
@@ -13095,7 +13719,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "try_silent_upgrade_connection",
-                ret_sz_6::<_, _, _, _, St, AppHandle, _>(try_silent_upgrade_connection),
+                ret_sz_7::<_, _, _, _, _, St, AppHandle, _>(try_silent_upgrade_connection),
             ),
             ("scan_lan_hosts", ret_sz_2::<_, St, _>(scan_lan_hosts)),
             (
@@ -13420,6 +14044,10 @@ mod ipc_stack_budget_tests {
             (
                 "export_remote_host_diagnostic_logs_zip",
                 ret_sz_3::<_, _, St, _>(export_remote_host_diagnostic_logs_zip),
+            ),
+            (
+                "fetch_remote_host_diagnostic_log_summary",
+                ret_sz_3::<_, _, St, _>(fetch_remote_host_diagnostic_log_summary),
             ),
         ];
 
@@ -14165,6 +14793,184 @@ mod tests {
         // NIC change clears the host's blackhole entry before checking whether to skip upgrade.
         assert!(!should_skip_silent_upgrade_for_blackhole(hid, true));
         assert!(!is_direct_p2p_media_blackholed(hid));
+    }
+
+    #[test]
+    fn silent_upgrade_blackhole_requires_two_strikes_60s_ttl_and_15s_force_clear() {
+        let mut strikes = std::collections::HashMap::new();
+        let mut blackholes = std::collections::HashMap::new();
+        let t0 = std::time::Instant::now();
+        let hid = "host-silent-strike-test";
+
+        // 1st strike within window does NOT blackhole yet.
+        assert!(!record_silent_upgrade_initial_frame_timeout_in(
+            &mut strikes,
+            &mut blackholes,
+            hid,
+            t0
+        ));
+        assert!(!blackholes.contains_key(hid));
+
+        // 2nd consecutive strike within 120s blackholes for 60s.
+        let t1 = t0 + std::time::Duration::from_secs(20);
+        assert!(record_silent_upgrade_initial_frame_timeout_in(
+            &mut strikes,
+            &mut blackholes,
+            hid,
+            t1
+        ));
+        let entry = blackholes.get(hid).copied().expect("must be blackholed");
+        assert!(entry.silent_upgrade_only);
+        assert_eq!(
+            entry.until.duration_since(entry.marked_at),
+            std::time::Duration::from_secs(60)
+        );
+
+        // force_resume_probe must NOT clear entries younger than 15s, and MUST clear at >= 15s.
+        assert!(!clear_direct_p2p_blackhole_if_older_than_in(
+            &mut blackholes,
+            &mut strikes,
+            hid,
+            SILENT_UPGRADE_BLACKHOLE_FORCE_CLEAR_MIN_AGE,
+            t1 + std::time::Duration::from_secs(14),
+        ));
+        assert!(blackholes.contains_key(hid));
+        assert!(clear_direct_p2p_blackhole_if_older_than_in(
+            &mut blackholes,
+            &mut strikes,
+            hid,
+            SILENT_UPGRADE_BLACKHOLE_FORCE_CLEAR_MIN_AGE,
+            t1 + std::time::Duration::from_secs(15),
+        ));
+        assert!(!blackholes.contains_key(hid));
+
+        // (a) A live active-stream 180s blackhole (`silent_upgrade_only: false`) must NOT be
+        //     shortened to 60s by silent-upgrade frame timeouts.
+        let live_hid = "host-live-blackhole-test";
+        let live_until = t0 + DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN;
+        blackholes.insert(
+            live_hid.to_owned(),
+            DirectP2pBlackholeEntry {
+                marked_at: t0,
+                until: live_until,
+                silent_upgrade_only: false,
+            },
+        );
+        assert!(!record_silent_upgrade_initial_frame_timeout_in(
+            &mut strikes,
+            &mut blackholes,
+            live_hid,
+            t0 + std::time::Duration::from_secs(5),
+        ));
+        assert!(record_silent_upgrade_initial_frame_timeout_in(
+            &mut strikes,
+            &mut blackholes,
+            live_hid,
+            t0 + std::time::Duration::from_secs(10),
+        ));
+        let preserved = blackholes.get(live_hid).copied().expect("live blackhole must remain");
+        assert!(!preserved.silent_upgrade_only);
+        assert_eq!(preserved.until, live_until);
+
+        // (b) force_resume_probe 15s clear must NOT clear a live active-stream blackhole.
+        assert!(!clear_direct_p2p_blackhole_if_older_than_in(
+            &mut blackholes,
+            &mut strikes,
+            live_hid,
+            SILENT_UPGRADE_BLACKHOLE_FORCE_CLEAR_MIN_AGE,
+            t0 + std::time::Duration::from_secs(30),
+        ));
+        assert!(blackholes.contains_key(live_hid));
+
+        // Strikes older than 120s reset back to 1 instead of triggering blackhole.
+        assert!(!record_silent_upgrade_initial_frame_timeout_in(
+            &mut strikes,
+            &mut blackholes,
+            hid,
+            t0
+        ));
+        assert!(!record_silent_upgrade_initial_frame_timeout_in(
+            &mut strikes,
+            &mut blackholes,
+            hid,
+            t0 + SILENT_UPGRADE_BLACKHOLE_STRIKE_WINDOW
+        ));
+        assert!(!blackholes.contains_key(hid));
+        assert_eq!(
+            silent_upgrade_initial_frame_timeout(true),
+            std::time::Duration::from_millis(1200)
+        );
+        assert_eq!(
+            silent_upgrade_initial_frame_timeout(false),
+            std::time::Duration::from_millis(2200)
+        );
+    }
+
+    #[test]
+    fn force_resume_probe_rate_limit_and_recent_direct_grace() {
+        let mut last_map = std::collections::HashMap::new();
+        let t0 = std::time::Instant::now();
+        let hid = "host-force-resume-test";
+
+        assert!(try_consume_force_resume_probe_slot_in(&mut last_map, hid, t0));
+        assert!(!try_consume_force_resume_probe_slot_in(
+            &mut last_map,
+            hid,
+            t0 + std::time::Duration::from_secs(4)
+        ));
+        assert!(try_consume_force_resume_probe_slot_in(
+            &mut last_map,
+            hid,
+            t0 + std::time::Duration::from_secs(5)
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-recent-direct-grace-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let before = std::time::Instant::now();
+        record_initial_relay_fallback_backoff(&state, hid, true);
+        let st = state
+            .silent_upgrade_backoff
+            .lock()
+            .unwrap()
+            .get(hid)
+            .cloned()
+            .expect("grace entry must be inserted");
+        assert_eq!(st.failures, 0);
+        let grace = st.next_allowed_at.saturating_duration_since(before);
+        assert!(grace >= std::time::Duration::from_secs(2) && grace <= std::time::Duration::from_secs(4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_upgrade_bookmark_fallback_filters_stale_wan_udp_endpoints() {
+        let bm = kuku_remote::vault::SavedHostBookmark {
+            host_id: "host-bm".to_owned(),
+            endpoints: vec![
+                kuku_remote::vault::SavedHostEndpoint {
+                    addr: "192.168.1.20:17582".to_owned(),
+                    scope: kuku_remote::vault::SavedHostEndpointScope::LocalLan,
+                    last_ok_ms: 1,
+                },
+                kuku_remote::vault::SavedHostEndpoint {
+                    addr: "udp://203.0.113.55:49152".to_owned(),
+                    scope: kuku_remote::vault::SavedHostEndpointScope::Custom,
+                    last_ok_ms: 2,
+                },
+                kuku_remote::vault::SavedHostEndpoint {
+                    addr: "[2001:db8::10]:17582".to_owned(),
+                    scope: kuku_remote::vault::SavedHostEndpointScope::Custom,
+                    last_ok_ms: 3,
+                },
+            ],
+            ..Default::default()
+        };
+        let (lan, wan) = collect_silent_upgrade_bookmark_addrs(&bm);
+        assert_eq!(lan, vec!["192.168.1.20:17582".to_owned()]);
+        assert_eq!(wan, vec!["[2001:db8::10]:17582".to_owned()]);
     }
 
     #[test]

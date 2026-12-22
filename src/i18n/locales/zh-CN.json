@@ -527,6 +527,23 @@
     "fbImageTooLargeToast": "单张截图不能超过 5 MB",
     "fbHistoryEmpty": "暂无反馈记录。",
     "fbHistoryRefreshBtn": "刷新回复状态",
+    "fbHistorySearchPlaceholder": "搜索编号、描述或回复内容...",
+    "fbHistoryClearSearch": "清除搜索",
+    "fbHistoryFilterActive": "活跃 ({count})",
+    "fbHistoryFilterArchived": "已归档 ({count})",
+    "fbHistoryFilterAll": "全部 ({count})",
+    "fbHistoryCollapseAll": "全部折叠",
+    "fbHistoryExpandAll": "全部展开",
+    "fbHistoryArchiveResolved": "归档已解决",
+    "fbHistoryArchiveBtn": "归档",
+    "fbHistoryUnarchiveBtn": "取消归档",
+    "fbHistoryServerArchivedHint": "已由官方归档",
+    "fbHistoryThreadCount": "{count} 条对话",
+    "fbHistoryAllArchived": "所有反馈均已归档",
+    "fbHistoryViewArchived": "查看已归档",
+    "fbHistoryEmptyArchived": "暂无已归档的反馈记录",
+    "fbHistoryEmptySearch": "未找到匹配的反馈记录",
+    "fbHistoryArchivedResolvedToast": "已归档 {count} 条已解决的反馈记录。",
     "fbStatusPending": "待人工处理",
     "fbStatusInProgress": "跟进排查中",
     "fbStatusReplied": "官方已回复",
@@ -561,7 +578,16 @@
     "fbLiveReplyToast": "您的反馈工单收到官方新回复，可在「我的反馈」查看。",
     "fbLiveStatusToast": "您的反馈工单处理状态已更新，可在「我的反馈」查看。",
     "securityWarnAgent": "安全警告（必读）：登录 KuKu 账号后，同一账号下的主控设备将可远控当前设备及旗下主机（当前严格禁止跨账号控制与借号登录）。严禁登录他人提供的账号，否则将导致您的设备被完全操控与数据被盗！",
-    "securityWarnAck": "我确认仅登录本人名下的 KuKu 账号，且已知晓登录他人账号会导致设备被盗控风险。"
+    "securityWarnAck": "我确认仅登录本人名下的 KuKu 账号，且已知晓登录他人账号会导致设备被盗控风险。",
+    "fbRemoteHostConsentLabel": "附带当前已连接的被控端诊断日志摘要（自动脱敏，无需本地上传文件）",
+    "fbRemoteHostNoneHint": "当前无已连接的被控设备；如需附带被控端日志，请先建立远程连接后再打开反馈。",
+    "fbRemoteHostSelectLabel": "选择已连接的被控端",
+    "fbRemoteHostLoading": "正在从被控端拉取脱敏日志摘要…",
+    "fbRemoteHostMeta": "{env} · {lines} 条记录 · {alerts} 条告警/错误",
+    "fbRemoteHostRefreshBtn": "重新拉取",
+    "fbRemoteHostDisabledErr": "该被控端未开启「允许主控端导出诊断日志」，请在被控端安全中心开启后重试。",
+    "fbRemoteHostUnsupportedErr": "该被控端版本暂不支持远程拉取诊断日志，请先升级被控端。",
+    "fbRemoteHostFetchFailedErr": "拉取被控端诊断日志失败：{err}"
   },
   "hosts": {
     "sectionTitle": "设备网格",
@@ -1274,7 +1300,13 @@
     "pinTopHudAria": "固定顶部状态栏",
     "unpinTopHudAria": "取消固定顶部状态栏",
     "edgeDisplaySwitchAria": "上下滑动切换显示器",
-    "edgeDisplaySwitchedToast": "已切换至 {name}（{cur}/{total}）"
+    "edgeDisplaySwitchedToast": "已切换至 {name}（{cur}/{total}）",
+    "winKeyHookBlockedTitle": "系统快捷键拦截已被安全软件阻止（Alt+Tab / Win）",
+    "winKeyHookBlockedBody": "检测到第三方安全软件可能拦截了 KuKu 远程的底层键盘钩子，请将 kuku-remote-app.exe 加入白名单，或尝试以管理员身份重启以恢复系统快捷键转发。",
+    "winKeyHookBlockedAdminBtn": "以管理员身份重启",
+    "winKeyHookBlockedDismiss": "关闭提示",
+    "resOrientationLandscape": "横屏",
+    "resOrientationPortrait": "竖屏"
   },
   "drawer": {
     "targetDeviceLabel": "目标设备 / 虚拟机",
@@ -1358,7 +1390,14 @@
     "activateKeymapBtn": "启用映射",
     "activeKeymapBtn": "映射已开",
     "disableKeymapBtn": "关闭游戏键位 HUD",
-    "keymapActivated": "已启用键位方案：{name}"
+    "keymapActivated": "已启用键位方案：{name}",
+    "fmAndroidAllFilesBannerTitle": "尚未开启「所有文件访问权限」",
+    "fmAndroidAllFilesBannerDesc": "Android 11 及以上系统在未授权时，本地目录仅能看到文件夹或本应用文件。",
+    "fmAndroidAllFilesBannerBtn": "一键开启",
+    "fmAndroidControllerScopedTitle": "本地目录浏览受系统限制",
+    "fmAndroidControllerScopedDesc": "受 Android 分区存储限制，纯控制端无法直接枚举本地目录文件，请使用系统文件选择器选取并发送。",
+    "fmAndroidControllerScopedBtn": "选择文件",
+    "fmRemoteAndroidDirsOnlyHint": "当前目录仅显示文件夹；若缺少文件，请先在被控手机端授予「所有文件访问权限」。"
   },
   "agentShield": {
     "listeningBadge": "防窥护盾监听中",
@@ -1472,7 +1511,12 @@
     "linuxClosePortalOnIdleTitle": "空闲时自动关闭 Wayland 屏幕共享会话（推荐）",
     "linuxClosePortalOnIdleDesc": "无远控连接且空闲时自动释放 PipeWire / Portal 会话，避免与 RustDesk 等其他远程工具冲突。",
     "linuxClosePortalOnIdleOnToast": "已开启空闲时自动关闭 Wayland 屏幕共享会话",
-    "linuxClosePortalOnIdleOffToast": "已关闭空闲时自动关闭 Wayland 屏幕共享会话（会话将保持常驻）"
+    "linuxClosePortalOnIdleOffToast": "已关闭空闲时自动关闭 Wayland 屏幕共享会话（会话将保持常驻）",
+    "mobileUnsignedLanOnlyNotice": "纯局域网直连模式：未登录状态下仅允许同一物理局域网设备通过本机验证（5 分钟动态码、密码、手动同意或 TOTP）直连；公网、官方/自建中继及虚拟组网仍需登录官方账号。",
+    "mobileUnsignedLanAddrLabel": "局域网直连地址",
+    "mobileUnsignedLanCopiedToast": "已复制局域网直连地址",
+    "mobileUnsignedLanSettingsTitle": "未登录物理局域网直连模式（禁止无密直连）",
+    "mobileUnsignedLanSettingsDesc": "未登录时本手机仅接受同一物理局域网直连，且至少需启用下方一种验证方式。登录官方账号后将自动切回公网/中继同账号本人自控模式。"
   },
   "mobile": {
     "tabDevices": "设备",
@@ -1588,6 +1632,8 @@
     "enableKeymap": "启用按键映射",
     "modeDirectTouch": "屏幕触控",
     "modeMousePtr": "鼠标指针",
+    "modeMultiTouch": "多点触控",
+    "modeMultiTouchHint": "将最多 10 个原生触控点直传给远端 Windows 电脑，支持双指缩放、绘图与原生手势。",
     "showMouseBtns": "显示鼠标按键",
     "virtualMouse": "虚拟鼠标",
     "vmouseSilentExpandAria": "虚拟鼠标（单击展开，长按拖拽）",
@@ -1752,6 +1798,7 @@
     "guideNext": "下一步",
     "guideStart": "开始操控",
     "edgeRightClick": "右键模式",
+    "edgeRightClickShort": "右键",
     "relaySwitchedToast": "已切换至加密中转连接",
     "p2pUpgradedToast": "已自动升级为 P2P 点对点直连",
     "lanUpgradedToast": "已自动升级为局域网直连",
@@ -2183,7 +2230,9 @@
     "appLockIdleOff": "关闭",
     "appLockIdleMins": "{mins} 分钟",
     "appLockTopbarTooltip": "锁定客户端 (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "开启后平时不用可将客户端锁起来，输入 PIN 或密码解锁才能进入主界面（默认关闭；锁定时后台被控仍正常运行）。"
+    "appLockCardDescDesktop": "开启后平时不用可将客户端锁起来，输入 PIN 或密码解锁才能进入主界面（默认关闭；锁定时后台被控仍正常运行）。",
+    "winAdminServiceReadyElevate": "服务已就绪 · 提权窗口",
+    "winAdminServiceElevateDesc": "KuKuRemoteService 系统服务已就绪（支持 UAC、任务管理器与锁屏控制）。如需让主控窗口更稳定捕获系统快捷键（Alt+Tab / Win），可点击右侧以管理员身份重启。"
   },
   "proHome": {
     "toolbarBack": "后退",

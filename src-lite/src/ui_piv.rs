@@ -440,9 +440,7 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .small()
                         .clicked()
                 {
-                    if let Some(prev) = state.active_remote.take() {
-                        prev.shutdown();
-                    }
+                    state.shutdown_all_remotes();
                     piv_auth::lock_and_zeroize(
                         &backend,
                         lang.pick("用户手动锁定便携工作台", "Locked manually by user"),

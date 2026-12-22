@@ -527,6 +527,23 @@
     "fbImageTooLargeToast": "Each screenshot must be under 5 MB",
     "fbHistoryEmpty": "No feedback tickets yet.",
     "fbHistoryRefreshBtn": "Refresh Replies",
+    "fbHistorySearchPlaceholder": "Search ID, description, or replies...",
+    "fbHistoryClearSearch": "Clear search",
+    "fbHistoryFilterActive": "Active ({count})",
+    "fbHistoryFilterArchived": "Archived ({count})",
+    "fbHistoryFilterAll": "All ({count})",
+    "fbHistoryCollapseAll": "Collapse All",
+    "fbHistoryExpandAll": "Expand All",
+    "fbHistoryArchiveResolved": "Archive Resolved",
+    "fbHistoryArchiveBtn": "Archive",
+    "fbHistoryUnarchiveBtn": "Unarchive",
+    "fbHistoryServerArchivedHint": "Archived by support",
+    "fbHistoryThreadCount": "{count} messages",
+    "fbHistoryAllArchived": "All feedback tickets are archived.",
+    "fbHistoryViewArchived": "View Archived",
+    "fbHistoryEmptyArchived": "No archived feedback tickets yet.",
+    "fbHistoryEmptySearch": "No matching feedback tickets found.",
+    "fbHistoryArchivedResolvedToast": "Archived {count} resolved tickets.",
     "fbStatusPending": "Pending Review",
     "fbStatusInProgress": "In Progress",
     "fbStatusReplied": "Replied",
@@ -561,7 +578,16 @@
     "fbLiveReplyToast": "Your feedback received a new official reply. Open 'My Feedback' to view.",
     "fbLiveStatusToast": "Your feedback ticket status has been updated. Open 'My Feedback' to view.",
     "securityWarnAgent": "Security Warning: On Full/Agent editions, any device signed into this account can remotely view, control, and install apps on this device. Only sign into YOUR OWN KuKu account—signing into someone else's account risks device hijacking and theft!",
-    "securityWarnAck": "I confirm this is my own KuKu account (cross-account sharing/linking is disabled)."
+    "securityWarnAck": "I confirm this is my own KuKu account (cross-account sharing/linking is disabled).",
+    "fbRemoteHostConsentLabel": "Include diagnostic log summary from a connected remote host (auto-redacted; no file upload required)",
+    "fbRemoteHostNoneHint": "No remote host is currently connected. Connect to the host first to attach its diagnostic log summary.",
+    "fbRemoteHostSelectLabel": "Connected remote host",
+    "fbRemoteHostLoading": "Fetching redacted diagnostic log summary from remote host…",
+    "fbRemoteHostMeta": "{env} · {lines} entries · {alerts} warnings/errors",
+    "fbRemoteHostRefreshBtn": "Refresh",
+    "fbRemoteHostDisabledErr": "Diagnostic log export is disabled on this remote host. Enable it in the host Security Center and retry.",
+    "fbRemoteHostUnsupportedErr": "This remote host version does not support remote diagnostic log export yet. Please upgrade the host.",
+    "fbRemoteHostFetchFailedErr": "Failed to fetch remote host diagnostic logs: {err}"
   },
   "hosts": {
     "sectionTitle": "Device Mesh",
@@ -1274,7 +1300,13 @@
     "pinTopHudAria": "Pin top status bar",
     "unpinTopHudAria": "Unpin top status bar",
     "edgeDisplaySwitchAria": "Swipe up or down to switch display",
-    "edgeDisplaySwitchedToast": "Switched to {name} ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "Switched to {name} ({cur}/{total})",
+    "winKeyHookBlockedTitle": "System shortcuts (Alt+Tab / Win) are being blocked",
+    "winKeyHookBlockedBody": "Third-party security software appears to be intercepting KuKu Remote's keyboard hook. Whitelist kuku-remote-app.exe or relaunch as Administrator for reliable shortcut forwarding.",
+    "winKeyHookBlockedAdminBtn": "Run as Administrator",
+    "winKeyHookBlockedDismiss": "Dismiss notice",
+    "resOrientationLandscape": "Landscape",
+    "resOrientationPortrait": "Portrait"
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -1358,7 +1390,14 @@
     "activateKeymapBtn": "Activate",
     "activeKeymapBtn": "HUD ON",
     "disableKeymapBtn": "Turn Off Keymap HUD",
-    "keymapActivated": "Keymap enabled: {name}"
+    "keymapActivated": "Keymap enabled: {name}",
+    "fmAndroidAllFilesBannerTitle": "All Files Access is not enabled",
+    "fmAndroidAllFilesBannerDesc": "Android 11+ hides non-app files in folders until All Files Access is granted.",
+    "fmAndroidAllFilesBannerBtn": "Grant Access",
+    "fmAndroidControllerScopedTitle": "Direct folder listing is limited",
+    "fmAndroidControllerScopedDesc": "Android Scoped Storage restricts browsing local folders directly in Controller edition. Use the system file picker to send files.",
+    "fmAndroidControllerScopedBtn": "Choose Files",
+    "fmRemoteAndroidDirsOnlyHint": "Only folders are visible here. If files are missing on the Android host, grant All Files Access on that phone."
   },
   "agentShield": {
     "listeningBadge": "Anti-Spy Shield ON",
@@ -1472,7 +1511,12 @@
     "linuxClosePortalOnIdleTitle": "Close Wayland Screen-Share Session When Idle (Recommended)",
     "linuxClosePortalOnIdleDesc": "Automatically releases PipeWire/Portal when idle with no active remote session to avoid conflicts with other remote tools (such as RustDesk).",
     "linuxClosePortalOnIdleOnToast": "Auto-close Wayland screen-share session on idle enabled",
-    "linuxClosePortalOnIdleOffToast": "Auto-close Wayland screen-share session on idle disabled"
+    "linuxClosePortalOnIdleOffToast": "Auto-close Wayland screen-share session on idle disabled",
+    "mobileUnsignedLanOnlyNotice": "LAN-Only Direct Mode: unsigned mobile hosting only accepts direct physical LAN connections with local verification (5-min code, password, approval, or TOTP). Internet, relays, and overlay meshes require signing into an official account.",
+    "mobileUnsignedLanAddrLabel": "LAN Direct Address",
+    "mobileUnsignedLanCopiedToast": "LAN direct address copied",
+    "mobileUnsignedLanSettingsTitle": "Unsigned Physical-LAN Mode (No Passwordless Access)",
+    "mobileUnsignedLanSettingsDesc": "When signed out, this phone only accepts direct connections on the same physical Wi-Fi/LAN and requires at least one verification method below. Signing into an official account automatically restores strict same-account-only protection for WAN and relays."
   },
   "mobile": {
     "tabDevices": "Devices",
@@ -1588,6 +1632,8 @@
     "enableKeymap": "Enable Key Mapping",
     "modeDirectTouch": "Screen Touch",
     "modeMousePtr": "Mouse Pointer",
+    "modeMultiTouch": "Multi-Touch",
+    "modeMultiTouchHint": "Forwards up to 10 native touch points directly to the remote Windows PC for pinch, drawing, and gestures.",
     "showMouseBtns": "Show Mouse Buttons",
     "virtualMouse": "Virtual Mouse",
     "vmouseSilentExpandAria": "Virtual Mouse (tap to expand, long-press to drag)",
@@ -1752,6 +1798,7 @@
     "guideNext": "Next",
     "guideStart": "Start",
     "edgeRightClick": "Right-Click",
+    "edgeRightClickShort": "Right",
     "relaySwitchedToast": "Switched to encrypted relay connection",
     "p2pUpgradedToast": "Upgraded to direct P2P connection",
     "lanUpgradedToast": "Upgraded to direct LAN connection",
@@ -2183,7 +2230,9 @@
     "appLockIdleOff": "Off",
     "appLockIdleMins": "{mins} min",
     "appLockTopbarTooltip": "Lock Client (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "Lock the client UI when away and require your PIN or password to re-enter (off by default; background host service stays running)."
+    "appLockCardDescDesktop": "Lock the client UI when away and require your PIN or password to re-enter (off by default; background host service stays running).",
+    "winAdminServiceReadyElevate": "Service Active · Elevate Window",
+    "winAdminServiceElevateDesc": "KuKuRemoteService (SYSTEM) is ready for UAC prompts, Task Manager, and lockscreen control. Relaunch the controller window as Administrator if system shortcuts (Alt+Tab / Win) are blocked."
   },
   "proHome": {
     "toolbarBack": "Back",

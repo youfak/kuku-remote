@@ -819,7 +819,8 @@ pub struct LiteAppState {
     pub direct_pin_input: String,
     pub peer_code_input: String,
     pub selected_relay_idx: usize,
-    pub active_remote: Option<ActiveRemoteSession>,
+    pub remote_sessions: Vec<ActiveRemoteSession>,
+    pub active_remote_host_id: Option<String>,
     pub preferred_endpoints: HashMap<String, String>,
     pub device_route_overrides: HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>,
     pub endpoint_probes: HashMap<String, Vec<kuku_remote::DirectEndpointProbeResult>>,
@@ -852,6 +853,37 @@ pub struct LiteAppState {
     pub demo_active: bool,
     #[cfg(feature = "readme-demo")]
     pub demo_krp_port: Option<u16>,
+}
+
+/// Returns `(slot_idx, replace_existing)` when attaching a remote session tab.
+pub(crate) fn plan_remote_tab_attach(host_ids: &[&str], new_host_id: &str) -> (usize, bool) {
+    if let Some(pos) = host_ids.iter().position(|id| *id == new_host_id) {
+        (pos, true)
+    } else {
+        (host_ids.len(), false)
+    }
+}
+
+/// Returns the promoted active `host_id` after removing the session at `removed_pos`.
+pub(crate) fn next_active_host_after_remove(
+    remaining_host_ids: &[&str],
+    removed_pos: usize,
+    removed_was_active: bool,
+    current_active_host_id: Option<&str>,
+) -> Option<String> {
+    if remaining_host_ids.is_empty() {
+        return None;
+    }
+    if removed_was_active {
+        let next_idx = removed_pos.min(remaining_host_ids.len() - 1);
+        Some(remaining_host_ids[next_idx].to_owned())
+    } else if let Some(cur) = current_active_host_id
+        && remaining_host_ids.contains(&cur)
+    {
+        Some(cur.to_owned())
+    } else {
+        Some(remaining_host_ids[0].to_owned())
+    }
 }
 
 impl LiteAppState {
@@ -1056,7 +1088,8 @@ impl LiteAppState {
             direct_pin_input: String::new(),
             peer_code_input: String::new(),
             selected_relay_idx: 0,
-            active_remote: None,
+            remote_sessions: Vec::new(),
+            active_remote_host_id: None,
             preferred_endpoints,
             device_route_overrides,
             endpoint_probes: HashMap::new(),
@@ -1923,8 +1956,214 @@ impl LiteAppState {
         self.scan_lan();
     }
 
+    pub fn has_any_remote(&self) -> bool {
+        !self.remote_sessions.is_empty()
+    }
+
+    pub fn active_remote_index(&self) -> Option<usize> {
+        if self.remote_sessions.is_empty() {
+            return None;
+        }
+        if let Some(ref hid) = self.active_remote_host_id
+            && let Some(pos) = self.remote_sessions.iter().position(|s| s.host_id == *hid)
+        {
+            return Some(pos);
+        }
+        Some(0)
+    }
+
+    pub fn active_remote(&self) -> Option<&ActiveRemoteSession> {
+        self.active_remote_index()
+            .and_then(|idx| self.remote_sessions.get(idx))
+    }
+
+    pub fn active_remote_mut(&mut self) -> Option<&mut ActiveRemoteSession> {
+        let idx = self.active_remote_index()?;
+        self.remote_sessions.get_mut(idx)
+    }
+
+    pub fn find_remote_mut(&mut self, host_id: &str) -> Option<&mut ActiveRemoteSession> {
+        self.remote_sessions
+            .iter_mut()
+            .find(|s| s.host_id == host_id)
+    }
+
+    pub fn take_active_remote(&mut self) -> Option<(usize, ActiveRemoteSession)> {
+        let idx = self.active_remote_index()?;
+        Some((idx, self.remote_sessions.remove(idx)))
+    }
+
+    pub fn restore_active_remote(&mut self, idx: usize, session: ActiveRemoteSession) {
+        let target = idx.min(self.remote_sessions.len());
+        self.remote_sessions.insert(target, session);
+    }
+
+    /// Attaches a newly connected remote session as the active tab.
+    /// Existing tabs for other hosts are kept connected and moved to background hibernation.
+    /// Reconnecting an already-connected `host_id` replaces that tab in place.
+    pub fn attach_connected_remote(&mut self, session: ActiveRemoteSession) {
+        let new_host_id = session.host_id.clone();
+        let (slot_idx, replace_existing) = {
+            let ids: Vec<&str> = self
+                .remote_sessions
+                .iter()
+                .map(|s| s.host_id.as_str())
+                .collect();
+            plan_remote_tab_attach(&ids, &new_host_id)
+        };
+        for (i, existing) in self.remote_sessions.iter().enumerate() {
+            if !(replace_existing && i == slot_idx) {
+                existing.set_hibernated(true, &self.rt);
+            }
+        }
+        if replace_existing {
+            let old = std::mem::replace(&mut self.remote_sessions[slot_idx], session);
+            old.shutdown();
+        } else {
+            self.remote_sessions.push(session);
+        }
+        self.active_remote_host_id = Some(new_host_id);
+        self.prev_mouse_buttons = 0;
+        self.prev_mouse_norm = None;
+        self.remote_view_show_hub = false;
+        self.remote_needs_focus = true;
+        self.remote_hud_hidden = false;
+        self.remote_hud_hover_revealed = false;
+        self.remote_hud_popover_open = false;
+        self.remote_hud_bottom_px = None;
+    }
+
+    /// Switches the active visible tab to `host_id`, resuming its stream and hibernating others.
+    pub fn switch_active_remote(&mut self, host_id: &str) -> bool {
+        if !self.remote_sessions.iter().any(|s| s.host_id == host_id) {
+            return false;
+        }
+        crate::win_key_hook::update_capture_state(false, None);
+        for s in &self.remote_sessions {
+            if s.host_id == host_id {
+                s.set_hibernated(false, &self.rt);
+            } else {
+                s.set_hibernated(true, &self.rt);
+            }
+        }
+        self.active_remote_host_id = Some(host_id.to_owned());
+        self.prev_mouse_buttons = 0;
+        self.prev_mouse_norm = None;
+        self.remote_view_show_hub = false;
+        self.remote_needs_focus = true;
+        self.remote_hud_popover_open = false;
+        self.tab = Tab::Remote;
+        if let Some(sess) = self.active_remote()
+            && sess.display_modes.is_none()
+            && !sess.display_modes_loading
+        {
+            self.refresh_active_display_modes();
+        }
+        true
+    }
+
+    /// Disconnects a single remote session tab by `host_id`, promoting a neighbor tab if active.
+    pub fn disconnect_remote_session(&mut self, host_id: &str) -> Option<String> {
+        let pos = self
+            .remote_sessions
+            .iter()
+            .position(|s| s.host_id == host_id)?;
+        let removed_was_active = self.active_remote_host_id.as_deref() == Some(host_id)
+            || (self.active_remote_host_id.is_none() && pos == 0);
+        let removed = self.remote_sessions.remove(pos);
+        let removed_name = removed.host_name.clone();
+        removed.shutdown();
+
+        let remaining_ids: Vec<&str> = self
+            .remote_sessions
+            .iter()
+            .map(|s| s.host_id.as_str())
+            .collect();
+        let next_active = next_active_host_after_remove(
+            &remaining_ids,
+            pos,
+            removed_was_active,
+            self.active_remote_host_id.as_deref(),
+        );
+        self.active_remote_host_id = next_active;
+
+        if let Some(ref next_id) = self.active_remote_host_id {
+            if removed_was_active {
+                crate::win_key_hook::update_capture_state(false, None);
+                if !self.remote_view_show_hub
+                    && let Some(next_sess) = self
+                        .remote_sessions
+                        .iter()
+                        .find(|s| s.host_id == *next_id)
+                {
+                    next_sess.set_hibernated(false, &self.rt);
+                }
+                self.prev_mouse_buttons = 0;
+                self.prev_mouse_norm = None;
+                self.remote_needs_focus = !self.remote_view_show_hub;
+                self.remote_hud_popover_open = false;
+            }
+        } else {
+            self.prev_mouse_buttons = 0;
+            self.prev_mouse_norm = None;
+            self.remote_fullscreen = false;
+            self.remote_view_show_hub = false;
+            self.remote_hud_hidden = false;
+            self.remote_hud_hover_revealed = false;
+            self.remote_hud_popover_open = false;
+            self.remote_hud_bottom_px = None;
+            self.remote_needs_focus = false;
+            crate::win_key_hook::update_capture_state(false, None);
+        }
+        Some(removed_name)
+    }
+
+    /// Recomputes `active_remote_host_id` after removing the active session out-of-band (e.g. route switch).
+    pub fn promote_next_active_after_drop(&mut self) {
+        if let Some(first) = self.remote_sessions.first() {
+            let next_id = first.host_id.clone();
+            if !self.remote_view_show_hub {
+                first.set_hibernated(false, &self.rt);
+            }
+            self.active_remote_host_id = Some(next_id);
+            self.prev_mouse_buttons = 0;
+            self.prev_mouse_norm = None;
+            self.remote_hud_popover_open = false;
+        } else {
+            self.active_remote_host_id = None;
+            self.prev_mouse_buttons = 0;
+            self.prev_mouse_norm = None;
+            self.remote_fullscreen = false;
+            self.remote_view_show_hub = false;
+            self.remote_hud_hidden = false;
+            self.remote_hud_hover_revealed = false;
+            self.remote_hud_popover_open = false;
+            self.remote_hud_bottom_px = None;
+            self.remote_needs_focus = false;
+            crate::win_key_hook::update_capture_state(false, None);
+        }
+    }
+
+    /// Disconnects and clears every remote session tab cleanly.
+    pub fn shutdown_all_remotes(&mut self) {
+        for s in self.remote_sessions.drain(..) {
+            s.shutdown();
+        }
+        self.active_remote_host_id = None;
+        self.prev_mouse_buttons = 0;
+        self.prev_mouse_norm = None;
+        self.remote_fullscreen = false;
+        self.remote_view_show_hub = false;
+        self.remote_hud_hidden = false;
+        self.remote_hud_hover_revealed = false;
+        self.remote_hud_popover_open = false;
+        self.remote_hud_bottom_px = None;
+        self.remote_needs_focus = false;
+        crate::win_key_hook::update_capture_state(false, None);
+    }
+
     pub fn refresh_active_display_modes(&mut self) {
-        let Some(ref mut session) = self.active_remote else {
+        let Some(session) = self.active_remote_mut() else {
             return;
         };
         let host_id = session.host_id.clone();
@@ -2281,8 +2520,8 @@ mod tests {
         normalize_update_version_tag, qr_status_label, save_skipped_update_version,
     };
     use super::{
-        format_active_relay_summary, localize_lite_error, resolve_effective_self_hosted_relay_id,
-        Lang,
+        format_active_relay_summary, localize_lite_error, next_active_host_after_remove,
+        plan_remote_tab_attach, resolve_effective_self_hosted_relay_id, Lang,
     };
     use kuku_proto::{OfficialRelayNodeCert, SelfHostedRelayNode};
 
@@ -2459,5 +2698,36 @@ mod tests {
             localize_lite_error(Lang::Ja, "当前密码不正确"),
             "Current password is incorrect."
         );
+    }
+
+    #[test]
+    fn remote_tab_attach_and_remove_promote_cleanly() {
+        // Attaching new hosts appends in order; reconnecting existing host replaces in-place
+        assert_eq!(plan_remote_tab_attach(&[], "h1"), (0, false));
+        assert_eq!(plan_remote_tab_attach(&["h1"], "h2"), (1, false));
+        assert_eq!(plan_remote_tab_attach(&["h1", "h2", "h3"], "h2"), (1, true));
+
+        // Closing background tab keeps active tab unchanged
+        assert_eq!(
+            next_active_host_after_remove(&["h1", "h3"], 1, false, Some("h1")).as_deref(),
+            Some("h1")
+        );
+        // Closing active middle tab promotes right neighbor at same index
+        assert_eq!(
+            next_active_host_after_remove(&["h1", "h3"], 1, true, Some("h2")).as_deref(),
+            Some("h3")
+        );
+        // Closing active last tab promotes left neighbor
+        assert_eq!(
+            next_active_host_after_remove(&["h1", "h2"], 2, true, Some("h3")).as_deref(),
+            Some("h2")
+        );
+        // Closing active first tab promotes new first tab
+        assert_eq!(
+            next_active_host_after_remove(&["h2", "h3"], 0, true, Some("h1")).as_deref(),
+            Some("h2")
+        );
+        // Closing the final remaining tab clears active host
+        assert_eq!(next_active_host_after_remove(&[], 0, true, Some("h1")), None);
     }
 }

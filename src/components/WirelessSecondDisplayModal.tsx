@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import type { ConnectedHostView, MeshNodeSummary, RemoteTargetSummary } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { MonitorSmartphone, X } from "lucide-react";
@@ -221,7 +221,21 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
     onEnableAndConnect,
   } = props;
 
-  const matched = useMemo(() => computeMatchedSecondDisplayResolution(), []);
+  const [matched, setMatched] = useState(() => computeMatchedSecondDisplayResolution());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const updateMatched = () => {
+      setMatched(computeMatchedSecondDisplayResolution());
+    };
+    updateMatched();
+    window.addEventListener("resize", updateMatched);
+    window.addEventListener("orientationchange", updateMatched);
+    return () => {
+      window.removeEventListener("resize", updateMatched);
+      window.removeEventListener("orientationchange", updateMatched);
+    };
+  }, [open]);
   const [selectedHostId, setSelectedHostId] = useState<string>("");
   const [presetKey, setPresetKey] = useState<"match" | "1080p" | "1440p" | "2160p">("match");
   const [refreshRate, setRefreshRate] = useState<60 | 120>(60);

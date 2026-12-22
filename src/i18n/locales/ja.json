@@ -528,6 +528,23 @@
     "fbImageTooLargeToast": "各画像は5 MB以下にしてください",
     "fbHistoryEmpty": "送信履歴はまだありません。",
     "fbHistoryRefreshBtn": "返信を更新",
+    "fbHistorySearchPlaceholder": "ID・内容・返信を検索...",
+    "fbHistoryClearSearch": "検索をクリア",
+    "fbHistoryFilterActive": "進行中 ({count})",
+    "fbHistoryFilterArchived": "アーカイブ ({count})",
+    "fbHistoryFilterAll": "すべて ({count})",
+    "fbHistoryCollapseAll": "すべて折りたたむ",
+    "fbHistoryExpandAll": "すべて展開",
+    "fbHistoryArchiveResolved": "解決済みをアーカイブ",
+    "fbHistoryArchiveBtn": "アーカイブ",
+    "fbHistoryUnarchiveBtn": "アーカイブ解除",
+    "fbHistoryServerArchivedHint": "サポートによりアーカイブ済み",
+    "fbHistoryThreadCount": "{count} 件のメッセージ",
+    "fbHistoryAllArchived": "すべてのフィードバックがアーカイブされています。",
+    "fbHistoryViewArchived": "アーカイブを表示",
+    "fbHistoryEmptyArchived": "アーカイブ済みのフィードバックはありません。",
+    "fbHistoryEmptySearch": "一致するフィードバックが見つかりません。",
+    "fbHistoryArchivedResolvedToast": "解決済みのフィードバック {count} 件をアーカイブしました。",
     "fbStatusPending": "確認待ち",
     "fbStatusInProgress": "対応中",
     "fbStatusReplied": "返信済み",
@@ -562,7 +579,16 @@
     "fbLiveReplyToast": "新しい公式返信があります。「送信履歴」をご確認ください。",
     "fbLiveStatusToast": "フィードバックの状態が更新されました。「送信履歴」をご確認ください。",
     "securityWarnAgent": "セキュリティ警告：Full/Agent版ではこのアカウントの他端末から画面閲覧・操作・アプリ導入が可能です。必ずご自身のKuKuアカウントのみ使用してください。",
-    "securityWarnAck": "自分自身のKuKuアカウントであることを確認しました（他アカウント連携は無効）。"
+    "securityWarnAck": "自分自身のKuKuアカウントであることを確認しました（他アカウント連携は無効）。",
+    "fbRemoteHostConsentLabel": "接続中の被制御ホストの診断ログ要約を添付（自動マスク済み・ファイルアップロード不要）",
+    "fbRemoteHostNoneHint": "現在接続中のリモートホストはありません。被制御側のログを添付するには先に接続してください。",
+    "fbRemoteHostSelectLabel": "接続中のリモートホスト",
+    "fbRemoteHostLoading": "被制御ホストから診断ログ要約を取得しています…",
+    "fbRemoteHostMeta": "{env} · {lines} 件 · 警告/エラー {alerts} 件",
+    "fbRemoteHostRefreshBtn": "再取得",
+    "fbRemoteHostDisabledErr": "このホストでは診断ログのエクスポートが無効です。ホストのセキュリティセンターで有効にしてください。",
+    "fbRemoteHostUnsupportedErr": "このホストのバージョンはリモート診断ログ取得に未対応です。更新してからお試しください。",
+    "fbRemoteHostFetchFailedErr": "リモートホストの診断ログ取得に失敗しました: {err}"
   },
   "hosts": {
     "sectionTitle": "デバイスメッシュ",
@@ -1275,7 +1301,13 @@
     "pinTopHudAria": "上部ステータスバーを固定",
     "unpinTopHudAria": "上部ステータスバーの固定解除",
     "edgeDisplaySwitchAria": "上下スワイプでディスプレイ切替",
-    "edgeDisplaySwitchedToast": "{name} に切り替えました ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "{name} に切り替えました ({cur}/{total})",
+    "winKeyHookBlockedTitle": "システムショートカット（Alt+Tab / Win）がブロックされています",
+    "winKeyHookBlockedBody": "サードパーティ製セキュリティソフトが KuKu Remote のキーボードフックを遮断している可能性があります。kuku-remote-app.exe を許可リストに追加するか、管理者として再起動してください。",
+    "winKeyHookBlockedAdminBtn": "管理者として実行",
+    "winKeyHookBlockedDismiss": "通知を閉じる",
+    "resOrientationLandscape": "横向き",
+    "resOrientationPortrait": "縦向き"
   },
   "drawer": {
     "targetDeviceLabel": "対象デバイス / VM",
@@ -1359,7 +1391,14 @@
     "activateKeymapBtn": "有効化",
     "activeKeymapBtn": "HUDオン",
     "disableKeymapBtn": "キーマップHUDをオフ",
-    "keymapActivated": "キーマップを有効化しました: {name}"
+    "keymapActivated": "キーマップを有効化しました: {name}",
+    "fmAndroidAllFilesBannerTitle": "「すべてのファイルへのアクセス」が未許可です",
+    "fmAndroidAllFilesBannerDesc": "Android 11以降では、この権限がないとアプリ外のファイルがフォルダに表示されません。",
+    "fmAndroidAllFilesBannerBtn": "権限を許可",
+    "fmAndroidControllerScopedTitle": "ローカルフォルダの一覧表示は制限されています",
+    "fmAndroidControllerScopedDesc": "Androidのスコープドストレージにより、コントローラー版では直接フォルダを一覧表示できません。システムピッカーからファイルを選択してください。",
+    "fmAndroidControllerScopedBtn": "ファイルを選択",
+    "fmRemoteAndroidDirsOnlyHint": "フォルダのみ表示されています。ファイルが見つからない場合は、対象スマートフォンで「すべてのファイルへのアクセス」を許可してください。"
   },
   "agentShield": {
     "listeningBadge": "盗撮防止シールド有効",
@@ -1473,7 +1512,12 @@
     "linuxClosePortalOnIdleTitle": "待機時にWayland画面共有を閉じる（推奨）",
     "linuxClosePortalOnIdleDesc": "非接続時にPipeWire/Portalを自動解放し他ツール（RustDesk等）との競合を防ぎます。",
     "linuxClosePortalOnIdleOnToast": "待機時のWayland画面共有自動終了を有効化しました",
-    "linuxClosePortalOnIdleOffToast": "待機時のWayland画面共有自動終了を無効化しました"
+    "linuxClosePortalOnIdleOffToast": "待機時のWayland画面共有自動終了を無効化しました",
+    "mobileUnsignedLanOnlyNotice": "LAN 直接接続モード：未ログイン時は同一物理 LAN からのローカル認証接続（5分コード・パスワード・手動承認・TOTP）のみ許可されます。インターネット・リレー・オーバーレイ接続には公式アカウントへのログインが必要です。",
+    "mobileUnsignedLanAddrLabel": "LAN 直接接続アドレス",
+    "mobileUnsignedLanCopiedToast": "LAN アドレスをコピーしました",
+    "mobileUnsignedLanSettingsTitle": "未ログイン物理 LAN モード（認証必須）",
+    "mobileUnsignedLanSettingsDesc": "未ログイン時は同一物理 LAN からのみ接続でき、以下の認証方式を少なくとも 1 つ有効にする必要があります。公式アカウントにログインすると WAN/リレーでは同一アカウント限定に戻ります。"
   },
   "mobile": {
     "tabDevices": "端末",
@@ -1589,6 +1633,8 @@
     "enableKeymap": "キーマップ有効",
     "modeDirectTouch": "画面タッチ",
     "modeMousePtr": "マウスポインター",
+    "modeMultiTouch": "マルチタッチ",
+    "modeMultiTouchHint": "最大10点のネイティブタッチをリモートの Windows PC へ直接送信し、ピンチ操作・描画・ジェスチャーに対応します。",
     "showMouseBtns": "マウスボタン表示",
     "virtualMouse": "仮想マウス",
     "vmouseSilentExpandAria": "仮想マウス（タップで展開、長押しで移動）",
@@ -1753,6 +1799,7 @@
     "guideNext": "次へ",
     "guideStart": "開始",
     "edgeRightClick": "右クリック",
+    "edgeRightClickShort": "右クリ",
     "relaySwitchedToast": "暗号化中継に切り替えました",
     "p2pUpgradedToast": "P2P直接接続にアップグレードしました",
     "lanUpgradedToast": "LAN直接接続にアップグレードしました",
@@ -2184,7 +2231,9 @@
     "appLockIdleOff": "オフ",
     "appLockIdleMins": "{mins} 分",
     "appLockTopbarTooltip": "クライアントをロック (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "離席時にクライアント画面をロックし、再表示に PIN またはパスワードを要求します（デフォルトオフ。バックグラウンド被制御は継続します）。"
+    "appLockCardDescDesktop": "離席時にクライアント画面をロックし、再表示に PIN またはパスワードを要求します（デフォルトオフ。バックグラウンド被制御は継続します）。",
+    "winAdminServiceReadyElevate": "サービス稼働中 · ウィンドウを昇格",
+    "winAdminServiceElevateDesc": "KuKuRemoteService（SYSTEM）が UAC・タスクマネージャー・ロック画面操作に対応しています。システムショートカット（Alt+Tab / Win）がブロックされる場合は、操作ウィンドウを管理者として再起動してください。"
   },
   "proHome": {
     "toolbarBack": "戻る",

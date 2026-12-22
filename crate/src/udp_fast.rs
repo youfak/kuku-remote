@@ -1749,6 +1749,24 @@ pub fn active_host_hairpin_support() -> crate::preflight::HairpinSupport {
         .unwrap_or(crate::preflight::HairpinSupport::Unknown)
 }
 
+fn wan_udp_cache_ttl(
+    list: &[String],
+    allow_fresh_forced: bool,
+    cached_nic_hash: u64,
+    current_nic_hash: u64,
+) -> Option<Duration> {
+    if cached_nic_hash != current_nic_hash {
+        return None;
+    }
+    if list.is_empty() {
+        Some(Duration::from_secs(5))
+    } else if allow_fresh_forced {
+        Some(Duration::from_secs(15))
+    } else {
+        Some(Duration::from_secs(20))
+    }
+}
+
 /// Non-blocking 0ms read of the active `HostUdpMux`'s cached public WAN IPv4 (if any).
 pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
     let mux = ACTIVE_HOST_UDP_MUX
@@ -1756,8 +1774,10 @@ pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
         .and_then(|lk| lk.read().ok())
         .and_then(|g| g.as_ref().and_then(Weak::upgrade))?;
     let guard = mux.cached_wan_udp.lock().ok()?;
-    let (list, ts) = guard.as_ref()?;
-    if ts.elapsed() >= Duration::from_secs(180) {
+    let (list, ts, cached_nic_hash) = guard.as_ref()?;
+    if ts.elapsed() >= Duration::from_secs(180)
+        || *cached_nic_hash != crate::discovery::cached_or_compute_local_nic_hash()
+    {
         return None;
     }
     list.iter().find_map(|u| {
@@ -1897,7 +1917,7 @@ pub struct HostUdpMux {
     outbound_client_streams: Mutex<HashMap<SocketAddr, (u64, mpsc::UnboundedSender<Vec<u8>>)>>,
     outbound_handshake_ips: OutboundHandshakeIpMap,
     birthday_peer_sockets: Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>,
-    cached_wan_udp: Mutex<Option<(Vec<String>, Instant)>>,
+    cached_wan_udp: Mutex<Option<(Vec<String>, Instant, u64)>>,
     cached_nat_behavior: CachedNatBehaviorSlot,
     wan_probe_singleflight: tokio::sync::Mutex<()>,
 }
@@ -2118,6 +2138,8 @@ impl HostUdpSessionHandle {
             );
             let pace_stride = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
                 32
+            } else if !is_lan_peer {
+                6
             } else {
                 16
             };
@@ -2193,13 +2215,23 @@ fn compute_udp_pacing_params_for_sndbuf(
         let base_bps = u64::from(cur_bps.max(1_200_000));
         ((base_bps.saturating_mul(5)) / 4).clamp(1_500_000, 96_000_000)
     };
-    let stride = if lan_sndbuf_fast { 32u64 } else { 16u64 };
+    let stride = if lan_sndbuf_fast {
+        32u64
+    } else if !is_lan_peer {
+        6u64
+    } else {
+        16u64
+    };
     let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
-    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, 900);
+    let max_pace_us = if !is_lan_peer { 8_000 } else { 900 };
+    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
     let max_pace_budget = if low_rtt_lan {
         Duration::from_millis(5)
     } else if lan_sndbuf_fast {
         Duration::from_millis(10)
+    } else if !is_lan_peer {
+        let extra_ms = (total_dgrams.saturating_sub(80) / 6).min(40) as u64;
+        Duration::from_millis(25 + extra_ms)
     } else {
         let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
         Duration::from_millis(25 + extra_ms)
@@ -2465,19 +2497,25 @@ impl HostUdpMux {
         });
         let bypass_public_cache = allow_loopback || allow_private_intranet;
 
+        let current_nic_hash = if bypass_public_cache {
+            0
+        } else {
+            crate::discovery::compute_local_nic_fingerprint(
+                &crate::discovery::detect_local_lan_ips(0),
+            )
+        };
         let check_cached = |allow_fresh_forced: bool| -> Option<Vec<String>> {
             if bypass_public_cache {
                 return None;
             }
             let g = self.cached_wan_udp.lock().ok()?;
-            let (list, ts) = g.as_ref()?;
-            let ttl = if list.is_empty() {
-                Duration::from_secs(5)
-            } else if allow_fresh_forced {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(20)
-            };
+            let (list, ts, cached_nic_hash) = g.as_ref()?;
+            let ttl = wan_udp_cache_ttl(
+                list,
+                allow_fresh_forced,
+                *cached_nic_hash,
+                current_nic_hash,
+            )?;
             (ts.elapsed() < ttl).then(|| list.clone())
         };
         if !force_fresh
@@ -2527,7 +2565,7 @@ impl HostUdpMux {
             if !bypass_public_cache
                 && let Ok(mut g) = self.cached_wan_udp.lock()
             {
-                *g = Some((Vec::new(), Instant::now()));
+                *g = Some((Vec::new(), Instant::now(), current_nic_hash));
             }
             return Vec::new();
         }
@@ -2576,7 +2614,7 @@ impl HostUdpMux {
             if !bypass_public_cache
                 && let Ok(mut g) = self.cached_wan_udp.lock()
             {
-                *g = Some((Vec::new(), Instant::now()));
+                *g = Some((Vec::new(), Instant::now(), current_nic_hash));
             }
             return Vec::new();
         }
@@ -2635,7 +2673,7 @@ impl HostUdpMux {
         if !bypass_public_cache
             && let Ok(mut g) = self.cached_wan_udp.lock()
         {
-            *g = Some((out.clone(), Instant::now()));
+            *g = Some((out.clone(), Instant::now(), current_nic_hash));
         }
         out
     }
@@ -4445,6 +4483,20 @@ mod tests {
         let (_, budget_wan_sndbuf) =
             compute_udp_pacing_params_for_sndbuf(false, 2, 24_000_000, 200, 220 * 1024, 212_992);
         assert!(budget_wan_sndbuf >= Duration::from_millis(25));
+
+        // 12 Mbps WAN/Tailscale stream must pace near 1.25x target (15 Mbps -> ~3.2ms per 6-dgram burst)
+        // instead of clamping at 900us and blasting at >140 Mbps.
+        let (pace_wan_12m, budget_wan_12m) =
+            compute_udp_pacing_params_for_sndbuf(false, 35, 12_000_000, 260, 260 * 1024, 212_992);
+        assert!(
+            (2_800..=3_600).contains(&pace_wan_12m),
+            "expected ~3225us pacing interval for 12 Mbps WAN stream, got {pace_wan_12m}us"
+        );
+        assert!(
+            budget_wan_12m >= Duration::from_millis(45)
+                && budget_wan_12m <= Duration::from_millis(65),
+            "expected WAN pacing budget scaled up to <=65ms, got {budget_wan_12m:?}"
+        );
     }
 
     #[test]
@@ -4626,5 +4678,24 @@ mod tests {
         assert_eq!(tlp_max_age_ms(50), 360);
         assert_eq!(tlp_max_age_ms(100), 480);
         assert_eq!(tlp_max_age_ms(180), 600);
+    }
+
+    #[test]
+    fn wan_udp_cache_ttl_uses_15s_forced_and_invalidates_on_nic_change() {
+        let non_empty = vec!["udp://203.0.113.10:45678".to_owned()];
+        assert_eq!(
+            wan_udp_cache_ttl(&non_empty, true, 111, 111),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            wan_udp_cache_ttl(&non_empty, false, 111, 111),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            wan_udp_cache_ttl(&[], true, 111, 111),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(wan_udp_cache_ttl(&non_empty, true, 111, 222), None);
+        assert_eq!(wan_udp_cache_ttl(&non_empty, false, 111, 222), None);
     }
 }

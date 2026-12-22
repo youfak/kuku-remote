@@ -85,6 +85,76 @@ pub(crate) fn effective_win_hw_qp_max(
     safe_max.clamp(qmin.saturating_add(4), 48)
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WinMftStepRateProps {
+    pub mean_bps: u32,
+    pub max_bps: u32,
+    pub vbv_bytes: u32,
+    pub quality_pct: u32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_win_mft_static_refinement_rate_override(
+    bitrate_bps: u32,
+    is_hw_mft: bool,
+    is_static_refinement: bool,
+    normal_max_bps: u32,
+    normal_vbv_bytes: u32,
+    normal_quality_pct: u32,
+) -> WinMftStepRateProps {
+    if is_hw_mft && is_static_refinement {
+        // Static refinement fires at ~7-8 Hz (115-145ms cadence, 2-3 passes before 0 KB/s idle)
+        // while `MF_MT_FRAME_RATE` is 60 fps. Low `MeanBitRate` (800k-3M) starves each P-frame to
+        // 2-5 KB and keeps `CODECAPI_AVEncCommonQuality` stuck at 38-45%, so briefly pulse
+        // rate-control headroom for the residual-only refinement frame.
+        let mean_bps = (bitrate_bps.saturating_mul(3))
+            .clamp(4_500_000, 9_000_000)
+            .max(bitrate_bps);
+        let max_bps = (((u64::from(mean_bps) * 5) / 4).clamp(5_500_000, 12_000_000) as u32)
+            .max(mean_bps)
+            .max(normal_max_bps);
+        let vbv_bytes = normal_vbv_bytes.max(384 * 1024);
+        let quality_pct = normal_quality_pct.max(88);
+        return WinMftStepRateProps {
+            mean_bps,
+            max_bps,
+            vbv_bytes,
+            quality_pct,
+        };
+    }
+    WinMftStepRateProps {
+        mean_bps: bitrate_bps,
+        max_bps: normal_max_bps,
+        vbv_bytes: normal_vbv_bytes,
+        quality_pct: normal_quality_pct,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn effective_win_hw_qp_max_for_step(
+    raw_qmax: u32,
+    auto_qmax: u32,
+    is_hw_mft: bool,
+    qmin: u32,
+    bitrate_bps: u32,
+    is_static_refinement: bool,
+) -> u32 {
+    if is_static_refinement {
+        // Residual-only static P-frame refinement encodes zero new motion at slow cadence
+        // (~7-8 Hz), so bypassing the full-motion `auto_qmax >= 34 -> 42` VBV guard lets
+        // Windows HW MFT (QSV/NVENC/AMF) sharpen dark-mode UI text down to QP <= 24
+        // without risking 4K moving-frame VBV overflow.
+        return raw_qmax.clamp(qmin.saturating_add(4), 24.max(qmin.saturating_add(4)));
+    }
+    let safe_auto_qmax = if is_hw_mft && bitrate_bps <= 25_000_000 && auto_qmax >= 34 {
+        auto_qmax.max(42)
+    } else {
+        auto_qmax
+    };
+    effective_win_hw_qp_max(raw_qmax, safe_auto_qmax, is_hw_mft, qmin)
+}
+
 /// Computes quality-coupled H.264 `(qp_min, qp_max, quality_pct)` bounds (`QP` in `0..=51`)
 /// from coded dimensions and target bitrate (`ratio = bitrate_bps / base_bitrate(w, h)` in `[0.0, 2.5]`).
 pub fn calc_h264_q_values(width: u32, height: u32, bitrate_bps: u32) -> (u32, u32, u32) {
@@ -3010,9 +3080,14 @@ mod macos_vt {
         }
 
         unsafe fn set_data_rate_limits(&self, bitrate_bps: u32) {
-            // 3.6x 1-second peak burst allowance (`45 / 100` bytes/sec, floor 192 KB/s) so IDR keyframes
-            // and UI motion never starve trailing P-frames into high-QP macroblock blur.
-            let bytes_per_sec = ((u64::from(bitrate_bps) * 45) / 100).max(192 * 1024) as i32;
+            // Tighten peak burst allowance to 1.4x (`175 / 1000` bytes/sec) on WAN / capped streams
+            // (`<= 25 Mbps`) so keyframes/motion don't stall 20 Mbps pipes; keep 3.6x (`45 / 100`)
+            // headroom on high-bitrate LAN streams so trailing P-frames never starve into blur.
+            let bytes_per_sec = if bitrate_bps <= 25_000_000 {
+                ((u64::from(bitrate_bps) * 175) / 1000).max(192 * 1024) as i32
+            } else {
+                ((u64::from(bitrate_bps) * 45) / 100).max(192 * 1024) as i32
+            };
             let period_secs: f64 = 1.0;
             let n_bytes = unsafe {
                 CFNumberCreate(
@@ -3134,6 +3209,16 @@ mod macos_vt {
                     self.set_cf_int32(k_max_qp, i32::from(qmax));
                 }
             }
+        }
+
+        pub fn set_quality_bounds_for_step(
+            &mut self,
+            qp_min: u8,
+            qp_max: u8,
+            is_static_refinement: bool,
+        ) {
+            let _ = is_static_refinement;
+            self.set_quality_bounds(qp_min, qp_max);
         }
 
         pub(crate) fn is_warming_up(&self) -> bool {
@@ -3898,9 +3983,11 @@ mod win_mf {
         awaiting_forced_kf_output: bool,
         forced_kf_latched: bool,
         applied_qp_bounds: (u32, u32),
+        applied_mean_bps: u32,
         applied_max_bps: u32,
         applied_vbv_bytes: u32,
         applied_quality_pct: u32,
+        static_refinement_active: bool,
         explicit_qp_bounds: Option<(u32, u32)>,
         width: u32,
         height: u32,
@@ -4087,26 +4174,31 @@ mod win_mf {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         unsafe fn apply_rate_and_qp_props(
             api: &ICodecAPI,
             dims: (u32, u32),
             bps_clamped: u32,
             is_hw_mft: bool,
             explicit_qp: Option<(u32, u32)>,
+            is_static_refinement: bool,
             prev_qp: &mut (u32, u32),
-            prev_rate_props: (&mut u32, &mut u32, &mut u32),
+            prev_rate_props: (&mut u32, &mut u32, &mut u32, &mut u32),
         ) {
             unsafe {
-                let (prev_max_bps, prev_vbv_bytes, prev_quality_pct) = prev_rate_props;
+                let (prev_mean_bps, prev_max_bps, prev_vbv_bytes, prev_quality_pct) =
+                    prev_rate_props;
                 let (w_px, h_px) = dims;
-                let v_bps = make_variant_u32(bps_clamped);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
                 let min_idr_bytes =
                     ((u64::from(w_px) * u64::from(h_px)) / 4).clamp(256 * 1024, 4_000_000) as u32;
-                let max_bps = if is_hw_mft {
+                let normal_max_bps = if is_hw_mft {
                     if bps_clamped <= 3_500_000 {
                         // Ultra-narrowband relay peak clamp: prevent huge IDR/drag spikes from starving 256KB/s relays.
                         ((u64::from(bps_clamped) * 5) / 4).clamp(300_000, 4_375_000) as u32
+                    } else if bps_clamped <= 25_000_000 {
+                        // WAN / capped streams (`<= 25 Mbps`): keep peak bitrate tightly bounded at 1.15x
+                        // so sudden motion bursts don't stall 10–25 Mbps pipes.
+                        ((u64::from(bps_clamped) * 115) / 100).clamp(500_000, 28_750_000) as u32
                     } else {
                         ((u64::from(bps_clamped) * 3) / 2)
                             .max(u64::from(min_idr_bytes) * 4)
@@ -4115,22 +4207,22 @@ mod win_mf {
                 } else {
                     ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
                 };
-                if *prev_max_bps != max_bps {
-                    let v_max = make_variant_u32(max_bps);
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
-                    *prev_max_bps = max_bps;
-                }
                 // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
                 // High-res hardware MFTs need >= `min_idr_bytes` HRD/CPB headroom so bottom slices
                 // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
                 // single access units strictly below the 8 MiB relay WebSocket frame ceiling.
-                let vbv_bytes = if is_hw_mft {
+                let normal_vbv_bytes = if is_hw_mft {
                     if bps_clamped <= 3_000_000 {
                         // Narrowband <= 3 Mbps relay VBV: tightly bound burst buffer against window-drag spikes.
                         (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
                     } else if bps_clamped <= 8_000_000 {
                         // Narrowband 3M–8M relay VBV: tighten burst buffer to keep Frame-0 IDR compact.
                         (bps_clamped / 8).clamp(96 * 1024, 1_200_000)
+                    } else if bps_clamped <= 25_000_000 {
+                        // WAN / capped streams (8M–25M): bound VBV to target bitrate window (max 1.0s
+                        // at `bps_clamped`) without letting `min_idr_bytes` inflate CPB to 2.1 MB at 3.6K.
+                        let hi = (bps_clamped / 4).max(262_144);
+                        (bps_clamped / 8).clamp(262_144, hi)
                     } else {
                         (bps_clamped / 6)
                             .max(min_idr_bytes)
@@ -4138,30 +4230,57 @@ mod win_mf {
                     }
                 } else if bps_clamped <= 3_000_000 {
                     (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
+                } else if bps_clamped <= 25_000_000 {
+                    let hi = (bps_clamped / 4).max(262_144);
+                    (bps_clamped / 8).clamp(262_144, hi)
                 } else {
                     (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
                 };
-                if *prev_vbv_bytes != vbv_bytes {
-                    let v_vbv = make_variant_u32(vbv_bytes);
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
-                    *prev_vbv_bytes = vbv_bytes;
-                }
 
-                let (auto_qmin, auto_qmax, mut quality_pct) =
+                let (auto_qmin, auto_qmax, mut normal_quality_pct) =
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
                 let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
                 let qp_min = super::effective_win_cpu_qp_min(raw_qmin, is_hw_mft, explicit_qp);
-                if is_hw_mft && raw_qmax <= 25 {
-                    quality_pct = quality_pct.max(92);
-                } else if !is_hw_mft && raw_qmin <= 14 {
-                    quality_pct = quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
+                if is_hw_mft && raw_qmax <= 25 && bps_clamped > 25_000_000 {
+                    normal_quality_pct = normal_quality_pct.max(92);
+                } else if !is_hw_mft && raw_qmin <= 14 && bps_clamped > 25_000_000 {
+                    normal_quality_pct = normal_quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
                 }
-                let qp_max =
-                    super::effective_win_hw_qp_max(raw_qmax, auto_qmax, is_hw_mft, qp_min);
-                if *prev_quality_pct != quality_pct {
-                    let v_qual = make_variant_u32(quality_pct);
+                let step_rate = super::compute_win_mft_static_refinement_rate_override(
+                    bps_clamped,
+                    is_hw_mft,
+                    is_static_refinement,
+                    normal_max_bps,
+                    normal_vbv_bytes,
+                    normal_quality_pct,
+                );
+                if *prev_mean_bps != step_rate.mean_bps {
+                    let v_bps = make_variant_u32(step_rate.mean_bps);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
+                    *prev_mean_bps = step_rate.mean_bps;
+                }
+                if *prev_max_bps != step_rate.max_bps {
+                    let v_max = make_variant_u32(step_rate.max_bps);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                    *prev_max_bps = step_rate.max_bps;
+                }
+                if *prev_vbv_bytes != step_rate.vbv_bytes {
+                    let v_vbv = make_variant_u32(step_rate.vbv_bytes);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
+                    *prev_vbv_bytes = step_rate.vbv_bytes;
+                }
+                let qp_max = super::effective_win_hw_qp_max_for_step(
+                    raw_qmax,
+                    auto_qmax,
+                    is_hw_mft,
+                    qp_min,
+                    bps_clamped,
+                    is_static_refinement,
+                );
+                if *prev_quality_pct != step_rate.quality_pct {
+                    let v_qual = make_variant_u32(step_rate.quality_pct);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
-                    *prev_quality_pct = quality_pct;
+                    *prev_quality_pct = step_rate.quality_pct;
                 }
                 if *prev_qp != (qp_min, qp_max) {
                     let v_qmin = make_variant_u32(qp_min);
@@ -4183,7 +4302,7 @@ mod win_mf {
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
             qp_state: &mut (u32, u32),
-            rate_state: &mut (u32, u32, u32),
+            rate_state: &mut (u32, u32, u32, u32),
         ) {
             unsafe {
                 let (w_px, h_px) = dims;
@@ -4277,15 +4396,21 @@ mod win_mf {
                 }
 
                 *qp_state = (0, 0);
-                *rate_state = (0, 0, 0);
+                *rate_state = (0, 0, 0, 0);
                 Self::apply_rate_and_qp_props(
                     api,
                     (w_px, h_px),
                     bps_clamped,
                     is_hw_mft,
                     explicit_qp,
+                    false,
                     qp_state,
-                    (&mut rate_state.0, &mut rate_state.1, &mut rate_state.2),
+                    (
+                        &mut rate_state.0,
+                        &mut rate_state.1,
+                        &mut rate_state.2,
+                        &mut rate_state.3,
+                    ),
                 );
             }
         }
@@ -4385,7 +4510,7 @@ mod win_mf {
                 chosen_prof: u32,
                 accepted_fps: u32,
                 qp_state: (u32, u32),
-                rate_state: (u32, u32, u32),
+                rate_state: (u32, u32, u32, u32),
             }
 
             struct SelectedMftInstance {
@@ -4461,7 +4586,7 @@ mod win_mf {
                     }
                     let codec_api: Option<ICodecAPI> = mft.cast().ok();
                     let mut qp_state = (0u32, 0u32);
-                    let mut rate_state = (0u32, 0u32, 0u32);
+                    let mut rate_state = (0u32, 0u32, 0u32, 0u32);
                     if let Some(ref api) = codec_api {
                         Self::apply_low_latency_props(
                             api,
@@ -5023,7 +5148,12 @@ mod win_mf {
                             chosen_prof,
                             accepted_fps,
                             qp_state: applied_qp_bounds,
-                            rate_state: (applied_max_bps, applied_vbv_bytes, applied_quality_pct),
+                            rate_state: (
+                                applied_mean_bps,
+                                applied_max_bps,
+                                applied_vbv_bytes,
+                                applied_quality_pct,
+                            ),
                         },
                 } = if let Some(ok_inst) = selected {
                     ok_inst
@@ -5357,9 +5487,11 @@ mod win_mf {
                     awaiting_forced_kf_output: true,
                     forced_kf_latched: false,
                     applied_qp_bounds,
+                    applied_mean_bps,
                     applied_max_bps,
                     applied_vbv_bytes,
                     applied_quality_pct,
+                    static_refinement_active: false,
                     explicit_qp_bounds,
                     width: even_w,
                     height: even_h,
@@ -5892,7 +6024,7 @@ mod win_mf {
             } else {
                 (self.bitrate_bps / 16).clamp(80_000, 500_000)
             };
-            if clamped.abs_diff(self.bitrate_bps) < min_delta {
+            if !self.static_refinement_active && clamped.abs_diff(self.bitrate_bps) < min_delta {
                 return;
             }
             self.bitrate_bps = clamped;
@@ -5905,8 +6037,10 @@ mod win_mf {
                         clamped,
                         !self.is_sw_cpu_mft,
                         self.explicit_qp_bounds,
+                        self.static_refinement_active,
                         &mut self.applied_qp_bounds,
                         (
+                            &mut self.applied_mean_bps,
                             &mut self.applied_max_bps,
                             &mut self.applied_vbv_bytes,
                             &mut self.applied_quality_pct,
@@ -5942,6 +6076,15 @@ mod win_mf {
         }
 
         pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+            self.set_quality_bounds_for_step(qp_min, qp_max, false);
+        }
+
+        pub fn set_quality_bounds_for_step(
+            &mut self,
+            qp_min: u8,
+            qp_max: u8,
+            is_static_refinement: bool,
+        ) {
             let raw_qmin = u32::from(qp_min).clamp(10, 36);
             let raw_qmax = u32::from(qp_max).clamp(raw_qmin + 4, 48);
             self.explicit_qp_bounds = Some((raw_qmin, raw_qmax));
@@ -5952,25 +6095,47 @@ mod win_mf {
             );
             let (_, auto_qmax, _) =
                 super::calc_h264_q_values(self.width, self.height, self.bitrate_bps);
-            let qmax =
-                super::effective_win_hw_qp_max(raw_qmax, auto_qmax, !self.is_sw_cpu_mft, qmin);
+            let is_hw_mft = !self.is_sw_cpu_mft;
+            let qmax = super::effective_win_hw_qp_max_for_step(
+                raw_qmax,
+                auto_qmax,
+                is_hw_mft,
+                qmin,
+                self.bitrate_bps,
+                is_static_refinement,
+            );
             if self.is_sw_cpu_mft {
                 let want_original_sw = raw_qmin <= 14;
                 if want_original_sw != self.initialized_original_sw {
                     self.pending_sw_original_reinit = true;
                 }
             }
-            if self.applied_qp_bounds == (qmin, qmax) {
+            let static_refinement_changed = self.static_refinement_active != is_static_refinement;
+            self.static_refinement_active = is_static_refinement;
+            if !static_refinement_changed
+                && self.applied_qp_bounds == (qmin, qmax)
+                && self.applied_mean_bps != 0
+            {
                 return;
             }
             if let Some(ref api) = self.codec_api {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    let v_qmin = make_variant_u32(qmin);
-                    let v_qmax = make_variant_u32(qmax);
-                    let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &v_qmin);
-                    let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &v_qmax);
-                    self.applied_qp_bounds = (qmin, qmax);
+                    Self::apply_rate_and_qp_props(
+                        api,
+                        (self.width, self.height),
+                        self.bitrate_bps,
+                        is_hw_mft,
+                        self.explicit_qp_bounds,
+                        is_static_refinement,
+                        &mut self.applied_qp_bounds,
+                        (
+                            &mut self.applied_mean_bps,
+                            &mut self.applied_max_bps,
+                            &mut self.applied_vbv_bytes,
+                            &mut self.applied_quality_pct,
+                        ),
+                    );
                 }
             }
         }
@@ -6586,6 +6751,8 @@ mod win_mf {
                         let v_true = make_variant_bool(true);
                         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
                         let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &v_true);
+                        self.applied_qp_bounds = (0, 0);
+                        self.applied_mean_bps = 0;
                         self.applied_max_bps = 0;
                         self.applied_vbv_bytes = 0;
                         self.applied_quality_pct = 0;
@@ -6595,8 +6762,10 @@ mod win_mf {
                             self.bitrate_bps,
                             !self.is_sw_cpu_mft,
                             self.explicit_qp_bounds,
+                            self.static_refinement_active,
                             &mut self.applied_qp_bounds,
                             (
+                                &mut self.applied_mean_bps,
                                 &mut self.applied_max_bps,
                                 &mut self.applied_vbv_bytes,
                                 &mut self.applied_quality_pct,
@@ -7293,6 +7462,13 @@ mod stub_vt {
 
         pub fn set_quality_bounds(&mut self, _qp_min: u8, _qp_max: u8) {}
 
+        pub fn set_quality_bounds_for_step(
+            &mut self,
+            _qp_min: u8,
+            _qp_max: u8,
+            _is_static_refinement: bool,
+        ) {}
+
         pub(crate) fn is_warming_up(&self) -> bool {
             false
         }
@@ -7463,6 +7639,18 @@ impl DualYuv444H264Encoder {
     pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
         self.main_enc.set_quality_bounds(qp_min, qp_max);
         self.aux_enc.set_quality_bounds(qp_min, qp_max);
+    }
+
+    pub fn set_quality_bounds_for_step(
+        &mut self,
+        qp_min: u8,
+        qp_max: u8,
+        is_static_refinement: bool,
+    ) {
+        self.main_enc
+            .set_quality_bounds_for_step(qp_min, qp_max, is_static_refinement);
+        self.aux_enc
+            .set_quality_bounds_for_step(qp_min, qp_max, is_static_refinement);
     }
 
     pub fn encode_rgba_scaled(
@@ -7952,6 +8140,158 @@ mod cross_platform_h264_tests {
             "4K @ 4 Mbps HW MFT must relax MaxQP >= 36 to prevent VBV lower-half mosaic, got {hw_relaxed}"
         );
         assert_eq!(effective_win_hw_qp_max(22, qmax_4k_low, false, 12), 22);
+
+        // Motion/IDR step preserves `4K @ 4 Mbps -> >= 42` and `1920x1200 @ 1.2 Mbps -> 42`
+        // VBV overflow protection on Windows HW MFT.
+        assert!(
+            effective_win_hw_qp_max_for_step(24, qmax_4k_low, true, 18, 4_000_000, false) >= 42
+        );
+        let (qmin_1200_low, qmax_1200_low, _) = calc_h264_q_values(1920, 1200, 1_200_000);
+        assert_eq!(
+            effective_win_hw_qp_max_for_step(
+                22,
+                qmax_1200_low,
+                true,
+                qmin_1200_low,
+                1_200_000,
+                false
+            ),
+            42
+        );
+        // Zero-motion static refinement P-frame lifts the weak-link MaxQP=42 clamp and caps at 24
+        // so dark-mode UI text sharpens cleanly.
+        assert_eq!(
+            effective_win_hw_qp_max_for_step(28, qmax_low, true, 14, 1_200_000, true),
+            24
+        );
+        assert_eq!(
+            effective_win_hw_qp_max_for_step(22, qmax_low, true, 14, 1_500_000, true),
+            22
+        );
+        assert_eq!(
+            effective_win_hw_qp_max_for_step(24, qmax_low, true, 18, 1_500_000, true),
+            24
+        );
+
+        // Low-bitrate Windows HW MFT static refinement temporarily pulses mean/max/VBV/quality
+        // and restores exact normal values for motion frames (and never pulses SW MFT).
+        let pulsed_1200k = compute_win_mft_static_refinement_rate_override(
+            1_200_000,
+            true,
+            true,
+            1_500_000,
+            100 * 1024,
+            40,
+        );
+        assert_eq!(
+            pulsed_1200k,
+            WinMftStepRateProps {
+                mean_bps: 4_500_000,
+                max_bps: 5_625_000,
+                vbv_bytes: 384 * 1024,
+                quality_pct: 88,
+            }
+        );
+        let pulsed_2500k = compute_win_mft_static_refinement_rate_override(
+            2_500_000,
+            true,
+            true,
+            3_125_000,
+            208 * 1024,
+            45,
+        );
+        assert_eq!(
+            pulsed_2500k,
+            WinMftStepRateProps {
+                mean_bps: 7_500_000,
+                max_bps: 9_375_000,
+                vbv_bytes: 384 * 1024,
+                quality_pct: 88,
+            }
+        );
+        let pulsed_5000k = compute_win_mft_static_refinement_rate_override(
+            5_000_000,
+            true,
+            true,
+            5_750_000,
+            625 * 1024,
+            54,
+        );
+        assert_eq!(
+            pulsed_5000k,
+            WinMftStepRateProps {
+                mean_bps: 9_000_000,
+                max_bps: 11_250_000,
+                vbv_bytes: 625 * 1024,
+                quality_pct: 88,
+            }
+        );
+        let pulsed_6500k = compute_win_mft_static_refinement_rate_override(
+            6_500_000,
+            true,
+            true,
+            7_475_000,
+            812_500,
+            60,
+        );
+        assert_eq!(
+            pulsed_6500k,
+            WinMftStepRateProps {
+                mean_bps: 9_000_000,
+                max_bps: 11_250_000,
+                vbv_bytes: 812_500,
+                quality_pct: 88,
+            }
+        );
+        let pulsed_20000k = compute_win_mft_static_refinement_rate_override(
+            20_000_000,
+            true,
+            true,
+            23_000_000,
+            2_500_000,
+            92,
+        );
+        assert_eq!(
+            pulsed_20000k,
+            WinMftStepRateProps {
+                mean_bps: 20_000_000,
+                max_bps: 23_000_000,
+                vbv_bytes: 2_500_000,
+                quality_pct: 92,
+            }
+        );
+        assert_eq!(
+            compute_win_mft_static_refinement_rate_override(
+                1_200_000,
+                true,
+                false,
+                1_500_000,
+                100 * 1024,
+                40,
+            ),
+            WinMftStepRateProps {
+                mean_bps: 1_200_000,
+                max_bps: 1_500_000,
+                vbv_bytes: 100 * 1024,
+                quality_pct: 40,
+            }
+        );
+        assert_eq!(
+            compute_win_mft_static_refinement_rate_override(
+                1_200_000,
+                false,
+                true,
+                1_500_000,
+                100 * 1024,
+                40,
+            ),
+            WinMftStepRateProps {
+                mean_bps: 1_200_000,
+                max_bps: 1_500_000,
+                vbv_bytes: 100 * 1024,
+                quality_pct: 40,
+            }
+        );
     }
 
     #[test]

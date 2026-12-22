@@ -528,6 +528,23 @@
     "fbImageTooLargeToast": "單張截圖不能超過 5 MB",
     "fbHistoryEmpty": "暫無意見回饋記錄。",
     "fbHistoryRefreshBtn": "重新整理回覆狀態",
+    "fbHistorySearchPlaceholder": "搜尋編號、描述或回覆內容...",
+    "fbHistoryClearSearch": "清除搜尋",
+    "fbHistoryFilterActive": "進行中 ({count})",
+    "fbHistoryFilterArchived": "已封存 ({count})",
+    "fbHistoryFilterAll": "全部 ({count})",
+    "fbHistoryCollapseAll": "全部摺疊",
+    "fbHistoryExpandAll": "全部展開",
+    "fbHistoryArchiveResolved": "封存已解決",
+    "fbHistoryArchiveBtn": "封存",
+    "fbHistoryUnarchiveBtn": "取消封存",
+    "fbHistoryServerArchivedHint": "已由官方封存",
+    "fbHistoryThreadCount": "{count} 則對話",
+    "fbHistoryAllArchived": "所有意見回饋均已封存",
+    "fbHistoryViewArchived": "檢視已封存",
+    "fbHistoryEmptyArchived": "尚無已封存的意見回饋紀錄",
+    "fbHistoryEmptySearch": "找不到符合條件的意見回饋紀錄",
+    "fbHistoryArchivedResolvedToast": "已封存 {count} 筆已解決的意見回饋紀錄。",
     "fbStatusPending": "待人工處理",
     "fbStatusInProgress": "跟進排解中",
     "fbStatusReplied": "官方已回覆",
@@ -562,7 +579,16 @@
     "fbLiveReplyToast": "您的意見回饋支援單收到官方新回覆，可在「我的意見回饋」檢視。",
     "fbLiveStatusToast": "您的意見回饋支援單處理狀態已更新，可在「我的意見回饋」檢視。",
     "securityWarnAgent": "安全警告（必讀）：登入 KuKu 帳號後，同一帳號下的主控裝置將可遠控目前裝置及旗下主機（目前嚴格禁止跨帳號控制與借號登入）。嚴禁登入他人提供的帳號，否則將導致您的裝置被完全操控與資料被盜！",
-    "securityWarnAck": "我確認僅登入本人名下的 KuKu 帳號，且已知曉登入他人帳號會導致裝置被盜控風險。"
+    "securityWarnAck": "我確認僅登入本人名下的 KuKu 帳號，且已知曉登入他人帳號會導致裝置被盜控風險。",
+    "fbRemoteHostConsentLabel": "附帶目前已連線的被控端診斷日誌摘要（自動脫敏，無需本地上傳檔案）",
+    "fbRemoteHostNoneHint": "目前無已連線的被控裝置；如需附帶被控端日誌，請先建立遠端連線後再開啟回饋。",
+    "fbRemoteHostSelectLabel": "選擇已連線的被控端",
+    "fbRemoteHostLoading": "正在從被控端擷取脫敏日誌摘要…",
+    "fbRemoteHostMeta": "{env} · {lines} 筆紀錄 · {alerts} 則警告/錯誤",
+    "fbRemoteHostRefreshBtn": "重新擷取",
+    "fbRemoteHostDisabledErr": "該被控端未開啟「允許主控端匯出診斷日誌」，請在被控端安全中心開啟後重試。",
+    "fbRemoteHostUnsupportedErr": "該被控端版本暫不支援遠端擷取診斷日誌，請先升級被控端。",
+    "fbRemoteHostFetchFailedErr": "擷取被控端診斷日誌失敗：{err}"
   },
   "hosts": {
     "sectionTitle": "裝置網格",
@@ -1275,7 +1301,13 @@
     "pinTopHudAria": "固定頂部狀態列",
     "unpinTopHudAria": "取消固定頂部狀態列",
     "edgeDisplaySwitchAria": "上向下滑動動切換顯示器",
-    "edgeDisplaySwitchedToast": "已切換至 {name}（{cur}/{total}）"
+    "edgeDisplaySwitchedToast": "已切換至 {name}（{cur}/{total}）",
+    "winKeyHookBlockedTitle": "系統快速鍵攔截已被安全軟體阻擋（Alt+Tab / Win）",
+    "winKeyHookBlockedBody": "偵測到第三方安全軟體可能攔截了 KuKu 遠端的底層鍵盤掛鉤，請將 kuku-remote-app.exe 加入白名單，或嘗試以管理員身分重新啟動以恢復系統快速鍵轉發。",
+    "winKeyHookBlockedAdminBtn": "以管理員身分重啟",
+    "winKeyHookBlockedDismiss": "關閉提示",
+    "resOrientationLandscape": "橫向",
+    "resOrientationPortrait": "直向"
   },
   "drawer": {
     "targetDeviceLabel": "目標裝置 / 虛擬機",
@@ -1359,7 +1391,14 @@
     "activateKeymapBtn": "啟用對應",
     "activeKeymapBtn": "對應已開",
     "disableKeymapBtn": "關閉遊戲鍵位 HUD",
-    "keymapActivated": "已啟用鍵位方案：{name}"
+    "keymapActivated": "已啟用鍵位方案：{name}",
+    "fmAndroidAllFilesBannerTitle": "尚未開啟「所有檔案存取權」",
+    "fmAndroidAllFilesBannerDesc": "Android 11 及以上系統在未授權時，本機目錄可能隱藏非本應用程式檔案。",
+    "fmAndroidAllFilesBannerBtn": "一鍵開啟",
+    "fmAndroidControllerScopedTitle": "本機目錄瀏覽受系統限制",
+    "fmAndroidControllerScopedDesc": "受 Android 分區儲存限制，純控制端無法直接列出本機目錄檔案，請使用系統檔案選擇器選取並傳送。",
+    "fmAndroidControllerScopedBtn": "選擇檔案",
+    "fmRemoteAndroidDirsOnlyHint": "目前目錄僅顯示資料夾；若缺少檔案，請先在被控手機端授予「所有檔案存取權」。"
   },
   "agentShield": {
     "listeningBadge": "防窺護盾監聽中",
@@ -1473,7 +1512,12 @@
     "linuxClosePortalOnIdleTitle": "空閒時自動關閉 Wayland 螢幕共用工作階段（建議）",
     "linuxClosePortalOnIdleDesc": "無遠控連線且空閒時自動釋放 PipeWire / Portal 工作階段，避免與 RustDesk 等其他遠端工具衝突。",
     "linuxClosePortalOnIdleOnToast": "已開啟空閒時自動關閉 Wayland 螢幕共用工作階段",
-    "linuxClosePortalOnIdleOffToast": "已關閉空閒時自動關閉 Wayland 螢幕共用工作階段（工作階段將保持常駐）"
+    "linuxClosePortalOnIdleOffToast": "已關閉空閒時自動關閉 Wayland 螢幕共用工作階段（工作階段將保持常駐）",
+    "mobileUnsignedLanOnlyNotice": "純區域網路直連模式：未登入狀態下僅允許同一實體區域網路裝置透過本機驗證（5 分鐘動態碼、密碼、手動同意或 TOTP）直連；外網、官方/自建中繼及虛擬組網仍需登入官方帳號。",
+    "mobileUnsignedLanAddrLabel": "區域網路直連位址",
+    "mobileUnsignedLanCopiedToast": "已複製區域網路直連位址",
+    "mobileUnsignedLanSettingsTitle": "未登入實體區域網路直連模式（禁止無密直連）",
+    "mobileUnsignedLanSettingsDesc": "未登入時本手機僅接受同一實體區域網路直連，且至少需啟用下方一種驗證方式。登入官方帳號後將自動切回外網/中繼同帳號本人自控模式。"
   },
   "mobile": {
     "tabDevices": "裝置",
@@ -1589,6 +1633,8 @@
     "enableKeymap": "啟用按鍵對應",
     "modeDirectTouch": "螢幕觸控",
     "modeMousePtr": "滑鼠游標",
+    "modeMultiTouch": "多點觸控",
+    "modeMultiTouchHint": "將最多 10 個原生觸控點直傳給遠端 Windows 電腦，支援雙指縮放、繪圖與原生手勢。",
     "showMouseBtns": "顯示滑鼠按鍵",
     "virtualMouse": "虛擬滑鼠",
     "vmouseSilentExpandAria": "虛擬滑鼠（按一下展開，長按拖曳）",
@@ -1753,6 +1799,7 @@
     "guideNext": "下一步",
     "guideStart": "開始操控",
     "edgeRightClick": "右鍵模式",
+    "edgeRightClickShort": "右鍵",
     "relaySwitchedToast": "已切換至加密轉送連線",
     "p2pUpgradedToast": "已自動升級為 P2P 點對點直連",
     "lanUpgradedToast": "已自動升級為區域網路直連",
@@ -2184,7 +2231,9 @@
     "appLockIdleOff": "關閉",
     "appLockIdleMins": "{mins} 分鐘",
     "appLockTopbarTooltip": "鎖定用戶端 (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "開啟後平時不用可將用戶端鎖起來，輸入 PIN 或密碼解鎖才能進入主畫面（預設關閉；鎖定時背景被控仍正常運作）。"
+    "appLockCardDescDesktop": "開啟後平時不用可將用戶端鎖起來，輸入 PIN 或密碼解鎖才能進入主畫面（預設關閉；鎖定時背景被控仍正常運作）。",
+    "winAdminServiceReadyElevate": "服務已就緒 · 提權視窗",
+    "winAdminServiceElevateDesc": "KuKuRemoteService 系統服務已就緒（支援 UAC、工作管理員與鎖定畫面控制）。如需讓主控視窗更穩定擷取系統快速鍵（Alt+Tab / Win），可點選右側以管理員身分重啟。"
   },
   "proHome": {
     "toolbarBack": "後退",

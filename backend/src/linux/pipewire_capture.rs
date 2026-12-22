@@ -19,6 +19,8 @@ use std::sync::Mutex;
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicI32;
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Condvar, OnceLock};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
@@ -192,8 +194,13 @@ fn reset_stream_timers_on_resume(
     unfixated_since: &Mutex<Option<Instant>>,
     renegotiating_since: &Mutex<Option<Instant>>,
     resumed_awaiting_frame_since: &Mutex<Option<Instant>>,
+    has_cached_frame: bool,
     now: Instant,
 ) {
+    let was_unexpectedly_paused = unexpected_pause_since
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
     if let Ok(mut p) = unexpected_pause_since.lock() {
         *p = None;
     }
@@ -204,8 +211,15 @@ fn reset_stream_timers_on_resume(
     if let Ok(mut r) = renegotiating_since.lock() {
         *r = if has_negotiated { None } else { Some(now) };
     }
+    // `set_active_streams(&[])` keeps PipeWire `STREAMING` so static GNOME/Mutter desktops emit
+    // zero new damage buffers on reconnect; only arm the 3s resume-frame stall timer when we
+    // lack a negotiated format, lack a cached frame, or recovered from an unexpected pause.
     if let Ok(mut ra) = resumed_awaiting_frame_since.lock() {
-        *ra = Some(now);
+        *ra = if !has_negotiated || !has_cached_frame || was_unexpectedly_paused {
+            Some(now)
+        } else {
+            None
+        };
     }
 }
 
@@ -369,6 +383,7 @@ struct StreamCallbackCtx {
     renegotiating_since: Mutex<Option<Instant>>,
     shm_fallback_sent: AtomicBool,
     idle_paused: AtomicBool,
+    pw_state: AtomicI32,
     unexpected_pause_since: Mutex<Option<Instant>>,
     resumed_awaiting_frame_since: Mutex<Option<Instant>>,
     dimensions: NegotiatedDimensions,
@@ -514,6 +529,7 @@ unsafe extern "C" fn on_pw_state_changed(
         return;
     }
     let ctx = unsafe { &*(data.cast::<StreamCallbackCtx>()) };
+    ctx.pw_state.store(state, Ordering::Release);
     update_unexpected_pause_on_state_change(
         &ctx.idle_paused,
         &ctx.unexpected_pause_since,
@@ -1160,6 +1176,7 @@ impl ActivePortalContext {
                 renegotiating_since: Mutex::new(None),
                 shm_fallback_sent: AtomicBool::new(false),
                 idle_paused: AtomicBool::new(false),
+                pw_state: AtomicI32::new(0),
                 unexpected_pause_since: Mutex::new(None),
                 resumed_awaiting_frame_since: Mutex::new(None),
                 dimensions: NegotiatedDimensions::default(),
@@ -1289,10 +1306,11 @@ impl ActivePortalContext {
         }
         let now = Instant::now();
         let needs_pw_resume = self.lib.pw_stream_set_active.is_some()
-            && self
-                .streams
-                .iter()
-                .any(|(&nid, slot)| !slot.active && active_nodes.contains(&nid));
+            && self.streams.iter().any(|(&nid, slot)| {
+                !slot.active
+                    && active_nodes.contains(&nid)
+                    && slot.ctx.pw_state.load(Ordering::Acquire) != PW_STREAM_STATE_STREAMING_VAL
+            });
         if needs_pw_resume {
             unsafe { (self.lib.pw_thread_loop_lock)(self.pw_loop) };
         }
@@ -1320,16 +1338,25 @@ impl ActivePortalContext {
                     }
                     slot.active = false;
                 } else {
+                    let has_cached_frame = slot
+                        .ctx
+                        .latest_frame
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.is_some());
                     reset_stream_timers_on_resume(
                         &slot.ctx.negotiated,
                         &slot.ctx.unexpected_pause_since,
                         &slot.ctx.unfixated_since,
                         &slot.ctx.renegotiating_since,
                         &slot.ctx.resumed_awaiting_frame_since,
+                        has_cached_frame,
                         now,
                     );
                     slot.ctx.idle_paused.store(false, Ordering::Release);
-                    if let Some(set_active) = self.lib.pw_stream_set_active {
+                    if slot.ctx.pw_state.load(Ordering::Acquire) != PW_STREAM_STATE_STREAMING_VAL
+                        && let Some(set_active) = self.lib.pw_stream_set_active
+                    {
                         let _ = unsafe { set_active(slot.stream, true) };
                     }
                     slot.active = true;
@@ -1525,12 +1552,19 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn pause_portal_streams_idle() {
+pub fn pause_portal_streams_idle_if(should_pause: impl FnOnce() -> bool) {
     if let Ok(mut g) = portal_mgr().lock()
         && let Some(ref mut ctx) = *g
+        && should_pause()
     {
         ctx.set_active_streams(&[]);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn pause_portal_streams_idle() {
+    pause_portal_streams_idle_if(|| true);
 }
 
 #[cfg(target_os = "linux")]
@@ -1553,7 +1587,10 @@ pub fn shutdown_portal_session() {
 }
 
 #[cfg(target_os = "linux")]
-pub fn shutdown_portal_session_on_idle() {
+pub fn shutdown_portal_session_on_idle_if(should_shutdown: impl FnOnce() -> bool) {
+    // Acquire PORTAL_OPEN_LOCK -> PORTAL_MANAGER -> should_shutdown (capture_ctrl()) so
+    // the idle-epoch check and Session.Close teardown are atomic against concurrent opens.
+    let _open_guard = PORTAL_OPEN_LOCK.get_or_init(|| Mutex::new(())).lock();
     let old_ctx = {
         let Ok(mut g) = portal_mgr().lock() else {
             return;
@@ -1562,6 +1599,9 @@ pub fn shutdown_portal_session_on_idle() {
             PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
             return;
         };
+        if !should_shutdown() {
+            return;
+        }
         let safe_to_close = ctx.portal.has_rotated_restore_token
             && !PORTAL_IDLE_CLOSE_UNSAFE.load(Ordering::Acquire);
         if !safe_to_close {
@@ -1577,9 +1617,13 @@ pub fn shutdown_portal_session_on_idle() {
         PORTAL_CLOSED_ON_IDLE_ONCE.store(true, Ordering::Release);
         g.take()
     };
-    if let Some(ctx) = old_ctx {
-        drop_portal_ctx_serialized(ctx);
-    }
+    drop(old_ctx);
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn shutdown_portal_session_on_idle() {
+    shutdown_portal_session_on_idle_if(|| true);
 }
 
 #[cfg(target_os = "linux")]
@@ -1664,12 +1708,26 @@ fn lock_or_wait_stream_frame(
             Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
         )
     {
+        let unexpected_pause_ms =
+            unexp_pause.map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let renegotiating_ms =
+            reneg_since.map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let resumed_awaiting_ms =
+            resumed_awaiting.map(|t| now.saturating_duration_since(t).as_millis() as u64);
         tracing::warn!(
             node_id = sctx.node_id,
-            unexpected_pause_ms = unexp_pause.map(|t| now.saturating_duration_since(t).as_millis() as u64),
-            renegotiating_ms = reneg_since.map(|t| now.saturating_duration_since(t).as_millis() as u64),
-            resumed_awaiting_ms = resumed_awaiting.map(|t| now.saturating_duration_since(t).as_millis() as u64),
+            unexpected_pause_ms,
+            renegotiating_ms,
+            resumed_awaiting_ms,
             "PipeWire stream stalled without fresh frame; marking stream broken for non-interactive portal recovery"
+        );
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "video.capture",
+            &format!(
+                "PipeWire stream stalled node_id={} unexpected_pause_ms={:?} renegotiating_ms={:?} resumed_awaiting_ms={:?}",
+                sctx.node_id, unexpected_pause_ms, renegotiating_ms, resumed_awaiting_ms
+            ),
         );
         sctx.stream_broken.store(true, Ordering::Release);
         sctx.frame_cond.notify_all();
@@ -2300,6 +2358,7 @@ mod tests {
             &unfixated_since,
             &renegotiating_since,
             &resumed_awaiting_frame_since,
+            true,
             t_resume,
         );
         assert!(unexpected_pause_since.lock().unwrap().is_none());
@@ -2316,8 +2375,8 @@ mod tests {
             Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
         ));
 
-        // When a negotiated format is already present on resume, renegotiating_since clears to None
-        // while resumed_awaiting_frame_since stays armed so a silent compositor still recovers.
+        // When a negotiated format is already present on resume, renegotiating_since clears to None;
+        // without a cached frame, resumed_awaiting_frame_since stays armed so a silent compositor recovers.
         *negotiated.lock().unwrap() = Some(NegotiatedVideoFormat {
             spa_format: 8,
             width: 2560,
@@ -2333,6 +2392,7 @@ mod tests {
             &unfixated_since,
             &renegotiating_since,
             &resumed_awaiting_frame_since,
+            false,
             t_resume2,
         );
         assert!(renegotiating_since.lock().unwrap().is_none());
@@ -2362,6 +2422,7 @@ mod tests {
             &unfixated_since,
             &renegotiating_since,
             &resumed_awaiting_frame_since,
+            false,
             t_resume,
         );
         assert!(unexpected_pause_since.lock().unwrap().is_none());
@@ -2420,6 +2481,66 @@ mod tests {
             None,
             *resumed_awaiting_frame_since.lock().unwrap(),
             Some(t_resume + Duration::from_millis(120)),
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+            Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
+        ));
+    }
+
+    #[test]
+    fn resume_healthy_negotiated_stream_with_cached_frame_survives_static_desktop() {
+        let t0 = Instant::now();
+        let negotiated = Mutex::new(Some(NegotiatedVideoFormat {
+            spa_format: 8,
+            width: 2560,
+            height: 1440,
+            modifier: None,
+            modifier_fixated: false,
+            candidate_modifiers: Vec::new(),
+        }));
+        let unexpected_pause_since = Mutex::new(None);
+        let unfixated_since = Mutex::new(None);
+        let renegotiating_since = Mutex::new(None);
+        let resumed_awaiting_frame_since = Mutex::new(None);
+
+        let t_resume = t0 + Duration::from_secs(5);
+        reset_stream_timers_on_resume(
+            &negotiated,
+            &unexpected_pause_since,
+            &unfixated_since,
+            &renegotiating_since,
+            &resumed_awaiting_frame_since,
+            true,
+            t_resume,
+        );
+        assert!(resumed_awaiting_frame_since.lock().unwrap().is_none());
+        assert!(!is_stream_stalled_without_fresh_frame(
+            t_resume + Duration::from_secs(60),
+            *unexpected_pause_since.lock().unwrap(),
+            *renegotiating_since.lock().unwrap(),
+            *resumed_awaiting_frame_since.lock().unwrap(),
+            Some(t0),
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+            Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
+        ));
+
+        // Recovering from an unexpected pause still arms the resume-frame timeout even with a cached frame.
+        *unexpected_pause_since.lock().unwrap() = Some(t0 + Duration::from_secs(2));
+        reset_stream_timers_on_resume(
+            &negotiated,
+            &unexpected_pause_since,
+            &unfixated_since,
+            &renegotiating_since,
+            &resumed_awaiting_frame_since,
+            true,
+            t_resume,
+        );
+        assert_eq!(*resumed_awaiting_frame_since.lock().unwrap(), Some(t_resume));
+        assert!(is_stream_stalled_without_fresh_frame(
+            t_resume + Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
+            *unexpected_pause_since.lock().unwrap(),
+            *renegotiating_since.lock().unwrap(),
+            *resumed_awaiting_frame_since.lock().unwrap(),
+            Some(t0),
             Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
             Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
         ));

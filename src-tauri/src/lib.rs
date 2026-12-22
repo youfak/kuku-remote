@@ -2992,7 +2992,9 @@ pub fn run() {
         }
     }
     kuku_remote_backend::register_runtime_handle(tauri::async_runtime::handle().inner().clone());
-    let builder = tauri::Builder::default();
+    // Prevent `tao` from registering unused startup keyboard Raw Input (`RIDEV_DEVNOTIFY`),
+    // which can starve `WH_KEYBOARD_LL` on Windows (tauri-apps/wry#1761, KuKu #70).
+    let builder = tauri::Builder::default().device_event_filter(tauri::DeviceEventFilter::Always);
     #[cfg(not(any(
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
@@ -3762,6 +3764,7 @@ pub fn run() {
             commands::clear_diagnostic_logs,
             commands::export_diagnostic_logs_zip,
             commands::export_remote_host_diagnostic_logs_zip,
+            commands::fetch_remote_host_diagnostic_log_summary,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
             commands::get_boss_key_status,

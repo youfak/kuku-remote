@@ -528,6 +528,23 @@
     "fbImageTooLargeToast": "Максимум 5 МБ на скриншот",
     "fbHistoryEmpty": "Отзывов пока нет.",
     "fbHistoryRefreshBtn": "Обновить",
+    "fbHistorySearchPlaceholder": "Поиск по ID, описанию или ответам...",
+    "fbHistoryClearSearch": "Очистить поиск",
+    "fbHistoryFilterActive": "Активные ({count})",
+    "fbHistoryFilterArchived": "Архив ({count})",
+    "fbHistoryFilterAll": "Все ({count})",
+    "fbHistoryCollapseAll": "Свернуть все",
+    "fbHistoryExpandAll": "Развернуть все",
+    "fbHistoryArchiveResolved": "В архив решённые",
+    "fbHistoryArchiveBtn": "В архив",
+    "fbHistoryUnarchiveBtn": "Из архива",
+    "fbHistoryServerArchivedHint": "Архивировано поддержкой",
+    "fbHistoryThreadCount": "{count} сообщ.",
+    "fbHistoryAllArchived": "Все обращения находятся в архиве.",
+    "fbHistoryViewArchived": "Открыть архив",
+    "fbHistoryEmptyArchived": "Архивных обращений пока нет.",
+    "fbHistoryEmptySearch": "Подходящие обращения не найдены.",
+    "fbHistoryArchivedResolvedToast": "Архивировано решённых обращений: {count}.",
     "fbStatusPending": "Ожидает",
     "fbStatusInProgress": "В работе",
     "fbStatusReplied": "Есть ответ",
@@ -562,7 +579,16 @@
     "fbLiveReplyToast": "Получен новый ответ на ваш отзыв.",
     "fbLiveStatusToast": "Статус вашего обращения обновлён.",
     "securityWarnAgent": "Предупреждение: в Full/Agent любой вход с этим аккаунтом даёт полный доступ к устройству. Входите ТОЛЬКО в СВОЙ аккаунт KuKu!",
-    "securityWarnAck": "Подтверждаю, что это мой личный аккаунт KuKu."
+    "securityWarnAck": "Подтверждаю, что это мой личный аккаунт KuKu.",
+    "fbRemoteHostConsentLabel": "Приложить сводку журнала диагностики подключённого удалённого хоста (автомаскирование, без загрузки файлов)",
+    "fbRemoteHostNoneHint": "Сейчас нет подключённых удалённых хостов. Сначала подключитесь к хосту, чтобы приложить сводку его журнала.",
+    "fbRemoteHostSelectLabel": "Подключённый удалённый хост",
+    "fbRemoteHostLoading": "Загрузка сводки журнала диагностики с удалённого хоста…",
+    "fbRemoteHostMeta": "{env} · {lines} записей · {alerts} пред./ошибок",
+    "fbRemoteHostRefreshBtn": "Обновить",
+    "fbRemoteHostDisabledErr": "Экспорт журналов диагностики отключён на этом удалённом хосте. Включите его в центре безопасности хоста.",
+    "fbRemoteHostUnsupportedErr": "Эта версия удалённого хоста пока не поддерживает удалённый экспорт журналов диагностики.",
+    "fbRemoteHostFetchFailedErr": "Не удалось получить журнал удалённого хоста: {err}"
   },
   "hosts": {
     "sectionTitle": "Сеть устройств",
@@ -1275,7 +1301,13 @@
     "pinTopHudAria": "Закрепить верхнюю панель",
     "unpinTopHudAria": "Открепить верхнюю панель",
     "edgeDisplaySwitchAria": "Свайп вверх/вниз для смены экрана",
-    "edgeDisplaySwitchedToast": "Экран: {name} ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "Экран: {name} ({cur}/{total})",
+    "winKeyHookBlockedTitle": "Системные сочетания (Alt+Tab / Win) заблокированы",
+    "winKeyHookBlockedBody": "Похоже, стороннее ПО безопасности перехватывает перехватчик клавиатуры KuKu Remote. Добавьте kuku-remote-app.exe в исключения или перезапустите от имени администратора.",
+    "winKeyHookBlockedAdminBtn": "Запустить от администратора",
+    "winKeyHookBlockedDismiss": "Закрыть уведомление",
+    "resOrientationLandscape": "Альбомная",
+    "resOrientationPortrait": "Книжная"
   },
   "drawer": {
     "targetDeviceLabel": "Целевое устройство / ВМ",
@@ -1359,7 +1391,14 @@
     "activateKeymapBtn": "Включить",
     "activeKeymapBtn": "HUD ВКЛ",
     "disableKeymapBtn": "Выключить HUD",
-    "keymapActivated": "Раскладка включена: {name}"
+    "keymapActivated": "Раскладка включена: {name}",
+    "fmAndroidAllFilesBannerTitle": "Доступ ко всем файлам не включён",
+    "fmAndroidAllFilesBannerDesc": "В Android 11+ файлы других приложений скрыты в папках, пока не выдано разрешение на доступ ко всем файлам.",
+    "fmAndroidAllFilesBannerBtn": "Выдать доступ",
+    "fmAndroidControllerScopedTitle": "Прямой просмотр папок ограничен",
+    "fmAndroidControllerScopedDesc": "Из-за Scoped Storage в Android версия Controller не может напрямую перечислять локальные папки. Выберите файлы через системный диалог.",
+    "fmAndroidControllerScopedBtn": "Выбрать файлы",
+    "fmRemoteAndroidDirsOnlyHint": "Показаны только папки. Если файлы отсутствуют, выдайте доступ ко всем файлам на удалённом Android-устройстве."
   },
   "agentShield": {
     "listeningBadge": "Защита ВКЛ",
@@ -1473,7 +1512,12 @@
     "linuxClosePortalOnIdleTitle": "Закрывать сессию Wayland при простое",
     "linuxClosePortalOnIdleDesc": "Освобождает PipeWire/Portal без активной сессии.",
     "linuxClosePortalOnIdleOnToast": "Автозакрытие Wayland включено",
-    "linuxClosePortalOnIdleOffToast": "Автозакрытие Wayland выключено"
+    "linuxClosePortalOnIdleOffToast": "Автозакрытие Wayland выключено",
+    "mobileUnsignedLanOnlyNotice": "Режим только локальной сети: без входа разрешены только прямые подключения из той же физической LAN с локальной проверкой (5-мин. код, пароль, подтверждение или TOTP). Интернет, ретрансляторы и overlay требуют входа.",
+    "mobileUnsignedLanAddrLabel": "Прямой LAN-адрес",
+    "mobileUnsignedLanCopiedToast": "LAN-адрес скопирован",
+    "mobileUnsignedLanSettingsTitle": "Физическая LAN без входа (требуется проверка)",
+    "mobileUnsignedLanSettingsDesc": "Без входа телефон принимает только прямые подключения из той же физической LAN хотя бы с одним способом проверки ниже. После входа автоматически возвращается строгий режим одного аккаунта."
   },
   "mobile": {
     "tabDevices": "Устр.",
@@ -1589,6 +1633,8 @@
     "enableKeymap": "Раскладка клавиш",
     "modeDirectTouch": "Касание",
     "modeMousePtr": "Курсор мыши",
+    "modeMultiTouch": "Мультитач",
+    "modeMultiTouchHint": "Передаёт до 10 нативных касаний напрямую на удалённый ПК с Windows для масштабирования, рисования и жестов.",
     "showMouseBtns": "Кнопки мыши",
     "virtualMouse": "Вирт. мышь",
     "vmouseSilentExpandAria": "Вирт. мышь (тап — открыть)",
@@ -1753,6 +1799,7 @@
     "guideNext": "Далее",
     "guideStart": "Начать",
     "edgeRightClick": "ПКМ",
+    "edgeRightClickShort": "ПКМ",
     "relaySwitchedToast": "Переключено на шифрованный узел",
     "p2pUpgradedToast": "Прямое P2P-соединение активно",
     "lanUpgradedToast": "Прямое LAN-соединение активно",
@@ -2184,7 +2231,9 @@
     "appLockIdleOff": "Выкл.",
     "appLockIdleMins": "{mins} мин",
     "appLockTopbarTooltip": "Заблокировать клиент (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "Блокирует интерфейс, когда вы не за ПК, и запрашивает PIN или пароль для входа (по умолчанию выкл.; служба хоста продолжает работать)."
+    "appLockCardDescDesktop": "Блокирует интерфейс, когда вы не за ПК, и запрашивает PIN или пароль для входа (по умолчанию выкл.; служба хоста продолжает работать).",
+    "winAdminServiceReadyElevate": "Служба активна · Повысить права окна",
+    "winAdminServiceElevateDesc": "Служба KuKuRemoteService (SYSTEM) готова для UAC, Диспетчера задач и экрана блокировки. Перезапустите окно управления от имени администратора, если системные сочетания (Alt+Tab / Win) блокируются."
   },
   "proHome": {
     "toolbarBack": "Назад",

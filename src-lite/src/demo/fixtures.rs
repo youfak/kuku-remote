@@ -148,6 +148,8 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         require_totp_for_trusted: false,
         require_totp_even_with_piv: false,
         require_totp_for_same_account: false,
+        allow_host_hybrid_gfx: true,
+        sensitive_app_privacy_shield: true,
     }
 }
 
@@ -436,6 +438,7 @@ pub fn demo_update_check() -> AppUpdateCheckView {
         file_size_bytes: 18_420_000,
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
         download_url: "https://downloads.example.com/kuku-remote-lite".to_owned(),
+        download_mirrors: Vec::new(),
         published_at: "2026-12-14T10:00:00Z".to_owned(),
         update_mode: "none".to_owned(),
         is_major_baseline_update: false,

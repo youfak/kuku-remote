@@ -420,6 +420,51 @@ export async function emitHostEvent<T = unknown>(
 /**
  * Sole IPC boundary for `apps/kuku-remote` (`docs/04-AI-VIBE-CODING-RULES.md` §2.2).
  */
+const FULLSCREEN_KEYBOARD_LOCK_KEYS = [
+  "Tab",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+];
+
+type NavigatorWithKeyboardLock = {
+  keyboard?: {
+    lock?: (keys?: string[]) => Promise<void>;
+    unlock?: () => void;
+  };
+};
+
+export async function tryWebKeyboardLockForFullscreen(enable: boolean): Promise<boolean> {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const kb = (navigator as unknown as NavigatorWithKeyboardLock).keyboard;
+  if (!kb) {
+    return false;
+  }
+  if (enable) {
+    if (typeof kb.lock !== "function") {
+      return false;
+    }
+    try {
+      await kb.lock(FULLSCREEN_KEYBOARD_LOCK_KEYS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof kb.unlock === "function") {
+    try {
+      kb.unlock();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export const remoteApi = {
   async openWebFrameSocket(hostId: string): Promise<WebSocket> {
     if (README_DEMO_MODE) {
@@ -672,6 +717,20 @@ export const remoteApi = {
     return invoke<import("../types/remote").ExportedDiagnosticZip>(
       "export_remote_host_diagnostic_logs_zip",
       { hostId, includeCrashReports }
+    );
+  },
+
+  async fetchRemoteHostDiagnosticLogSummary(
+    hostId: string,
+    maxLines = 250
+  ): Promise<import("../types/remote").RemoteHostDiagnosticLogSummary> {
+    if (isWebControllerRuntime()) {
+      const rt = await loadWebRuntime();
+      return rt.fetchRemoteHostDiagnosticLogSummary(hostId, maxLines);
+    }
+    return invoke<import("../types/remote").RemoteHostDiagnosticLogSummary>(
+      "fetch_remote_host_diagnostic_log_summary",
+      { hostId, maxLines }
     );
   },
 
@@ -1592,21 +1651,23 @@ export const remoteApi = {
         } catch {
           await getCurrentWindow().setFullscreen(fullscreen);
         }
-        return await this.getWindowFullscreen();
+        const isFs = await this.getWindowFullscreen();
+        const isWinUa =
+          typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent || "");
+        if (!isFs || isWinUa) {
+          void tryWebKeyboardLockForFullscreen(isFs);
+        }
+        return isFs;
       } catch {
         // fall back to DOM fullscreen API
       }
     }
     if (typeof document !== "undefined") {
       try {
-        const kb = (
-          navigator as unknown as {
-            keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void };
-          }
-        ).keyboard;
+        const kb = (navigator as unknown as NavigatorWithKeyboardLock).keyboard;
         if (fullscreen && !document.fullscreenElement) {
           await document.documentElement.requestFullscreen?.();
-          await kb?.lock?.(["Escape", "Tab", "MetaLeft", "MetaRight"]).catch(() => {});
+          await kb?.lock?.(FULLSCREEN_KEYBOARD_LOCK_KEYS).catch(() => {});
         } else if (!fullscreen && document.fullscreenElement) {
           kb?.unlock?.();
           await document.exitFullscreen?.();
@@ -1739,13 +1800,15 @@ export const remoteApi = {
     hostId: string,
     securityPin?: string | null,
     forceSafeRelay = false,
-    nicChanged = false
+    nicChanged = false,
+    forceResumeProbe?: boolean
   ): Promise<ConnectedHostView | null> {
     return invoke<ConnectedHostView | null>("try_silent_upgrade_connection", {
       hostId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
       forceSafeRelay,
       nicChanged,
+      forceResumeProbe: forceResumeProbe ?? false,
     });
   },
 

@@ -480,4 +480,44 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
       });
     }
   });
+
+  await it("returns false for isHostOnLan and isHostDirectWanP2p when connected is false", () => {
+    assert.equal(
+      isHostOnLan({
+        connected: false,
+        addr: "192.168.1.20:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+        is_lan: true,
+      }),
+      false
+    );
+    assert.equal(
+      isHostDirectWanP2p({
+        connected: false,
+        addr: "114.240.10.20:54321",
+        transport_kind: "direct_p2p",
+        direct_network: "wan",
+        is_lan: false,
+      }),
+      false
+    );
+    // Partial objects omitting `connected` remain backward-compatible
+    assert.equal(
+      isHostOnLan({
+        addr: "192.168.1.20:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+      }),
+      true
+    );
+    assert.equal(
+      isHostDirectWanP2p({
+        addr: "114.240.10.20:54321",
+        transport_kind: "direct_p2p",
+        direct_network: "wan",
+      }),
+      true
+    );
+  });
 });

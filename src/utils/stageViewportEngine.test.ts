@@ -416,5 +416,150 @@ void describe("stageViewportEngine physical device pixel snapping & stretch mode
       }),
       true
     );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "trackpad",
+      }),
+      false
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "touch",
+      }),
+      false
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 1,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "trackpad",
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "multitouch",
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "down",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "trackpad",
+      }),
+      true
+    );
+  });
+
+  void it("sizes actual_1_1 to logicalFrameWidth/Height when stream is temporarily QoS-downscaled with matching aspect ratio", () => {
+    const metrics = computeStageViewportMetrics({
+      displayWidth: 1920,
+      displayHeight: 1080,
+      frameWidth: 1280,
+      frameHeight: 720,
+      logicalFrameWidth: 1920,
+      logicalFrameHeight: 1080,
+      dpr: 1,
+      state: {
+        scaleMode: "actual_1_1",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    assert.equal(metrics.renderedCssWidth, 1920);
+    assert.equal(metrics.renderedCssHeight, 1080);
+    assert.equal(metrics.renderedLeft, 0);
+    assert.equal(metrics.renderedTop, 0);
+    assert.equal(metrics.isOverflowing, false);
+    assert.equal(metrics.isPixelated, false);
+  });
+
+  void it("keeps backing frameWidth/Height in actual_1_1 when logical aspect ratio mismatches", () => {
+    const metrics = computeStageViewportMetrics({
+      displayWidth: 1920,
+      displayHeight: 1080,
+      frameWidth: 1280,
+      frameHeight: 720,
+      logicalFrameWidth: 1600,
+      logicalFrameHeight: 1200,
+      dpr: 1,
+      state: {
+        scaleMode: "actual_1_1",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    assert.equal(metrics.renderedCssWidth, 1280);
+    assert.equal(metrics.renderedCssHeight, 720);
+    assert.equal(metrics.renderedLeft, 320);
+    assert.equal(metrics.renderedTop, 180);
+    assert.equal(metrics.isPixelated, true);
+  });
+
+  void it("keeps backing frameWidth/Height in actual_1_1 when logicalFrameWidth is absent or not larger", () => {
+    const absent = computeStageViewportMetrics({
+      displayWidth: 1920,
+      displayHeight: 1080,
+      frameWidth: 1280,
+      frameHeight: 720,
+      dpr: 1,
+      state: {
+        scaleMode: "actual_1_1",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    assert.equal(absent.renderedCssWidth, 1280);
+    assert.equal(absent.renderedCssHeight, 720);
+
+    const smaller = computeStageViewportMetrics({
+      displayWidth: 1920,
+      displayHeight: 1080,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      logicalFrameWidth: 1280,
+      logicalFrameHeight: 720,
+      dpr: 1,
+      state: {
+        scaleMode: "actual_1_1",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    assert.equal(smaller.renderedCssWidth, 1920);
+    assert.equal(smaller.renderedCssHeight, 1080);
+    assert.equal(smaller.isPixelated, true);
   });
 });

@@ -159,6 +159,8 @@ export interface StageShortcutPreferences {
   mobileAutoHideToolbar: boolean;
   /** Show microphone toggle directly inside the mobile floating quick-action bar (`false` default). */
   mobileShowMicInQuickBar: boolean;
+  /** Show translucent floating mouse buttons & wheel strip in mobile trackpad mode (`true` default). */
+  mobileFloatingMouseVisible: boolean;
   /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
   mobileAutoVddOnAspectMismatch: boolean;
   /** Target display strategy for "Fit Window Resolution" (`"physical"` default mutates the current monitor temporarily; `"virtual_experimental"` never mutates physical monitors and uses a session virtual display when ready). */
@@ -208,6 +210,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileEdgeTriggersCollapsed: false,
   mobileAutoHideToolbar: false,
   mobileShowMicInQuickBar: false,
+  mobileFloatingMouseVisible: true,
   mobileAutoVddOnAspectMismatch: false,
   fitWindowDisplayTarget: "physical",
   customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
@@ -770,6 +773,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileShowMicInQuickBar === "boolean"
         ? parsed.mobileShowMicInQuickBar
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileShowMicInQuickBar,
+    mobileFloatingMouseVisible:
+      typeof parsed.mobileFloatingMouseVisible === "boolean"
+        ? parsed.mobileFloatingMouseVisible
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileFloatingMouseVisible,
     mobileAutoVddOnAspectMismatch:
       typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
         ? parsed.mobileAutoVddOnAspectMismatch
@@ -985,6 +992,10 @@ export function saveStageShortcutPreferences(
       patch.mobileShowMicInQuickBar !== undefined
         ? Boolean(patch.mobileShowMicInQuickBar)
         : current.mobileShowMicInQuickBar,
+    mobileFloatingMouseVisible:
+      patch.mobileFloatingMouseVisible !== undefined
+        ? Boolean(patch.mobileFloatingMouseVisible)
+        : current.mobileFloatingMouseVisible,
     mobileAutoVddOnAspectMismatch:
       patch.mobileAutoVddOnAspectMismatch !== undefined
         ? Boolean(patch.mobileAutoVddOnAspectMismatch)
@@ -1060,6 +1071,16 @@ export function loadMobileShowMicInQuickBar(): boolean {
 export function saveMobileShowMicInQuickBar(enabled: boolean): boolean {
   const next = Boolean(enabled);
   saveStageShortcutPreferences({ mobileShowMicInQuickBar: next });
+  return next;
+}
+
+export function loadMobileFloatingMouseVisible(): boolean {
+  return loadStageShortcutPreferences().mobileFloatingMouseVisible;
+}
+
+export function saveMobileFloatingMouseVisible(visible: boolean): boolean {
+  const next = Boolean(visible);
+  saveStageShortcutPreferences({ mobileFloatingMouseVisible: next });
   return next;
 }
 

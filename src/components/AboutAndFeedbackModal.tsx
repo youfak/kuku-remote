@@ -1,5 +1,20 @@
-import { LoaderCircle, MessagesSquare, X } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  LoaderCircle,
+  MessagesSquare,
+  Search,
+  X,
+} from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -13,14 +28,34 @@ import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { useBackdropClose } from "./RemoteModals";
 import { KrSelect } from "./KrSelect";
 import { attachGithubIssueToFeedbackDescription } from "../utils/githubIssueRef";
+import {
+  composeCombinedFeedbackDiagnosticLog,
+  formatRemoteHostDiagErrorKey,
+} from "../utils/feedbackRemoteDiag";
+import {
+  archiveFeedback,
+  archiveResolvedFeedbacks,
+  filterAndPartitionFeedbackHistory,
+  isFeedbackArchived,
+  isFeedbackCollapsed,
+  isUserArchived,
+  loadFeedbackHistoryPrefs,
+  saveFeedbackHistoryPrefs,
+  setFeedbackCollapsedBatch,
+  unarchiveFeedback,
+  type FeedbackHistoryFilter,
+  type FeedbackHistoryPrefs,
+} from "../utils/feedbackHistoryState";
 import type {
   BuildFlavorInfo,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
+  ConnectedHostView,
   DiagnosticLogSnapshot,
   FeedbackScreenshotUpload,
   FeedbackSystemDiagnostics,
   PublicChangelogEntry,
+  RemoteHostDiagnosticLogSummary,
 } from "../types/remote";
 
 const LOCAL_TICKETS_KEY = "kuku_remote_feedback_tickets_v1";
@@ -144,6 +179,8 @@ interface AboutAndFeedbackModalProps {
   onFeedbackSeen?: (latestMs: number) => void;
   onShowToast: (msg: string) => void;
   hasActiveRemoteSession?: boolean;
+  connectedHosts?: ConnectedHostView[];
+  activeHostId?: string | null;
 }
 
 export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
@@ -161,6 +198,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     onFeedbackSeen,
     onShowToast,
     hasActiveRemoteSession = false,
+    connectedHosts = [],
+    activeHostId = null,
   } = props;
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
@@ -198,6 +237,11 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [tickets, setTickets] = useState<CloudFeedbackLookupTicket[]>(() => loadSavedTickets());
   const [historyItems, setHistoryItems] = useState<CloudFeedbackStatusItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyPrefs, setHistoryPrefs] = useState<FeedbackHistoryPrefs>(() =>
+    loadFeedbackHistoryPrefs()
+  );
+  const [historyFilter, setHistoryFilter] = useState<FeedbackHistoryFilter>("active");
+  const [historyQuery, setHistoryQuery] = useState("");
 
   const [category, setCategory] = useState("bug");
   const [githubIssueRef, setGithubIssueRef] = useState("");
@@ -215,6 +259,14 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [logSnapshot, setLogSnapshot] = useState<DiagnosticLogSnapshot | null>(null);
   const [showLogPreview, setShowLogPreview] = useState(false);
   const [logWarnOnly, setLogWarnOnly] = useState(false);
+  const [selectedRemoteHostId, setSelectedRemoteHostId] = useState<string>("");
+  const [consentRemoteHostLogs, setConsentRemoteHostLogs] = useState(false);
+  const [showRemoteLogPreview, setShowRemoteLogPreview] = useState(false);
+  const [remoteLogLoading, setRemoteLogLoading] = useState(false);
+  const [remoteLogError, setRemoteLogError] = useState<string | null>(null);
+  const [remoteLogSummaryByHost, setRemoteLogSummaryByHost] = useState<
+    Record<string, RemoteHostDiagnosticLogSummary>
+  >({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Follow-up / post-resolution review / versioned reopen composer state
@@ -227,6 +279,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [fuConsentVersion, setFuConsentVersion] = useState(true);
   const [fuConsentSystem, setFuConsentSystem] = useState(false);
   const [fuConsentLogs, setFuConsentLogs] = useState(true);
+  const [fuConsentRemoteHostLogs, setFuConsentRemoteHostLogs] = useState(false);
+  const [fuShowRemoteLogPreview, setFuShowRemoteLogPreview] = useState(false);
   const [fuScreenshots, setFuScreenshots] = useState<FeedbackScreenshotUpload[]>([]);
   const [fuShowLogPreview, setFuShowLogPreview] = useState(false);
   const [fuSubmitting, setFuSubmitting] = useState(false);
@@ -252,6 +306,64 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       setLogSnapshot(snap);
     } catch {
       // ignore in browser preview without Tauri runtime
+    }
+  };
+
+  useEffect(() => {
+    if (connectedHosts.length === 0) {
+      setSelectedRemoteHostId("");
+      setConsentRemoteHostLogs(false);
+      setFuConsentRemoteHostLogs(false);
+      setRemoteLogError(null);
+      return;
+    }
+    setSelectedRemoteHostId((cur) => {
+      if (activeHostId && connectedHosts.some((h) => h.host_id === activeHostId)) {
+        return activeHostId;
+      }
+      if (cur && connectedHosts.some((h) => h.host_id === cur)) {
+        return cur;
+      }
+      return connectedHosts[0]!.host_id;
+    });
+  }, [connectedHosts, activeHostId]);
+
+  const selectedRemoteHost = useMemo(
+    () => connectedHosts.find((h) => h.host_id === selectedRemoteHostId) ?? null,
+    [connectedHosts, selectedRemoteHostId]
+  );
+  const activeRemoteSummary = selectedRemoteHostId
+    ? remoteLogSummaryByHost[selectedRemoteHostId] ?? null
+    : null;
+
+  const formatRemoteHostDiagError = (err: unknown): string => {
+    const raw = String(err ?? "");
+    const kind = formatRemoteHostDiagErrorKey(raw);
+    if (kind === "disabled") return t("app.fbRemoteHostDisabledErr");
+    if (kind === "unsupported") return t("app.fbRemoteHostUnsupportedErr");
+    return t("app.fbRemoteHostFetchFailedErr", { err: raw });
+  };
+
+  const loadRemoteHostLogSummary = async (
+    hostId: string,
+    force = false
+  ): Promise<RemoteHostDiagnosticLogSummary | null> => {
+    if (!hostId) return null;
+    if (!force && remoteLogSummaryByHost[hostId]) {
+      setRemoteLogError(null);
+      return remoteLogSummaryByHost[hostId]!;
+    }
+    setRemoteLogLoading(true);
+    setRemoteLogError(null);
+    try {
+      const summary = await remoteApi.fetchRemoteHostDiagnosticLogSummary(hostId, 250);
+      setRemoteLogSummaryByHost((prev) => ({ ...prev, [hostId]: summary }));
+      return summary;
+    } catch (err) {
+      setRemoteLogError(formatRemoteHostDiagError(err));
+      return null;
+    } finally {
+      setRemoteLogLoading(false);
     }
   };
 
@@ -335,6 +447,41 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       unlisten?.();
     };
   }, [open, isSignedIn, tickets]);
+
+  const updateHistoryPrefs = (
+    updater: (prev: FeedbackHistoryPrefs) => FeedbackHistoryPrefs
+  ) => {
+    setHistoryPrefs((prev) => saveFeedbackHistoryPrefs(updater(prev)));
+  };
+
+  const historyPartition = useMemo(
+    () =>
+      filterAndPartitionFeedbackHistory(historyItems, {
+        filter: historyFilter,
+        query: historyQuery,
+        archivedIds: historyPrefs.archivedIds,
+      }),
+    [historyItems, historyFilter, historyQuery, historyPrefs.archivedIds]
+  );
+
+  const resolvedUnarchivedCount = useMemo(
+    () =>
+      historyItems.filter(
+        (it) =>
+          it.status === "resolved" &&
+          !isFeedbackArchived(it, historyPrefs.archivedIds)
+      ).length,
+    [historyItems, historyPrefs.archivedIds]
+  );
+
+  const allVisibleCollapsed = useMemo(
+    () =>
+      historyPartition.visibleItems.length > 0 &&
+      historyPartition.visibleItems.every((it) =>
+        isFeedbackCollapsed(it, historyPrefs, activeFollowup?.feedbackId ?? null)
+      ),
+    [historyPartition.visibleItems, historyPrefs, activeFollowup?.feedbackId]
+  );
 
   if (!open) return null;
 
@@ -435,13 +582,32 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       const latestSnap = consentLogs
         ? await remoteApi.getDiagnosticLogSnapshot(250, false).catch(() => logSnapshot)
         : null;
-      const diagText = consentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
+      const localDiagText =
+        consentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
+
+      let remoteSummaryForSubmit: RemoteHostDiagnosticLogSummary | null = null;
+      if (consentRemoteHostLogs && selectedRemoteHostId) {
+        remoteSummaryForSubmit = await loadRemoteHostLogSummary(selectedRemoteHostId);
+        if (!remoteSummaryForSubmit) {
+          onShowToast(
+            remoteLogError ?? t("app.fbRemoteHostFetchFailedErr", { err: "unavailable" })
+          );
+          return;
+        }
+      }
+
+      const combinedDiag = composeCombinedFeedbackDiagnosticLog({
+        localLogText: localDiagText,
+        remoteHostName: selectedRemoteHost?.host_name ?? null,
+        remoteSummary: remoteSummaryForSubmit,
+      });
 
       const shouldShareEmail = (emailNotify || consentEmail) && trimmedEmail.length > 0;
       const consented: string[] = [];
       if (consentVersion) consented.push("app_version");
       if (consentSystem) consented.push("system_info");
-      if (diagText) consented.push("diagnostic_log");
+      if (combinedDiag.diagnosticLog) consented.push("diagnostic_log");
+      if (combinedDiag.includedRemote) consented.push("remote_host_diagnostic_log");
       if (shouldShareEmail) consented.push("contact_email");
       if (emailNotify) consented.push("email_notify");
       if (screenshots.length > 0) consented.push("screenshots");
@@ -462,7 +628,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         contact_email: shouldShareEmail ? trimmedEmail : null,
         email_notify: emailNotify,
         screenshots,
-        diagnostic_log: diagText,
+        diagnostic_log: combinedDiag.diagnosticLog,
         consented_fields: consented,
         bind_account: isSignedIn ? consentAccount : false,
       });
@@ -477,6 +643,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       setScreenshots([]);
       setEmailNotify(false);
       setConsentEmail(false);
+      setConsentRemoteHostLogs(false);
+      setShowRemoteLogPreview(false);
       onShowToast(t("app.fbSubmittedToast"));
       setTab("history");
       void refreshHistory(updatedTickets);
@@ -522,6 +690,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     setFuConsentVersion(true);
     setFuConsentSystem(mode === "reopen");
     setFuConsentLogs(mode === "reopen");
+    setFuConsentRemoteHostLogs(false);
+    setFuShowRemoteLogPreview(false);
     if (mode === "reopen") {
       void refreshDiagSnapshot(false);
     }
@@ -530,44 +700,74 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const handleFollowupSubmit = async (e: React.FormEvent, item: CloudFeedbackStatusItem) => {
     e.preventDefault();
     if (!activeFollowup || fuText.trim().length < 2 || fuSubmitting) return;
+    const submittedId = item.feedback_id;
+    const submittedMode = activeFollowup.mode;
     setFuSubmitting(true);
     try {
       const latestSnap = fuConsentLogs
         ? await remoteApi.getDiagnosticLogSnapshot(250, false).catch(() => logSnapshot)
         : null;
-      const diagText = fuConsentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
+      const localDiagText =
+        fuConsentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
+
+      let remoteSummaryForSubmit: RemoteHostDiagnosticLogSummary | null = null;
+      if (fuConsentRemoteHostLogs && selectedRemoteHostId) {
+        remoteSummaryForSubmit = await loadRemoteHostLogSummary(selectedRemoteHostId);
+        if (!remoteSummaryForSubmit) {
+          onShowToast(
+            remoteLogError ?? t("app.fbRemoteHostFetchFailedErr", { err: "unavailable" })
+          );
+          return;
+        }
+      }
+
+      const combinedDiag = composeCombinedFeedbackDiagnosticLog({
+        localLogText: localDiagText,
+        remoteHostName: selectedRemoteHost?.host_name ?? null,
+        remoteSummary: remoteSummaryForSubmit,
+      });
 
       const consented: string[] = [];
       if (fuConsentVersion) consented.push("app_version");
       if (fuConsentSystem) consented.push("system_info");
-      if (diagText) consented.push("diagnostic_log");
+      if (combinedDiag.diagnosticLog) consented.push("diagnostic_log");
+      if (combinedDiag.includedRemote) consented.push("remote_host_diagnostic_log");
       if (fuScreenshots.length > 0) consented.push("screenshots");
 
-      const localTk = tickets.find((tk) => tk.feedback_id === item.feedback_id);
-      const res = await remoteApi.followupAppFeedback(item.feedback_id, {
-        action: activeFollowup.mode,
+      const localTk = tickets.find((tk) => tk.feedback_id === submittedId);
+      const res = await remoteApi.followupAppFeedback(submittedId, {
+        action: submittedMode,
         description: fuText.trim(),
         lookup_token: localTk?.lookup_token ?? null,
         app_version: fuConsentVersion ? appVersion : null,
         system_info: fuConsentSystem ? sysPreview : null,
         screenshots: fuScreenshots,
-        diagnostic_log: diagText,
+        diagnostic_log: combinedDiag.diagnosticLog,
         consented_fields: consented,
-        rating: activeFollowup.mode === "comment" ? fuRating : null,
+        rating: submittedMode === "comment" ? fuRating : null,
       });
 
       setHistoryItems((prev) =>
         prev.map((it) => (it.feedback_id === res.item.feedback_id ? res.item : it))
       );
+      if (submittedMode === "reopen") {
+        updateHistoryPrefs((prev) =>
+          setFeedbackCollapsedBatch(
+            unarchiveFeedback(prev, res.item.feedback_id),
+            [res.item.feedback_id],
+            false
+          )
+        );
+      }
       if (onFeedbackSeen) {
         onFeedbackSeen(res.updated_at_ms);
       }
       onShowToast(
-        activeFollowup.mode === "reopen"
+        submittedMode === "reopen"
           ? t("app.fbReopenSuccessToast", { version: appVersion })
           : t("app.fbFollowupSuccessToast")
       );
-      setActiveFollowup(null);
+      setActiveFollowup((cur) => (cur?.feedbackId === submittedId ? null : cur));
       setFuText("");
       setFuScreenshots([]);
       setFuRating(null);
@@ -1109,6 +1309,134 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   )}
                 </div>
 
+                {/* Connected remote host diagnostic log summary opt-in (#82 Decision 2B) */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 6,
+                      cursor: connectedHosts.length > 0 ? "pointer" : "not-allowed",
+                      opacity: connectedHosts.length > 0 ? 1 : 0.65,
+                    }}
+                  >
+                    <Checkbox
+                      style={{ marginTop: 2 }}
+                      disabled={connectedHosts.length === 0}
+                      checked={consentRemoteHostLogs && connectedHosts.length > 0}
+                      onCheckedChange={(checked) => {
+                        const next = checked === true;
+                        setConsentRemoteHostLogs(next);
+                        if (next && selectedRemoteHostId) {
+                          void loadRemoteHostLogSummary(selectedRemoteHostId);
+                        }
+                      }}
+                    />
+                    <span style={{ flex: 1, lineHeight: 1.45 }}>
+                      {t("app.fbRemoteHostConsentLabel")}
+                    </span>
+                  </label>
+                  {connectedHosts.length === 0 ? (
+                    <span style={{ fontSize: 10.5, color: "var(--text-muted)", paddingLeft: 20 }}>
+                      {t("app.fbRemoteHostNoneHint")}
+                    </span>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingLeft: 20 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        {connectedHosts.length > 1 ? (
+                          <KrSelect
+                            className="kr-input"
+                            ariaLabel={t("app.fbRemoteHostSelectLabel")}
+                            style={{ minWidth: 160, maxWidth: 260, height: 24, fontSize: 11 }}
+                            value={selectedRemoteHostId}
+                            onChange={(nextId) => {
+                              setSelectedRemoteHostId(nextId);
+                              setRemoteLogError(null);
+                              if (consentRemoteHostLogs) {
+                                void loadRemoteHostLogSummary(nextId);
+                              }
+                            }}
+                            options={connectedHosts.map((h) => ({
+                              value: h.host_id,
+                              label: `${h.host_name} (${h.host_platform})`,
+                            }))}
+                          />
+                        ) : (
+                          selectedRemoteHost && (
+                            <code style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                              {selectedRemoteHost.host_name} · {selectedRemoteHost.host_platform}
+                            </code>
+                          )
+                        )}
+                        {consentRemoteHostLogs && activeRemoteSummary && (
+                          <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                            {t("app.fbRemoteHostMeta", {
+                              env: `${activeRemoteSummary.host_os}/${activeRemoteSummary.host_arch} v${activeRemoteSummary.host_version}`,
+                              lines: activeRemoteSummary.total_lines,
+                              alerts: activeRemoteSummary.warn_error_count,
+                            })}
+                          </code>
+                        )}
+                        {consentRemoteHostLogs && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={!activeRemoteSummary}
+                              style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                              onClick={() => setShowRemoteLogPreview((v) => !v)}
+                            >
+                              {showRemoteLogPreview
+                                ? t("app.fbHideLogsBtn")
+                                : t("app.fbPreviewLogsBtn")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={remoteLogLoading}
+                              style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                              onClick={() =>
+                                void loadRemoteHostLogSummary(selectedRemoteHostId, true)
+                              }
+                            >
+                              {t("app.fbRemoteHostRefreshBtn")}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                      {consentRemoteHostLogs && remoteLogLoading && (
+                        <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                          {t("app.fbRemoteHostLoading")}
+                        </span>
+                      )}
+                      {consentRemoteHostLogs && remoteLogError && (
+                        <span style={{ fontSize: 10.5, color: "#fb7185" }}>{remoteLogError}</span>
+                      )}
+                      {consentRemoteHostLogs && showRemoteLogPreview && activeRemoteSummary && (
+                        <pre
+                          style={{
+                            margin: "2px 0 0",
+                            padding: "7px 9px",
+                            maxHeight: 150,
+                            overflow: "auto",
+                            borderRadius: 7,
+                            background: "var(--bg-surface, rgba(0,0,0,0.22))",
+                            border: "1px solid var(--border-subtle)",
+                            fontSize: 10.5,
+                            lineHeight: 1.45,
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {activeRemoteSummary.log_text || "—"}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
                   <Checkbox
                     checked={consentEmail}
@@ -1156,28 +1484,171 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
               <div
                 style={{
                   display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
+                  flexDirection: "column",
                   gap: 8,
-                  flexWrap: "wrap",
-                  padding: "7px 10px",
+                  padding: "8px 10px",
                   borderRadius: 8,
                   background: "var(--bg-elevated)",
                   border: "1px solid var(--border-subtle)",
                 }}
               >
-                <span style={{ fontSize: 11.5, color: isSignedIn ? "var(--accent-text)" : "var(--text-muted)" }}>
-                  {isSignedIn ? t("app.fbSyncedAccountBadge") : t("app.fbLocalOnlyBadge")}
-                </span>
-                <Button
-                  type="button"
-                  variant="outline" size="sm"
-                  style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
-                  disabled={historyLoading}
-                  onClick={() => void refreshHistory()}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
                 >
-                  {t("app.fbHistoryRefreshBtn")}
-                </Button>
+                  <span style={{ fontSize: 11.5, color: isSignedIn ? "var(--accent-text)" : "var(--text-muted)" }}>
+                    {isSignedIn ? t("app.fbSyncedAccountBadge") : t("app.fbLocalOnlyBadge")}
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {resolvedUnarchivedCount > 0 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
+                        onClick={() => {
+                          const count = resolvedUnarchivedCount;
+                          if (
+                            historyFilter === "active" &&
+                            activeFollowup &&
+                            historyItems.some(
+                              (it) =>
+                                it.feedback_id === activeFollowup.feedbackId &&
+                                it.status === "resolved" &&
+                                !isFeedbackArchived(it, historyPrefs.archivedIds)
+                            )
+                          ) {
+                            setActiveFollowup(null);
+                          }
+                          updateHistoryPrefs((prev) =>
+                            archiveResolvedFeedbacks(prev, historyItems)
+                          );
+                          onShowToast(t("app.fbHistoryArchivedResolvedToast", { count }));
+                        }}
+                      >
+                        <Archive className="size-3.5" aria-hidden="true" />
+                        {t("app.fbHistoryArchiveResolved")}
+                      </Button>
+                    )}
+                    {historyPartition.visibleItems.length > 0 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
+                        onClick={() => {
+                          const ids = historyPartition.visibleItems.map(
+                            (it) => it.feedback_id
+                          );
+                          updateHistoryPrefs((prev) =>
+                            setFeedbackCollapsedBatch(prev, ids, !allVisibleCollapsed)
+                          );
+                        }}
+                      >
+                        {allVisibleCollapsed ? (
+                          <ChevronsUpDown className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronsDownUp className="size-3.5" aria-hidden="true" />
+                        )}
+                        {allVisibleCollapsed
+                          ? t("app.fbHistoryExpandAll")
+                          : t("app.fbHistoryCollapseAll")}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline" size="sm"
+                      style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
+                      disabled={historyLoading}
+                      onClick={() => void refreshHistory()}
+                    >
+                      {t("app.fbHistoryRefreshBtn")}
+                    </Button>
+                  </div>
+                </div>
+
+                {historyItems.length > 0 && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div
+                      role="group"
+                      aria-label={t("app.aboutTabHistory", { count: historyPartition.totalCount })}
+                      className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/40 p-0.5"
+                    >
+                      {(
+                        [
+                          {
+                            value: "active" as const,
+                            label: t("app.fbHistoryFilterActive", {
+                              count: historyPartition.activeCount,
+                            }),
+                          },
+                          {
+                            value: "archived" as const,
+                            label: t("app.fbHistoryFilterArchived", {
+                              count: historyPartition.archivedCount,
+                            }),
+                          },
+                          {
+                            value: "all" as const,
+                            label: t("app.fbHistoryFilterAll", {
+                              count: historyPartition.totalCount,
+                            }),
+                          },
+                        ]
+                      ).map((seg) => (
+                        <Button
+                          key={seg.value}
+                          type="button"
+                          variant={historyFilter === seg.value ? "default" : "ghost"}
+                          size="sm"
+                          aria-pressed={historyFilter === seg.value}
+                          style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
+                          onClick={() => setHistoryFilter(seg.value)}
+                        >
+                          {seg.label}
+                        </Button>
+                      ))}
+                    </div>
+
+                    <div className="relative flex min-w-[160px] flex-1 items-center">
+                      <Search
+                        className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                      <Input
+                        type="search"
+                        value={historyQuery}
+                        onChange={(e) => setHistoryQuery(e.target.value)}
+                        placeholder={t("app.fbHistorySearchPlaceholder")}
+                        aria-label={t("app.fbHistorySearchPlaceholder")}
+                        style={{ height: 28, fontSize: 12, paddingLeft: 28, paddingRight: historyQuery ? 26 : 8 }}
+                      />
+                      {historyQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setHistoryQuery("")}
+                          aria-label={t("app.fbHistoryClearSearch")}
+                          className="absolute right-1.5 inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          <X className="size-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {historyItems.length === 0 ? (
@@ -1191,8 +1662,48 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     </>
                   )}
                 </div>
+              ) : historyPartition.visibleItems.length === 0 ? (
+                <div className="flex min-h-[min(32dvh,260px)] flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground" role="status">
+                  {historyQuery.trim().length > 0 ? (
+                    <>
+                      <Search className="size-7" aria-hidden="true" />
+                      <span>{t("app.fbHistoryEmptySearch")}</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setHistoryQuery("")}
+                      >
+                        {t("app.fbHistoryClearSearch")}
+                      </Button>
+                    </>
+                  ) : historyFilter === "active" && historyPartition.archivedCount > 0 ? (
+                    <>
+                      <Archive className="size-7" aria-hidden="true" />
+                      <span>{t("app.fbHistoryAllArchived")}</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setHistoryFilter("archived")}
+                      >
+                        {t("app.fbHistoryViewArchived")}
+                      </Button>
+                    </>
+                  ) : historyFilter === "archived" ? (
+                    <>
+                      <Archive className="size-7" aria-hidden="true" />
+                      <span>{t("app.fbHistoryEmptyArchived")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <MessagesSquare className="size-7" aria-hidden="true" />
+                      <span>{t("app.fbHistoryEmpty")}</span>
+                    </>
+                  )}
+                </div>
               ) : (
-                historyItems.map((item) => {
+                historyPartition.visibleItems.map((item) => {
                   const timeline = [
                     ...item.replies.map((rep) => ({
                       kind: "admin" as const,
@@ -1208,12 +1719,37 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     })),
                   ].sort((a, b) => a.createdAtMs - b.createdAtMs);
                   const isClosed = item.status === "resolved" || item.status === "archived";
+                  const isServerArchived = item.status === "archived";
+                  const userArchived = isUserArchived(
+                    item.feedback_id,
+                    historyPrefs.archivedIds
+                  );
                   const isComposingThis = activeFollowup?.feedbackId === item.feedback_id;
+                  const isCollapsed = isFeedbackCollapsed(
+                    item,
+                    historyPrefs,
+                    activeFollowup?.feedbackId ?? null
+                  );
                   const prevVer = item.latest_app_version || item.app_version;
+                  const previewText = (
+                    item.title ||
+                    item.description ||
+                    item.description_excerpt ||
+                    ""
+                  )
+                    .replace(/\s+/g, " ")
+                    .trim();
 
                   return (
-                    <div
+                    <Collapsible
                       key={item.feedback_id}
+                      open={!isCollapsed}
+                      onOpenChange={(nextOpen) => {
+                        if (isComposingThis) return;
+                        updateHistoryPrefs((prev) =>
+                          setFeedbackCollapsedBatch(prev, [item.feedback_id], !nextOpen)
+                        );
+                      }}
                       style={{
                         padding: "10px 12px",
                         borderRadius: 9,
@@ -1221,366 +1757,585 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                         border: "1px solid var(--border-subtle)",
                         display: "flex",
                         flexDirection: "column",
-                        gap: 8,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                            #{item.feedback_id.slice(0, 11)} · {new Date(item.created_at_ms).toLocaleString()}
+                      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                        <CollapsibleTrigger asChild>
+                          <button
+                            type="button"
+                            className="group flex min-w-0 flex-1 flex-col gap-1.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            style={{ background: "transparent", border: "none", padding: 0, cursor: "pointer", color: "inherit" }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <ChevronDown
+                                className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 group-data-[state=open]:rotate-180"
+                                aria-hidden="true"
+                              />
+                              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                                #{item.feedback_id.slice(0, 11)} · {new Date(item.created_at_ms).toLocaleString()}
+                              </span>
+                              {item.app_version && (
+                                <code style={{ fontSize: 10.5, padding: "1px 5px", borderRadius: 4, background: "var(--bg-surface, rgba(0,0,0,0.2))" }}>
+                                  v{item.app_version}
+                                  {item.latest_app_version && item.latest_app_version !== item.app_version
+                                    ? ` → v${item.latest_app_version}`
+                                    : ""}
+                                </code>
+                              )}
+                              {item.bound_to_account && (
+                                <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 999, background: "var(--accent-soft)", color: "var(--accent-text)", border: "1px solid var(--accent-border)" }}>
+                                  {t("app.fbBoundBadge")}
+                                </span>
+                              )}
+                              {(item.reopen_count ?? 0) > 0 && (
+                                <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 999, background: "rgba(244,63,94,0.12)", color: "#fb7185", border: "1px solid rgba(244,63,94,0.3)" }}>
+                                  {t("app.fbReopenCountBadge", { count: item.reopen_count ?? 0 })}
+                                </span>
+                              )}
+                            </div>
+
+                            {isCollapsed && (previewText || timeline.length > 0) && (
+                              <div className="flex w-full min-w-0 items-center gap-2 pl-5">
+                                {previewText && (
+                                  <span
+                                    className="line-clamp-1 min-w-0 flex-1 text-xs"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    {previewText}
+                                  </span>
+                                )}
+                                {timeline.length > 0 && (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10.5px]"
+                                    style={{
+                                      borderColor: "var(--border-subtle)",
+                                      color: "var(--text-muted)",
+                                      background: "var(--bg-surface, rgba(0,0,0,0.14))",
+                                    }}
+                                    title={t("app.fbHistoryThreadCount", { count: timeline.length })}
+                                    aria-label={t("app.fbHistoryThreadCount", { count: timeline.length })}
+                                  >
+                                    <MessagesSquare className="size-3" aria-hidden="true" />
+                                    {timeline.length}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </button>
+                        </CollapsibleTrigger>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          <span
+                            className={`kr-status-pill ${item.replies.length > 0 ? "online" : ""}`}
+                            style={{ fontSize: 11, padding: "1px 7px" }}
+                          >
+                            {statusLabel(item.status)}
                           </span>
-                          {item.app_version && (
-                            <code style={{ fontSize: 10.5, padding: "1px 5px", borderRadius: 4, background: "var(--bg-surface, rgba(0,0,0,0.2))" }}>
-                              v{item.app_version}
-                              {item.latest_app_version && item.latest_app_version !== item.app_version
-                                ? ` → v${item.latest_app_version}`
-                                : ""}
-                            </code>
-                          )}
-                          {item.bound_to_account && (
-                            <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 999, background: "var(--accent-soft)", color: "var(--accent-text)", border: "1px solid var(--accent-border)" }}>
-                              {t("app.fbBoundBadge")}
-                            </span>
-                          )}
-                          {(item.reopen_count ?? 0) > 0 && (
-                            <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 999, background: "rgba(244,63,94,0.12)", color: "#fb7185", border: "1px solid rgba(244,63,94,0.3)" }}>
-                              {t("app.fbReopenCountBadge", { count: item.reopen_count ?? 0 })}
-                            </span>
+                          {isServerArchived ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              disabled
+                              title={t("app.fbHistoryServerArchivedHint")}
+                              aria-label={t("app.fbHistoryServerArchivedHint")}
+                              onClick={(e) => e.stopPropagation()}
+                              style={{ height: 24, minHeight: 24, width: 24 }}
+                            >
+                              <Archive className="size-3.5" aria-hidden="true" />
+                            </Button>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={
+                                userArchived
+                                  ? t("app.fbHistoryUnarchiveBtn")
+                                  : t("app.fbHistoryArchiveBtn")
+                              }
+                              aria-label={
+                                userArchived
+                                  ? t("app.fbHistoryUnarchiveBtn")
+                                  : t("app.fbHistoryArchiveBtn")
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (
+                                  !userArchived &&
+                                  historyFilter === "active" &&
+                                  activeFollowup?.feedbackId === item.feedback_id
+                                ) {
+                                  setActiveFollowup(null);
+                                }
+                                updateHistoryPrefs((prev) =>
+                                  userArchived
+                                    ? unarchiveFeedback(prev, item.feedback_id)
+                                    : archiveFeedback(prev, item.feedback_id)
+                                );
+                              }}
+                              style={{ height: 24, minHeight: 24, width: 24 }}
+                            >
+                              {userArchived ? (
+                                <ArchiveRestore className="size-3.5" aria-hidden="true" />
+                              ) : (
+                                <Archive className="size-3.5" aria-hidden="true" />
+                              )}
+                            </Button>
                           )}
                         </div>
-                        <span
-                          className={`kr-status-pill ${item.replies.length > 0 ? "online" : ""}`}
-                          style={{ fontSize: 11, padding: "1px 7px" }}
+                      </div>
+
+                      <CollapsibleContent>
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            paddingTop: 8,
+                          }}
                         >
-                          {statusLabel(item.status)}
-                        </span>
-                      </div>
-
-                      <div style={{ fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
-                        {item.description || item.description_excerpt}
-                      </div>
-
-                      {timeline.length > 0 ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          {timeline.map((entry) =>
-                            entry.kind === "admin" ? (
-                              <div
-                                key={entry.id}
-                                style={{
-                                  padding: "8px 10px",
-                                  borderRadius: 8,
-                                  background: "var(--accent-soft)",
-                                  border: "1px solid var(--accent-border)",
-                                  fontSize: 12,
-                                  lineHeight: 1.55,
-                                }}
-                              >
-                                <div style={{ fontWeight: 700, marginBottom: 3 }}>
-                                  {entry.rep.responder_name} · {new Date(entry.rep.created_at_ms).toLocaleString()}
-                                </div>
-                                <div style={{ whiteSpace: "pre-wrap" }}>{entry.rep.body_text}</div>
-                              </div>
-                            ) : (
-                              <div
-                                key={entry.id}
-                                style={{
-                                  padding: "8px 10px",
-                                  borderRadius: 8,
-                                  background:
-                                    entry.fu.action === "reopen"
-                                      ? "rgba(244,63,94,0.08)"
-                                      : "var(--bg-surface, rgba(255,255,255,0.04))",
-                                  border:
-                                    entry.fu.action === "reopen"
-                                      ? "1px solid rgba(244,63,94,0.32)"
-                                      : "1px solid var(--border-subtle)",
-                                  fontSize: 12,
-                                  lineHeight: 1.55,
-                                }}
-                              >
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 3 }}>
-                                  <span style={{ fontWeight: 700, color: entry.fu.action === "reopen" ? "#fb7185" : "var(--text-primary)" }}>
-                                    {entry.fu.action === "reopen" ? t("app.fbUserReopenTag") : t("app.fbUserFollowupTag")}
-                                  </span>
-                                  {entry.fu.app_version && (
-                                    <code style={{ fontSize: 10.5 }}>v{entry.fu.app_version}</code>
-                                  )}
-                                  {entry.fu.rating && (
-                                    <span style={{ fontSize: 11, color: "#fbbf24", fontWeight: 700 }}>
-                                      {t("app.fbRatingBadge", { rating: entry.fu.rating })}
-                                    </span>
-                                  )}
-                                  {entry.fu.has_diagnostic_log && (
-                                    <span style={{ fontSize: 10.5, color: "var(--accent-text)" }}>
-                                      · {t("app.fbFollowupLogAttached")}
-                                    </span>
-                                  )}
-                                  {(entry.fu.screenshot_count ?? 0) > 0 && (
-                                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                                      · {t("app.fbFollowupShotsAttached", { count: entry.fu.screenshot_count ?? 0 })}
-                                    </span>
-                                  )}
-                                  <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: "auto" }}>
-                                    {new Date(entry.fu.created_at_ms).toLocaleString()}
-                                  </span>
-                                </div>
-                                <div style={{ whiteSpace: "pre-wrap" }}>{entry.fu.body_text}</div>
-                              </div>
-                            )
-                          )}
+                        <div style={{ fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+                          {item.description || item.description_excerpt}
                         </div>
-                      ) : (
-                        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                          {t("app.fbWaitingReplyHint")}
-                        </div>
-                      )}
 
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
-                        {isClosed ? (
-                          <>
+                        {timeline.length > 0 ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {timeline.map((entry) =>
+                              entry.kind === "admin" ? (
+                                <div
+                                  key={entry.id}
+                                  style={{
+                                    padding: "8px 10px",
+                                    borderRadius: 8,
+                                    background: "var(--accent-soft)",
+                                    border: "1px solid var(--accent-border)",
+                                    fontSize: 12,
+                                    lineHeight: 1.55,
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                                    {entry.rep.responder_name} · {new Date(entry.rep.created_at_ms).toLocaleString()}
+                                  </div>
+                                  <div style={{ whiteSpace: "pre-wrap" }}>{entry.rep.body_text}</div>
+                                </div>
+                              ) : (
+                                <div
+                                  key={entry.id}
+                                  style={{
+                                    padding: "8px 10px",
+                                    borderRadius: 8,
+                                    background:
+                                      entry.fu.action === "reopen"
+                                        ? "rgba(244,63,94,0.08)"
+                                        : "var(--bg-surface, rgba(255,255,255,0.04))",
+                                    border:
+                                      entry.fu.action === "reopen"
+                                        ? "1px solid rgba(244,63,94,0.32)"
+                                        : "1px solid var(--border-subtle)",
+                                    fontSize: 12,
+                                    lineHeight: 1.55,
+                                  }}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 3 }}>
+                                    <span style={{ fontWeight: 700, color: entry.fu.action === "reopen" ? "#fb7185" : "var(--text-primary)" }}>
+                                      {entry.fu.action === "reopen" ? t("app.fbUserReopenTag") : t("app.fbUserFollowupTag")}
+                                    </span>
+                                    {entry.fu.app_version && (
+                                      <code style={{ fontSize: 10.5 }}>v{entry.fu.app_version}</code>
+                                    )}
+                                    {entry.fu.rating && (
+                                      <span style={{ fontSize: 11, color: "#fbbf24", fontWeight: 700 }}>
+                                        {t("app.fbRatingBadge", { rating: entry.fu.rating })}
+                                      </span>
+                                    )}
+                                    {entry.fu.has_diagnostic_log && (
+                                      <span style={{ fontSize: 10.5, color: "var(--accent-text)" }}>
+                                        · {t("app.fbFollowupLogAttached")}
+                                      </span>
+                                    )}
+                                    {(entry.fu.screenshot_count ?? 0) > 0 && (
+                                      <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                        · {t("app.fbFollowupShotsAttached", { count: entry.fu.screenshot_count ?? 0 })}
+                                      </span>
+                                    )}
+                                    <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: "auto" }}>
+                                      {new Date(entry.fu.created_at_ms).toLocaleString()}
+                                    </span>
+                                  </div>
+                                  <div style={{ whiteSpace: "pre-wrap" }}>{entry.fu.body_text}</div>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {t("app.fbWaitingReplyHint")}
+                          </div>
+                        )}
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                          {isClosed ? (
+                            <>
+                              <Button
+                                type="button"
+                                variant="outline" size="sm"
+                                style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
+                                onClick={() => openFollowupComposer(item, "comment")}
+                              >
+                                {t("app.fbReviewBtn")}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
+                                onClick={() => openFollowupComposer(item, "reopen")}
+                              >
+                                {t("app.fbReopenWithLogsBtn")}
+                              </Button>
+                            </>
+                          ) : (
                             <Button
                               type="button"
                               variant="outline" size="sm"
                               style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
                               onClick={() => openFollowupComposer(item, "comment")}
                             >
-                              {t("app.fbReviewBtn")}
+                              {t("app.fbAddCommentBtn")}
                             </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
-                              onClick={() => openFollowupComposer(item, "reopen")}
-                            >
-                              {t("app.fbReopenWithLogsBtn")}
-                            </Button>
-                          </>
-                        ) : (
-                          <Button
-                            type="button"
-                            variant="outline" size="sm"
-                            style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
-                            onClick={() => openFollowupComposer(item, "comment")}
-                          >
-                            {t("app.fbAddCommentBtn")}
-                          </Button>
-                        )}
-                      </div>
-
-                      {isComposingThis && activeFollowup && (
-                        <form
-                          onSubmit={(e) => void handleFollowupSubmit(e, item)}
-                          onPaste={(e) => {
-                            const items = e.clipboardData?.items;
-                            if (!items) return;
-                            for (let i = 0; i < items.length; i += 1) {
-                              const it = items[i];
-                              if (it && it.type.startsWith("image/")) {
-                                const file = it.getAsFile();
-                                if (file) appendFollowupImageFile(file);
-                              }
-                            }
-                          }}
-                          style={{
-                            marginTop: 4,
-                            padding: "10px",
-                            borderRadius: 8,
-                            background: "var(--bg-surface, rgba(0,0,0,0.22))",
-                            border:
-                              activeFollowup.mode === "reopen"
-                                ? "1px solid rgba(244,63,94,0.35)"
-                                : "1px solid var(--accent-border)",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 8,
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                            <span style={{ fontSize: 12, fontWeight: 700 }}>
-                              {activeFollowup.mode === "reopen"
-                                ? t("app.fbComposerTitleReopen")
-                                : t("app.fbComposerTitleComment")}
-                            </span>
-                            {prevVer && (
-                              <code style={{ fontSize: 10.5, color: "var(--accent-text)" }}>
-                                {t("app.fbComposerVersionJump", { next: appVersion, prev: prevVer })}
-                              </code>
-                            )}
-                          </div>
-
-                          {activeFollowup.mode === "comment" && isClosed && (
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                                {t("app.fbComposerRatingLabel")}:
-                              </span>
-                              {[1, 2, 3, 4, 5].map((star) => (
-                                <Button
-                                  key={star}
-                                  type="button"
-                                  aria-pressed={fuRating === star} variant={fuRating === star ? "default" : "outline"} size="sm"
-                                  onClick={() => setFuRating((prev) => (prev === star ? null : star))}
-                                >
-                                  ★ {star}
-                                </Button>
-                              ))}
-                            </div>
                           )}
+                        </div>
 
-                          <Textarea
-                            rows={3}
-                            required
-                            value={fuText}
-                            onChange={(e) => setFuText(e.target.value)}
-                            placeholder={
-                              activeFollowup.mode === "reopen"
-                                ? t("app.fbComposerPlaceholderReopen", { version: appVersion })
-                                : t("app.fbComposerPlaceholderComment")
-                            }
-                            style={{ resize: "vertical", minHeight: 72, padding: "7px 9px", lineHeight: 1.5 }}
-                          />
-
-                          <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11.5 }}>
-                            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, cursor: "pointer" }}>
-                              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <Checkbox
-                                  checked={fuConsentVersion}
-                                  onCheckedChange={(checked) => setFuConsentVersion(checked === true)}
-                                />
-                                <span>{t("app.fbConsentVersion")}</span>
+                        {isComposingThis && activeFollowup && (
+                          <form
+                            onSubmit={(e) => void handleFollowupSubmit(e, item)}
+                            onPaste={(e) => {
+                              const items = e.clipboardData?.items;
+                              if (!items) return;
+                              for (let i = 0; i < items.length; i += 1) {
+                                const it = items[i];
+                                if (it && it.type.startsWith("image/")) {
+                                  const file = it.getAsFile();
+                                  if (file) appendFollowupImageFile(file);
+                                }
+                              }
+                            }}
+                            style={{
+                              marginTop: 4,
+                              padding: "10px",
+                              borderRadius: 8,
+                              background: "var(--bg-surface, rgba(0,0,0,0.22))",
+                              border:
+                                activeFollowup.mode === "reopen"
+                                  ? "1px solid rgba(244,63,94,0.35)"
+                                  : "1px solid var(--accent-border)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 12, fontWeight: 700 }}>
+                                {activeFollowup.mode === "reopen"
+                                  ? t("app.fbComposerTitleReopen")
+                                  : t("app.fbComposerTitleComment")}
                               </span>
-                              <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>v{appVersion}</code>
-                            </label>
+                              {prevVer && (
+                                <code style={{ fontSize: 10.5, color: "var(--accent-text)" }}>
+                                  {t("app.fbComposerVersionJump", { next: appVersion, prev: prevVer })}
+                                </code>
+                              )}
+                            </div>
 
-                            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                              <Checkbox
-                                checked={fuConsentSystem}
-                                onCheckedChange={(checked) => setFuConsentSystem(checked === true)}
-                              />
-                              <span>{t("app.fbConsentSystem")}</span>
-                            </label>
+                            {activeFollowup.mode === "comment" && isClosed && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                  {t("app.fbComposerRatingLabel")}:
+                                </span>
+                                {[1, 2, 3, 4, 5].map((star) => (
+                                  <Button
+                                    key={star}
+                                    type="button"
+                                    aria-pressed={fuRating === star} variant={fuRating === star ? "default" : "outline"} size="sm"
+                                    onClick={() => setFuRating((prev) => (prev === star ? null : star))}
+                                  >
+                                    ★ {star}
+                                  </Button>
+                                ))}
+                              </div>
+                            )}
 
-                            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            <Textarea
+                              rows={3}
+                              required
+                              value={fuText}
+                              onChange={(e) => setFuText(e.target.value)}
+                              placeholder={
+                                activeFollowup.mode === "reopen"
+                                  ? t("app.fbComposerPlaceholderReopen", { version: appVersion })
+                                  : t("app.fbComposerPlaceholderComment")
+                              }
+                              style={{ resize: "vertical", minHeight: 72, padding: "7px 9px", lineHeight: 1.5 }}
+                            />
+
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11.5 }}>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, cursor: "pointer" }}>
+                                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <Checkbox
+                                    checked={fuConsentVersion}
+                                    onCheckedChange={(checked) => setFuConsentVersion(checked === true)}
+                                  />
+                                  <span>{t("app.fbConsentVersion")}</span>
+                                </span>
+                                <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>v{appVersion}</code>
+                              </label>
+
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                                 <Checkbox
-                                  checked={fuConsentLogs}
-                                  onCheckedChange={(checked) => setFuConsentLogs(checked === true)}
+                                  checked={fuConsentSystem}
+                                  onCheckedChange={(checked) => setFuConsentSystem(checked === true)}
                                 />
-                                <span>{t("app.fbConsentLogs")}</span>
+                                <span>{t("app.fbConsentSystem")}</span>
                               </label>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingLeft: 20 }}>
-                                <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                                  {t("app.fbConsentLogsMeta", {
-                                    lines: logSnapshot?.total_lines ?? 0,
-                                    alerts: logSnapshot?.warn_error_count ?? 0,
-                                  })}
-                                </code>
-                                <Button
-                                  type="button"
-                                  variant="outline" size="sm"
-                                  style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
-                                  onClick={() => {
-                                    if (!logSnapshot) void refreshDiagSnapshot(false);
-                                    setFuShowLogPreview((v) => !v);
-                                  }}
-                                >
-                                  {fuShowLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
-                                </Button>
-                              </div>
-                              {fuShowLogPreview && (
-                                <pre
-                                  style={{
-                                    margin: "2px 0 0 20px",
-                                    padding: "6px 8px",
-                                    maxHeight: 120,
-                                    overflow: "auto",
-                                    borderRadius: 6,
-                                    background: "var(--bg-elevated)",
-                                    border: "1px solid var(--border-subtle)",
-                                    fontSize: 10,
-                                    lineHeight: 1.4,
-                                    whiteSpace: "pre-wrap",
-                                    wordBreak: "break-all",
-                                  }}
-                                >
-                                  {logSnapshot?.log_text || "—"}
-                                </pre>
-                              )}
-                            </div>
 
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                              {fuScreenshots.length < 3 && (
-                                <Button
-                                  type="button"
-                                  variant="outline" size="sm"
-                                  style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
-                                  onClick={() => fuFileInputRef.current?.click()}
-                                >
-                                  {t("app.fbAddScreenshotBtn")}
-                                </Button>
-                              )}
-                              <input
-                                ref={fuFileInputRef}
-                                type="file"
-                                accept="image/png,image/jpeg,image/webp"
-                                multiple
-                                style={{ display: "none" }}
-                                onChange={(e) => {
-                                  const files = Array.from(e.target.files ?? []);
-                                  files.slice(0, 3 - fuScreenshots.length).forEach(appendFollowupImageFile);
-                                  e.target.value = "";
-                                }}
-                              />
-                              {fuScreenshots.map((shot, idx) => (
-                                <span
-                                  key={idx}
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                    padding: "2px 6px",
-                                    borderRadius: 5,
-                                    background: "var(--bg-elevated)",
-                                    border: "1px solid var(--border-subtle)",
-                                    fontSize: 10.5,
-                                  }}
-                                >
-                                  {shot.file_name}
+                              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                  <Checkbox
+                                    checked={fuConsentLogs}
+                                    onCheckedChange={(checked) => setFuConsentLogs(checked === true)}
+                                  />
+                                  <span>{t("app.fbConsentLogs")}</span>
+                                </label>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingLeft: 20 }}>
+                                  <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                    {t("app.fbConsentLogsMeta", {
+                                      lines: logSnapshot?.total_lines ?? 0,
+                                      alerts: logSnapshot?.warn_error_count ?? 0,
+                                    })}
+                                  </code>
                                   <Button
-                                    type="button" aria-label={t("desk.removeScreenshot") + ": " + shot.file_name} size="icon-xs" variant="ghost"
-                                    onClick={() => setFuScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+                                    type="button"
+                                    variant="outline" size="sm"
+                                    style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                                    onClick={() => {
+                                      if (!logSnapshot) void refreshDiagSnapshot(false);
+                                      setFuShowLogPreview((v) => !v);
+                                    }}
                                   >
-                                    ×
+                                    {fuShowLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
                                   </Button>
-                                </span>
-                              ))}
-                            </div>
-                          </div>
+                                </div>
+                                {fuShowLogPreview && (
+                                  <pre
+                                    style={{
+                                      margin: "2px 0 0 20px",
+                                      padding: "6px 8px",
+                                      maxHeight: 120,
+                                      overflow: "auto",
+                                      borderRadius: 6,
+                                      background: "var(--bg-elevated)",
+                                      border: "1px solid var(--border-subtle)",
+                                      fontSize: 10,
+                                      lineHeight: 1.4,
+                                      whiteSpace: "pre-wrap",
+                                      wordBreak: "break-all",
+                                    }}
+                                  >
+                                    {logSnapshot?.log_text || "—"}
+                                  </pre>
+                                )}
+                              </div>
 
-                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                            <Button
-                              type="button"
-                              variant="outline" size="sm"
-                              style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
-                              onClick={() => setActiveFollowup(null)}
-                            >
-                              {t("app.cancel")}
-                            </Button>
-                            <Button
-                              type="submit"
-                              size="sm"
-                              style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
-                              disabled={fuSubmitting || fuText.trim().length < 2}
-                            >
-                              {fuSubmitting
-                                ? t("app.fbComposerSubmitting")
-                                : activeFollowup.mode === "reopen"
-                                ? t("app.fbComposerSubmitReopen")
-                                : t("app.fbComposerSubmitComment")}
-                            </Button>
-                          </div>
-                        </form>
-                      )}
-                    </div>
+                              {connectedHosts.length > 0 && (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                  <label style={{ display: "flex", alignItems: "flex-start", gap: 6, cursor: "pointer" }}>
+                                    <Checkbox
+                                      style={{ marginTop: 2 }}
+                                      checked={fuConsentRemoteHostLogs}
+                                      onCheckedChange={(checked) => {
+                                        const next = checked === true;
+                                        setFuConsentRemoteHostLogs(next);
+                                        if (next && selectedRemoteHostId) {
+                                          void loadRemoteHostLogSummary(selectedRemoteHostId);
+                                        }
+                                      }}
+                                    />
+                                    <span style={{ flex: 1, lineHeight: 1.4 }}>
+                                      {t("app.fbRemoteHostConsentLabel")}
+                                    </span>
+                                  </label>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingLeft: 20 }}>
+                                    {connectedHosts.length > 1 ? (
+                                      <KrSelect
+                                        className="kr-input"
+                                        ariaLabel={t("app.fbRemoteHostSelectLabel")}
+                                        style={{ minWidth: 150, maxWidth: 240, height: 22, fontSize: 10.5 }}
+                                        value={selectedRemoteHostId}
+                                        onChange={(nextId) => {
+                                          setSelectedRemoteHostId(nextId);
+                                          setRemoteLogError(null);
+                                          if (fuConsentRemoteHostLogs) {
+                                            void loadRemoteHostLogSummary(nextId);
+                                          }
+                                        }}
+                                        options={connectedHosts.map((h) => ({
+                                          value: h.host_id,
+                                          label: `${h.host_name} (${h.host_platform})`,
+                                        }))}
+                                      />
+                                    ) : (
+                                      selectedRemoteHost && (
+                                        <code style={{ fontSize: 10, color: "var(--text-secondary)" }}>
+                                          {selectedRemoteHost.host_name} · {selectedRemoteHost.host_platform}
+                                        </code>
+                                      )
+                                    )}
+                                    {fuConsentRemoteHostLogs && activeRemoteSummary && (
+                                      <code style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                                        {t("app.fbRemoteHostMeta", {
+                                          env: `${activeRemoteSummary.host_os}/${activeRemoteSummary.host_arch} v${activeRemoteSummary.host_version}`,
+                                          lines: activeRemoteSummary.total_lines,
+                                          alerts: activeRemoteSummary.warn_error_count,
+                                        })}
+                                      </code>
+                                    )}
+                                    {fuConsentRemoteHostLogs && (
+                                      <>
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          size="sm"
+                                          disabled={!activeRemoteSummary}
+                                          style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                                          onClick={() => setFuShowRemoteLogPreview((v) => !v)}
+                                        >
+                                          {fuShowRemoteLogPreview
+                                            ? t("app.fbHideLogsBtn")
+                                            : t("app.fbPreviewLogsBtn")}
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          size="sm"
+                                          disabled={remoteLogLoading}
+                                          style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                                          onClick={() =>
+                                            void loadRemoteHostLogSummary(selectedRemoteHostId, true)
+                                          }
+                                        >
+                                          {t("app.fbRemoteHostRefreshBtn")}
+                                        </Button>
+                                      </>
+                                    )}
+                                  </div>
+                                  {fuConsentRemoteHostLogs && remoteLogLoading && (
+                                    <span style={{ fontSize: 10, color: "var(--text-muted)", paddingLeft: 20 }}>
+                                      {t("app.fbRemoteHostLoading")}
+                                    </span>
+                                  )}
+                                  {fuConsentRemoteHostLogs && remoteLogError && (
+                                    <span style={{ fontSize: 10, color: "#fb7185", paddingLeft: 20 }}>
+                                      {remoteLogError}
+                                    </span>
+                                  )}
+                                  {fuConsentRemoteHostLogs && fuShowRemoteLogPreview && activeRemoteSummary && (
+                                    <pre
+                                      style={{
+                                        margin: "2px 0 0 20px",
+                                        padding: "6px 8px",
+                                        maxHeight: 120,
+                                        overflow: "auto",
+                                        borderRadius: 6,
+                                        background: "var(--bg-elevated)",
+                                        border: "1px solid var(--border-subtle)",
+                                        fontSize: 10,
+                                        lineHeight: 1.4,
+                                        whiteSpace: "pre-wrap",
+                                        wordBreak: "break-all",
+                                      }}
+                                    >
+                                      {activeRemoteSummary.log_text || "—"}
+                                    </pre>
+                                  )}
+                                </div>
+                              )}
+
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                {fuScreenshots.length < 3 && (
+                                  <Button
+                                    type="button"
+                                    variant="outline" size="sm"
+                                    style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
+                                    onClick={() => fuFileInputRef.current?.click()}
+                                  >
+                                    {t("app.fbAddScreenshotBtn")}
+                                  </Button>
+                                )}
+                                <input
+                                  ref={fuFileInputRef}
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  multiple
+                                  style={{ display: "none" }}
+                                  onChange={(e) => {
+                                    const files = Array.from(e.target.files ?? []);
+                                    files.slice(0, 3 - fuScreenshots.length).forEach(appendFollowupImageFile);
+                                    e.target.value = "";
+                                  }}
+                                />
+                                {fuScreenshots.map((shot, idx) => (
+                                  <span
+                                    key={idx}
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 4,
+                                      padding: "2px 6px",
+                                      borderRadius: 5,
+                                      background: "var(--bg-elevated)",
+                                      border: "1px solid var(--border-subtle)",
+                                      fontSize: 10.5,
+                                    }}
+                                  >
+                                    {shot.file_name}
+                                    <Button
+                                      type="button" aria-label={t("desk.removeScreenshot") + ": " + shot.file_name} size="icon-xs" variant="ghost"
+                                      onClick={() => setFuScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+                                    >
+                                      ×
+                                    </Button>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                              <Button
+                                type="button"
+                                variant="outline" size="sm"
+                                style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
+                                onClick={() => setActiveFollowup(null)}
+                              >
+                                {t("app.cancel")}
+                              </Button>
+                              <Button
+                                type="submit"
+                                size="sm"
+                                style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
+                                disabled={fuSubmitting || fuText.trim().length < 2}
+                              >
+                                {fuSubmitting
+                                  ? t("app.fbComposerSubmitting")
+                                  : activeFollowup.mode === "reopen"
+                                  ? t("app.fbComposerSubmitReopen")
+                                  : t("app.fbComposerSubmitComment")}
+                              </Button>
+                            </div>
+                          </form>
+                        )}
+                        </div>
+                      </CollapsibleContent>
+                    </Collapsible>
                   );
                 })
               )}

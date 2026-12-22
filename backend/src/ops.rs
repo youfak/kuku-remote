@@ -3894,7 +3894,7 @@ pub async fn set_agent_security_pin(
         }
         state.agent_backend.set_security_pin(cleaned);
         if state.agent_backend.bound_account_user_id().is_none()
-            && !state.agent_backend.has_any_active_verification()
+            && !state.agent_backend.has_explicit_local_verification()
         {
             state.agent_backend.stop_lan_listener();
         } else if cfg!(target_os = "android")
@@ -3999,6 +3999,11 @@ pub async fn set_agent_security_options(
                     prev_overlay,
                     next_overlay,
                 );
+            }
+            if state.agent_backend.bound_account_user_id().is_none()
+                && !state.agent_backend.has_explicit_local_verification()
+            {
+                state.agent_backend.stop_lan_listener();
             }
             Ok(state.agent_backend.status_view())
         }
@@ -4615,12 +4620,6 @@ pub fn begin_mobile_host_antifraud_challenge(
 ) -> Result<crate::MobileHostAntiFraudChallengeView, String> {
     let mobile_self_only =
         crate::mobile_policy::is_mobile_self_account_only_for_platform(current_os_label(), &state.data_dir);
-    if mobile_self_only && signed_in_official_account_uid(state).is_none() {
-        return Err(
-            "MOBILE_HOST_ACCOUNT_REQUIRED: 为防范诈骗，手机端被控仅允许登录官方账号后本人自控，请先登录您的账号"
-                .into(),
-        );
-    }
     let (challenge_state, view) = kuku_remote::mobile_antifraud::create_challenge(
         current_os_label(),
         locale.as_deref(),
@@ -4744,13 +4743,17 @@ fn resume_agent_hosting_core(
 
         let official_uid = signed_in_official_account_uid(state);
         if mobile_self_only {
-            let Some(uid) = official_uid else {
-                return Err(
-                    "MOBILE_HOST_ACCOUNT_REQUIRED: 手机端被控仅允许登录官方账号后本人自控（不支持未登录或自建直连），请先登录您的账号"
-                        .into(),
-                );
-            };
-            state.agent_backend.set_bound_user_id(Some(uid));
+            if let Some(uid) = official_uid {
+                state.agent_backend.set_bound_user_id(Some(uid));
+            } else {
+                state.agent_backend.set_bound_user_id(None);
+                if !state.agent_backend.has_explicit_local_verification() {
+                    return Err(
+                        "请先开启 5分钟安全令牌、自定义连接密码、手动接收申请或单机动态口令（TOTP），或登录官方账号"
+                            .into(),
+                    );
+                }
+            }
         } else {
             let has_sh_relay = resolve_preferred_self_hosted_relay(state, None).is_some();
             if sync_transports {
@@ -4859,7 +4862,9 @@ pub async fn resume_agent_hosting_with_proof(
                 .has_valid_mobile_antifraud_ack(official_uid.as_deref(), self_only);
             let auto_allowed = auto_restore
                 && state.agent_backend.should_auto_restore_hosting()
-                && (!self_only || official_uid.is_some());
+                && (!self_only
+                    || official_uid.is_some()
+                    || (already_acked && state.agent_backend.has_explicit_local_verification()));
             if !already_active && !auto_allowed && !already_acked {
                 let effective_locale = locale
                     .as_deref()
@@ -7696,6 +7701,248 @@ pub async fn export_remote_host_diagnostic_logs_zip(
     })
 }
 
+/// Redacted text summary extracted from a connected remote host's diagnostic log bundle (`#82`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RemoteHostDiagnosticLogSummary {
+    pub host_id: String,
+    pub host_version: String,
+    pub host_os: String,
+    pub host_arch: String,
+    pub total_lines: usize,
+    pub warn_error_count: usize,
+    pub log_text: String,
+}
+
+const MAX_REMOTE_DIAG_ZIP_ENTRIES: usize = 32;
+const MAX_REMOTE_DIAG_ENTRY_BYTES: u64 = 512 * 1024;
+const MAX_REMOTE_DIAG_SUMMARY_CHARS: usize = 32_000;
+
+fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Pure-Rust bounded PKZIP reader that extracts only allowlisted diagnostic text entries.
+fn extract_diag_zip_text_entries(
+    zip_bytes: &[u8],
+) -> Result<std::collections::HashMap<String, String>, String> {
+    use std::io::Read;
+
+    if zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+        return Err(format!(
+            "diag_export_too_large: archive exceeds {} bytes",
+            kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES
+        ));
+    }
+    if zip_bytes.len() < 22 {
+        return Err("diag_export_invalid_zip: archive too short".to_owned());
+    }
+
+    let search_start = zip_bytes.len().saturating_sub(65_557);
+    let mut eocd_pos: Option<usize> = None;
+    for i in (search_start..=zip_bytes.len() - 22).rev() {
+        if read_le_u32(zip_bytes, i) == Some(0x0605_4B50) {
+            eocd_pos = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "diag_export_invalid_zip: missing EOCD".to_owned())?;
+    let total_entries = read_le_u16(zip_bytes, eocd + 10)
+        .ok_or_else(|| "diag_export_invalid_zip: truncated EOCD".to_owned())?
+        as usize;
+    let cd_size = read_le_u32(zip_bytes, eocd + 12)
+        .ok_or_else(|| "diag_export_invalid_zip: truncated EOCD".to_owned())?
+        as usize;
+    let cd_offset = read_le_u32(zip_bytes, eocd + 16)
+        .ok_or_else(|| "diag_export_invalid_zip: truncated EOCD".to_owned())?
+        as usize;
+
+    if total_entries > MAX_REMOTE_DIAG_ZIP_ENTRIES {
+        return Err("diag_export_invalid_zip: too many archive entries".to_owned());
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= zip_bytes.len())
+        .ok_or_else(|| "diag_export_invalid_zip: central directory out of bounds".to_owned())?;
+
+    let mut out = std::collections::HashMap::new();
+    let mut cursor = cd_offset;
+    for _ in 0..total_entries {
+        if cursor + 46 > cd_end || read_le_u32(zip_bytes, cursor) != Some(0x0201_4B50) {
+            return Err("diag_export_invalid_zip: invalid central directory header".to_owned());
+        }
+        let method = read_le_u16(zip_bytes, cursor + 10).unwrap_or(u16::MAX);
+        let comp_size = read_le_u32(zip_bytes, cursor + 20).unwrap_or(0) as usize;
+        let name_len = read_le_u16(zip_bytes, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_le_u16(zip_bytes, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_le_u16(zip_bytes, cursor + 32).unwrap_or(0) as usize;
+        let local_offset = read_le_u32(zip_bytes, cursor + 42).unwrap_or(0) as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|&e| e <= cd_end)
+            .ok_or_else(|| "diag_export_invalid_zip: entry name out of bounds".to_owned())?;
+        let next_cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|&e| e <= cd_end)
+            .ok_or_else(|| "diag_export_invalid_zip: central entry out of bounds".to_owned())?;
+        let name = std::str::from_utf8(&zip_bytes[name_start..name_end])
+            .unwrap_or("")
+            .to_owned();
+        cursor = next_cursor;
+
+        if !matches!(
+            name.as_str(),
+            "diagnostic.log"
+                | "warnings-errors.log"
+                | "environment.json"
+                | "diagnostic-disk-tail.log"
+        ) {
+            continue;
+        }
+        if local_offset + 30 > zip_bytes.len()
+            || read_le_u32(zip_bytes, local_offset) != Some(0x0403_4B50)
+        {
+            return Err("diag_export_invalid_zip: invalid local file header".to_owned());
+        }
+        let local_name_len = read_le_u16(zip_bytes, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_le_u16(zip_bytes, local_offset + 28).unwrap_or(0) as usize;
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| "diag_export_invalid_zip: local data offset overflow".to_owned())?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&e| e <= zip_bytes.len())
+            .ok_or_else(|| "diag_export_invalid_zip: local data out of bounds".to_owned())?;
+        let comp_slice = &zip_bytes[data_start..data_end];
+
+        let raw_bytes = match method {
+            0 => {
+                let take_len = comp_slice.len().min(MAX_REMOTE_DIAG_ENTRY_BYTES as usize);
+                comp_slice[..take_len].to_vec()
+            }
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(comp_slice);
+                let mut buf = Vec::new();
+                decoder
+                    .by_ref()
+                    .take(MAX_REMOTE_DIAG_ENTRY_BYTES)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("diag_export_invalid_zip: deflate decode failed: {e}"))?;
+                buf
+            }
+            _ => continue,
+        };
+        out.insert(name, String::from_utf8_lossy(&raw_bytes).into_owned());
+    }
+    Ok(out)
+}
+
+fn keep_tail_chars(input: &str, max_chars: usize) -> String {
+    let char_count = input.chars().count();
+    if char_count <= max_chars {
+        return input.to_owned();
+    }
+    let skip = char_count - max_chars;
+    input.chars().skip(skip).collect()
+}
+
+pub(crate) fn summarize_remote_host_diag_zip(
+    host_id: &str,
+    bundle: &kuku_remote::server::RemoteDiagLogsBundle,
+    max_lines: usize,
+) -> Result<RemoteHostDiagnosticLogSummary, String> {
+    let entries = extract_diag_zip_text_entries(&bundle.zip_bytes)?;
+    let env_json: Option<serde_json::Value> = entries
+        .get("environment.json")
+        .and_then(|s| serde_json::from_str(s).ok());
+
+    let primary_raw = entries
+        .get("diagnostic.log")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            entries
+                .get("diagnostic-disk-tail.log")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| entries.get("warnings-errors.log").map(String::as_str))
+        .unwrap_or("");
+
+    let line_cap = max_lines.clamp(20, 400);
+    let non_empty_lines: Vec<&str> = primary_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let tail_start = non_empty_lines.len().saturating_sub(line_cap);
+    let joined_tail = non_empty_lines[tail_start..].join("\n");
+    let scrubbed = kuku_proto::scrub_diagnostic_upload_text(joined_tail.trim());
+    let log_text = keep_tail_chars(&scrubbed, MAX_REMOTE_DIAG_SUMMARY_CHARS);
+
+    let fallback_total = non_empty_lines.len();
+    let fallback_alerts = non_empty_lines
+        .iter()
+        .filter(|l| l.contains("[WARN]") || l.contains("[ERROR]"))
+        .count();
+
+    let total_lines = env_json
+        .as_ref()
+        .and_then(|v| v.get("total_lines").and_then(|n| n.as_u64()))
+        .map(|n| n as usize)
+        .unwrap_or(fallback_total);
+    let warn_error_count = env_json
+        .as_ref()
+        .and_then(|v| v.get("warn_error_count").and_then(|n| n.as_u64()))
+        .map(|n| n as usize)
+        .unwrap_or(fallback_alerts);
+
+    let pick_meta = |primary: &str, env_key: &str| -> String {
+        let trimmed = primary.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        env_json
+            .as_ref()
+            .and_then(|v| v.get(env_key).and_then(|s| s.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+
+    Ok(RemoteHostDiagnosticLogSummary {
+        host_id: host_id.to_owned(),
+        host_version: pick_meta(&bundle.host_version, "version"),
+        host_os: pick_meta(&bundle.host_os, "os"),
+        host_arch: pick_meta(&bundle.host_arch, "arch"),
+        total_lines,
+        warn_error_count,
+        log_text,
+    })
+}
+
+/// Fetches a redacted diagnostic log summary from a currently connected remote host for opt-in
+/// attachment inside the feedback / follow-up UI (`#82`, Decision 2B).
+pub async fn fetch_remote_host_diagnostic_log_summary(
+    state: &RemoteAppState,
+    host_id: &str,
+    max_lines: Option<usize>,
+) -> Result<RemoteHostDiagnosticLogSummary, String> {
+    let client = crate::get_client(state, host_id)?;
+    let bundle = client.export_remote_diagnostic_logs(false).await?;
+    summarize_remote_host_diag_zip(host_id, &bundle, max_lines.unwrap_or(250))
+}
+
 pub fn get_ui_preferences(state: &RemoteAppState) -> crate::UiPreferencesView {
     state
         .ui_preferences
@@ -9831,5 +10078,88 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_host_diag_summary_extracts_tail_scrubs_and_falls_back() {
+        let mut lines = Vec::new();
+        for i in 1..=30 {
+            lines.push(format!("2026-12-22T10:00:{i:02}Z [INFO] [net] line-{i}"));
+        }
+        lines.push("2026-12-22T10:01:00Z [WARN] [video] token=secret_abc1234567890".to_owned());
+        let diag_log = lines.join("\n");
+        let env_json = serde_json::json!({
+            "version": "0.1.9.032",
+            "os": "linux",
+            "arch": "x86_64",
+            "total_lines": 31,
+            "warn_error_count": 1,
+        })
+        .to_string();
+        let zip_bytes = super::build_deflate_zip_bytes(&[
+            ("environment.json", env_json.as_bytes()),
+            ("diagnostic.log", diag_log.as_bytes()),
+            ("warnings-errors.log", b"2026-12-22T10:01:00Z [WARN] warn-only"),
+        ])
+        .expect("build zip");
+        let bundle = kuku_remote::server::RemoteDiagLogsBundle {
+            file_name: "kuku-remote-logs-v0.1.9.032.zip".into(),
+            zip_bytes,
+            entries_count: 3,
+            total_lines: 31,
+            warn_error_count: 1,
+            host_version: "0.1.9.032".into(),
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+        };
+        let summary =
+            super::summarize_remote_host_diag_zip("host-1", &bundle, 20).expect("summary");
+        assert_eq!(summary.host_id, "host-1");
+        assert_eq!(summary.host_version, "0.1.9.032");
+        assert_eq!(summary.host_os, "linux");
+        assert_eq!(summary.host_arch, "x86_64");
+        assert_eq!(summary.total_lines, 31);
+        assert_eq!(summary.warn_error_count, 1);
+        assert_eq!(summary.log_text.lines().count(), 20);
+        assert!(!summary.log_text.contains("line-1\n"));
+        assert!(!summary.log_text.contains("secret_abc1234567890"));
+        assert!(summary.log_text.contains("line-30"));
+
+        // Fallback to warnings-errors.log when diagnostic.log is empty
+        let fallback_zip = super::build_deflate_zip_bytes(&[
+            ("diagnostic.log", b"   "),
+            ("warnings-errors.log", b"2026-12-22T10:02:00Z [ERROR] [cap] failed"),
+        ])
+        .expect("build fallback zip");
+        let fallback_bundle = kuku_remote::server::RemoteDiagLogsBundle {
+            file_name: "fallback.zip".into(),
+            zip_bytes: fallback_zip,
+            entries_count: 2,
+            total_lines: 1,
+            warn_error_count: 1,
+            host_version: "".into(),
+            host_os: "".into(),
+            host_arch: "".into(),
+        };
+        let fb = super::summarize_remote_host_diag_zip("host-2", &fallback_bundle, 50)
+            .expect("fallback summary");
+        assert_eq!(fb.host_version, "unknown");
+        assert!(fb.log_text.contains("[ERROR] [cap] failed"));
+        assert_eq!(fb.warn_error_count, 1);
+    }
+
+    #[test]
+    fn remote_host_diag_summary_rejects_invalid_zip() {
+        let bad = kuku_remote::server::RemoteDiagLogsBundle {
+            file_name: "bad.zip".into(),
+            zip_bytes: b"not a zip".to_vec(),
+            entries_count: 0,
+            total_lines: 0,
+            warn_error_count: 0,
+            host_version: "0.1.9.032".into(),
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+        };
+        assert!(super::summarize_remote_host_diag_zip("host-bad", &bad, 100).is_err());
     }
 }

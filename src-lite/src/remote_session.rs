@@ -253,8 +253,11 @@ impl Drop for ClientRegistryGuard {
     }
 }
 
+static NEXT_SESSION_UID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct ActiveRemoteSession {
+    pub session_uid: u64,
     pub host_id: String,
     pub host_name: String,
     pub host_platform: String,
@@ -294,6 +297,9 @@ pub struct ActiveRemoteSession {
     pub use_local_ime: bool,
     pub auto_clipboard: bool,
     pub auto_clipboard_flag: Arc<AtomicBool>,
+    pub hibernated_flag: Arc<AtomicBool>,
+    pub hibernation_epoch: Arc<AtomicU64>,
+    pub hibernation_rpc_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_synced_local_clip_seq: Arc<AtomicU64>,
     pub last_remote_written_clip_seq: Arc<AtomicU64>,
     pub clip_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -350,8 +356,110 @@ impl ActiveRemoteSession {
         )
     }
 
+    pub fn is_hibernated(&self) -> bool {
+        self.hibernated_flag.load(Ordering::Acquire)
+    }
+
+    /// Moves a session between active foreground decoding and low-CPU background hibernation.
+    /// Keeps `video_buf.latest()` intact so switching back paints the last frame instantly (0 ms).
+    pub fn set_hibernated(&self, hibernated: bool, rt: &tokio::runtime::Runtime) {
+        let prev = self.hibernated_flag.swap(hibernated, Ordering::AcqRel);
+        if prev == hibernated {
+            return;
+        }
+        let my_epoch = self.hibernation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let rpc_lock = Arc::clone(&self.hibernation_rpc_lock);
+        let hib_epoch = Arc::clone(&self.hibernation_epoch);
+        if hibernated {
+            self.auto_clipboard_flag.store(false, Ordering::Release);
+            self.client.release_held_inputs_now();
+            let cli = Arc::clone(&self.client);
+            rt.spawn(async move {
+                let _rpc_guard = rpc_lock.lock().await;
+                if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                let _ = cli.set_auto_clipboard(false).await;
+                if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                let _ = cli.unsubscribe_stream().await;
+            });
+        } else {
+            let seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+            if seq > 0 {
+                self.last_synced_local_clip_seq.store(seq, Ordering::Release);
+            }
+            self.auto_clipboard_flag
+                .store(self.auto_clipboard, Ordering::Release);
+            let cli = Arc::clone(&self.client);
+            let tid = self.selected_target_id.clone();
+            let fps = self.max_fps;
+            let codecs = self.codec_pref.codecs();
+            let quality = self.quality_preset;
+            let yuv444 = self.yuv444_enabled;
+            let data_saver = self.data_saver;
+            let hybrid_enabled = self.hybrid_gfx_enabled;
+            let hybrid_max_kbps = self.hybrid_max_patch_kbps;
+            let auto_clip = self.auto_clipboard;
+            let target_supports_hybrid_v1 = self
+                .targets
+                .iter()
+                .find(|t| t.id == tid)
+                .is_some_and(|t| t.capabilities.media.supports_hybrid_gfx_v1);
+            let allow_pure_tile_lite = hybrid_enabled
+                && (self.codec_pref == CodecPref::LosslessZlib || !target_supports_hybrid_v1);
+            rt.spawn(async move {
+                let _rpc_guard = rpc_lock.lock().await;
+                if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
+                if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                let max_height_px =
+                    crate::ui_remote::stream_quality_max_height_px(quality, data_saver);
+                let _ = cli
+                    .set_stream_quality_with_saver(
+                        &tid,
+                        quality,
+                        Some(fps),
+                        max_height_px,
+                        None,
+                        Some(true),
+                        Some(yuv444 && !data_saver),
+                        Some(data_saver),
+                    )
+                    .await;
+                if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                if hybrid_enabled {
+                    let _ = cli
+                        .set_hybrid_gfx_mode(
+                            &tid,
+                            None,
+                            true,
+                            true,
+                            Some(hybrid_max_kbps),
+                            allow_pure_tile_lite,
+                        )
+                        .await;
+                    if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                        return;
+                    }
+                }
+                let _ = cli.set_auto_clipboard(auto_clip).await;
+                if hib_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                let _ = cli.request_keyframe();
+            });
+        }
+    }
+
     pub fn shutdown(&self) {
-        crate::win_key_hook::update_capture_state(false, None);
         self.client.set_clipboard_bundle_callback(None);
         let _ = self.stop_tx.send(true);
         self.client.release_held_inputs_now();
@@ -863,6 +971,47 @@ pub async fn connect_by_peer_id(
         cloud_url.filter(|s| !s.trim().is_empty()),
         tok.filter(|s| !s.trim().is_empty()),
     ) {
+        let cached_live_match = kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&backend)
+            .and_then(|nodes| {
+                nodes.into_iter().find(|n| {
+                    (n.online || !n.lan_addrs.is_empty())
+                        && (n.device_id.eq_ignore_ascii_case(&cloud_lookup_id)
+                            || (!relay_lookup_code.is_empty()
+                                && kuku_proto::derive_peer_code(&n.device_id) == relay_lookup_code))
+                })
+            });
+        if let Some(matched) = cached_live_match {
+            match connect_mesh_node(
+                matched,
+                pin.clone(),
+                preferred_official_node_id.clone(),
+                None,
+                None,
+                Arc::clone(&backend),
+                Arc::clone(&ui_port),
+                tx.clone(),
+            )
+            .await
+            {
+                Ok(ok) => return Ok(ok),
+                Err(cache_err) => {
+                    let low = cache_err.to_ascii_lowercase();
+                    let is_auth_or_cancel = low.contains("pin")
+                        || low.contains("password")
+                        || low.contains("auth")
+                        || low.contains("totp")
+                        || low.contains("rejected")
+                        || low.contains("cancel")
+                        || low.contains("host_key_changed")
+                        || low.contains("密码")
+                        || low.contains("安全码")
+                        || low.contains("拒绝");
+                    if is_auth_or_cancel {
+                        return Err(cache_err);
+                    }
+                }
+            }
+        }
         let cloud_client = CloudClient::new(&c_url);
         match cloud_client.resolve_mesh_peer(&c_tok, &cloud_lookup_id).await {
             Ok(matched) => {
@@ -1197,15 +1346,23 @@ async fn setup_session_after_connect(
         let cb_last_synced = Arc::clone(&last_synced_local_clip_seq);
         let cb_clip_lock = Arc::clone(&clip_sync_lock);
         client.set_clipboard_bundle_callback(Some(Arc::new(move |bundle| {
-            if !cb_enabled.load(Ordering::Relaxed) {
+            if !cb_enabled.load(Ordering::Acquire) {
                 return;
             }
+            let enabled = Arc::clone(&cb_enabled);
             let lr = Arc::clone(&cb_last_remote);
             let ls = Arc::clone(&cb_last_synced);
             let cl = Arc::clone(&cb_clip_lock);
             drop(kuku_remote_backend::spawn_bg(async move {
                 let _clip_guard = cl.lock().await;
+                if !enabled.load(Ordering::Acquire) {
+                    return;
+                }
+                let enabled_blk = Arc::clone(&enabled);
                 let _ = tokio::task::spawn_blocking(move || {
+                    if !enabled_blk.load(Ordering::Acquire) {
+                        return;
+                    }
                     let wrote = if let Some(ref b64) = bundle.image_png_base64
                         && !b64.trim().is_empty()
                         && let Some(png) = kuku_remote::ws::base64_decode(b64.trim())
@@ -1234,6 +1391,7 @@ async fn setup_session_after_connect(
     let virtual_display_hidpi =
         host_plat_lower.contains("mac") || host_plat_lower.contains("darwin");
     let session = ActiveRemoteSession {
+        session_uid: NEXT_SESSION_UID.fetch_add(1, Ordering::Relaxed),
         host_id: client.host_id.clone(),
         host_name: if client.host_name.is_empty() {
             client.host_id.clone()
@@ -1277,6 +1435,9 @@ async fn setup_session_after_connect(
         use_local_ime,
         auto_clipboard: true,
         auto_clipboard_flag,
+        hibernated_flag: Arc::new(AtomicBool::new(false)),
+        hibernation_epoch: Arc::new(AtomicU64::new(0)),
+        hibernation_rpc_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_synced_local_clip_seq,
         last_remote_written_clip_seq,
         clip_sync_lock,
@@ -1331,6 +1492,7 @@ fn account_credentials(backend: &RemoteAppState) -> DirectAccountCredentials {
 
 enum DecodeJob {
     H264 {
+        hib_epoch: u64,
         seq: u32,
         is_keyframe: bool,
         annex_b: Arc<Vec<u8>>,
@@ -1339,10 +1501,14 @@ enum DecodeJob {
         is_yuv444_dual: bool,
     },
     TilePatch {
+        hib_epoch: u64,
         pkt: Arc<Vec<u8>>,
         reset_decoder: bool,
     },
-    Raw(kuku_remote::DecodedRemoteFrame),
+    Raw {
+        hib_epoch: u64,
+        frame: kuku_remote::DecodedRemoteFrame,
+    },
 }
 
 fn spawn_video_pump(
@@ -1365,6 +1531,10 @@ fn spawn_video_pump(
     let dec_host_id = host_id.clone();
     let dec_target_id = session.selected_target_id.clone();
     let pump_target_id = session.selected_target_id.clone();
+    let dec_hibernated = Arc::clone(&session.hibernated_flag);
+    let dec_hib_epoch = Arc::clone(&session.hibernation_epoch);
+    let pump_hibernated = Arc::clone(&session.hibernated_flag);
+    let pump_hib_epoch = Arc::clone(&session.hibernation_epoch);
     let pump_auto_clip = Arc::clone(&session.auto_clipboard_flag);
     let pump_last_synced_clip = Arc::clone(&session.last_synced_local_clip_seq);
     let pump_last_remote_clip = Arc::clone(&session.last_remote_written_clip_seq);
@@ -1382,10 +1552,24 @@ fn spawn_video_pump(
             let mut last_pli_req = Instant::now() - Duration::from_secs(10);
             let mut consecutive_h264_errs: u32 = 0;
             let mut consecutive_h264_none: u32 = 0;
+            let is_stale_job = |job_epoch: u64| {
+                dec_hibernated.load(Ordering::Acquire)
+                    || dec_hib_epoch.load(Ordering::Acquire) != job_epoch
+            };
             while let Ok(job) = dec_rx.recv() {
+                let job_epoch = match &job {
+                    DecodeJob::H264 { hib_epoch, .. }
+                    | DecodeJob::TilePatch { hib_epoch, .. }
+                    | DecodeJob::Raw { hib_epoch, .. } => *hib_epoch,
+                };
+                if is_stale_job(job_epoch) {
+                    dec_ready_worker.notify_one();
+                    continue;
+                }
                 let t0 = Instant::now();
                 match job {
                     DecodeJob::H264 {
+                        hib_epoch,
                         seq,
                         is_keyframe,
                         annex_b,
@@ -1422,6 +1606,10 @@ fn spawn_video_pump(
                                     dec_buf.is_hybrid_active(),
                                     mask_ref,
                                 );
+                                if is_stale_job(hib_epoch) {
+                                    dec_ready_worker.notify_one();
+                                    continue;
+                                }
                                 dec_buf.set_hybrid_telemetry(
                                     decoder.sharp_coverage_pct(),
                                     decoder.last_tile_decode_us(),
@@ -1448,6 +1636,10 @@ fn spawn_video_pump(
                                 });
                             }
                             Ok(None) => {
+                                if is_stale_job(hib_epoch) {
+                                    dec_ready_worker.notify_one();
+                                    continue;
+                                }
                                 consecutive_h264_none = consecutive_h264_none.saturating_add(1);
                                 let _ = dec_client.send_video_ack(VideoFrameAck {
                                     acked_seq: seq,
@@ -1474,6 +1666,10 @@ fn spawn_video_pump(
                                 }
                             }
                             Err(err) => {
+                                if is_stale_job(hib_epoch) {
+                                    dec_ready_worker.notify_one();
+                                    continue;
+                                }
                                 consecutive_h264_errs = consecutive_h264_errs.saturating_add(1);
                                 consecutive_h264_none = 0;
                                 if last_err_diag.elapsed() >= Duration::from_secs(2) {
@@ -1500,7 +1696,11 @@ fn spawn_video_pump(
                             }
                         }
                     }
-                    DecodeJob::TilePatch { pkt, reset_decoder } => {
+                    DecodeJob::TilePatch {
+                        hib_epoch,
+                        pkt,
+                        reset_decoder,
+                    } => {
                         if reset_decoder {
                             decoder.reset();
                             tile_history_cache.clear();
@@ -1517,6 +1717,10 @@ fn spawn_video_pump(
                                 ) {
                                     Ok(batch) => match decoder.apply_tile_patch_batch(&batch) {
                                         Ok(Some(converged)) => {
+                                            if is_stale_job(hib_epoch) {
+                                                dec_ready_worker.notify_one();
+                                                continue;
+                                            }
                                             dec_buf.set_hybrid_telemetry(
                                                 decoder.sharp_coverage_pct(),
                                                 decoder.last_tile_decode_us(),
@@ -1526,6 +1730,10 @@ fn spawn_video_pump(
                                         }
                                         Ok(None) => {}
                                         Err(err) => {
+                                            if is_stale_job(hib_epoch) {
+                                                dec_ready_worker.notify_one();
+                                                continue;
+                                            }
                                             tile_history_cache.clear();
                                             dec_buf.set_hybrid_active(false);
                                             kuku_proto::record_diag(
@@ -1546,6 +1754,10 @@ fn spawn_video_pump(
                                         }
                                     },
                                     Err(err) => {
+                                        if is_stale_job(hib_epoch) {
+                                            dec_ready_worker.notify_one();
+                                            continue;
+                                        }
                                         tile_history_cache.clear();
                                         dec_buf.set_hybrid_active(false);
                                         kuku_proto::record_diag(
@@ -1568,9 +1780,16 @@ fn spawn_video_pump(
                             }
                         }
                     }
-                    DecodeJob::Raw(raw_frame) => {
+                    DecodeJob::Raw {
+                        hib_epoch,
+                        frame: raw_frame,
+                    } => {
                         let seq = raw_frame.seq;
                         if let Some(frame) = decoder.convert_raw_frame(raw_frame) {
+                            if is_stale_job(hib_epoch) {
+                                dec_ready_worker.notify_one();
+                                continue;
+                            }
                             let render_delay_ms =
                                 t0.elapsed().as_millis().min(u16::MAX as u128) as u16;
                             let dims = (frame.width, frame.height);
@@ -1653,6 +1872,7 @@ fn spawn_video_pump(
         let mut last_raw_seq = 0u32;
         let mut observed_epoch = active_frames.stream_epoch();
         let mut reset_decoder = false;
+        let mut observed_hib_epoch = pump_hib_epoch.load(Ordering::Acquire);
         let mut last_kf_req = Instant::now() - Duration::from_secs(5);
         let mut tick = tokio::time::interval(Duration::from_millis(200));
 
@@ -1667,6 +1887,29 @@ fn spawn_video_pump(
                 let _ = tx.send(LiteMsg::RemoteDisconnected { host_id, reason });
                 ui_port.wake();
                 break;
+            }
+
+            if pump_hibernated.load(Ordering::Acquire) {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = disc_rx.changed() => {}
+                    _ = tick.tick() => {}
+                }
+                continue;
+            }
+            let cur_hib_epoch = pump_hib_epoch.load(Ordering::Acquire);
+            if cur_hib_epoch != observed_hib_epoch {
+                observed_hib_epoch = cur_hib_epoch;
+                last_h264_seq = 0;
+                last_tile_seq = 0;
+                last_raw_seq = 0;
+                reset_decoder = true;
+                observed_epoch = active_frames.stream_epoch();
             }
 
             let cur_epoch = active_frames.stream_epoch();
@@ -1721,8 +1964,14 @@ fn spawn_video_pump(
                     } else {
                         (annex_b, None)
                     };
+                    if pump_hibernated.load(Ordering::Acquire)
+                        || pump_hib_epoch.load(Ordering::Acquire) != cur_hib_epoch
+                    {
+                        break;
+                    }
                     if dec_tx
                         .try_send(DecodeJob::H264 {
+                            hib_epoch: cur_hib_epoch,
                             seq: next_seq,
                             is_keyframe,
                             annex_b: clean_annex_b,
@@ -1742,7 +1991,15 @@ fn spawn_video_pump(
                 && raw_frame.seq != last_raw_seq
             {
                 let seq = raw_frame.seq;
-                if dec_tx.try_send(DecodeJob::Raw(raw_frame)).is_ok() {
+                if !pump_hibernated.load(Ordering::Acquire)
+                    && pump_hib_epoch.load(Ordering::Acquire) == cur_hib_epoch
+                    && dec_tx
+                        .try_send(DecodeJob::Raw {
+                            hib_epoch: cur_hib_epoch,
+                            frame: raw_frame,
+                        })
+                        .is_ok()
+                {
                     last_raw_seq = seq;
                 }
             } else if last_h264_seq == 0 && last_raw_seq == 0 && last_kf_req.elapsed() >= Duration::from_millis(500) {
@@ -1773,8 +2030,14 @@ fn spawn_video_pump(
                 }
             } else if !tile_pkts.is_empty() {
                 for (pseq, tpkt) in tile_pkts {
+                    if pump_hibernated.load(Ordering::Acquire)
+                        || pump_hib_epoch.load(Ordering::Acquire) != cur_hib_epoch
+                    {
+                        break;
+                    }
                     if dec_tx
                         .try_send(DecodeJob::TilePatch {
+                            hib_epoch: cur_hib_epoch,
                             pkt: tpkt,
                             reset_decoder,
                         })
@@ -1789,7 +2052,7 @@ fn spawn_video_pump(
 
             if last_clip_poll.elapsed() >= Duration::from_millis(600) {
                 last_clip_poll = Instant::now();
-                if pump_auto_clip.load(Ordering::Relaxed)
+                if pump_auto_clip.load(Ordering::Acquire)
                     && kuku_remote_backend::desktop_host::supports_passive_clipboard_poll()
                 {
                     let seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
@@ -1849,6 +2112,19 @@ pub fn cycle_rotation_deg(deg: u16) -> u16 {
 pub fn video_paint_revision(video_rev: u64, manual_rotation_deg: u16) -> u64 {
     let slot = u64::from((normalize_rotation_deg(manual_rotation_deg) / 90) & 3);
     video_rev.wrapping_mul(4).wrapping_add(slot)
+}
+
+/// Mixes `session_uid` with `video_rev` and `manual_rotation_deg` so `cpui::custom_area`
+/// always repaints immediately when switching between concurrent session tabs even if
+/// both sessions share the same `video_rev` and rotation angle.
+pub fn video_paint_revision_for_session(
+    session_uid: u64,
+    video_rev: u64,
+    manual_rotation_deg: u16,
+) -> u64 {
+    let base = video_paint_revision(video_rev, manual_rotation_deg);
+    let mix = session_uid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    base ^ mix ^ mix.rotate_left(17)
 }
 
 /// Updates tracked stream orientation and resets `manual_rotation_deg` to `0`
@@ -3942,5 +4218,28 @@ mod tests {
 
         // Paste frame (`Ctrl+V` with clipboard text in `input.text`) -> never typed as digits.
         assert!(extract_unhandled_remote_text_chars("12345", &[], false, true).is_empty());
+    }
+
+    #[test]
+    fn video_paint_revision_distinguishes_session_uids() {
+        for &(video_rev, rot) in &[(0u64, 0u16), (1, 90), (42, 180), (u64::MAX / 8, 270)] {
+            let r1 = video_paint_revision_for_session(1, video_rev, rot);
+            let r2 = video_paint_revision_for_session(2, video_rev, rot);
+            let r3 = video_paint_revision_for_session(100, video_rev, rot);
+            assert_ne!(
+                r1, r2,
+                "expected distinct paint revision for session 1 vs 2 at rev={video_rev}, rot={rot}"
+            );
+            assert_ne!(
+                r1, r3,
+                "expected distinct paint revision for session 1 vs 100 at rev={video_rev}, rot={rot}"
+            );
+            assert_ne!(
+                r2, r3,
+                "expected distinct paint revision for session 2 vs 100 at rev={video_rev}, rot={rot}"
+            );
+            // Deterministic for identical inputs.
+            assert_eq!(r1, video_paint_revision_for_session(1, video_rev, rot));
+        }
     }
 }

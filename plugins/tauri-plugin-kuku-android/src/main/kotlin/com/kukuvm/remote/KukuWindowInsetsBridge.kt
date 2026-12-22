@@ -225,6 +225,9 @@ object KukuWindowInsetsBridge {
     private var lastObservedDisplayRotation: Int = -1
 
     @Volatile
+    private var lastIsNaturalLandscape: Boolean = false
+
+    @Volatile
     private var orientationGeneration: Int = 0
 
     private var orientationEventListener: OrientationEventListener? = null
@@ -254,20 +257,75 @@ object KukuWindowInsetsBridge {
         }.getOrDefault(false)
     }
 
+    private fun isNaturalLandscape(activity: Activity): Boolean {
+        val rot = getDisplayRotationCompat(activity)
+        var width = 0
+        var height = 0
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = activity.windowManager.maximumWindowMetrics.bounds
+                width = bounds.width()
+                height = bounds.height()
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                activity.windowManager.defaultDisplay?.getRealMetrics(dm)
+                width = dm.widthPixels
+                height = dm.heightPixels
+            }
+        }
+        if (width <= 0 || height <= 0) {
+            val dm = activity.resources.displayMetrics
+            width = dm.widthPixels
+            height = dm.heightPixels
+        }
+        if (width <= 0 || height <= 0 || width == height) return false
+        return if (rot == Surface.ROTATION_0 || rot == Surface.ROTATION_180) {
+            width > height
+        } else {
+            height > width
+        }
+    }
+
     /**
-     * Maps `OrientationEventListener` clockwise degrees `[0..359]` from natural portrait into
-     * hysteresis-stabilized physical buckets:
-     * - `0°` (`332..359` / `0..28`) -> `PORTRAIT_0` (`Surface.ROTATION_0`)
-     * - `270°` (`242..298`, phone rotated 90° CCW, top on left) -> `LANDSCAPE_90` (`Surface.ROTATION_90`, +90°)
-     * - `90°` (`62..118`, phone rotated 90° CW, top on right) -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_270`, -90°)
+     * Maps `OrientationEventListener` clockwise degrees `[0..359]` from the device's natural
+     * orientation into hysteresis-stabilized physical buckets:
+     * - Portrait-natural devices (phones):
+     *   - `0°` -> `PORTRAIT_0` (`Surface.ROTATION_0`)
+     *   - `270°` (rotated 90° CCW, top on left) -> `LANDSCAPE_90` (`Surface.ROTATION_90`)
+     *   - `90°` (rotated 90° CW, top on right) -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_270`)
+     * - Landscape-natural devices (tablets, e.g. `1040x650`):
+     *   - `0°` -> `LANDSCAPE_90` (`Surface.ROTATION_0`)
+     *   - `180°` -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_180`)
+     *   - `90°` / `270°` -> `PORTRAIT_0` (follow OS auto-rotate without fighting `ROTATION_90`/`270`)
      */
-    private fun classifyPhysicalBucket(degrees: Int, prev: PhysicalBucket): PhysicalBucket {
+    private fun classifyPhysicalBucket(
+        degrees: Int,
+        prev: PhysicalBucket,
+        naturalLandscape: Boolean = false,
+    ): PhysicalBucket {
         if (degrees == OrientationEventListener.ORIENTATION_UNKNOWN || degrees !in 0..359) {
             return PhysicalBucket.UNKNOWN
         }
         val distTo0 = minOf(degrees, 360 - degrees)
         val distTo90 = kotlin.math.abs(degrees - 90)
+        val distTo180 = kotlin.math.abs(degrees - 180)
         val distTo270 = kotlin.math.abs(degrees - 270)
+
+        if (naturalLandscape) {
+            when (prev) {
+                PhysicalBucket.LANDSCAPE_90 -> if (distTo0 <= 38) return PhysicalBucket.LANDSCAPE_90
+                PhysicalBucket.LANDSCAPE_NEG_90 -> if (distTo180 <= 38) return PhysicalBucket.LANDSCAPE_NEG_90
+                PhysicalBucket.PORTRAIT_0 -> if (distTo90 <= 38 || distTo270 <= 38) return PhysicalBucket.PORTRAIT_0
+                PhysicalBucket.UNKNOWN -> Unit
+            }
+            return when {
+                distTo0 <= 28 -> PhysicalBucket.LANDSCAPE_90
+                distTo180 <= 28 -> PhysicalBucket.LANDSCAPE_NEG_90
+                distTo90 <= 28 || distTo270 <= 28 -> PhysicalBucket.PORTRAIT_0
+                else -> prev
+            }
+        }
 
         when (prev) {
             PhysicalBucket.PORTRAIT_0 -> if (distTo0 <= 38) return PhysicalBucket.PORTRAIT_0
@@ -284,7 +342,18 @@ object KukuWindowInsetsBridge {
         }
     }
 
-    private fun expectedSurfaceRotation(bucket: PhysicalBucket): Int? {
+    private fun expectedSurfaceRotation(
+        bucket: PhysicalBucket,
+        naturalLandscape: Boolean = false,
+    ): Int? {
+        if (naturalLandscape) {
+            return when (bucket) {
+                PhysicalBucket.LANDSCAPE_90 -> Surface.ROTATION_0
+                PhysicalBucket.LANDSCAPE_NEG_90 -> Surface.ROTATION_180
+                PhysicalBucket.PORTRAIT_0 -> null
+                PhysicalBucket.UNKNOWN -> null
+            }
+        }
         return when (bucket) {
             PhysicalBucket.PORTRAIT_0 -> Surface.ROTATION_0
             PhysicalBucket.LANDSCAPE_90 -> Surface.ROTATION_90
@@ -293,9 +362,16 @@ object KukuWindowInsetsBridge {
         }
     }
 
-    private fun requestedConstantForBucket(bucket: PhysicalBucket): Int? {
+    private fun requestedConstantForBucket(
+        bucket: PhysicalBucket,
+        naturalLandscape: Boolean = false,
+    ): Int? {
         return when (bucket) {
-            PhysicalBucket.PORTRAIT_0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            PhysicalBucket.PORTRAIT_0 -> if (naturalLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
             PhysicalBucket.LANDSCAPE_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             PhysicalBucket.LANDSCAPE_NEG_90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
             PhysicalBucket.UNKNOWN -> null
@@ -331,10 +407,12 @@ object KukuWindowInsetsBridge {
                 -> false
             }
             if (!allowAssist) return@Runnable
-            val expectedRot = expectedSurfaceRotation(targetBucket) ?: return@Runnable
+            val naturalLandscape = isNaturalLandscape(activity)
+            lastIsNaturalLandscape = naturalLandscape
+            val expectedRot = expectedSurfaceRotation(targetBucket, naturalLandscape) ?: return@Runnable
             val actualRot = getDisplayRotationCompat(activity)
             if (actualRot != expectedRot) {
-                val explicitReq = requestedConstantForBucket(targetBucket) ?: return@Runnable
+                val explicitReq = requestedConstantForBucket(targetBucket, naturalLandscape) ?: return@Runnable
                 runCatching {
                     if (activity.requestedOrientation != explicitReq) {
                         activity.requestedOrientation = explicitReq
@@ -446,6 +524,7 @@ object KukuWindowInsetsBridge {
     private fun startOrientationMonitorsOnUiThread(activity: Activity) {
         attachedActivityRef = WeakReference(activity)
         lastObservedDisplayRotation = getDisplayRotationCompat(activity)
+        lastIsNaturalLandscape = isNaturalLandscape(activity)
         val appCtx = activity.applicationContext
 
         if (orientationEventListener == null || orientationListenerContextRef?.get() !== appCtx) {
@@ -454,7 +533,11 @@ object KukuWindowInsetsBridge {
             orientationEventListener =
                 object : OrientationEventListener(appCtx, SensorManager.SENSOR_DELAY_UI) {
                     override fun onOrientationChanged(orientation: Int) {
-                        val next = classifyPhysicalBucket(orientation, currentPhysicalBucket)
+                        val next = classifyPhysicalBucket(
+                            orientation,
+                            currentPhysicalBucket,
+                            lastIsNaturalLandscape,
+                        )
                         if (next != currentPhysicalBucket) {
                             currentPhysicalBucket = next
                             val act = attachedActivityRef?.get() ?: return
@@ -484,6 +567,7 @@ object KukuWindowInsetsBridge {
                     val rot = getDisplayRotationCompat(act)
                     if (rot != lastObservedDisplayRotation) {
                         lastObservedDisplayRotation = rot
+                        lastIsNaturalLandscape = isNaturalLandscape(act)
                         if (immersiveActive) {
                             applyImmersiveStateOnUiThread(act, true)
                         }
@@ -911,10 +995,15 @@ object KukuWindowInsetsBridge {
                 val autoRotateOn = isSystemAutoRotateEnabled(activity)
                 val bucket = currentPhysicalBucket
                 val displayRot = getDisplayRotationCompat(activity)
+                val naturalLandscape = isNaturalLandscape(activity)
+                lastIsNaturalLandscape = naturalLandscape
                 val currentlyLandscape =
                     cfg.orientation == Configuration.ORIENTATION_LANDSCAPE ||
-                        displayRot == Surface.ROTATION_90 ||
-                        displayRot == Surface.ROTATION_270 ||
+                        (if (naturalLandscape) {
+                            displayRot == Surface.ROTATION_0 || displayRot == Surface.ROTATION_180
+                        } else {
+                            displayRot == Surface.ROTATION_90 || displayRot == Surface.ROTATION_270
+                        }) ||
                         activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
                         activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
                         activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE

@@ -27,6 +27,10 @@ import type { StageScaleMode } from "../utils/stageViewportEngine";
 import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
+  DEFAULT_DESKTOP_FALLBACK_MODES,
+  mergeMobileResolutionModes,
+} from "../utils/mobileDisplayResolution";
+import {
   formatCleanPeerAddr,
   formatHostEncryptionDetail,
   formatHostEncryptionShortLabel,
@@ -149,6 +153,7 @@ interface MobileControlCenterProps {
   mobileMatchedScreenLabel?: string;
   onMatchMobileScreenResolution?: () => Promise<void> | void;
   desktopTouchMode: DesktopTouchMode;
+  supportsDesktopMultitouch?: boolean;
   onChangeDesktopTouchMode: (mode: DesktopTouchMode) => void;
   touchVirtualMouseEnabled?: boolean;
   onToggleTouchVirtualMouse?: () => void;
@@ -472,6 +477,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     mobileMatchedScreenLabel,
     onMatchMobileScreenResolution,
     desktopTouchMode,
+    supportsDesktopMultitouch = false,
     onChangeDesktopTouchMode,
     touchVirtualMouseEnabled = true,
     onToggleTouchVirtualMouse,
@@ -702,7 +708,34 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       .then((info) => {
         if (!cancelled) setDisplayModesInfo(info);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (cancelled) return;
+        const [cw, ch] = activeTarget.resolution;
+        const isVirt = Boolean(activeTarget.capabilities.desktop?.is_virtual);
+        const fallbackCandidates: Array<[number, number]> = [
+          [cw, ch],
+          ...DEFAULT_DESKTOP_FALLBACK_MODES.map((m) => [m.width, m.height] as [number, number]),
+        ];
+        const merged = fallbackCandidates.filter(
+          ([w, h], idx, arr) =>
+            w > 0 &&
+            h > 0 &&
+            (isVirt || (w <= cw && h <= ch)) &&
+            arr.findIndex(([x, y]) => x === w && y === h) === idx
+        );
+        setDisplayModesInfo({
+          target_id: activeTarget.id,
+          current: [cw, ch],
+          original: [cw, ch],
+          modes: merged.map(([w, h]) => ({
+            width: w,
+            height: h,
+            is_native: w === cw && h === ch,
+          })),
+          current_hi_dpi: false,
+          supports_hi_dpi: isVirt,
+        });
+      });
     return () => {
       cancelled = true;
     };
@@ -713,6 +746,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     activeHost?.host_id,
     activeHost?.connected,
     activeTarget?.id,
+    activeTarget?.capabilities.desktop?.is_virtual,
+    activeTarget?.resolution[0],
+    activeTarget?.resolution[1],
     displayModesRefreshNonce,
   ]);
 
@@ -1292,8 +1328,21 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                     )}
                   </Button>
+                  {supportsDesktopMultitouch && (
+                    <Button variant="ghost" size="sm"
+                      type="button"
+                      aria-pressed={desktopTouchMode === "multitouch"}
+                      className={`kr-kuku-seg-btn ${desktopTouchMode === "multitouch" ? "active" : ""}`}
+                      onClick={() => onChangeDesktopTouchMode("multitouch")}
+                    >
+                      <span>{t("kuku.modeMultiTouch")}</span>
+                      {desktopTouchMode === "multitouch" && (
+                        <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                      )}
+                    </Button>
+                  )}
                 </div>
-                {desktopTouchMode === "touch" ? (
+                {desktopTouchMode === "touch" && (
                   <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
                     <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.virtualMouse")}</span>
                     <ToggleSwitch label={t("kuku.virtualMouse")}
@@ -1301,7 +1350,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       onChange={() => onToggleTouchVirtualMouse?.()}
                     />
                   </div>
-                ) : (
+                )}
+                {desktopTouchMode === "trackpad" && (
                   <>
                     <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
                       <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
@@ -1322,8 +1372,20 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     </div>
                   </>
                 )}
+                {desktopTouchMode === "multitouch" && (
+                  <div
+                    style={{
+                      padding: "4px 6px 2px",
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                      color: "var(--kr-text-muted, rgba(255,255,255,0.68))",
+                    }}
+                  >
+                    {t("kuku.modeMultiTouchHint")}
+                  </div>
+                )}
 
-                {(() => {
+                {desktopTouchMode !== "multitouch" && (() => {
                   const currentLongPress = stagePrefs.mobileLongPressAction ?? "right_click";
                   const longPressOpts: Array<{ mode: "right_click" | "drag"; label: string }> = [
                     { mode: "right_click", label: t("kuku.longPressRightClick") },
@@ -1938,30 +2000,63 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {(() => {
                         const cur = matchedModes?.current ?? activeTarget.resolution;
                         const orig = matchedModes?.original ?? activeTarget.resolution;
-                        const modes = matchedModes?.modes ?? [
-                          { width: orig[0], height: orig[1], is_native: true },
-                        ];
+                        const modes = mergeMobileResolutionModes(matchedModes?.modes, orig, cur);
+                        const hasCurrentInList =
+                          (cur[0] === orig[0] && cur[1] === orig[1]) ||
+                          modes.some((m) => m.width === cur[0] && m.height === cur[1]);
+                        const nonOrigModes = modes.filter(
+                          (m) => !(m.width === orig[0] && m.height === orig[1])
+                        );
+                        const landscapeModes = nonOrigModes.filter((m) => m.width >= m.height);
+                        const portraitModes = nonOrigModes.filter((m) => m.width < m.height);
+                        const hasBothOrientations =
+                          landscapeModes.length > 0 && portraitModes.length > 0;
                         const selectVal =
                           cur[0] === orig[0] && cur[1] === orig[1]
                             ? "restore"
                             : `${cur[0]}x${cur[1]}`;
+                        const formatModeOption = (
+                          m: (typeof modes)[number],
+                          orientTag?: string
+                        ) => {
+                          const showHiDpi =
+                            hostSupportsHiDpi &&
+                            m.has_hi_dpi &&
+                            (effectiveHiDpiEnabled || !m.has_lo_dpi);
+                          const tags: string[] = [];
+                          if (orientTag) tags.push(orientTag);
+                          if (showHiDpi) tags.push("HiDPI");
+                          return {
+                            value: `${m.width}x${m.height}`,
+                            label: `${m.width}×${m.height}${
+                              tags.length > 0 ? ` (${tags.join(" · ")})` : ""
+                            }`,
+                          };
+                        };
                         const resOptions = [
                           {
                             value: "restore",
                             label: t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] }),
                           },
-                          ...modes
-                            .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                            .map((m) => ({
-                              value: `${m.width}x${m.height}`,
-                              label: `${m.width}×${m.height}${
-                                hostSupportsHiDpi &&
-                                m.has_hi_dpi &&
-                                (effectiveHiDpiEnabled || !m.has_lo_dpi)
-                                  ? " (HiDPI)"
-                                  : ""
-                              }`,
-                            })),
+                          ...(!hasCurrentInList && cur[0] > 0 && cur[1] > 0
+                            ? [
+                                {
+                                  value: `${cur[0]}x${cur[1]}`,
+                                  label: `${cur[0]}×${cur[1]}${
+                                    effectiveHiDpiEnabled ? " (HiDPI)" : ""
+                                  }`,
+                                },
+                              ]
+                            : []),
+                          ...landscapeModes.map((m) =>
+                            formatModeOption(
+                              m,
+                              hasBothOrientations ? t("stage.resOrientationLandscape") : undefined
+                            )
+                          ),
+                          ...portraitModes.map((m) =>
+                            formatModeOption(m, t("stage.resOrientationPortrait"))
+                          ),
                         ];
                         return (
                           <KrSelect

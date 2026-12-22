@@ -160,8 +160,14 @@ fn write_state(data_dir: &Path, state: &PersistedPortalState) -> Result<(), Stri
 }
 
 fn find_fallback_uid_key(entries: &HashMap<String, PortalTokenEntry>, key: &str) -> Option<String> {
-    let uid_prefix = key.strip_suffix(":generic")?;
-    let prefix = format!("{uid_prefix}:");
+    let mut parts = key.splitn(3, ':');
+    let scheme = parts.next()?;
+    let uid = parts.next()?;
+    if scheme != "uid" || uid.is_empty() {
+        return None;
+    }
+    let _de = parts.next()?;
+    let prefix = format!("uid:{uid}:");
     entries
         .iter()
         .filter(|(k, e)| {
@@ -174,8 +180,9 @@ fn find_fallback_uid_key(entries: &HashMap<String, PortalTokenEntry>, key: &str)
 }
 
 /// Loads `(restore_token, is_combined_mode)` for `key` if persisted.
-/// When `key` falls back to `uid:<uid>:generic` (stripped `XDG_CURRENT_DESKTOP`),
-/// falls back to the most recently updated non-empty entry for the same `uid`.
+/// Checks the exact `uid:<uid>:<de>` key first; when missing, falls back to the most recently
+/// updated non-empty entry for the same `uid` so `restore_token` survives desktop-name drift
+/// (e.g. `UKUI` vs `Kylin` vs `ukui-wayland` or stripped `XDG_CURRENT_DESKTOP`).
 pub fn load_restore_token(data_dir: &Path, key: &str) -> Option<(String, bool)> {
     if kuku_remote::portable::is_read_only_portable() {
         let g = ram_tokens().lock().ok()?;
@@ -204,8 +211,8 @@ pub fn load_restore_token(data_dir: &Path, key: &str) -> Option<(String, bool)> 
     Some((trimmed.to_owned(), entry.mode == "combined"))
 }
 
-/// Returns `true` if a non-empty `restore_token` is persisted for `key` (or same-UID fallback
-/// when `key` is `uid:<uid>:generic`).
+/// Returns `true` if a non-empty `restore_token` is persisted for `key` (or a same-UID fallback
+/// when the exact desktop key is absent).
 pub fn has_saved_restore_token(data_dir: &Path, key: &str) -> bool {
     if kuku_remote::portable::is_read_only_portable() {
         return ram_tokens()
@@ -300,10 +307,16 @@ pub fn clear_restore_token(data_dir: &Path, key: &str) -> Result<(), String> {
     }
     let _io_guard = state_io_lock().lock();
     let mut state = read_state(data_dir);
-    if state.entries.remove(key).is_some() {
+    let mut changed = state.entries.remove(key).is_some();
+    if !changed
+        && let Some(fallback_key) = find_fallback_uid_key(&state.entries, key)
+    {
+        changed = state.entries.remove(&fallback_key).is_some();
+    }
+    if changed {
         write_state(data_dir, &state)?;
     }
-    update_presence_cache(data_dir, key, false);
+    invalidate_presence_cache(data_dir);
     Ok(())
 }
 
@@ -312,8 +325,8 @@ pub fn clear_all_restore_tokens(data_dir: &Path) -> Result<(), String> {
     if let Ok(mut g) = ram_tokens().lock() {
         g.clear();
     }
-    invalidate_presence_cache(data_dir);
     if kuku_remote::portable::is_read_only_portable() {
+        invalidate_presence_cache(data_dir);
         return Ok(());
     }
     let _io_guard = state_io_lock().lock();
@@ -322,6 +335,7 @@ pub fn clear_all_restore_tokens(data_dir: &Path) -> Result<(), String> {
         fs::remove_file(&path)
             .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
     }
+    invalidate_presence_cache(data_dir);
     Ok(())
 }
 
@@ -410,6 +424,48 @@ mod tests {
 
         assert!(!has_saved_restore_token(&dir, "uid:2000:generic"));
         assert!(load_restore_token(&dir, "uid:2000:generic").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drifted_desktop_name_falls_back_to_latest_same_uid_token() {
+        let dir = temp_dir("drift_fb");
+        save_restore_token(&dir, "uid:1000:ukui", "combined", "tok-ukui-old")
+            .expect("save ukui");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        save_restore_token(&dir, "uid:1000:kylin", "screencast_only", "tok-kylin-new")
+            .expect("save kylin");
+        save_restore_token(&dir, "uid:1001:ukui-wayland", "combined", "tok-other-uid")
+            .expect("save other uid");
+
+        // Exact key always wins when present.
+        let (exact_tok, exact_combined) =
+            load_restore_token(&dir, "uid:1000:ukui").expect("exact ukui");
+        assert_eq!(exact_tok, "tok-ukui-old");
+        assert!(exact_combined);
+
+        // Drifted desktop key for the same UID falls back to the latest non-empty same-UID entry.
+        assert!(has_saved_restore_token(&dir, "uid:1000:ukui-wayland"));
+        let (fb_tok, fb_combined) =
+            load_restore_token(&dir, "uid:1000:ukui-wayland").expect("fallback drifted de");
+        assert_eq!(fb_tok, "tok-kylin-new");
+        assert!(!fb_combined);
+
+        // Different UID never leaks across users.
+        assert!(!has_saved_restore_token(&dir, "uid:2000:ukui-wayland"));
+        assert!(load_restore_token(&dir, "uid:2000:ukui-wayland").is_none());
+
+        // Clearing a drifted key must also remove the fallback token it resolved to.
+        clear_restore_token(&dir, "uid:1000:ukui-wayland").expect("clear drifted fallback");
+        assert_eq!(
+            load_restore_token(&dir, "uid:1000:ukui-wayland")
+                .map(|(t, _)| t),
+            Some("tok-ukui-old".to_owned()),
+            "fallback entry tok-kylin-new must be cleared"
+        );
+        clear_restore_token(&dir, "uid:1000:ukui-wayland").expect("clear remaining same-uid fallback");
+        assert!(load_restore_token(&dir, "uid:1000:ukui-wayland").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

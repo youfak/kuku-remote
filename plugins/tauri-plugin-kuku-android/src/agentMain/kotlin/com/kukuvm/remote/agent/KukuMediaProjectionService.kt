@@ -44,6 +44,8 @@ import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.kukuvm.remote.LanMulticastLockManager
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -75,18 +77,36 @@ data class EncodedAndroidH264Frame(
  */
 class KukuMediaProjectionService : Service() {
 
+    private val captureLifecycleLock = Any()
+    private val captureStopping = AtomicBoolean(false)
+    @Volatile
     private var projection: MediaProjection? = null
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    @Volatile
     private var mediaCodec: MediaCodec? = null
     private var codecInputSurface: Surface? = null
+    @Volatile
     private var captureThread: HandlerThread? = null
+    @Volatile
     private var captureHandler: Handler? = null
     private var encoderDrainThread: Thread? = null
+    private val encoderGeneration = AtomicLong(0L)
+    @Volatile
+    private var activeEncoderSessionRunning: AtomicBoolean? = null
+    private var rgbaScratchBuffer: ByteArray? = null
+    private var rowScratchBuffer: ByteArray? = null
+    private val audioCtrlLock = Any()
+    @Volatile
+    private var audioCtrlThread: HandlerThread? = null
+    @Volatile
+    private var audioCtrlHandler: Handler? = null
     private val audioStateLock = Any()
+    @Volatile
     private var audioRecord: AudioRecord? = null
     private var audioCaptureThread: Thread? = null
+    private val audioReleasedFlags = java.util.Collections.synchronizedMap(java.util.WeakHashMap<AudioRecord, AtomicBoolean>())
     private var displayListener: DisplayManager.DisplayListener? = null
     private var screenStateReceiver: BroadcastReceiver? = null
     private val userRequestedStop = AtomicBoolean(false)
@@ -128,10 +148,13 @@ class KukuMediaProjectionService : Service() {
     private var lastObservedRotation: Int = -1
 
     private val postWakeRecoverRunnable = Runnable {
-        if (!capturing.get() || !runningEncoder.get()) return@Runnable
+        if (!capturing.get() || captureStopping.get() || !runningEncoder.get()) return@Runnable
         if (!isDisplayInteractiveAndOn()) return@Runnable
         if (h264Sequence.get() == seqAtScreenOn.get()) {
             Log.i(TAG, "Post-wake MediaCodec recovery: rebuilding encoder onto existing VirtualDisplay")
+            if (preferH264.get()) {
+                h264RuntimeStalled.set(false)
+            }
             reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, shouldUseH264ForSession())
         }
     }
@@ -149,6 +172,7 @@ class KukuMediaProjectionService : Service() {
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         if (newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
+            h264RuntimeStalled.set(false)
             reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
         }
     }
@@ -172,8 +196,12 @@ class KukuMediaProjectionService : Service() {
     private val deferredShapeReconfigRunnable = Runnable {
         if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
+        val boundsChanged = newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi
+        if (boundsChanged) {
+            h264RuntimeStalled.set(false)
+        }
         val wantH264 = shouldUseH264ForSession()
-        if (newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi || h264Active.get() != wantH264) {
+        if (boundsChanged || h264Active.get() != wantH264) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
             reconfigureSurfaceImmediate(newW, newH, newDpi, wantH264)
         }
@@ -207,6 +235,16 @@ class KukuMediaProjectionService : Service() {
                 }
                 if (resultCode == Int.MIN_VALUE || dataIntent == null) {
                     if (!capturing.get()) {
+                        runCatching {
+                            ensureNotificationChannel()
+                            val fallbackNotice = buildAntiSpyNotification(
+                                activeCount = 0,
+                                peerLabel = null,
+                                activityLabel = null,
+                            )
+                            startForeground(NOTIFICATION_ID, fallbackNotice)
+                        }
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                         stopSelf()
                     }
                     return START_NOT_STICKY
@@ -266,7 +304,94 @@ class KukuMediaProjectionService : Service() {
 
     override fun onDestroy() {
         stopCaptureInternal()
+        shutdownAudioCtrlThread()
         super.onDestroy()
+    }
+
+    private fun ensureAudioCtrlHandler(): Handler? {
+        if (captureStopping.get()) return null
+        audioCtrlHandler?.let { existing ->
+            val t = audioCtrlThread
+            if (t != null && t.isAlive) return existing
+        }
+        synchronized(audioCtrlLock) {
+            if (captureStopping.get()) return null
+            audioCtrlHandler?.let { existing ->
+                val t = audioCtrlThread
+                if (t != null && t.isAlive) return existing
+            }
+            val t = HandlerThread("kuku-audio-capture-ctrl", Process.THREAD_PRIORITY_AUDIO).apply {
+                start()
+            }
+            val h = Handler(t.looper)
+            audioCtrlThread = t
+            audioCtrlHandler = h
+            return h
+        }
+    }
+
+    private fun postToAudioCtrl(action: () -> Unit) {
+        if (captureStopping.get()) return
+        val h = runCatching { ensureAudioCtrlHandler() }.getOrNull() ?: return
+        if (Thread.currentThread() === audioCtrlThread) {
+            action()
+        } else {
+            h.post(action)
+        }
+    }
+
+    private fun postToAudioCtrlIfAlive(action: () -> Unit): Boolean {
+        val h: Handler?
+        val t: HandlerThread?
+        synchronized(audioCtrlLock) {
+            h = audioCtrlHandler
+            t = audioCtrlThread
+        }
+        return if (h != null && t != null && t.isAlive) {
+            if (Thread.currentThread() === t) {
+                action()
+            } else {
+                h.post(action)
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun shutdownAudioCtrlThread() {
+        val oldThread: HandlerThread?
+        val oldHandler: Handler?
+        synchronized(audioCtrlLock) {
+            oldThread = audioCtrlThread
+            oldHandler = audioCtrlHandler
+            audioCtrlThread = null
+            audioCtrlHandler = null
+        }
+        if (oldHandler != null && oldThread != null && oldThread.isAlive) {
+            if (Thread.currentThread() === oldThread) {
+                stopAudioPlaybackCaptureOnly()
+                oldThread.quitSafely()
+            } else {
+                val latch = CountDownLatch(1)
+                val posted = oldHandler.post {
+                    try {
+                        stopAudioPlaybackCaptureOnly()
+                    } finally {
+                        oldThread.quitSafely()
+                        latch.countDown()
+                    }
+                }
+                if (posted) {
+                    runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
+                } else {
+                    oldThread.quitSafely()
+                }
+            }
+        } else {
+            stopAudioPlaybackCaptureOnly()
+            oldThread?.quitSafely()
+        }
     }
 
     private fun abortForegroundStartup() {
@@ -283,6 +408,7 @@ class KukuMediaProjectionService : Service() {
         dpi: Int,
     ) {
         stopCaptureInternal()
+        captureStopping.set(false)
         h264RuntimeStalled.set(false)
         userRequestedStop.set(false)
         cancelReauthRequiredNotification()
@@ -373,7 +499,7 @@ class KukuMediaProjectionService : Service() {
         pushNativeAgentStatus(true)
         registerDisplayRotationWatcher(handler)
         registerScreenStateWatcher()
-        ensureAudioPlaybackCaptureStarted()
+        postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
     }
 
     private fun registerScreenStateWatcher() {
@@ -383,17 +509,18 @@ class KukuMediaProjectionService : Service() {
                 if (!capturing.get()) return
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        captureHandler?.removeCallbacks(rotationReconfigRunnable)
-                        captureHandler?.removeCallbacks(settledRotationReconfigRunnable)
-                        captureHandler?.removeCallbacks(deferredShapeReconfigRunnable)
-                        captureHandler?.removeCallbacks(postWakeRecoverRunnable)
-                        stopAudioPlaybackCaptureOnly()
+                        val handler = captureHandler
+                        handler?.removeCallbacks(rotationReconfigRunnable)
+                        handler?.removeCallbacks(settledRotationReconfigRunnable)
+                        handler?.removeCallbacks(deferredShapeReconfigRunnable)
+                        handler?.removeCallbacks(postWakeRecoverRunnable)
+                        postToAudioCtrl { stopAudioPlaybackCaptureOnly() }
                         pushNativeAgentStatus(capturing.get())
                     }
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                         pushNativeAgentStatus(capturing.get())
                         if (KukuAccessibilityService.activeSessionCount() > 0) {
-                            ensureAudioPlaybackCaptureStarted()
+                            postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
                         }
                         val handler = captureHandler ?: return
                         seqAtScreenOn.set(h264Sequence.get())
@@ -439,7 +566,7 @@ class KukuMediaProjectionService : Service() {
      */
     private fun ensureAudioPlaybackCaptureStarted() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        if (!capturing.get()) return
+        if (!capturing.get() || captureStopping.get()) return
         if (KukuAccessibilityService.activeSessionCount() <= 0) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -448,17 +575,38 @@ class KukuMediaProjectionService : Service() {
         }
         val mediaProjection = projection ?: return
 
+        val staleRecord: AudioRecord?
+        val staleThread: Thread?
         synchronized(audioStateLock) {
             if (audioRecord != null && audioCaptureThread?.isAlive == true) {
                 return
             }
-            audioRecord?.let { stale ->
-                runCatching { stale.stop() }
-                runCatching { stale.release() }
-            }
+            staleRecord = audioRecord
+            staleThread = audioCaptureThread
             audioRecord = null
             audioCaptureThread = null
             audioActive.set(false)
+        }
+        if (staleRecord != null) {
+            runCatching { staleRecord.stop() }
+        }
+        staleThread?.interrupt()
+        if (staleThread != null && staleThread !== Thread.currentThread()) {
+            runCatching { staleThread.join(250L) }
+        }
+        if (staleRecord != null && (staleThread == null || !staleThread.isAlive)) {
+            if (audioReleasedFlags[staleRecord]?.compareAndSet(false, true) != false) {
+                runCatching { staleRecord.release() }
+            }
+        }
+
+        if (!capturing.get() || captureStopping.get() || KukuAccessibilityService.activeSessionCount() <= 0) {
+            return
+        }
+        synchronized(audioStateLock) {
+            if (audioRecord != null && audioCaptureThread?.isAlive == true) {
+                return
+            }
 
             var createdRecord: AudioRecord? = null
             try {
@@ -494,10 +642,12 @@ class KukuMediaProjectionService : Service() {
                     runCatching { rec.release() }
                     return
                 }
+                val releasedFlag = AtomicBoolean(false)
+                audioReleasedFlags[rec] = releasedFlag
                 audioRecord = rec
                 audioActive.set(true)
                 val t = Thread({
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                     // 480 stereo frames * 2 channels = 960 signed 16-bit samples (20ms @ 24_000 Hz)
                     val frameShorts = ShortArray(960)
                     try {
@@ -537,6 +687,9 @@ class KukuMediaProjectionService : Service() {
                     } finally {
                         if (audioRecord === rec) {
                             audioActive.set(false)
+                        }
+                        if (releasedFlag.compareAndSet(false, true)) {
+                            runCatching { rec.release() }
                         }
                     }
                 }, "kuku-audio-playback-cap")
@@ -623,60 +776,76 @@ class KukuMediaProjectionService : Service() {
     private fun reconfigureSurfaceForSize(width: Int, height: Int, useH264: Boolean) {
         val handler = captureHandler ?: return
         val dpi = currentDpi
-        handler.post {
+        if (useH264) {
+            h264RuntimeStalled.set(false)
+        }
+        if (Thread.currentThread() !== captureThread) {
+            handler.post {
+                reconfigureSurfaceImmediate(width, height, dpi, useH264)
+            }
+        } else {
             reconfigureSurfaceImmediate(width, height, dpi, useH264)
         }
     }
 
     private fun reconfigureSurfaceImmediate(width: Int, height: Int, dpi: Int, useH264: Boolean) {
-        if (!capturing.get()) return
-        val vd = virtualDisplay ?: return
-        // Android 14/15+ rule: NEVER recreate MediaProjection or call createVirtualDisplay twice!
-        // Detach the surface from the existing VirtualDisplay BEFORE releasing the old encoder
-        // so SurfaceFlinger never queues buffers into an abandoned BufferQueue during rotation.
-        runCatching { vd.surface = null }
-        stopEncoderAndReaderOnly()
-        val reqW = (width.coerceAtLeast(360)) and -2
-        val reqH = (height.coerceAtLeast(360)) and -2
-        val reqDpi = dpi.coerceIn(120, 640)
-        currentWidth = reqW
-        currentHeight = reqH
-        currentDpi = reqDpi
-        var newSurface: Surface? = setupActiveCaptureSurface(currentWidth, currentHeight, useH264)
-        if (newSurface == null) {
-            val alignW = (currentWidth and -16).coerceAtLeast(368)
-            val alignH = (currentHeight and -16).coerceAtLeast(368)
-            if (alignW != currentWidth || alignH != currentHeight) {
-                currentWidth = alignW
-                currentHeight = alignH
+        synchronized(captureLifecycleLock) {
+            if (!capturing.get() || captureStopping.get()) return
+            val vd = virtualDisplay ?: return
+            if (useH264) {
+                h264RuntimeStalled.set(false)
             }
-            Log.w(TAG, "Falling back to RGBA ImageReader capture for ${currentWidth}x${currentHeight}")
-            h264Active.set(false)
-            KukuNativeBridge.setH264Active(false)
-            newSurface = runCatching { startImageReaderCapture(currentWidth, currentHeight) }.getOrNull()
+            // Android 14/15+ rule: NEVER recreate MediaProjection or call createVirtualDisplay twice!
+            // Detach the surface from the existing VirtualDisplay BEFORE releasing the old encoder
+            // so SurfaceFlinger never queues buffers into an abandoned BufferQueue during rotation.
+            runCatching { vd.surface = null }
+            stopEncoderAndReaderOnly(notifyH264Inactive = !useH264)
+            val reqW = (width.coerceAtLeast(360)) and -2
+            val reqH = (height.coerceAtLeast(360)) and -2
+            val reqDpi = dpi.coerceIn(120, 640)
+            currentWidth = reqW
+            currentHeight = reqH
+            currentDpi = reqDpi
+            var newSurface: Surface? = setupActiveCaptureSurface(currentWidth, currentHeight, useH264)
+            if (newSurface == null) {
+                val alignW = (currentWidth and -16).coerceAtLeast(368)
+                val alignH = (currentHeight and -16).coerceAtLeast(368)
+                if (alignW != currentWidth || alignH != currentHeight) {
+                    currentWidth = alignW
+                    currentHeight = alignH
+                }
+                Log.w(TAG, "Falling back to RGBA ImageReader capture for ${currentWidth}x${currentHeight}")
+                h264Active.set(false)
+                KukuNativeBridge.setH264Active(false)
+                newSurface = runCatching { startImageReaderCapture(currentWidth, currentHeight) }.getOrNull()
+            }
+            val finalSurface = newSurface ?: run {
+                if (useH264) {
+                    h264Active.set(false)
+                    KukuNativeBridge.setH264Active(false)
+                }
+                lastRequestedWidth = 0
+                lastRequestedHeight = 0
+                lastRequestedDpi = 0
+                return
+            }
+            val attachResult = runCatching {
+                vd.resize(currentWidth, currentHeight, currentDpi)
+                vd.surface = finalSurface
+            }
+            if (attachResult.isFailure) {
+                Log.w(TAG, "VirtualDisplay resize/attach failed", attachResult.exceptionOrNull())
+                stopEncoderAndReaderOnly(notifyH264Inactive = true)
+                lastRequestedWidth = 0
+                lastRequestedHeight = 0
+                lastRequestedDpi = 0
+                return
+            }
+            lastRequestedWidth = reqW
+            lastRequestedHeight = reqH
+            lastRequestedDpi = reqDpi
+            captureHandler?.postDelayed({ requestSyncFrameInternal() }, 60L)
         }
-        val finalSurface = newSurface ?: run {
-            lastRequestedWidth = 0
-            lastRequestedHeight = 0
-            lastRequestedDpi = 0
-            return
-        }
-        val attachResult = runCatching {
-            vd.resize(currentWidth, currentHeight, currentDpi)
-            vd.surface = finalSurface
-        }
-        if (attachResult.isFailure) {
-            Log.w(TAG, "VirtualDisplay resize/attach failed", attachResult.exceptionOrNull())
-            stopEncoderAndReaderOnly()
-            lastRequestedWidth = 0
-            lastRequestedHeight = 0
-            lastRequestedDpi = 0
-            return
-        }
-        lastRequestedWidth = reqW
-        lastRequestedHeight = reqH
-        lastRequestedDpi = reqDpi
-        captureHandler?.postDelayed({ requestSyncFrameInternal() }, 60L)
     }
 
     private fun startHardwareVideoEncoder(width: Int, height: Int, tryHevc: Boolean): Surface? {
@@ -931,22 +1100,35 @@ class KukuMediaProjectionService : Service() {
                     }
                 }
             }
-            val surface = codec.createInputSurface()
-            codec.start()
+            var surface: Surface? = null
+            try {
+                surface = codec.createInputSurface()
+                codec.start()
+            } catch (t: Throwable) {
+                runCatching { surface?.release() }
+                throw t
+            }
 
             cachedSpsPps = null
             lastVclEmittedAtMs.set(0L)
+            val gen = encoderGeneration.incrementAndGet()
+            val sessionRunning = AtomicBoolean(true)
+            activeEncoderSessionRunning = sessionRunning
             mediaCodec = codec
             codecInputSurface = surface
             runningEncoder.set(true)
 
             val drain = Thread({
-                drainMediaCodecLoop(codec, width, height, isHevc)
+                drainMediaCodecLoop(codec, gen, sessionRunning, width, height, isHevc)
             }, "kuku-mediacodec-drain")
             drain.isDaemon = true
             drain.start()
             encoderDrainThread = drain
-            captureHandler?.postDelayed({ requestSyncFrameInternal() }, 100L)
+            captureHandler?.postDelayed({
+                if (encoderGeneration.get() == gen) {
+                    requestSyncFrameInternal()
+                }
+            }, 100L)
             surface
         } catch (_: Throwable) {
             runCatching { codec.release() }
@@ -978,14 +1160,22 @@ class KukuMediaProjectionService : Service() {
         return merged
     }
 
-    private fun drainMediaCodecLoop(codec: MediaCodec, width: Int, height: Int, isHevc: Boolean) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+    private fun drainMediaCodecLoop(
+        codec: MediaCodec,
+        gen: Long,
+        sessionRunning: AtomicBoolean,
+        width: Int,
+        height: Int,
+        isHevc: Boolean,
+    ) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val info = MediaCodec.BufferInfo()
         val startedAtMs = SystemClock.uptimeMillis()
         var emittedAnyVcl = false
-        while (runningEncoder.get()) {
+        var nudged = false
+        while (sessionRunning.get() && encoderGeneration.get() == gen && runningEncoder.get()) {
             val outIndex = try {
-                codec.dequeueOutputBuffer(info, 12_000L)
+                codec.dequeueOutputBuffer(info, 5_000L)
             } catch (_: Throwable) {
                 break
             }
@@ -997,19 +1187,30 @@ class KukuMediaProjectionService : Service() {
                             cachedSpsPps = csd
                         }
                     }
-                if (runningEncoder.get() &&
-                    lastVclEmittedAtMs.get() == 0L &&
-                    (SystemClock.uptimeMillis() - startedAtMs) >= 2_500L
-                ) {
-                    triggerH264RuntimeStallFallback(startedAtMs)
-                    break
+                if (sessionRunning.get() && encoderGeneration.get() == gen && !emittedAnyVcl) {
+                    val elapsedMs = SystemClock.uptimeMillis() - startedAtMs
+                    if (!nudged && elapsedMs >= 1_500L) {
+                        nudged = true
+                        captureHandler?.post {
+                            if (capturing.get() && encoderGeneration.get() == gen && runningEncoder.get()) {
+                                requestSyncFrameInternal()
+                            }
+                        }
+                    } else if (elapsedMs >= 4_000L) {
+                        triggerH264RuntimeStallFallback(gen, startedAtMs)
+                        break
+                    }
                 }
                 continue
             }
             if (outIndex >= 0) {
                 try {
                     val buf = codec.getOutputBuffer(outIndex)
-                    if (buf != null && info.size > 0) {
+                    if (buf != null &&
+                        info.offset >= 0 &&
+                        info.size > 0 &&
+                        info.offset.toLong() + info.size.toLong() <= buf.capacity().toLong()
+                    ) {
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
                         val chunk = ByteArray(info.size)
@@ -1044,20 +1245,32 @@ class KukuMediaProjectionService : Service() {
                             dispatchEncodedAccessUnit(width, height, isKey, isHevc, payload)
                         }
                     }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "MediaCodec drain output failed: ${t.message}")
+                    break
                 } finally {
                     runCatching { codec.releaseOutputBuffer(outIndex, false) }
                 }
-            } else if (runningEncoder.get() &&
-                lastVclEmittedAtMs.get() == 0L &&
-                (SystemClock.uptimeMillis() - startedAtMs) >= 2_500L
-            ) {
-                triggerH264RuntimeStallFallback(startedAtMs)
-                break
+            } else if (sessionRunning.get() && encoderGeneration.get() == gen && !emittedAnyVcl) {
+                val elapsedMs = SystemClock.uptimeMillis() - startedAtMs
+                if (!nudged && elapsedMs >= 1_500L) {
+                    nudged = true
+                    captureHandler?.post {
+                        if (capturing.get() && encoderGeneration.get() == gen && runningEncoder.get()) {
+                            requestSyncFrameInternal()
+                        }
+                    }
+                } else if (elapsedMs >= 4_000L) {
+                    triggerH264RuntimeStallFallback(gen, startedAtMs)
+                    break
+                }
             }
         }
     }
 
-    private fun triggerH264RuntimeStallFallback(startedAtMs: Long) {
+    private fun triggerH264RuntimeStallFallback(gen: Long, startedAtMs: Long) {
+        if (encoderGeneration.get() != gen || captureStopping.get() || !capturing.get()) return
+        if (!isDisplayInteractiveAndOn()) return
         val elapsedMs = SystemClock.uptimeMillis() - startedAtMs
         if (h264RuntimeStalled.compareAndSet(false, true)) {
             Log.w(
@@ -1065,7 +1278,7 @@ class KukuMediaProjectionService : Service() {
                 "MediaCodec 0-frame stall watchdog triggered after ${elapsedMs}ms; switching VirtualDisplay to RGBA ImageReader",
             )
             captureHandler?.post {
-                if (capturing.get()) {
+                if (capturing.get() && !captureStopping.get() && encoderGeneration.get() == gen) {
                     reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, useH264 = false)
                 }
             }
@@ -1182,48 +1395,105 @@ class KukuMediaProjectionService : Service() {
         return null
     }
 
+    private fun capRgbaFallbackSize(width: Int, height: Int): Pair<Int, Int> {
+        val rawW = width.coerceAtLeast(2)
+        val rawH = height.coerceAtLeast(2)
+        val longEdge = maxOf(rawW, rawH)
+        val shortEdge = minOf(rawW, rawH)
+        var scale = 1.0
+        if (longEdge > RGBA_FALLBACK_MAX_LONG_EDGE) {
+            scale = minOf(scale, RGBA_FALLBACK_MAX_LONG_EDGE.toDouble() / longEdge.toDouble())
+        }
+        if (shortEdge > RGBA_FALLBACK_MAX_SHORT_EDGE) {
+            scale = minOf(scale, RGBA_FALLBACK_MAX_SHORT_EDGE.toDouble() / shortEdge.toDouble())
+        }
+        val cappedW = ((rawW * scale).roundToInt().coerceAtLeast(2)) and -2
+        val cappedH = ((rawH * scale).roundToInt().coerceAtLeast(2)) and -2
+        return cappedW.coerceAtLeast(2) to cappedH.coerceAtLeast(2)
+    }
+
     private fun startImageReaderCapture(width: Int, height: Int): Surface {
+        val (capW, capH) = capRgbaFallbackSize(width, height)
+        currentWidth = capW
+        currentHeight = capH
         val handler = captureHandler
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         reader.setOnImageAvailableListener({ r ->
             var image: Image? = null
             try {
                 image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                extractLatestFrame(image, width, height)
+                extractLatestFrame(image, capW, capH)
+            } catch (t: Throwable) {
+                Log.w(TAG, "ImageReader frame failed: ${t.message}")
             } finally {
-                image?.close()
+                runCatching { image?.close() }
             }
         }, handler)
         imageReader = reader
         return reader.surface
     }
 
-    private fun stopEncoderAndReaderOnly() {
+    private fun releaseEncoderResources(
+        prevCodec: MediaCodec?,
+        prevSurface: Surface?,
+        prevReader: ImageReader?,
+        prevDrain: Thread?,
+    ) {
+        runCatching { prevCodec?.signalEndOfInputStream() }
+        prevDrain?.interrupt()
+        if (prevDrain != null && prevDrain !== Thread.currentThread()) {
+            runCatching { prevDrain.join(250L) }
+        }
+        runCatching { prevCodec?.stop() }
+        runCatching { prevCodec?.release() }
+        runCatching { prevSurface?.release() }
+        runCatching { prevReader?.close() }
+    }
+
+    private fun stopEncoderAndReaderOnly(notifyH264Inactive: Boolean = true) {
+        encoderGeneration.incrementAndGet()
+        activeEncoderSessionRunning?.set(false)
+        activeEncoderSessionRunning = null
         runningEncoder.set(false)
-        encoderDrainThread?.interrupt()
+        val prevDrain = encoderDrainThread
         encoderDrainThread = null
-        runCatching { mediaCodec?.stop() }
-        runCatching { mediaCodec?.release() }
+        val prevCodec = mediaCodec
         mediaCodec = null
-        runCatching { codecInputSurface?.release() }
+        val prevSurface = codecInputSurface
         codecInputSurface = null
-        runCatching { imageReader?.close() }
+        val prevReader = imageReader
         imageReader = null
+        releaseEncoderResources(prevCodec, prevSurface, prevReader, prevDrain)
+        rgbaScratchBuffer = null
+        rowScratchBuffer = null
         cachedSpsPps = null
-        h264Active.set(false)
-        KukuNativeBridge.setH264Active(false)
+        if (notifyH264Inactive) {
+            h264Active.set(false)
+            KukuNativeBridge.setH264Active(false)
+        }
     }
 
     private fun stopAudioPlaybackCaptureOnly() {
+        val rec: AudioRecord?
+        val t: Thread?
         synchronized(audioStateLock) {
             audioActive.set(false)
-            audioRecord?.let { rec ->
-                runCatching { rec.stop() }
+            rec = audioRecord
+            t = audioCaptureThread
+            audioRecord = null
+            audioCaptureThread = null
+        }
+        if (rec != null) {
+            runCatching { rec.stop() }
+        }
+        t?.interrupt()
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(250L) }
+        }
+        if (rec != null && (t == null || !t.isAlive)) {
+            if (audioReleasedFlags[rec]?.compareAndSet(false, true) != false) {
                 runCatching { rec.release() }
             }
-            audioRecord = null
-            audioCaptureThread?.interrupt()
-            audioCaptureThread = null
         }
         synchronized(audioLock) {
             audioQueue.clear()
@@ -1231,53 +1501,116 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun stopCaptureInternal() {
+        captureStopping.set(true)
         capturing.set(false)
-        captureStartedAtMs = 0L
-        lastObservedRotation = -1
-        capturedContentState = null
-        LanMulticastLockManager.releaseForService(applicationContext, SERVICE_MULTICAST_KEY)
-        pushNativeAgentStatus(false)
-        screenStateReceiver?.let { rec ->
+        val prevScreenReceiver: BroadcastReceiver?
+        val prevDisplayListener: DisplayManager.DisplayListener?
+        val prevHandler: Handler?
+        val prevThread: HandlerThread?
+        val prevVd: VirtualDisplay?
+        val prevProjection: MediaProjection?
+        val prevCallback: MediaProjection.Callback?
+        val prevCodec: MediaCodec?
+        val prevSurface: Surface?
+        val prevReader: ImageReader?
+        val prevDrain: Thread?
+        synchronized(captureLifecycleLock) {
+            captureStartedAtMs = 0L
+            lastObservedRotation = -1
+            capturedContentState = null
+            prevScreenReceiver = screenStateReceiver
+            screenStateReceiver = null
+            prevDisplayListener = displayListener
+            displayListener = null
+            prevHandler = captureHandler
+            prevThread = captureThread
+            captureHandler = null
+            captureThread = null
+            prevHandler?.removeCallbacksAndMessages(null)
+            encoderGeneration.incrementAndGet()
+            activeEncoderSessionRunning?.set(false)
+            activeEncoderSessionRunning = null
+            runningEncoder.set(false)
+            prevDrain = encoderDrainThread
+            encoderDrainThread = null
+            prevCodec = mediaCodec
+            mediaCodec = null
+            prevSurface = codecInputSurface
+            codecInputSurface = null
+            prevReader = imageReader
+            imageReader = null
+            prevVd = virtualDisplay
+            virtualDisplay = null
+            prevProjection = projection
+            prevCallback = mediaProjectionCallback
+            projection = null
+            mediaProjectionCallback = null
+            rgbaScratchBuffer = null
+            rowScratchBuffer = null
+            cachedSpsPps = null
+            h264Active.set(false)
+            cachedLatestIdr = null
+            synchronized(h264Lock) {
+                h264Queue.clear()
+            }
+            if (activeService === this) {
+                activeService = null
+            }
+        }
+        KukuNativeBridge.setH264Active(false)
+        val teardown = Runnable {
+            runCatching { prevVd?.surface = null }
+            releaseEncoderResources(prevCodec, prevSurface, prevReader, prevDrain)
+            runCatching { prevVd?.release() }
+            if (prevProjection != null && prevCallback != null) {
+                runCatching { prevProjection.unregisterCallback(prevCallback) }
+            }
+            runCatching { prevProjection?.stop() }
+        }
+        if (prevHandler != null && prevThread != null && prevThread.isAlive && Thread.currentThread() !== prevThread) {
+            val latch = CountDownLatch(1)
+            val posted = prevHandler.post {
+                try {
+                    teardown.run()
+                } finally {
+                    prevThread.quitSafely()
+                    latch.countDown()
+                }
+            }
+            if (posted) {
+                runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
+            } else {
+                teardown.run()
+                prevThread.quitSafely()
+            }
+        } else {
+            teardown.run()
+            prevThread?.quitSafely()
+        }
+        if (!postToAudioCtrlIfAlive { stopAudioPlaybackCaptureOnly() }) {
+            stopAudioPlaybackCaptureOnly()
+        }
+        prevScreenReceiver?.let { rec ->
             runCatching { unregisterReceiver(rec) }
         }
-        screenStateReceiver = null
-        captureHandler?.removeCallbacks(rotationReconfigRunnable)
-        captureHandler?.removeCallbacks(settledRotationReconfigRunnable)
-        captureHandler?.removeCallbacks(deferredShapeReconfigRunnable)
-        captureHandler?.removeCallbacks(postWakeRecoverRunnable)
-        displayListener?.let { listener ->
-            (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
-                ?.unregisterDisplayListener(listener)
+        prevDisplayListener?.let { listener ->
+            runCatching {
+                (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                    ?.unregisterDisplayListener(listener)
+            }
         }
-        displayListener = null
-        runCatching { virtualDisplay?.surface = null }
-        stopEncoderAndReaderOnly()
-        stopAudioPlaybackCaptureOnly()
-        virtualDisplay?.release()
-        virtualDisplay = null
-        val prevProjection = projection
-        val prevCallback = mediaProjectionCallback
-        projection = null
-        mediaProjectionCallback = null
-        if (prevProjection != null && prevCallback != null) {
-            runCatching { prevProjection.unregisterCallback(prevCallback) }
-        }
-        runCatching { prevProjection?.stop() }
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
-        cachedLatestIdr = null
-        synchronized(h264Lock) {
-            h264Queue.clear()
-        }
-        if (activeService === this) {
-            activeService = null
-        }
+        LanMulticastLockManager.releaseForService(applicationContext, SERVICE_MULTICAST_KEY)
+        pushNativeAgentStatus(false)
     }
 
     private fun requestSyncFrameInternal() {
-        ensureAudioPlaybackCaptureStarted()
+        val handler = captureHandler ?: return
+        if (Thread.currentThread() !== captureThread) {
+            handler.post { requestSyncFrameInternal() }
+            return
+        }
         val codec = mediaCodec ?: return
+        val activeGen = encoderGeneration.get()
         runCatching {
             val params = Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
@@ -1297,52 +1630,47 @@ class KukuMediaProjectionService : Service() {
             if (now - prevNudge < 50L || !lastStaticNudgeAtMs.compareAndSet(prevNudge, now)) {
                 return
             }
-            val handler = captureHandler ?: return
-            handler.post {
-                if (!capturing.get() || !runningEncoder.get()) return@post
-                val seqBefore = h264Sequence.get()
-                val activeCodec = mediaCodec ?: return@post
-                runCatching {
-                    activeCodec.setParameters(
-                        Bundle().apply {
-                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                        },
-                    )
-                }
-                val vd = virtualDisplay
-                val w = currentWidth
-                val h = currentHeight
-                val dpi = currentDpi
-                if (vd != null && w > 0 && h > 0) {
-                    val nudgeDpi = if (dpi < 640) dpi + 1 else dpi - 1
-                    runCatching { vd.resize(w, h, nudgeDpi) }
-                    handler.postDelayed({
-                        if (capturing.get() && virtualDisplay === vd && currentWidth == w && currentHeight == h) {
-                            runCatching { vd.resize(w, h, currentDpi) }
-                        }
-                    }, 16L)
-                }
+            val seqBefore = h264Sequence.get()
+            val vd = virtualDisplay
+            val w = currentWidth
+            val h = currentHeight
+            val dpi = currentDpi
+            if (vd != null && w > 0 && h > 0) {
+                val nudgeDpi = if (dpi < 640) dpi + 1 else dpi - 1
+                runCatching { vd.resize(w, h, nudgeDpi) }
                 handler.postDelayed({
-                    if (!capturing.get() || !runningEncoder.get()) return@postDelayed
-                    if (h264Sequence.get() == seqBefore) {
-                        val cached = cachedLatestIdr
-                        if (cached != null &&
-                            cached.width == currentWidth &&
-                            cached.height == currentHeight &&
-                            cached.isHevc == preferHevc.get() &&
-                            cached.annexB.isNotEmpty()
-                        ) {
-                            dispatchEncodedAccessUnit(
-                                cached.width,
-                                cached.height,
-                                isKey = true,
-                                isHevc = cached.isHevc,
-                                payload = cached.annexB,
-                            )
-                        }
+                    if (capturing.get() &&
+                        encoderGeneration.get() == activeGen &&
+                        virtualDisplay === vd &&
+                        currentWidth == w &&
+                        currentHeight == h
+                    ) {
+                        runCatching { vd.resize(w, h, currentDpi) }
                     }
-                }, 35L)
+                }, 16L)
             }
+            handler.postDelayed({
+                if (!capturing.get() || !runningEncoder.get() || encoderGeneration.get() != activeGen) {
+                    return@postDelayed
+                }
+                if (h264Sequence.get() == seqBefore) {
+                    val cached = cachedLatestIdr
+                    if (cached != null &&
+                        cached.width == currentWidth &&
+                        cached.height == currentHeight &&
+                        cached.isHevc == preferHevc.get() &&
+                        cached.annexB.isNotEmpty()
+                    ) {
+                        dispatchEncodedAccessUnit(
+                            cached.width,
+                            cached.height,
+                            isKey = true,
+                            isHevc = cached.isHevc,
+                            payload = cached.annexB,
+                        )
+                    }
+                }
+            }, 35L)
         }
     }
 
@@ -1350,12 +1678,20 @@ class KukuMediaProjectionService : Service() {
         val clamped = bitrateBps.coerceIn(400_000, 50_000_000)
         if (kotlin.math.abs(clamped - targetBitrateBps.get()) < 24_000) return
         targetBitrateBps.set(clamped)
-        val codec = mediaCodec ?: return
-        runCatching {
-            val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+        val handler = captureHandler ?: return
+        val apply = Runnable {
+            val codec = mediaCodec ?: return@Runnable
+            runCatching {
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBitrateBps.get())
+                }
+                codec.setParameters(params)
             }
-            codec.setParameters(params)
+        }
+        if (Thread.currentThread() !== captureThread) {
+            handler.post(apply)
+        } else {
+            apply.run()
         }
     }
 
@@ -1382,19 +1718,28 @@ class KukuMediaProjectionService : Service() {
             val normFps = fps.coerceIn(15, 120)
             val prevFps = targetFps.getAndSet(normFps)
             if (prevFps != normFps) {
-                mediaCodec?.let { codec ->
+                val handler = captureHandler
+                val applyFps = Runnable {
+                    val codec = mediaCodec ?: return@Runnable
                     val mime = if (preferHevc.get()) {
                         MediaFormat.MIMETYPE_VIDEO_HEVC
                     } else {
                         MediaFormat.MIMETYPE_VIDEO_AVC
                     }
-                    val effFps = clampEncoderFpsForCodec(codec, mime, currentWidth, currentHeight, normFps)
+                    val effFps = clampEncoderFpsForCodec(codec, mime, currentWidth, currentHeight, targetFps.get())
                     runCatching {
                         codec.setParameters(
                             Bundle().apply {
                                 putInt(MediaFormat.KEY_OPERATING_RATE, effFps)
                             },
                         )
+                    }
+                }
+                if (handler != null) {
+                    if (Thread.currentThread() !== captureThread) {
+                        handler.post(applyFps)
+                    } else {
+                        applyFps.run()
                     }
                 }
             }
@@ -1408,6 +1753,7 @@ class KukuMediaProjectionService : Service() {
                 val (newW, newH, newDpi) = computeEvenCaptureBounds()
                 if (newW != lastRequestedWidth || newH != lastRequestedHeight || hevcChanged) {
                     lastShapeReconfigMs = now
+                    h264RuntimeStalled.set(false)
                     handler?.post {
                         reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
                     }
@@ -1422,9 +1768,10 @@ class KukuMediaProjectionService : Service() {
 
     private fun setCaptureModeInternal(useH264: Boolean) {
         val prev = preferH264.getAndSet(useH264)
+        val wasStalled = if (useH264) h264RuntimeStalled.getAndSet(false) else false
+        if (prev == useH264 && !wasStalled) return
         if (!capturing.get()) return
         val effective = useH264 && !h264RuntimeStalled.get()
-        if (prev == useH264 && h264Active.get() == effective) return
         reconfigureSurfaceForSize(currentWidth, currentHeight, effective)
     }
 
@@ -1434,12 +1781,16 @@ class KukuMediaProjectionService : Service() {
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val expectedRowBytes = width * pixelStride
-        val rgba = ByteArray(width * height * 4)
+        val requiredBytes = width * height * 4
+        val rgba = rgbaScratchBuffer?.takeIf { it.size == requiredBytes }
+            ?: ByteArray(requiredBytes).also { rgbaScratchBuffer = it }
 
         if (rowStride == expectedRowBytes && pixelStride == 4) {
-            buffer.get(rgba, 0, rgba.size)
+            val copyLen = minOf(requiredBytes, buffer.remaining())
+            buffer.get(rgba, 0, copyLen)
         } else {
-            val rowScratch = ByteArray(rowStride)
+            val rowScratch = rowScratchBuffer?.takeIf { it.size >= rowStride }
+                ?: ByteArray(rowStride).also { rowScratchBuffer = it }
             for (row in 0 until height) {
                 val copyLen = minOf(rowStride, buffer.remaining())
                 buffer.get(rowScratch, 0, copyLen)
@@ -1447,11 +1798,21 @@ class KukuMediaProjectionService : Service() {
             }
         }
 
-        synchronized(frameLock) {
-            latestRgbaFrame = rgba
+        if (SensitiveAppPrivacyShield.isShieldActive()) {
+            return
+        }
+        if (KukuNativeBridge.onRgbaFrame(width, height, 0, rgba)) {
             latestWidth = width
             latestHeight = height
             frameSequence.incrementAndGet()
+        } else {
+            val copy = rgba.copyOf()
+            synchronized(frameLock) {
+                latestRgbaFrame = copy
+                latestWidth = width
+                latestHeight = height
+                frameSequence.incrementAndGet()
+            }
         }
     }
 
@@ -1571,13 +1932,15 @@ class KukuMediaProjectionService : Service() {
     private var lastNotifiedSig: String = ""
 
     private fun updateNoticeInternal(activeCount: Int, peerLabel: String, activityLabel: String) {
-        if (!capturing.get()) return
+        if (!capturing.get() || captureStopping.get()) return
         if (activeCount > 0) {
-            ensureAudioPlaybackCaptureStarted()
+            postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
         } else {
             // Release idle AudioRecord when 0 controllers are connected, while keeping
             // MediaProjection + VirtualDisplay alive so Android 14+ single-use token persists.
-            stopAudioPlaybackCaptureOnly()
+            if (audioCtrlHandler != null) {
+                postToAudioCtrl { stopAudioPlaybackCaptureOnly() }
+            }
         }
         val sig = "$activeCount|${peerLabel.trim()}"
         if (sig == lastNotifiedSig) return
@@ -1611,6 +1974,8 @@ class KukuMediaProjectionService : Service() {
         private const val NOTIFICATION_ID = 4401
         private const val REAUTH_NOTIFICATION_ID = 4402
         private const val SERVICE_MULTICAST_KEY = "media-projection"
+        private const val RGBA_FALLBACK_MAX_SHORT_EDGE = 720
+        private const val RGBA_FALLBACK_MAX_LONG_EDGE = 1280
 
         @Volatile
         private var activeService: KukuMediaProjectionService? = null
@@ -1676,7 +2041,8 @@ class KukuMediaProjectionService : Service() {
         fun isAudioCaptureActive(): Boolean = audioActive.get()
 
         fun ensureAudioCapture() {
-            activeService?.ensureAudioPlaybackCaptureStarted()
+            val svc = activeService ?: return
+            svc.postToAudioCtrl { svc.ensureAudioPlaybackCaptureStarted() }
         }
 
         fun latestFrameSeq(): Long = frameSequence.get()
@@ -1917,11 +2283,13 @@ class KukuMediaProjectionService : Service() {
         }
 
         fun requestStop(context: Context) {
-            context.startService(
-                Intent(context, KukuMediaProjectionService::class.java).apply {
-                    action = ACTION_STOP_CAPTURE
-                },
-            )
+            runCatching {
+                context.startService(
+                    Intent(context, KukuMediaProjectionService::class.java).apply {
+                        action = ACTION_STOP_CAPTURE
+                    },
+                )
+            }
         }
     }
 }

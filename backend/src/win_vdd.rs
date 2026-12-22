@@ -279,11 +279,23 @@ pub fn render_vdd_settings_xml_with_swapchain(
     let mut modes: Vec<(u32, u32, u32)> = vec![
         (1280, 720, 60),
         (1280, 800, 60),
+        (1366, 768, 60),
+        (1440, 900, 60),
         (1600, 900, 60),
+        (1680, 1050, 60),
         (1920, 1080, 60),
         (1920, 1200, 60),
+        (2048, 1152, 60),
+        (2048, 1280, 60),
+        (2160, 1440, 60),
+        (2240, 1400, 60),
+        (2304, 1440, 60),
+        (2560, 1080, 60),
         (2560, 1440, 60),
         (2560, 1600, 60),
+        (2880, 1800, 60),
+        (3000, 2000, 60),
+        (3440, 1440, 60),
         (3840, 2160, 60),
     ];
 
@@ -2674,6 +2686,19 @@ mod tests {
         assert!(xml.contains("<width>2360</width>"));
         assert!(xml.contains("<height>1640</height>"));
         assert!(xml.contains("<refresh_rate>120</refresh_rate>"));
+        for (w, h) in [
+            (2048, 1152),
+            (2048, 1280),
+            (2240, 1400),
+            (2304, 1440),
+            (2560, 1080),
+            (3000, 2000),
+        ] {
+            assert!(
+                xml.contains(&format!("<width>{w}</width>\n            <height>{h}</height>")),
+                "missing default VDD preset {w}x{h}"
+            );
+        }
 
         assert!(!should_enable_d3d12_swapchain_for_build(17_763));
         assert!(should_enable_d3d12_swapchain_for_build(19_041));
@@ -2688,13 +2713,14 @@ mod tests {
         assert!(legacy_xml.contains("<friendlyname>default</friendlyname>"));
         assert!(legacy_xml.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
 
-        // Duplicate mode injection should be a no-op (`None`)
+        // Duplicate mode injection (custom or built-in preset like 2160x1440) should be a no-op (`None`)
         assert!(inject_custom_mode_into_existing_vdd_xml(&xml, 2360, 1640, 120).is_none());
+        assert!(inject_custom_mode_into_existing_vdd_xml(&xml, 2160, 1440, 90).is_none());
 
-        // New mode injection preserves XML and inserts before `</resolutions>`
-        let updated = inject_custom_mode_into_existing_vdd_xml(&xml, 2160, 1440, 90).unwrap();
-        assert!(updated.contains("<width>2160</width>"));
-        assert!(updated.contains("<height>1440</height>"));
+        // New custom mode injection preserves XML and inserts before `</resolutions>`
+        let updated = inject_custom_mode_into_existing_vdd_xml(&xml, 2480, 2200, 90).unwrap();
+        assert!(updated.contains("<width>2480</width>"));
+        assert!(updated.contains("<height>2200</height>"));
     }
 
     #[test]

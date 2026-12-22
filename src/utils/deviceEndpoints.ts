@@ -64,9 +64,28 @@ function splitHostPort(raw: string): { host: string; port: number | null; isIpv6
   return { host: stripped, port: null, isIpv6: true };
 }
 
+function isNonFakeIpIpv6Ula(raw: string): boolean {
+  const parsed = splitHostPort(raw);
+  if (!parsed || !parsed.isIpv6) return false;
+  const host = parsed.host.split("%")[0].trim().toLowerCase();
+  return /^f[cd][0-9a-f]{2}:/.test(host) && !host.startsWith("fdfe:dcba:");
+}
+
+export function isEphemeralUdpWanEndpoint(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith("udp://")) return false;
+  return (
+    !isLanEndpointAddr(trimmed) &&
+    !isOverlayMeshAddr(trimmed) &&
+    !isNonFakeIpIpv6Ula(trimmed)
+  );
+}
+
 export function normalizeEndpointDialAddr(raw: string, defaultPort = DEFAULT_KRP_PORT): string | null {
   const trimmed = raw.trim();
-  if (!trimmed || isRelayOrVirtualEndpoint(trimmed)) return null;
+  if (!trimmed || isRelayOrVirtualEndpoint(trimmed) || isEphemeralUdpWanEndpoint(trimmed)) {
+    return null;
+  }
   const parsed = splitHostPort(trimmed);
   if (!parsed) return null;
   const effectivePort = parsed.port ?? (defaultPort > 0 ? defaultPort : DEFAULT_KRP_PORT);
@@ -136,7 +155,8 @@ export function collectDeviceEndpointCandidates(
   const activeCanonical =
     opts.connectedHost?.connected &&
     opts.connectedHost.transport_kind === "direct_p2p" &&
-    !isRelayOrVirtualEndpoint(opts.connectedHost.addr)
+    !isRelayOrVirtualEndpoint(opts.connectedHost.addr) &&
+    !isEphemeralUdpWanEndpoint(opts.connectedHost.addr)
       ? normalizeEndpointDialAddr(opts.connectedHost.addr, defaultPort)
       : null;
 
@@ -144,7 +164,7 @@ export function collectDeviceEndpointCandidates(
   const register = (raw: string | null | undefined, source: { isCustom?: boolean; isWan?: boolean } = {}) => {
     if (!raw) return;
     const trimmed = raw.trim();
-    if (!trimmed || isRelayOrVirtualEndpoint(trimmed)) return;
+    if (!trimmed || isRelayOrVirtualEndpoint(trimmed) || isEphemeralUdpWanEndpoint(trimmed)) return;
     const parsed = splitHostPort(trimmed);
     if (!parsed) return;
     const canonical = normalizeEndpointDialAddr(trimmed, defaultPort);
@@ -191,7 +211,11 @@ export function collectDeviceEndpointCandidates(
   }
 
   if (opts.bookmark) {
-    if (opts.bookmark.addr && !isRelayOrVirtualEndpoint(opts.bookmark.addr)) {
+    if (
+      opts.bookmark.addr &&
+      !isRelayOrVirtualEndpoint(opts.bookmark.addr) &&
+      !isEphemeralUdpWanEndpoint(opts.bookmark.addr)
+    ) {
       register(opts.bookmark.addr, { isCustom: true });
     }
     for (const ep of opts.bookmark.endpoints ?? []) {

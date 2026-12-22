@@ -2656,6 +2656,7 @@ pub struct KrpRemoteClient {
     last_stream_sub_ms: AtomicU64,
     last_udp_video_rx_ms: AtomicU64,
     last_udp_video_frag_rx_ms: AtomicU64,
+    first_orphan_frag_ms: AtomicU64,
     last_input_sent_ms: AtomicU64,
     last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
@@ -2694,7 +2695,7 @@ pub struct KrpRemoteClient {
 }
 
 const CLIENT_UDP_ROUND1_COOLDOWN_MS: u64 = 30_000;
-const CLIENT_UDP_HEALTHY_RESET_MS: u64 = 10_000;
+const CLIENT_UDP_HEALTHY_RESET_MS: u64 = 60_000;
 
 #[inline]
 fn is_reliable_stream_video_active(now_ms: u64, last_v_ms: u64, last_tcp_v_ms: u64) -> bool {
@@ -2758,30 +2759,36 @@ fn should_send_probe_ack_rx_confirm(
         && (last_confirm_ms == 0 || now_ms.saturating_sub(last_confirm_ms) >= 1_000)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_demote_udp_on_post_activation_drought(
     now_ms: u64,
     act_ms: u64,
     sub_ms: u64,
     last_v_ms: u64,
     last_frag_ms: u64,
+    first_orphan_frag_ms: u64,
     last_req_ms: u64,
     last_tcp_v_ms: u64,
 ) -> bool {
     if is_reliable_stream_video_active(now_ms, last_v_ms, last_tcp_v_ms) {
         return false;
     }
+    let baseline_ms = act_ms.max(sub_ms);
     let frag_drought = last_v_ms > 0
         && now_ms.saturating_sub(last_v_ms) >= 2_500
+        && first_orphan_frag_ms > 0
+        && first_orphan_frag_ms >= last_v_ms
+        && first_orphan_frag_ms >= baseline_ms
         && last_frag_ms > last_v_ms
-        && last_frag_ms >= act_ms.max(sub_ms)
+        && last_frag_ms >= baseline_ms
         && now_ms.saturating_sub(last_frag_ms) <= 1_200
-        && last_frag_ms.saturating_sub(last_v_ms) >= 1_000;
+        && last_frag_ms.saturating_sub(first_orphan_frag_ms) >= 1_000;
     let req_age_ms = now_ms.saturating_sub(last_req_ms);
     let active_silence = last_v_ms > 0
-        && last_v_ms >= act_ms.max(sub_ms)
+        && last_v_ms >= baseline_ms
         && now_ms.saturating_sub(last_v_ms) >= 3_000
         && last_req_ms > last_v_ms
-        && last_req_ms >= act_ms.max(sub_ms)
+        && last_req_ms >= baseline_ms
         && (1_500..=4_000).contains(&req_age_ms);
     frag_drought || active_silence
 }
@@ -4263,6 +4270,7 @@ impl KrpRemoteClient {
             last_stream_sub_ms: AtomicU64::new(0),
             last_udp_video_rx_ms: AtomicU64::new(0),
             last_udp_video_frag_rx_ms: AtomicU64::new(0),
+            first_orphan_frag_ms: AtomicU64::new(0),
             last_input_sent_ms: AtomicU64::new(0),
             last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
@@ -4329,6 +4337,8 @@ impl KrpRemoteClient {
                                 let act_ms = cli_bh.udp_activated_at_ms.load(Ordering::Relaxed);
                                 let last_frag_ms =
                                     cli_bh.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
+                                let first_orphan_frag_ms =
+                                    cli_bh.first_orphan_frag_ms.load(Ordering::Relaxed);
                                 let tcp_frames_rx =
                                     cli_bh.tcp_video_frames_rx.load(Ordering::Relaxed);
                                 let tcp_frames_at_act =
@@ -4376,6 +4386,7 @@ impl KrpRemoteClient {
                                     sub_ms,
                                     last_v_ms,
                                     last_frag_ms,
+                                    first_orphan_frag_ms,
                                     cli_bh
                                         .last_input_sent_ms
                                         .load(Ordering::Relaxed)
@@ -4383,7 +4394,7 @@ impl KrpRemoteClient {
                                     cli_bh.last_tcp_video_rx_ms.load(Ordering::Relaxed),
                                 ) {
                                     demote_reason = Some(format!(
-                                        "post-activation UDP video drought ({}ms without complete frame, last_frag_ms={last_frag_ms} last_v_ms={last_v_ms})",
+                                        "post-activation UDP video drought ({}ms without complete frame, last_frag_ms={last_frag_ms} first_orphan_frag_ms={first_orphan_frag_ms} last_v_ms={last_v_ms})",
                                         now_ms.saturating_sub(last_v_ms),
                                     ));
                                 } else {
@@ -4784,6 +4795,7 @@ impl KrpRemoteClient {
                             {
                                 if reasm.has_inflight() {
                                     reasm.reset();
+                                    cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                     cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                                 }
                                 return;
@@ -4792,6 +4804,7 @@ impl KrpRemoteClient {
                             if cur_epoch != *observed_reasm_epoch {
                                 *observed_reasm_epoch = cur_epoch;
                                 reasm.reset();
+                                cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                 cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                             }
                             let outcome = reasm.push_datagram(kind, plain, Instant::now());
@@ -4830,11 +4843,26 @@ impl KrpRemoteClient {
                                 cli_udp
                                     .last_udp_video_rx_ms
                                     .store(cur_mono_ms, Ordering::Relaxed);
+                                cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                 ingest_inbound_video_packet(&cli_udp, &full_pkt);
                             } else if reasm.has_inflight() {
-                                cli_udp
+                                let prev_frag_ms = cli_udp
                                     .last_udp_video_frag_rx_ms
-                                    .store(cur_mono_ms, Ordering::Relaxed);
+                                    .swap(cur_mono_ms, Ordering::Relaxed);
+                                let last_v = cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                                let cur_first =
+                                    cli_udp.first_orphan_frag_ms.load(Ordering::Relaxed);
+                                if cur_first == 0
+                                    || cur_first < last_v
+                                    || cur_mono_ms.saturating_sub(prev_frag_ms) > 2_500
+                                {
+                                    let _ = cli_udp.first_orphan_frag_ms.compare_exchange(
+                                        cur_first,
+                                        cur_mono_ms,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                             }
                         }
                         _ => {}
@@ -4859,11 +4887,15 @@ impl KrpRemoteClient {
                                 cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
                             if is_udp_video_demoted_at(demoted_until, cur_mono_ms) {
                                 reasm.reset();
+                                cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                 cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                                 continue;
                             }
                             let rtt = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
                             let tlp_nacks = reasm.poll_tail_loss_nacks(Instant::now(), rtt);
+                            if !reasm.has_inflight() {
+                                cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
+                            }
                             cli_udp
                                 .frames
                                 .set_reasm_oldest_inflight_seq(reasm.oldest_inflight_seq());
@@ -5847,6 +5879,7 @@ impl KrpRemoteClient {
     }
 
     fn clear_all_stores_reasm_inflight(&self) {
+        self.first_orphan_frag_ms.store(0, Ordering::Relaxed);
         self.frames.set_reasm_oldest_inflight_seq(0);
         if let Ok(map) = self.slot_frames.lock() {
             for store in map.values() {
@@ -5959,6 +5992,7 @@ impl KrpRemoteClient {
             None | Some(0) => {
                 let sub_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
                 self.last_stream_sub_ms.store(sub_ms, Ordering::Relaxed);
+                self.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                 if let Ok(mut lb) = self.last_bound_input_target.lock() {
                     *lb = None;
                 }
@@ -6031,6 +6065,7 @@ impl KrpRemoteClient {
                 } else {
                     let sub_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
                     self.last_stream_sub_ms.store(sub_ms, Ordering::Relaxed);
+                    self.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                     if let Ok(mut lb) = self.last_bound_input_target.lock() {
                         *lb = None;
                     }
@@ -6372,6 +6407,7 @@ impl KrpRemoteClient {
         }
         let sub_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         self.last_stream_sub_ms.store(sub_ms, Ordering::Relaxed);
+        self.first_orphan_frag_ms.store(0, Ordering::Relaxed);
         self.pure_tile_lite_active.store(false, Ordering::Relaxed);
         if let Ok(mut lb) = self.last_bound_input_target.lock() {
             *lb = None;
@@ -7048,6 +7084,7 @@ impl KrpRemoteClient {
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
         self.udp_active.store(false, Ordering::Relaxed);
+        self.first_orphan_frag_ms.store(0, Ordering::Relaxed);
         let _ = self.close_local_port_forward(None);
         self.abort_all_tunnel_streams();
         if let Ok(mut q) = self.rpc_waiters.lock() {
@@ -7446,6 +7483,30 @@ impl KrpRemoteClient {
         .await
     }
 
+    fn effective_controller_bitrate_cap_kbps(&self, requested_kbps: Option<u32>) -> Option<u32> {
+        let ov = crate::net_profile::get_local_network_profile_override();
+        let local_ctrl_cap = match self.transport_kind {
+            TransportPathKind::OfficialRelay => ov.relay_auto_bitrate_kbps,
+            TransportPathKind::SelfHostedRelay => ov.lan_auto_bitrate_kbps,
+            TransportPathKind::DirectP2p => {
+                if self.is_local_lan_session() {
+                    ov.lan_auto_bitrate_kbps
+                } else {
+                    ov.wan_p2p_auto_bitrate_kbps
+                }
+            }
+        };
+        match (
+            requested_kbps.filter(|&k| k > 0),
+            local_ctrl_cap.filter(|&k| k > 0),
+        ) {
+            (Some(req), Some(cap)) => Some(req.min(cap)),
+            (Some(req), None) => Some(req),
+            (None, Some(cap)) => Some(cap),
+            (None, None) => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn set_stream_quality_with_codec(
         &self,
@@ -7477,6 +7538,7 @@ impl KrpRemoteClient {
         }
         let is_lan_or_private =
             self.is_local_lan_session() || self.transport_kind == TransportPathKind::SelfHostedRelay;
+        let eff_bitrate_kbps = self.effective_controller_bitrate_cap_kbps(bitrate_kbps);
         let clamped_fps = max_fps
             .filter(|&f| f > 0)
             .map(|f| self.cached_policy().effective_fps(f, is_lan_or_private));
@@ -7493,7 +7555,7 @@ impl KrpRemoteClient {
                     preset,
                     max_fps: clamped_fps,
                     max_height_px: clean_height,
-                    bitrate_kbps,
+                    bitrate_kbps: eff_bitrate_kbps,
                     dynamic_fps,
                     yuv444,
                     data_saver: wire_saver,
@@ -7515,7 +7577,7 @@ impl KrpRemoteClient {
                         preset,
                         max_fps: clamped_fps,
                         max_height_px: clean_height,
-                        bitrate_kbps,
+                        bitrate_kbps: eff_bitrate_kbps,
                         dynamic_fps,
                         yuv444,
                         data_saver: wire_saver,
@@ -7539,7 +7601,7 @@ impl KrpRemoteClient {
                         || err.contains("original")) =>
             {
                 let fallback_h = clean_height.or(Some(2160));
-                let fallback_br = bitrate_kbps.or(Some(45_000));
+                let fallback_br = eff_bitrate_kbps.or(Some(45_000));
                 if let Ok(mut q) = self.active_quality.lock() {
                     let eff_yuv = yuv444.or_else(|| q.as_ref().and_then(|prev| prev.6));
                     let prev_saver = eff_saver.or_else(|| q.as_ref().and_then(|prev| prev.7));
@@ -7548,7 +7610,7 @@ impl KrpRemoteClient {
                         StreamQualityPreset::Ultra,
                         max_fps,
                         fallback_h,
-                        fallback_br,
+                        bitrate_kbps,
                         dynamic_fps,
                         eff_yuv,
                         prev_saver,
@@ -7614,11 +7676,11 @@ impl KrpRemoteClient {
                         },
                         Some(clamped_fps.unwrap_or(30).min(30)),
                         Some(clean_height.unwrap_or(1080).min(1080)),
-                        Some(bitrate_kbps.unwrap_or(2_200).min(3_500)),
+                        Some(eff_bitrate_kbps.unwrap_or(2_200).min(3_500)),
                         None,
                     )
                 } else {
-                    (preset, clamped_fps, clean_height, bitrate_kbps, None)
+                    (preset, clamped_fps, clean_height, eff_bitrate_kbps, None)
                 };
                 self.call_rpc(
                     KrpRpcRequest::SetStreamQuality {
@@ -12234,45 +12296,71 @@ mod tests {
 
         // Post-activation UDP drought breaker: idle silence and a single isolated fragment
         // followed by a static desktop must NOT demote, while continuous partial fragments
-        // spanning >= 1.0s and still arriving within 1.2s MUST demote.
+        // spanning >= 1.0s since `first_orphan_frag_ms` and still arriving within 1.2s MUST demote.
         assert!(!should_demote_udp_on_post_activation_drought(
-            5_000, 500, 500, 1_000, 1_000, 0, 0
+            5_000, 500, 500, 1_000, 1_000, 0, 0, 0
         ));
         assert!(!should_demote_udp_on_post_activation_drought(
-            3_400, 500, 500, 1_000, 2_500, 0, 0
+            3_400, 500, 500, 1_000, 2_500, 2_500, 0, 0
         ));
         assert!(should_demote_udp_on_post_activation_drought(
-            3_500, 500, 500, 1_000, 2_500, 0, 0
+            3_500, 500, 500, 1_000, 2_500, 1_500, 0, 0
         ));
         assert!(!should_demote_udp_on_post_activation_drought(
-            102_700, 50_000, 50_000, 100_000, 100_024, 0, 0
+            102_700, 50_000, 50_000, 100_000, 100_024, 100_024, 0, 0
         ));
         assert!(!should_demote_udp_on_post_activation_drought(
-            102_600, 50_000, 50_000, 100_000, 101_200, 0, 0
+            102_600, 50_000, 50_000, 100_000, 101_200, 100_100, 0, 0
         ));
         assert!(should_demote_udp_on_post_activation_drought(
-            102_600, 50_000, 50_000, 100_000, 102_400, 0, 0
+            102_600, 50_000, 50_000, 100_000, 102_400, 101_400, 0, 0
         ));
+        // Regression (fb_c490d30b / fb_60069de3): after a 15s idle desktop pause, receiving the
+        // first fragment of a new frame does NOT trigger `frag_drought`; only sustained incomplete
+        // fragments >= 1s after `first_orphan_frag_ms` trigger it. Stale `first_orphan_frag_ms < last_v_ms`
+        // must also never trigger demotion.
+        assert!(!should_demote_udp_on_post_activation_drought(
+            16_050, 500, 500, 1_000, 16_000, 16_000, 0, 0
+        ));
+        assert!(!should_demote_udp_on_post_activation_drought(
+            17_000, 500, 500, 1_000, 16_900, 16_000, 0, 0
+        ));
+        assert!(should_demote_udp_on_post_activation_drought(
+            17_100, 500, 500, 1_000, 17_000, 16_000, 0, 0
+        ));
+        assert!(!should_demote_udp_on_post_activation_drought(
+            16_100, 500, 500, 1_000, 16_000, 800, 0, 0
+        ));
+        // Healthy UDP reset window is 60s so flapping VPN/TUN links back off round=1 -> 2 -> 3.
+        assert_eq!(CLIENT_UDP_HEALTHY_RESET_MS, 60_000);
+        let mut dt = UdpDemoteRecoveryTrack::default();
+        let (r1, _) = dt.on_demote(false, 1_000);
+        assert_eq!(r1, 1);
+        assert!(!dt.on_healthy_udp_frame(16_000, 2_000));
+        assert_eq!(dt.demote_round, 1);
+        assert!(!dt.on_healthy_udp_frame(61_999, 2_000));
+        assert!(dt.on_healthy_udp_frame(62_000, 2_000));
+        assert_eq!(dt.demote_round, 0);
         // Sustained post-activation UDP silence (`now - last_v >= 3000ms`) with active input/PLI
         // requests after `last_v_ms` MUST demote, while idle silence (`last_req_ms <= last_v_ms`) does not.
         assert!(!should_demote_udp_on_post_activation_drought(
-            5_000, 500, 500, 1_000, 1_000, 900, 0
+            5_000, 500, 500, 1_000, 1_000, 0, 900, 0
         ));
         assert!(should_demote_udp_on_post_activation_drought(
-            4_100, 500, 500, 1_000, 1_000, 2_200, 0
+            4_100, 500, 500, 1_000, 1_000, 0, 2_200, 0
         ));
         // Fresh input/PLI (`now - last_req < 1500ms`) on an otherwise static desktop must NOT
         // trigger spurious `active_silence` UDP->TCP demotion (regression for fb_17b474b3).
         assert!(!should_demote_udp_on_post_activation_drought(
-            6_280, 500, 500, 2_338, 2_240, 6_200, 0
+            6_280, 500, 500, 2_338, 2_240, 0, 6_200, 0
         ));
         assert!(should_demote_udp_on_post_activation_drought(
-            7_800, 500, 500, 2_338, 2_240, 6_200, 0
+            7_800, 500, 500, 2_338, 2_240, 0, 6_200, 0
         ));
         // Once host moves video onto the reliable stream (`last_tcp_v_ms > last_v_ms` and recent),
         // client must NOT trigger spurious `active_silence` drought or loss-hint PLIs!
         assert!(!should_demote_udp_on_post_activation_drought(
-            4_100, 500, 500, 1_000, 1_000, 2_200, 4_050
+            4_100, 500, 500, 1_000, 1_000, 0, 2_200, 4_050
         ));
         // Once reliable-stream frames arrive while UDP video has been silent >= 1s, clear `udp_active`.
         assert!(!should_clear_udp_active_on_reliable_video(1_500, 500, 1_000));
@@ -12541,17 +12629,17 @@ mod tests {
         let (r4, u4) = track.on_demote(false, 250_000);
         assert_eq!((r4, u4), (4, 370_000));
 
-        // Healthy continuous UDP frames < 10s keep demote_round; >= 10s reset demote_round to 0.
+        // Healthy continuous UDP frames < 60s keep demote_round; >= 60s reset demote_round to 0.
         assert!(!track.on_healthy_udp_frame(371_000, 370_500));
         assert_eq!(track.demote_round, 4);
-        assert!(!track.on_healthy_udp_frame(380_000, 379_800));
+        assert!(!track.on_healthy_udp_frame(429_000, 428_800));
         assert_eq!(track.demote_round, 4);
-        assert!(track.on_healthy_udp_frame(380_500, 380_400));
+        assert!(track.on_healthy_udp_frame(430_500, 430_400));
         assert_eq!(track.demote_round, 0);
 
         // Next demotion after healthy reset starts at round 1 (30s) again.
-        let (r_after_reset, u_after_reset) = track.on_demote(false, 400_000);
-        assert_eq!((r_after_reset, u_after_reset), (1, 430_000));
+        let (r_after_reset, u_after_reset) = track.on_demote(false, 450_000);
+        assert_eq!((r_after_reset, u_after_reset), (1, 480_000));
 
         // Relay still demotes permanently on round 2.
         assert_eq!(compute_client_udp_demote_until_ms(true, 1_000, 1), 31_000);

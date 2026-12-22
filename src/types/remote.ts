@@ -75,7 +75,7 @@ export function resolveStreamQualityWire(
         return { wirePreset: "auto", maxHeightPx: 1080 };
       }
       if (options?.forceNative1To1) {
-        return { wirePreset: "original", maxHeightPx: null };
+        return { wirePreset: "auto", maxHeightPx: null };
       }
       if (options?.isLan === true) {
         return { wirePreset: "auto", maxHeightPx: null };
@@ -84,10 +84,27 @@ export function resolveStreamQualityWire(
       const th = options?.targetHeightPx ?? 0;
       const hostShort = tw > 0 && th > 0 ? Math.min(tw, th) : 0;
       const hostLong = tw > 0 && th > 0 ? Math.max(tw, th) : 0;
+      const explicitViewerShort =
+        typeof options?.viewerPhysicalShortPx === "number" &&
+        Number.isFinite(options.viewerPhysicalShortPx) &&
+        options.viewerPhysicalShortPx > 0
+          ? options.viewerPhysicalShortPx
+          : 0;
+      const fallbackViewerShort =
+        explicitViewerShort > 0
+          ? explicitViewerShort
+          : typeof window !== "undefined" && window.screen
+            ? Math.min(window.screen.width || 0, window.screen.height || 0) *
+              Math.max(1, window.devicePixelRatio || 1)
+            : 0;
+      const viewerPhysicalShortPx =
+        Number.isFinite(fallbackViewerShort) && fallbackViewerShort > 0
+          ? fallbackViewerShort
+          : 0;
       const rawVpShort =
         options?.stageViewportShortPx && options.stageViewportShortPx > 0
           ? options.stageViewportShortPx
-          : options?.viewerPhysicalShortPx ?? 0;
+          : viewerPhysicalShortPx;
       const rawVpLong =
         options?.stageViewportLongPx && options.stageViewportLongPx > 0
           ? options.stageViewportLongPx
@@ -104,13 +121,18 @@ export function resolveStreamQualityWire(
       // Viewport × Host native 2D balancing:
       // - 2K host (1440p) + 2K window (>= 86% of 1440p) -> 1440p crisp 1:1 immediately even over relay.
       // - 4K host (2160p) + 2K window (1440p) -> 1440p (avoids wasting bitrate/encode on unseen pixels).
+      // - Desktop host >=1080p on >=1080p viewer display -> never downscale below 1080p just for a small window.
       if (hostShort > 0 && vpShort > 0) {
         const cappedHostShort = Math.min(4320, hostShort);
         const scale =
           vpLong > 0 && hostLong > 0
             ? Math.min(1, vpShort / hostShort, vpLong / hostLong)
             : Math.min(1, vpShort / hostShort);
-        const fittedShort = Math.round(hostShort * scale);
+        const rawFittedShort = Math.round(hostShort * scale);
+        const fittedShort =
+          viewerPhysicalShortPx >= 1080 && cappedHostShort >= 1080
+            ? Math.min(cappedHostShort, Math.max(1080, rawFittedShort))
+            : rawFittedShort;
         const demandShort = Math.max(fittedShort, minShort);
         if (demandShort >= Math.round(cappedHostShort * 0.86)) {
           return { wirePreset: "auto", maxHeightPx: cappedHostShort };
@@ -1455,6 +1477,16 @@ export interface ExportedDiagnosticZip {
   host_version?: string;
   host_os?: string;
   host_arch?: string;
+}
+
+export interface RemoteHostDiagnosticLogSummary {
+  host_id: string;
+  host_version: string;
+  host_os: string;
+  host_arch: string;
+  total_lines: number;
+  warn_error_count: number;
+  log_text: string;
 }
 
 export interface CloudFeedbackSubmitRequest {

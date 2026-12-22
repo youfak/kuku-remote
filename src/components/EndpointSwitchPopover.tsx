@@ -189,8 +189,8 @@ export function EndpointSwitchList({
   const isAutoSelected = !isForceRelay && !selectedAddr;
 
   const rowBase = isDarkHud
-    ? "w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors border"
-    : "w-full flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors border";
+    ? "w-full min-w-0 max-w-full overflow-hidden flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors border"
+    : "w-full min-w-0 max-w-full overflow-hidden flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors border";
   const rowActive = isDarkHud
     ? "border-sky-400/50 bg-sky-400/15 text-sky-50"
     : "border-primary/40 bg-primary/10 text-foreground";
@@ -200,8 +200,8 @@ export function EndpointSwitchList({
   const mutedText = isDarkHud ? "text-zinc-400" : "text-muted-foreground";
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex w-full min-w-0 max-w-full flex-col gap-2 overflow-hidden">
+      <div className="flex w-full min-w-0 items-center justify-between gap-2">
         <span className={cn("text-[11px] font-medium", mutedText)}>
           {t("endpointSwitch.listHeader")}
         </span>
@@ -234,7 +234,7 @@ export function EndpointSwitchList({
         onClick={() => onSelect({ addr: null, forceRelay: false })}
         className={cn(rowBase, isAutoSelected ? rowActive : rowIdle)}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <Sparkles className="size-3.5 shrink-0 opacity-80" />
           <div className="min-w-0">
             <div className="font-medium leading-tight">{t("endpointSwitch.autoOptimal")}</div>
@@ -346,7 +346,7 @@ export function EndpointSwitchList({
           onClick={() => onSelect({ addr: null, forceRelay: true })}
           className={cn(rowBase, isForceRelay ? rowActive : rowIdle)}
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <ShieldCheck className="size-3.5 shrink-0 opacity-80" />
             <div className="min-w-0">
               <div className="font-medium leading-tight">{t("endpointSwitch.forceRelay")}</div>
@@ -363,7 +363,7 @@ export function EndpointSwitchList({
       {showAddCustom && (
         <div
           className={cn(
-            "flex items-center gap-1.5 pt-1.5 border-t",
+            "flex w-full min-w-0 items-center gap-1.5 pt-1.5 border-t",
             isDarkHud ? "border-white/10" : "border-border/70"
           )}
         >
@@ -472,8 +472,10 @@ export function EndpointSwitchPopover({
         sideOffset={6}
         collisionPadding={12}
         onPointerDown={(ev) => ev.stopPropagation()}
+        onWheel={(ev) => ev.stopPropagation()}
+        onTouchMove={(ev) => ev.stopPropagation()}
         className={cn(
-          "z-[140] w-[310px] max-w-[calc(100vw-24px)] max-h-[min(420px,var(--radix-popover-content-available-height,420px))] overflow-y-auto p-3",
+          "z-[140] w-[310px] max-w-[calc(100vw-24px)] max-h-[min(420px,var(--radix-popover-content-available-height,420px))] overflow-y-auto overscroll-contain touch-pan-y p-3",
           isDarkHud &&
             "border-white/15 bg-zinc-950/95 text-zinc-100 backdrop-blur-xl shadow-2xl"
         )}
@@ -551,9 +553,9 @@ export function ConnectRouteFallbackDialog({
         if (!next) onClose();
       }}
     >
-      <DialogContent className="sm:max-w-[420px]">
-        <DialogHeader>
-          <DialogTitle>
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-[420px] min-w-0 grid-cols-1 gap-4 overflow-x-hidden max-h-[calc(100dvh-2rem)] overflow-y-auto p-4 sm:p-6">
+        <DialogHeader className="min-w-0">
+          <DialogTitle className="pr-7 break-words">
             {cleanFailedAddr
               ? t("endpointSwitch.fallbackTitlePinned", { device: deviceTitle })
               : t("endpointSwitch.fallbackTitle", { device: deviceTitle })}
@@ -566,14 +568,14 @@ export function ConnectRouteFallbackDialog({
         {cleanFailedAddr && (
           <Button
             type="button"
-            className="w-full justify-center gap-2"
+            className="w-full max-w-full min-w-0 justify-center gap-2"
             onClick={() => {
               onClose();
               onRetryWith({ addr: null, forceRelay: false, persist: true });
             }}
           >
-            <Sparkles className="size-4" />
-            {t("endpointSwitch.switchBackAutoRetryBtn")}
+            <Sparkles className="size-4 shrink-0" />
+            <span className="truncate">{t("endpointSwitch.switchBackAutoRetryBtn")}</span>
           </Button>
         )}
 
@@ -598,7 +600,7 @@ export function ConnectRouteFallbackDialog({
           onShowToast={onShowToast}
         />
 
-        <div className="flex items-center gap-2 pt-1">
+        <div className="flex min-w-0 items-center gap-2 pt-1">
           <Checkbox
             id="ku-remember-endpoint-pref"
             checked={rememberPref}
@@ -606,7 +608,7 @@ export function ConnectRouteFallbackDialog({
           />
           <Label
             htmlFor="ku-remember-endpoint-pref"
-            className="cursor-pointer text-xs font-normal text-muted-foreground"
+            className="min-w-0 cursor-pointer text-xs font-normal leading-snug text-muted-foreground break-words"
           >
             {t("endpointSwitch.rememberPrefLabel")}
           </Label>

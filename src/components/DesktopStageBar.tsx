@@ -3025,7 +3025,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </Button>
 
                 {openMenu === "signal" && (
-                  <div className="kr-pro-popover" style={{ left: 0, top: 34, width: 320 }}>
+                  <div
+                    className="kr-pro-popover"
+                    onWheel={(e) => e.stopPropagation()}
+                    onTouchMove={(e) => e.stopPropagation()}
+                    style={{ left: 0, top: 34, width: 320 }}
+                  >
                     <div
                       style={{
                         display: "flex",

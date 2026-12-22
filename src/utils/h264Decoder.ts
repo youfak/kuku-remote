@@ -9,6 +9,10 @@
  * with automatic `<50ms` fallback from HEVC -> H.264 if a device's HEVC hardware pipeline fails.
  */
 import { logDiag } from "./diagLogger.ts";
+import {
+  decideSilentStallAction,
+  isDecoderQueueWedged,
+} from "./webCodecsStallGuard.ts";
 
 const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
 const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
@@ -2103,6 +2107,9 @@ export class HardwareH264StreamDecoder {
   private lastOutputAt = 0;
   private lastFeedAtMs = 0;
   private queueHighSince = 0;
+  private outputWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private consecutiveSilentStalls = 0;
+  private hadAltCodecHangInSession = false;
   private disposed = false;
   private pendingChunks: Array<{
     w: number;
@@ -2293,11 +2300,108 @@ export class HardwareH264StreamDecoder {
     }
   }
 
+  private clearOutputWatchdog(): void {
+    if (this.outputWatchdogTimer !== null) {
+      clearTimeout(this.outputWatchdogTimer);
+      this.outputWatchdogTimer = null;
+    }
+  }
+
+  private armOutputWatchdog(): void {
+    if (
+      this.disposed ||
+      this.outputWatchdogTimer !== null ||
+      this.chunksSinceLastOutput <= 0
+    ) {
+      return;
+    }
+    const delayMs = !this.hasDecodedAnyFrame ? 1500 : 1200;
+    this.outputWatchdogTimer = setTimeout(() => {
+      this.outputWatchdogTimer = null;
+      if (this.disposed || this.chunksSinceLastOutput <= 0) return;
+      this.handleSilentStall("output_watchdog");
+    }, delayMs);
+  }
+
+  private handleSilentStall(reason: string): boolean {
+    if (this.disposed) return false;
+    this.clearOutputWatchdog();
+    this.consecutiveSilentStalls += 1;
+    const rawKind = this.configuredCodecKind;
+    const altAlreadyDisabled =
+      (rawKind === "hevc" && this.hevcDisabled) ||
+      (rawKind === "av1" && this.av1Disabled) ||
+      (rawKind === "vp9" && this.vp9Disabled);
+    const codecKind = altAlreadyDisabled ? "h264" : rawKind;
+    const action = decideSilentStallAction({
+      activeCodec: codecKind,
+      hwAccel: this.hardwareAcceleration,
+      consecutiveStalls: this.consecutiveSilentStalls,
+      hadAltCodecHangInSession: this.hadAltCodecHangInSession,
+    });
+    logDiag(
+      "warn",
+      "video.decoder",
+      `silent stall (${reason}) codec=${codecKind} hw=${this.hardwareAcceleration} streak=${this.consecutiveSilentStalls} chunks=${this.chunksSinceLastOutput} qSize=${this.decoder?.decodeQueueSize ?? 0} -> ${action}`
+    );
+    switch (action) {
+      case "drop_alt_codec_to_h264":
+        this.hadAltCodecHangInSession = true;
+        this.consecutiveSilentStalls = 0;
+        if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+          this.handleAltCodecError(codecKind, true, true);
+        } else {
+          this.closeDecoder();
+          this.waitingForKey = true;
+          this.requestKeyframeThrottled();
+        }
+        return false;
+      case "switch_to_software_h264":
+        this.hardwareAcceleration = "prefer-software";
+        this.consecutiveSilentStalls = 0;
+        this.closeDecoder();
+        this.waitingForKey = true;
+        this.requestKeyframeThrottled();
+        return false;
+      case "reopen_same":
+        this.closeDecoder();
+        this.waitingForKey = true;
+        this.requestKeyframeThrottled();
+        return false;
+      case "fatal_fallback":
+        this.closeDecoder();
+        this.onFatalFallback();
+        return true;
+    }
+  }
+
+  /**
+   * Escalates recovery when the outer watchdog detects incoming video packets without
+   * rendered frames (e.g. a silent WebCodecs stall).
+   */
+  public forceStepDownOnExternalStall(): boolean {
+    if (this.disposed) return false;
+    const rawKind = this.configuredCodecKind;
+    const wasAltActive =
+      (rawKind === "hevc" && !this.hevcDisabled) ||
+      (rawKind === "av1" && !this.av1Disabled) ||
+      (rawKind === "vp9" && !this.vp9Disabled);
+    this.handleSilentStall("external_stall");
+    const afterDisabled =
+      (rawKind === "hevc" && this.hevcDisabled) ||
+      (rawKind === "av1" && this.av1Disabled) ||
+      (rawKind === "vp9" && this.vp9Disabled);
+    return wasAltActive && afterDisabled;
+  }
+
   /**
    * Resets frame-sequence tracking and enforces IDR keyframe re-anchoring whenever the controller
    * re-subscribes after background pause or mid-session stall recovery.
    */
   public resetForResubscribe(): void {
+    if (this.chunksSinceLastOutput > 0 || (this.decoder?.decodeQueueSize ?? 0) > 0) {
+      this.closeDecoder();
+    }
     this.waitingForKey = true;
     this.auxWaitingForKey = true;
     this.lastFedSeq = 0;
@@ -2377,14 +2481,15 @@ export class HardwareH264StreamDecoder {
 
   private handleAltCodecError(
     kind: "hevc" | "av1" | "vp9",
-    closeFirst: boolean
+    closeFirst: boolean,
+    forceDrop = false
   ): void {
     if (closeFirst) {
       this.closeDecoder();
     }
     this.waitingForKey = true;
     if (kind === "hevc") {
-      this.hevcErrorCount++;
+      this.hevcErrorCount = forceDrop ? Math.max(2, this.hevcErrorCount + 1) : this.hevcErrorCount + 1;
       if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
         this.hevcDisabled = true;
         this.onCodecFallback?.("hevc");
@@ -2392,14 +2497,14 @@ export class HardwareH264StreamDecoder {
         return;
       }
     } else if (kind === "av1") {
-      this.av1ErrorCount++;
+      this.av1ErrorCount = forceDrop ? Math.max(2, this.av1ErrorCount + 1) : this.av1ErrorCount + 1;
       if (this.av1ErrorCount >= 2 && !this.av1Disabled) {
         this.av1Disabled = true;
         this.onCodecFallback?.("av1");
         return;
       }
     } else {
-      this.vp9ErrorCount++;
+      this.vp9ErrorCount = forceDrop ? Math.max(2, this.vp9ErrorCount + 1) : this.vp9ErrorCount + 1;
       if (this.vp9ErrorCount >= 2 && !this.vp9Disabled) {
         this.vp9Disabled = true;
         this.onCodecFallback?.("vp9");
@@ -2493,6 +2598,8 @@ export class HardwareH264StreamDecoder {
           this.hasDecodedAnyFrame = true;
           this.decodedFrameCount += 1;
           this.lastOutputAt = nowOut;
+          this.clearOutputWatchdog();
+          this.consecutiveSilentStalls = 0;
           this.chunksSinceLastOutput = 0;
           this.unansweredChunkSince = 0;
           this.queueHighSince = 0;
@@ -3230,35 +3337,27 @@ export class HardwareH264StreamDecoder {
     }
 
     const nowFeed = performance.now();
+    const maxInFlightHwDecodes = getMaxInFlightHwDecodes();
     const qSize = this.decoder.decodeQueueSize;
     if (qSize <= 3) {
       this.queueHighSince = 0;
     } else if (qSize > 6 && this.queueHighSince === 0) {
       this.queueHighSince = nowFeed;
     }
+    const unansweredElapsedMs =
+      this.unansweredChunkSince > 0 ? Math.max(0, nowFeed - this.unansweredChunkSince) : 0;
     const genuinelyWedged =
       qSize > 36 ||
-      (qSize > 10 &&
-        this.queueHighSince > 0 &&
-        nowFeed - this.queueHighSince > 900 &&
-        (this.lastOutputAt === 0 || nowFeed - this.lastOutputAt > 650));
+      isDecoderQueueWedged(
+        qSize,
+        maxInFlightHwDecodes,
+        unansweredElapsedMs,
+        this.hasDecodedAnyFrame
+      );
 
     if (genuinelyWedged) {
       // Self-heal genuinely wedged hardware surface pools without false-tripping on 4-lane relay bursts!
-      logDiag(
-        "warn",
-        "video.decoder",
-        `decoder stall reset qSize=${qSize} droughtMs=${this.lastOutputAt > 0 ? Math.round(nowFeed - this.lastOutputAt) : -1} ${w}x${h}`
-      );
-      if (!this.hasDecodedAnyFrame) {
-        this.closeDecoder();
-        this.onFatalFallback();
-        return false;
-      }
-      this.closeDecoder();
-      this.waitingForKey = true;
-      this.requestKeyframeThrottled();
-      return true;
+      return !this.handleSilentStall("decoder_queue_wedged");
     }
 
     if (!this.hasDecodedAnyFrame) {
@@ -3267,28 +3366,14 @@ export class HardwareH264StreamDecoder {
       }
       this.fedChunksWithoutOutput += 1;
       if (this.fedChunksWithoutOutput >= 24 && nowFeed - this.firstChunkFedAt >= 1500) {
-        logDiag(
-          "warn",
-          "video.decoder",
-          `zero-output WebCodecs watchdog triggered after ${this.fedChunksWithoutOutput} chunks (${Math.round(nowFeed - this.firstChunkFedAt)}ms); falling back to RGB565`
-        );
-        this.closeDecoder();
-        this.onFatalFallback();
-        return false;
+        return !this.handleSilentStall("zero_output_chunk_watchdog");
       }
     } else if (
       (this.chunksSinceLastOutput >= 2 || this.pendingChunks.length >= 6) &&
       this.unansweredChunkSince > 0 &&
       nowFeed - this.unansweredChunkSince >= 650
     ) {
-      logDiag(
-        "warn",
-        "video.decoder",
-        `post-idle zero-output reset after ${this.chunksSinceLastOutput} chunks (${Math.round(nowFeed - this.unansweredChunkSince)}ms) qSize=${qSize} ${w}x${h}`
-      );
-      this.closeDecoder();
-      this.waitingForKey = true;
-      this.requestKeyframeThrottled();
+      this.handleSilentStall("post_idle_zero_output");
       return true;
     }
 
@@ -3312,7 +3397,6 @@ export class HardwareH264StreamDecoder {
     }
 
     this.lastFedSeq = seq;
-    const maxInFlightHwDecodes = getMaxInFlightHwDecodes();
     // Cap in-flight hardware `VideoDecoder` depth (2 on Desktop for lowest latency; 4 on Android
     // so MediaCodec 2-frame DPB pools can run without starving) while preventing stacked
     // multi-lane Relay / UDP burst waits from overwhelming GPU surface pools.
@@ -3323,19 +3407,28 @@ export class HardwareH264StreamDecoder {
     ) {
       if (this.pendingChunks.length >= MAX_PENDING_JS_CHUNKS) {
         const wedgedDrought =
-          this.lastOutputAt > 0 && nowFeed - this.lastOutputAt >= 900;
+          qSize > 0 &&
+          isDecoderQueueWedged(
+            qSize,
+            maxInFlightHwDecodes,
+            this.unansweredChunkSince > 0
+              ? Math.max(0, nowFeed - this.unansweredChunkSince)
+              : this.lastOutputAt > 0
+                ? Math.max(0, nowFeed - this.lastOutputAt)
+                : 0,
+            this.hasDecodedAnyFrame
+          );
         logDiag(
           "warn",
           "video.decoder",
           `burst backlog=${this.pendingChunks.length} >= ${MAX_PENDING_JS_CHUNKS}${
-            wedgedDrought ? ` (wedged ${Math.round(nowFeed - this.lastOutputAt)}ms)` : ""
-          }, ${wedgedDrought ? "resetting decoder and " : ""}fast-forwarding to fresh IDR`
+            wedgedDrought ? ` (wedged ${Math.round(nowFeed - (this.unansweredChunkSince || this.lastOutputAt))}ms)` : ""
+          }, ${wedgedDrought ? "escalating silent stall recovery and " : ""}fast-forwarding to fresh IDR`
         );
         if (wedgedDrought) {
-          this.closeDecoder();
-        } else {
-          this.pendingChunks.length = 0;
+          return !this.handleSilentStall("burst_backlog_wedged");
         }
+        this.pendingChunks.length = 0;
         this.waitingForKey = true;
         this.requestKeyframeThrottled();
         return true;
@@ -3461,6 +3554,7 @@ export class HardwareH264StreamDecoder {
         this.unansweredChunkSince = nowFeed;
       }
       this.chunksSinceLastOutput += 1;
+      this.armOutputWatchdog();
     } catch {
       this.pendingChunks.length = 0;
       if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
@@ -3476,6 +3570,7 @@ export class HardwareH264StreamDecoder {
   }
 
   private closeDecoder(preservePendingMasks = false) {
+    this.clearOutputWatchdog();
     this.pendingChunks.length = 0;
     if (this.decoder) {
       try {
@@ -3489,10 +3584,14 @@ export class HardwareH264StreamDecoder {
     }
     this.configuredW = 0;
     this.configuredH = 0;
+    this.configuredCodecKind = "h264";
+    this.configuredHevc = false;
     this.activeAvcC = null;
     this.queueHighSince = 0;
     this.lastOutputAt = 0;
     this.lastFeedAtMs = 0;
+    this.firstChunkFedAt = 0;
+    this.fedChunksWithoutOutput = 0;
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
     this.metaByTs.clear();
@@ -3546,6 +3645,7 @@ export class HardwareH264StreamDecoder {
 
   public dispose() {
     this.disposed = true;
+    this.clearOutputWatchdog();
     this.closeAuxDecoder();
     this.closeDecoder();
     this.setLiveYuv444(false);

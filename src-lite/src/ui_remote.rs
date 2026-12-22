@@ -40,7 +40,7 @@ pub(crate) fn stream_quality_max_height_px(
 }
 
 pub fn render_remote_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
-    if state.active_remote.is_some() && !state.remote_view_show_hub {
+    if state.active_remote().is_some() && !state.remote_view_show_hub {
         render_active_viewer(state, ui);
     } else {
         render_device_hub(state, ui);
@@ -140,12 +140,15 @@ fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
     }
 }
 
-fn is_active_remote_device(state: &LiteAppState, device_id: &str) -> bool {
-    !device_id.is_empty()
-        && state
-            .active_remote
-            .as_ref()
-            .is_some_and(|s| s.host_id == device_id)
+fn find_connected_remote_for_device(state: &LiteAppState, device_id: &str) -> Option<String> {
+    if device_id.is_empty() {
+        return None;
+    }
+    state
+        .remote_sessions
+        .iter()
+        .find(|s| s.host_id == device_id)
+        .map(|s| s.host_id.clone())
 }
 
 fn extract_bookmark_peer_code(bm: &SavedHostBookmark) -> Option<String> {
@@ -194,22 +197,28 @@ fn normalize_bookmark_addr(raw: &str) -> String {
         .to_owned()
 }
 
-fn is_active_remote_bookmark(state: &LiteAppState, bm: &SavedHostBookmark) -> bool {
-    let Some(s) = state.active_remote.as_ref() else {
-        return false;
-    };
-    if is_active_remote_device(state, &bm.host_id) {
-        return true;
+fn find_connected_remote_for_bookmark(
+    state: &LiteAppState,
+    bm: &SavedHostBookmark,
+) -> Option<String> {
+    if let Some(id) = find_connected_remote_for_device(state, &bm.host_id) {
+        return Some(id);
     }
-    if let Some(bm_code) = extract_bookmark_peer_code(bm) {
-        let active_code = kuku_proto::derive_peer_code(&s.host_id);
-        if !active_code.is_empty() && bm_code == active_code {
-            return true;
+    let bm_code = extract_bookmark_peer_code(bm);
+    let bm_addr = normalize_bookmark_addr(&bm.addr);
+    for s in &state.remote_sessions {
+        if let Some(ref code) = bm_code {
+            let active_code = kuku_proto::derive_peer_code(&s.host_id);
+            if !active_code.is_empty() && *code == active_code {
+                return Some(s.host_id.clone());
+            }
+        }
+        let active_addr = normalize_bookmark_addr(&s.addr);
+        if !bm_addr.is_empty() && !active_addr.is_empty() && bm_addr == active_addr {
+            return Some(s.host_id.clone());
         }
     }
-    let bm_addr = normalize_bookmark_addr(&bm.addr);
-    let active_addr = normalize_bookmark_addr(&s.addr);
-    !bm_addr.is_empty() && !active_addr.is_empty() && bm_addr == active_addr
+    None
 }
 
 #[cfg(feature = "cloud")]
@@ -370,9 +379,16 @@ pub fn render_mesh_device_row(
 
                     let row_key = format!("mesh:{}", node.device_id);
                     let row_connecting = state.is_connecting_target(&row_key);
-                    let is_active_here = is_active_remote_device(state, &node.device_id);
-                    let btn_label = if is_active_here {
+                    let matched_host_id =
+                        find_connected_remote_for_device(state, &node.device_id);
+                    let is_active_here = matched_host_id.is_some();
+                    let is_current_tab = matched_host_id.as_deref()
+                        == state.active_remote_host_id.as_deref()
+                        && is_active_here;
+                    let btn_label = if is_current_tab {
                         lang.pick("返回远控", "Resume")
+                    } else if is_active_here {
+                        lang.pick("切换画面", "Switch")
                     } else {
                         lang.pick("连接控制", "Connect")
                     };
@@ -390,9 +406,8 @@ pub fn render_mesh_device_row(
                         .disabled(!is_active_here && connecting && !row_connecting)
                         .clicked()
                     {
-                        if is_active_here {
-                            state.remote_view_show_hub = false;
-                            state.remote_needs_focus = true;
+                        if let Some(hid) = matched_host_id {
+                            state.switch_active_remote(&hid);
                         } else if !connecting {
                             if let Some(addr) = live_lan_addr.clone()
                                 && !node.online
@@ -658,73 +673,139 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().w_fill().gap(14).children(|ui| {
-        // Active Session Banner when returning to Device Hub without disconnecting
-        if let Some(active_meta) = state.active_remote.as_ref().map(|s| {
-            (
-                s.host_name.clone(),
-                s.host_platform.clone(),
-                s.transport_label(),
-                s.client.live_rtt_ms(),
-            )
-        }) {
-            let (host_name, host_platform, transport_lbl, live_rtt) = active_meta;
-            let mut resume_session = false;
-            let mut disconnect_session = false;
+        // Active Sessions Banner when returning to Device Hub without disconnecting
+        if state.has_any_remote() {
+            let active_hid = state
+                .active_remote()
+                .map(|s| s.host_id.clone())
+                .unwrap_or_default();
+            let sessions_meta: Vec<(String, String, String, &'static str, u32, bool, bool)> = state
+                .remote_sessions
+                .iter()
+                .map(|s| {
+                    (
+                        s.host_id.clone(),
+                        s.host_name.clone(),
+                        s.host_platform.clone(),
+                        s.transport_label(),
+                        s.client.live_rtt_ms(),
+                        s.host_id == active_hid,
+                        s.is_hibernated(),
+                    )
+                })
+                .collect();
+            let mut switch_to: Option<String> = None;
+            let mut disconnect_one: Option<String> = None;
+            let mut disconnect_all = false;
+            let sess_count = sessions_meta.len();
             ui.card().w_fill().children(|ui| {
-                ui.row().w_fill().gap(10).items_center().flex_wrap().children(|ui| {
-                    ui.icon(IconName::Monitor)
-                        .size(18)
-                        .text_color(theme.accent);
-                    ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-                        ui.text(format!(
-                            "{}: {host_name} [{host_platform}]",
-                            lang.pick("正在远控", "Active Remote Session")
-                        ))
-                        .font_semibold()
-                        .truncate();
-                        ui.text(format!("{transport_lbl} · {live_rtt} ms"))
-                            .text_sm()
-                            .muted()
-                            .truncate();
-                    });
-                    if ui
-                        .button(lang.pick("返回远控画面", "Resume Remote"))
-                        .icon(IconName::Monitor)
-                        .primary()
-                        .small()
-                        .clicked()
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .items_center()
+                        .flex_wrap()
+                        .children(|ui| {
+                            ui.icon(IconName::Monitor)
+                                .size(16)
+                                .text_color(theme.accent);
+                            ui.text(format!(
+                                "{} ({sess_count})",
+                                lang.pick("已连接远程桌面", "Active Remote Sessions")
+                            ))
+                            .font_semibold();
+                            ui.spacer();
+                            if sess_count > 1
+                                && ui
+                                    .button(lang.pick("全部断开", "Disconnect All"))
+                                    .icon(IconName::Close)
+                                    .danger()
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                disconnect_all = true;
+                            }
+                        });
+
+                    for (hid, host_name, host_platform, transport_lbl, live_rtt, is_cur, is_hib) in
+                        &sessions_meta
                     {
-                        resume_session = true;
+                        ui.row()
+                            .w_fill()
+                            .gap(8)
+                            .items_center()
+                            .flex_wrap()
+                            .children(|ui| {
+                                ui.column()
+                                    .w(8)
+                                    .h(8)
+                                    .rounded_full()
+                                    .bg(Color::hex(0x22c55e));
+                                ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                                    ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                                        ui.text(format!("{host_name} [{host_platform}]"))
+                                            .font_semibold()
+                                            .truncate();
+                                        if *is_cur {
+                                            ui.badge(lang.pick("当前", "Active")).primary();
+                                        } else if *is_hib {
+                                            ui.badge(lang.pick("后台休眠", "Hibernated"));
+                                        }
+                                    });
+                                    ui.text(format!("{transport_lbl} · {live_rtt} ms"))
+                                        .text_sm()
+                                        .muted()
+                                        .truncate();
+                                });
+                                if ui
+                                    .button(if *is_cur {
+                                        lang.pick("返回远控", "Resume")
+                                    } else {
+                                        lang.pick("切换画面", "Switch")
+                                    })
+                                    .icon(IconName::Monitor)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    switch_to = Some(hid.clone());
+                                }
+                                if ui
+                                    .button(lang.pick("断开", "Disconnect"))
+                                    .icon(IconName::Close)
+                                    .danger()
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    disconnect_one = Some(hid.clone());
+                                }
+                            });
                     }
-                    if ui
-                        .button(lang.pick("断开远控", "Disconnect"))
-                        .icon(IconName::Close)
-                        .danger()
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        disconnect_session = true;
+
+                    let perf_tip = lang.pick(
+                        "提示：后台标签会自动休眠视频软解以节省资源；ARM 或低配 CPU 纯软解可能存在性能瓶颈，不建议同时开启过多桌面。",
+                        "Tip: Background tabs hibernate decoding to save CPU. Software decoding on ARM or low-end CPUs may bottleneck; avoid opening too many sessions at once.",
+                    );
+                    if sess_count >= 3 {
+                        ui.badge(perf_tip).warning();
+                    } else {
+                        ui.text(perf_tip).text_sm().muted();
                     }
                 });
             });
-            if resume_session {
-                state.remote_view_show_hub = false;
-                state.remote_needs_focus = true;
-            } else if disconnect_session
-                && let Some(prev) = state.active_remote.take()
-            {
-                prev.shutdown();
-                state.remote_view_show_hub = false;
-                state.remote_fullscreen = false;
-                state.remote_hud_hidden = false;
-                state.remote_hud_hover_revealed = false;
-                state.remote_hud_popover_open = false;
-                state.remote_hud_bottom_px = None;
-                state.prev_mouse_buttons = 0;
-                state.prev_mouse_norm = None;
-                state.remote_needs_focus = false;
+            if disconnect_all {
+                state.shutdown_all_remotes();
+                state.toast(
+                    lang.pick("已断开全部远程控制", "Disconnected all sessions"),
+                    false,
+                );
+            } else if let Some(hid) = disconnect_one {
+                state.disconnect_remote_session(&hid);
                 state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
+            } else if let Some(hid) = switch_to {
+                state.switch_active_remote(&hid);
             }
         }
 
@@ -1412,10 +1493,18 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 ui.row().gap(6).items_center().children(|ui| {
                                     let row_key = format!("lan:{}", peer.addr);
                                     let row_connecting = state.is_connecting_target(&row_key);
-                                    let is_active_here =
-                                        is_active_remote_device(state, &peer.beacon.host_id);
-                                    let btn_label = if is_active_here {
+                                    let matched_host_id = find_connected_remote_for_device(
+                                        state,
+                                        &peer.beacon.host_id,
+                                    );
+                                    let is_active_here = matched_host_id.is_some();
+                                    let is_current_tab = matched_host_id.as_deref()
+                                        == state.active_remote_host_id.as_deref()
+                                        && is_active_here;
+                                    let btn_label = if is_current_tab {
                                         lang.pick("返回远控", "Resume")
+                                    } else if is_active_here {
+                                        lang.pick("切换画面", "Switch")
                                     } else {
                                         lang.pick("局域网连接", "Connect")
                                     };
@@ -1433,9 +1522,8 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .disabled(!is_active_here && connecting && !row_connecting)
                                         .clicked()
                                     {
-                                        if is_active_here {
-                                            state.remote_view_show_hub = false;
-                                            state.remote_needs_focus = true;
+                                        if let Some(hid) = matched_host_id {
+                                            state.switch_active_remote(&hid);
                                         } else if !connecting {
                                             state.connect_direct_addr_with_key(
                                                 peer.addr.clone(),
@@ -1548,10 +1636,16 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 ui.row().gap(6).items_center().children(|ui| {
                                     let row_key = format!("bm:{}:{}", bm.host_id, bm.addr);
                                     let row_connecting = state.is_connecting_target(&row_key);
-                                    let is_active_here =
-                                        is_active_remote_bookmark(state, &bm);
-                                    let btn_label = if is_active_here {
+                                    let matched_host_id =
+                                        find_connected_remote_for_bookmark(state, &bm);
+                                    let is_active_here = matched_host_id.is_some();
+                                    let is_current_tab = matched_host_id.as_deref()
+                                        == state.active_remote_host_id.as_deref()
+                                        && is_active_here;
+                                    let btn_label = if is_current_tab {
                                         lang.pick("返回远控", "Resume")
+                                    } else if is_active_here {
+                                        lang.pick("切换画面", "Switch")
                                     } else {
                                         lang.pick("连接控制", "Connect")
                                     };
@@ -1569,9 +1663,8 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .disabled(!is_active_here && connecting && !row_connecting)
                                         .clicked()
                                     {
-                                        if is_active_here {
-                                            state.remote_view_show_hub = false;
-                                            state.remote_needs_focus = true;
+                                        if let Some(hid) = matched_host_id {
+                                            state.switch_active_remote(&hid);
                                         } else if !connecting {
                                             if is_demo {
                                                 state.connect_direct_addr_with_key(
@@ -2850,11 +2943,90 @@ fn render_hud_bar(
     resp.rect()
 }
 
+#[derive(Default)]
+struct SessionTabBarAction {
+    switch_to_host_id: Option<String>,
+    close_host_id: Option<String>,
+    open_hub: bool,
+}
+
+fn render_session_tab_bar(
+    tabs: &[(String, String, bool)],
+    lang: Lang,
+    ui: &mut Ui<'_>,
+    out: &mut SessionTabBarAction,
+) {
+    ui.row()
+        .w_fill()
+        .gap(6)
+        .items_center()
+        .flex_wrap()
+        .px(2)
+        .children(|ui| {
+            for (hid, hname, is_active) in tabs {
+                ui.row().gap(2).items_center().children(|ui| {
+                    let mut tab_btn = ui
+                        .button(hname)
+                        .icon(IconName::Monitor)
+                        .small();
+                    tab_btn = if *is_active {
+                        tab_btn.primary()
+                    } else {
+                        tab_btn.outline()
+                    };
+                    if tab_btn.clicked() && !*is_active {
+                        out.switch_to_host_id = Some(hid.clone());
+                    }
+                    if ui
+                        .button("×")
+                        .ghost()
+                        .small()
+                        .tooltip(lang.pick("断开此会话", "Close session"))
+                        .clicked()
+                    {
+                        out.close_host_id = Some(hid.clone());
+                    }
+                });
+            }
+            if ui
+                .button(lang.pick("添加桌面", "New Tab"))
+                .icon(IconName::Plus)
+                .outline()
+                .small()
+                .tooltip(lang.pick(
+                    "打开设备列表以连接更多桌面（后台标签自动休眠以节省 CPU）",
+                    "Open device list to connect another desktop (background tabs hibernate automatically)",
+                ))
+                .clicked()
+            {
+                out.open_hub = true;
+            }
+            if tabs.len() >= 3 {
+                ui.spacer();
+                ui.badge(lang.pick(
+                    "软解较多会话可能卡顿",
+                    "Many software-decoded tabs may lag",
+                ))
+                .warning();
+            }
+        });
+}
+
 fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
-    let Some(mut session) = state.active_remote.take() else {
+    let Some((active_idx, mut session)) = state.take_active_remote() else {
         return;
     };
+    let mut tab_items: Vec<(String, String, bool)> = state
+        .remote_sessions
+        .iter()
+        .map(|s| (s.host_id.clone(), s.host_name.clone(), false))
+        .collect();
+    let insert_at = active_idx.min(tab_items.len());
+    tab_items.insert(
+        insert_at,
+        (session.host_id.clone(), session.host_name.clone(), true),
+    );
 
     let latest_frame = session.video_buf.latest();
     if let Some(ref f) = latest_frame
@@ -2887,6 +3059,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         disconnect_now: false,
         toggle_fullscreen: false,
     };
+    let mut tab_out = SessionTabBarAction::default();
 
     let edge_to_edge = state.remote_fullscreen || state.remote_hud_hidden;
     ui.column()
@@ -2895,15 +3068,22 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         .gap(if edge_to_edge { 0 } else { 6 })
         .children(|ui| {
             if !state.remote_hud_hidden {
-                let _ = render_hud_bar(
-                    state,
-                    &mut session,
-                    ui,
-                    &latest_frame,
-                    fps_measured,
-                    rtt,
-                    &mut hud_out,
-                );
+                let (_, bar_resp) = ui.column().w_fill().gap(6).children_with_response(|ui| {
+                    render_session_tab_bar(&tab_items, lang, ui, &mut tab_out);
+                    let _ = render_hud_bar(
+                        state,
+                        &mut session,
+                        ui,
+                        &latest_frame,
+                        fps_measured,
+                        rtt,
+                        &mut hud_out,
+                    );
+                });
+                let bar_rect = bar_resp.rect();
+                if bar_rect.h > 0.0 {
+                    state.remote_hud_bottom_px = Some(bar_rect.bottom());
+                }
             }
 
             if let Some(ref reject_note) = session.last_input_reject_note {
@@ -2919,8 +3099,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
 
             // Interactive framebuffer custom area painted directly by App::paint()
-            let paint_rev =
-                remote_session::video_paint_revision(video_rev, session.manual_rotation_deg);
+            let paint_rev = remote_session::video_paint_revision_for_session(
+                session.session_uid,
+                video_rev,
+                session.manual_rotation_deg,
+            );
             let mut area_builder = ui
                 .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
                 .revision(paint_rev)
@@ -2973,21 +3156,25 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     state.remote_hud_hover_revealed = false;
                 }
                 if state.remote_hud_hover_revealed {
-                    let bar_rect = ui
+                    let (_, bar_resp) = ui
                         .overlay(Place::Edge(Side::Top))
                         .w_fill()
                         .p(6)
-                        .children(|ui| {
-                            render_hud_bar(
-                                state,
-                                &mut session,
-                                ui,
-                                &latest_frame,
-                                fps_measured,
-                                rtt,
-                                &mut hud_out,
-                            )
+                        .children_with_response(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                render_session_tab_bar(&tab_items, lang, ui, &mut tab_out);
+                                render_hud_bar(
+                                    state,
+                                    &mut session,
+                                    ui,
+                                    &latest_frame,
+                                    fps_measured,
+                                    rtt,
+                                    &mut hud_out,
+                                );
+                            });
                         });
+                    let bar_rect = bar_resp.rect();
                     if bar_rect.h > 0.0 {
                         state.remote_hud_bottom_px = Some(bar_rect.bottom());
                     }
@@ -3289,7 +3476,9 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     if let Some((next_route, next_pinned)) = hud_out.switch_route.take()
         && let Some(src_node) = session.source_node.clone()
     {
+        crate::win_key_hook::update_capture_state(false, None);
         session.shutdown();
+        state.promote_next_active_after_drop();
         state.toast(
             lang.pick("正在切换连接线路…", "Switching connection route…"),
             false,
@@ -3298,7 +3487,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         return;
     }
 
-    if hud_out.show_device_hub {
+    if hud_out.show_device_hub || tab_out.open_hub {
         if state.remote_fullscreen {
             state.remote_fullscreen = false;
             ui.set_fullscreen(false);
@@ -3312,22 +3501,28 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     }
 
     if hud_out.disconnect_now {
-        session.shutdown();
-        if state.remote_fullscreen {
+        let host_id = session.host_id.clone();
+        state.restore_active_remote(active_idx, session);
+        state.disconnect_remote_session(&host_id);
+        if !state.has_any_remote() && state.remote_fullscreen {
             state.remote_fullscreen = false;
             ui.set_fullscreen(false);
         }
-        state.remote_view_show_hub = false;
-        state.remote_hud_hidden = false;
-        state.remote_hud_hover_revealed = false;
-        state.remote_hud_popover_open = false;
-        state.remote_hud_bottom_px = None;
-        state.prev_mouse_buttons = 0;
-        state.prev_mouse_norm = None;
-        state.remote_needs_focus = false;
         state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
     } else {
-        state.active_remote = Some(session);
+        state.restore_active_remote(active_idx, session);
+        if let Some(close_id) = tab_out.close_host_id {
+            state.disconnect_remote_session(&close_id);
+            if !state.has_any_remote() && state.remote_fullscreen {
+                state.remote_fullscreen = false;
+                ui.set_fullscreen(false);
+            }
+            state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
+            ui.request_repaint();
+        } else if let Some(target_id) = tab_out.switch_to_host_id {
+            state.switch_active_remote(&target_id);
+            ui.request_repaint();
+        }
     }
 }
 

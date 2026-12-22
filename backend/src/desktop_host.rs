@@ -698,6 +698,401 @@ pub fn translate_desktop_multitouch_packet(
     })
 }
 
+/// Returns `true` when the current desktop host supports native OS multi-touch injection
+/// (`InitializeTouchInjection` / `InjectTouchInput` on Windows 8+).
+pub fn supports_native_multitouch() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::supports_native_multitouch()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_MAX_TOUCH_CONTACTS: usize = 10;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_PT_TOUCH: u32 = 2;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_INRANGE: u32 = 0x2;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_INCONTACT: u32 = 0x4;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_PRIMARY: u32 = 0x2000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_CONFIDENCE: u32 = 0x4000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_CANCELED: u32 = 0x8000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_DOWN: u32 = 0x10000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_UPDATE: u32 = 0x20000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_UP: u32 = 0x40000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_MASK_CONTACTAREA: u32 = 0x1;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_MASK_ORIENTATION: u32 = 0x2;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_MASK_PRESSURE: u32 = 0x4;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_FEEDBACK_DEFAULT: u32 = 0x1;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Exact Win32 `POINTER_INFO` ABI (`winuser.h`, 96 bytes on 64-bit Windows).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinPointerInfo {
+    pub pointer_type: u32,
+    pub pointer_id: u32,
+    pub frame_id: u32,
+    pub pointer_flags: u32,
+    pub source_device: *mut std::ffi::c_void,
+    pub hwnd_target: *mut std::ffi::c_void,
+    pub pt_pixel_location: WinPoint,
+    pub pt_himetric_location: WinPoint,
+    pub pt_pixel_location_raw: WinPoint,
+    pub pt_himetric_location_raw: WinPoint,
+    pub dw_time: u32,
+    pub history_count: u32,
+    pub input_data: i32,
+    pub dw_key_states: u32,
+    pub performance_count: u64,
+    pub button_change_type: i32,
+}
+
+/// Exact Win32 `POINTER_TOUCH_INFO` ABI (`winuser.h`, 144 bytes on 64-bit Windows).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinPointerTouchInfo {
+    pub pointer_info: WinPointerInfo,
+    pub touch_flags: u32,
+    pub touch_mask: u32,
+    pub rc_contact: WinRect,
+    pub rc_contact_raw: WinRect,
+    pub orientation: u32,
+    pub pressure: u32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinTouchContactInput {
+    pub slot: u32,
+    pub tracking_id: i32,
+    pub px: i32,
+    pub py: i32,
+    pub pressure: u16,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct ActiveWinTouch {
+    tracking_id: i32,
+    px: i32,
+    py: i32,
+    pressure: u16,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn make_win_pointer_touch_info(
+    pointer_id: u32,
+    pointer_flags: u32,
+    px: i32,
+    py: i32,
+    pressure_raw: u16,
+    active: bool,
+) -> WinPointerTouchInfo {
+    let rc = WinRect {
+        left: px.saturating_sub(2),
+        top: py.saturating_sub(2),
+        right: px.saturating_add(2),
+        bottom: py.saturating_add(2),
+    };
+    let pressure = if active {
+        ((u32::from(pressure_raw) * 1024) / 1000).clamp(1, 1024)
+    } else {
+        0
+    };
+    WinPointerTouchInfo {
+        pointer_info: WinPointerInfo {
+            pointer_type: WIN_PT_TOUCH,
+            pointer_id,
+            frame_id: 0,
+            pointer_flags,
+            source_device: std::ptr::null_mut(),
+            hwnd_target: std::ptr::null_mut(),
+            pt_pixel_location: WinPoint { x: px, y: py },
+            pt_himetric_location: WinPoint { x: 0, y: 0 },
+            pt_pixel_location_raw: WinPoint { x: px, y: py },
+            pt_himetric_location_raw: WinPoint { x: 0, y: 0 },
+            dw_time: 0,
+            history_count: 0,
+            input_data: 0,
+            dw_key_states: 0,
+            performance_count: 0,
+            button_change_type: 0,
+        },
+        touch_flags: 0,
+        touch_mask: WIN_TOUCH_MASK_CONTACTAREA | WIN_TOUCH_MASK_ORIENTATION | WIN_TOUCH_MASK_PRESSURE,
+        rc_contact: rc,
+        rc_contact_raw: rc,
+        orientation: 90,
+        pressure,
+    }
+}
+
+/// Stateful per-slot Windows `InjectTouchInput` frame builder (pure, cross-platform testable).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct WinTouchState {
+    active: [Option<ActiveWinTouch>; WIN_MAX_TOUCH_CONTACTS],
+    primary_slot: Option<usize>,
+    pub initialized: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WinTouchState {
+    pub fn has_active(&self) -> bool {
+        self.active.iter().any(|c| c.is_some())
+    }
+
+    pub fn clear_active(&mut self) {
+        self.active = [None; WIN_MAX_TOUCH_CONTACTS];
+        self.primary_slot = None;
+    }
+
+    /// Builds an optional rollover-cancel pre-frame and the primary `InjectTouchInput` frame.
+    ///
+    /// Guarantees:
+    /// - Idle lift sweeps (`!self.has_active()` and no incoming active contact) return `(None, vec![])`.
+    /// - Duplicate slot entries in one batch collapse with last-entry-wins semantics.
+    /// - `tracking_id` changes on an active slot emit a pre-frame lifting the old contact with
+    ///   `UP | CANCELED` while keeping other active fingers as `UPDATE | INRANGE | INCONTACT | CONFIDENCE`.
+    /// - Every currently active finger is included in the primary frame so Windows never drops
+    ///   untouched contacts during multi-finger gestures.
+    /// - At most one contact per frame carries `WIN_POINTER_FLAG_PRIMARY`, locked to the initial
+    ///   contact slot until it lifts/cancels; remaining contacts are never promoted mid-gesture.
+    pub fn build_frames(
+        &mut self,
+        incoming: &[WinTouchContactInput],
+    ) -> (Option<Vec<WinPointerTouchInfo>>, Vec<WinPointerTouchInfo>) {
+        let mut dedup: [Option<WinTouchContactInput>; WIN_MAX_TOUCH_CONTACTS] =
+            [None; WIN_MAX_TOUCH_CONTACTS];
+        for item in incoming {
+            let idx = item.slot as usize;
+            if idx < WIN_MAX_TOUCH_CONTACTS {
+                dedup[idx] = Some(*item);
+            }
+        }
+
+        let any_incoming_active = dedup
+            .iter()
+            .flatten()
+            .any(|c| c.tracking_id >= 0 && c.pressure > 0);
+        if !self.has_active() && !any_incoming_active {
+            return (None, Vec::new());
+        }
+        if let Some(p) = self.primary_slot
+            && self.active.get(p).copied().flatten().is_none()
+        {
+            self.primary_slot = None;
+        }
+
+        let mut rollover_slots = [false; WIN_MAX_TOUCH_CONTACTS];
+        let mut has_rollover = false;
+        for i in 0..WIN_MAX_TOUCH_CONTACTS {
+            if let (Some(prev), Some(inp)) = (self.active[i], dedup[i])
+                && inp.tracking_id >= 0
+                && inp.pressure > 0
+                && inp.tracking_id != prev.tracking_id
+            {
+                rollover_slots[i] = true;
+                has_rollover = true;
+            }
+        }
+
+        let pre_frame = if has_rollover {
+            let pre_primary = self.primary_slot;
+            let mut frame = Vec::new();
+            for (i, (&is_rollover, active_slot)) in rollover_slots
+                .iter()
+                .zip(self.active.iter())
+                .enumerate()
+            {
+                if let Some(prev) = *active_slot {
+                    let primary_flag = if pre_primary == Some(i) {
+                        WIN_POINTER_FLAG_PRIMARY
+                    } else {
+                        0
+                    };
+                    if is_rollover {
+                        frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED | primary_flag,
+                            prev.px,
+                            prev.py,
+                            0,
+                            false,
+                        ));
+                    } else {
+                        frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UPDATE
+                                | WIN_POINTER_FLAG_INRANGE
+                                | WIN_POINTER_FLAG_INCONTACT
+                                | WIN_POINTER_FLAG_CONFIDENCE
+                                | primary_flag,
+                            prev.px,
+                            prev.py,
+                            prev.pressure,
+                            true,
+                        ));
+                    }
+                }
+            }
+            for (i, (&is_rollover, active_slot)) in rollover_slots
+                .iter()
+                .zip(self.active.iter_mut())
+                .enumerate()
+            {
+                if is_rollover {
+                    *active_slot = None;
+                    if self.primary_slot == Some(i) {
+                        self.primary_slot = None;
+                    }
+                }
+            }
+            Some(frame)
+        } else {
+            None
+        };
+
+        if self.primary_slot.is_none() && !self.has_active() {
+            self.primary_slot = dedup.iter().enumerate().find_map(|(i, entry)| match *entry {
+                Some(inp) if inp.tracking_id >= 0 && inp.pressure > 0 => Some(i),
+                _ => None,
+            });
+        }
+        let frame_primary = self.primary_slot;
+
+        let mut primary_frame = Vec::new();
+        for (i, entry) in dedup.iter().enumerate() {
+            let primary_flag = if frame_primary == Some(i) {
+                WIN_POINTER_FLAG_PRIMARY
+            } else {
+                0
+            };
+            match *entry {
+                Some(inp) if inp.tracking_id >= 0 && inp.pressure > 0 => {
+                    let base = if self.active[i].is_some() {
+                        WIN_POINTER_FLAG_UPDATE
+                    } else {
+                        WIN_POINTER_FLAG_DOWN
+                    };
+                    let flags = base
+                        | WIN_POINTER_FLAG_INRANGE
+                        | WIN_POINTER_FLAG_INCONTACT
+                        | WIN_POINTER_FLAG_CONFIDENCE
+                        | primary_flag;
+                    self.active[i] = Some(ActiveWinTouch {
+                        tracking_id: inp.tracking_id,
+                        px: inp.px,
+                        py: inp.py,
+                        pressure: inp.pressure,
+                    });
+                    primary_frame.push(make_win_pointer_touch_info(
+                        i as u32,
+                        flags,
+                        inp.px,
+                        inp.py,
+                        inp.pressure,
+                        true,
+                    ));
+                }
+                Some(_) => {
+                    if let Some(prev) = self.active[i].take() {
+                        if self.primary_slot == Some(i) {
+                            self.primary_slot = None;
+                        }
+                        // Win32 InjectTouchInput requires POINTER_FLAG_UP ptPixelLocation to
+                        // exactly match the previous active frame or it returns ERROR_INVALID_PARAMETER.
+                        primary_frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CONFIDENCE | primary_flag,
+                            prev.px,
+                            prev.py,
+                            0,
+                            false,
+                        ));
+                    }
+                }
+                None => {
+                    if let Some(prev) = self.active[i] {
+                        primary_frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UPDATE
+                                | WIN_POINTER_FLAG_INRANGE
+                                | WIN_POINTER_FLAG_INCONTACT
+                                | WIN_POINTER_FLAG_CONFIDENCE
+                                | primary_flag,
+                            prev.px,
+                            prev.py,
+                            prev.pressure,
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+
+        (pre_frame, primary_frame)
+    }
+
+    pub fn build_cancel_all_frame(&mut self) -> Vec<WinPointerTouchInfo> {
+        let frame_primary = self.primary_slot.take();
+        let mut frame = Vec::new();
+        for (i, slot) in self.active.iter_mut().enumerate() {
+            if let Some(prev) = slot.take() {
+                let primary_flag = if frame_primary == Some(i) {
+                    WIN_POINTER_FLAG_PRIMARY
+                } else {
+                    0
+                };
+                frame.push(make_win_pointer_touch_info(
+                    i as u32,
+                    WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED | primary_flag,
+                    prev.px,
+                    prev.py,
+                    0,
+                    false,
+                ));
+            }
+        }
+        frame
+    }
+}
+
 /// Computes a deterministic 64-bit FNV-1a signature over a monitor topology slice so hosts can
 /// detect hotplug / resolution / DPI layout changes in `O(N)` without string allocations.
 pub fn hash_monitor_topology(monitors: &[DesktopMonitorInfo]) -> u64 {
@@ -819,37 +1214,48 @@ pub struct WinSmartRelativeCursorSample {
     pub has_hcursor: bool,
     pub is_tight_clip: bool,
     pub is_sub_monitor_clip: bool,
+    pub cursor_in_clip_rect: bool,
+    pub is_shell_foreground: bool,
+    pub cursor_pos: (i32, i32),
+    pub remote_move_dist_px: u64,
     pub last_remote_move_ms: u64,
+    pub last_remote_key_ms: u64,
 }
 
 /// Stateful hysteresis detector that identifies when a Windows host app (e.g., FPS/3D game)
 /// has entered relative pointer capture while ignoring typing auto-hide, video player idle hide,
-/// and headless/touch cursor suppression.
+/// free-moving `cursor: none` web UIs, work-area clip rects, shell foreground, and touch suppression.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub struct WinSmartRelativeCursorDetector {
     active: bool,
     hidden_since_ms: u64,
     visible_since_ms: u64,
-    hidden_motion_seen: bool,
+    hidden_anchor_pos: Option<(i32, i32)>,
+    hidden_base_move_dist_px: u64,
+    post_hide_motion_since_ms: u64,
+    max_cursor_disp_px: u64,
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl WinSmartRelativeCursorDetector {
     pub fn update(&mut self, sample: WinSmartRelativeCursorSample) -> bool {
-        if !sample.mouse_present || sample.cursor_suppressed {
+        if !sample.mouse_present || sample.cursor_suppressed || sample.is_shell_foreground {
             *self = Self::default();
             return false;
         }
         let cursor_hidden = !sample.cursor_showing || !sample.has_hcursor;
         if !cursor_hidden {
             self.hidden_since_ms = 0;
-            self.hidden_motion_seen = false;
+            self.hidden_anchor_pos = None;
+            self.hidden_base_move_dist_px = 0;
+            self.post_hide_motion_since_ms = 0;
+            self.max_cursor_disp_px = 0;
             if self.active {
                 if self.visible_since_ms == 0 {
                     self.visible_since_ms = sample.now_ms.max(1);
                 }
-                if sample.now_ms.saturating_sub(self.visible_since_ms) >= 100 {
+                if sample.now_ms.saturating_sub(self.visible_since_ms) >= 50 {
                     self.active = false;
                     self.visible_since_ms = 0;
                 }
@@ -860,19 +1266,58 @@ impl WinSmartRelativeCursorDetector {
         self.visible_since_ms = 0;
         if self.hidden_since_ms == 0 {
             self.hidden_since_ms = sample.now_ms.max(1);
+            self.hidden_anchor_pos = Some(sample.cursor_pos);
+            self.hidden_base_move_dist_px = sample.remote_move_dist_px;
+            self.post_hide_motion_since_ms = 0;
+            self.max_cursor_disp_px = 0;
         }
-        if sample.last_remote_move_ms >= self.hidden_since_ms
-            && sample.now_ms.saturating_sub(sample.last_remote_move_ms) <= 1500
+
+        if self.post_hide_motion_since_ms == 0
+            && sample.last_remote_move_ms <= self.hidden_since_ms.saturating_add(80)
         {
-            self.hidden_motion_seen = true;
+            self.hidden_base_move_dist_px = sample.remote_move_dist_px;
+            self.hidden_anchor_pos = Some(sample.cursor_pos);
         }
+
+        let post_hide_dist = sample
+            .remote_move_dist_px
+            .saturating_sub(self.hidden_base_move_dist_px);
+        if post_hide_dist > 0
+            && sample.last_remote_move_ms > self.hidden_since_ms.saturating_add(80)
+            && sample.now_ms.saturating_sub(sample.last_remote_move_ms) <= 1500
+            && self.post_hide_motion_since_ms == 0
+        {
+            self.post_hide_motion_since_ms = sample.now_ms.max(1);
+        }
+
+        let anchor = self.hidden_anchor_pos.unwrap_or(sample.cursor_pos);
+        let dx = i64::from(sample.cursor_pos.0) - i64::from(anchor.0);
+        let dy = i64::from(sample.cursor_pos.1) - i64::from(anchor.1);
+        let cur_disp = ((dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))) as f64)
+            .sqrt()
+            .round() as u64;
+        self.max_cursor_disp_px = self.max_cursor_disp_px.max(cur_disp);
+
+        let cursor_pinned_or_warped = (post_hide_dist >= 64 && self.max_cursor_disp_px <= 24)
+            || (post_hide_dist >= 80 && cur_disp.saturating_mul(4) < post_hide_dist);
+
         if !self.active {
             let hidden_elapsed = sample.now_ms.saturating_sub(self.hidden_since_ms);
-            if (sample.is_tight_clip && hidden_elapsed >= 150)
-                || ((sample.is_sub_monitor_clip
-                    || (self.hidden_motion_seen && !sample.has_hcursor))
-                    && hidden_elapsed >= 180)
-            {
+            // Branch A: Tight cursor clip box with the cursor actually inside it.
+            let tight_lock = sample.is_tight_clip
+                && sample.cursor_in_clip_rect
+                && hidden_elapsed >= 200;
+            let recent_typing = sample.last_remote_key_ms > 0
+                && sample.now_ms.saturating_sub(sample.last_remote_key_ms) < 1200;
+            // Branch B: Truly hidden cursor (`!has_hcursor`) + sustained post-hide motion +
+            // pinned or repeatedly warped cursor (UE4/Unity/RawInput camera capture), excluding
+            // recent remote typing auto-hide.
+            let hidden_camera_lock = !sample.has_hcursor
+                && !recent_typing
+                && self.post_hide_motion_since_ms > 0
+                && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
+                && cursor_pinned_or_warped;
+            if tight_lock || hidden_camera_lock {
                 self.active = true;
             }
         }
@@ -2765,6 +3210,20 @@ pub use platform::{
     virtual_display_host_status, wake_capture, write_local_clipboard_files,
     write_local_clipboard_image,
 };
+
+/// Queries the current cursor shape scoped to `target_id` on Windows (preventing cross-monitor
+/// smart-relative false triggers) or delegates to `current_cursor_shape()` on non-Windows hosts.
+pub fn current_cursor_shape_for_target(target_id: &str) -> kuku_proto::CursorShapeSync {
+    #[cfg(target_os = "windows")]
+    {
+        platform::current_cursor_shape_for_target(target_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_id;
+        current_cursor_shape()
+    }
+}
 
 /// Wakes a specific capture target (`target_id`) on Windows when its worker is still warm, or
 /// wakes the platform capture loop unconditionally on non-Windows targets.
@@ -4671,7 +5130,12 @@ mod tests {
                 has_hcursor: false,
                 is_tight_clip: true,
                 is_sub_monitor_clip: true,
+                cursor_in_clip_rect: true,
+                is_shell_foreground: false,
+                cursor_pos: (960, 540),
+                remote_move_dist_px: t,
                 last_remote_move_ms: t,
+                last_remote_key_ms: 0,
             }));
         }
         // Touch-suppressed (`cursor_suppressed = true`) stays false and resets active state.
@@ -4683,27 +5147,88 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 1160,
+            now_ms: 1200,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
-            now_ms: 1200,
+            now_ms: 1240,
             mouse_present: true,
             cursor_suppressed: true,
             cursor_showing: false,
             has_hcursor: false,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 1200,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 1240,
+            last_remote_key_ms: 0,
+        }));
+        // Shell foreground (`Progman`/`WorkerW`/`Shell_TrayWnd`) also resets immediately.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 2000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 2210,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 2250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: true,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 300,
+            last_remote_move_ms: 2250,
+            last_remote_key_ms: 0,
         }));
     }
 
@@ -4719,7 +5244,12 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (500, 500),
+            remote_move_dist_px: 100,
             last_remote_move_ms: 500,
+            last_remote_key_ms: 1000,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
             now_ms: 6000,
@@ -4729,7 +5259,12 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (500, 500),
+            remote_move_dist_px: 100,
             last_remote_move_ms: 500,
+            last_remote_key_ms: 5900,
         }));
         // Instant show on mouse move keeps detector false.
         assert!(!det.update(WinSmartRelativeCursorSample {
@@ -4740,13 +5275,66 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (520, 500),
+            remote_move_dist_px: 120,
             last_remote_move_ms: 6010,
+            last_remote_key_ms: 5900,
         }));
     }
 
     #[test]
     fn win_smart_relative_detector_engages_on_tight_clip_and_hysteresis_exits() {
         let mut det = WinSmartRelativeCursorDetector::default();
+        // Tight clip with cursor OUTSIDE clip rect must NOT trigger.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 500,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (100, 100),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 800,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (100, 100),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+
+        // Reset via visible tick, then tight clip with cursor inside engages at 200ms.
+        let _ = det.update(WinSmartRelativeCursorSample {
+            now_ms: 900,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        });
         assert!(!det.update(WinSmartRelativeCursorSample {
             now_ms: 1000,
             mouse_present: true,
@@ -4755,28 +5343,43 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
-            now_ms: 1149,
+            now_ms: 1199,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
-        // Engages at 150ms hidden with tight clip.
+        // Engages at 200ms hidden with tight clip + cursor inside clip rect.
         assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 1150,
+            now_ms: 1200,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         // Remains locked during idle pause while hidden.
         assert!(det.update(WinSmartRelativeCursorSample {
@@ -4787,9 +5390,14 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
-        // Exits only after 100ms of visible cursor.
+        // Exits only after 50ms of visible cursor.
         assert!(det.update(WinSmartRelativeCursorSample {
             now_ms: 5100,
             mouse_present: true,
@@ -4798,66 +5406,49 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 5100,
+            last_remote_key_ms: 0,
         }));
         assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 5199,
+            now_ms: 5149,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 5199,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 5149,
+            last_remote_key_ms: 0,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
-            now_ms: 5200,
+            now_ms: 5150,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 5200,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 5150,
+            last_remote_key_ms: 0,
         }));
     }
 
     #[test]
-    fn win_smart_relative_detector_engages_on_sub_monitor_clip_or_hidden_motion() {
-        // 1. Sub-monitor clip engages at 180ms.
-        let mut det_clip = WinSmartRelativeCursorDetector::default();
-        assert!(!det_clip.update(WinSmartRelativeCursorSample {
-            now_ms: 2000,
-            mouse_present: true,
-            cursor_suppressed: false,
-            cursor_showing: false,
-            has_hcursor: true,
-            is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 0,
-        }));
-        assert!(!det_clip.update(WinSmartRelativeCursorSample {
-            now_ms: 2179,
-            mouse_present: true,
-            cursor_suppressed: false,
-            cursor_showing: false,
-            has_hcursor: true,
-            is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 0,
-        }));
-        assert!(det_clip.update(WinSmartRelativeCursorSample {
-            now_ms: 2180,
-            mouse_present: true,
-            cursor_suppressed: false,
-            cursor_showing: false,
-            has_hcursor: true,
-            is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 0,
-        }));
-
-        // 2. UE4 ShowCursor(FALSE) with no clip rect but remote motion while hidden engages at 180ms.
+    fn win_smart_relative_detector_engages_on_pinned_hidden_motion_and_rejects_free_cursor_none() {
+        // 1. UE4/Unity/RawInput: hidden cursor (`has_hcursor = false`) + sustained post-hide
+        //    motion + cursor pinned/warped engages after 250ms of post-hide motion.
         let mut det_ue4 = WinSmartRelativeCursorDetector::default();
         assert!(!det_ue4.update(WinSmartRelativeCursorSample {
             now_ms: 3000,
@@ -4867,55 +5458,202 @@ mod tests {
             has_hcursor: false,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 100,
             last_remote_move_ms: 2900,
+            last_remote_key_ms: 0,
         }));
         assert!(!det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3179,
+            now_ms: 3150,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: false,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (966, 542),
+            remote_move_dist_px: 180,
             last_remote_move_ms: 3150,
+            last_remote_key_ms: 0,
         }));
-        assert!(det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3180,
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3399,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: false,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 3150,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 260,
+            last_remote_move_ms: 3399,
+            last_remote_key_ms: 0,
         }));
-        // Opening pause menu (`cursor_showing = true`, `has_hcursor = true`) exits after 100ms.
         assert!(det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3200,
+            now_ms: 3400,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 260,
+            last_remote_move_ms: 3399,
+            last_remote_key_ms: 0,
+        }));
+        // Opening pause menu (`cursor_showing = true`, `has_hcursor = true`) exits after 50ms.
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3450,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 3200,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (980, 550),
+            remote_move_dist_px: 280,
+            last_remote_move_ms: 3450,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3499,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (990, 555),
+            remote_move_dist_px: 290,
+            last_remote_move_ms: 3499,
+            last_remote_key_ms: 0,
         }));
         assert!(!det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3300,
+            now_ms: 3500,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 3300,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (1000, 560),
+            remote_move_dist_px: 300,
+            last_remote_move_ms: 3500,
+            last_remote_key_ms: 0,
+        }));
+
+        // 2. Free-moving CSS `cursor: none` browser/video player (`has_hcursor = false`, cursor
+        //    displacement matches remote move distance) MUST be rejected.
+        let mut det_web = WinSmartRelativeCursorDetector::default();
+        assert!(!det_web.update(WinSmartRelativeCursorSample {
+            now_ms: 4000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (400, 300),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 3900,
+            last_remote_key_ms: 0,
+        }));
+        for (t, x, dist) in [
+            (4150u64, 480, 80u64),
+            (4300, 580, 180),
+            (4500, 700, 300),
+            (4800, 850, 450),
+        ] {
+            assert!(!det_web.update(WinSmartRelativeCursorSample {
+                now_ms: t,
+                mouse_present: true,
+                cursor_suppressed: false,
+                cursor_showing: false,
+                has_hcursor: false,
+                is_tight_clip: false,
+                is_sub_monitor_clip: false,
+                cursor_in_clip_rect: false,
+                is_shell_foreground: false,
+                cursor_pos: (x, 300),
+                remote_move_dist_px: dist,
+                last_remote_move_ms: t,
+                last_remote_key_ms: 0,
+            }));
+        }
+
+        // 3. Warped cursor (`post_hide_dist = 200`, moved out to 60px then warped back to 10px)
+        //    satisfies `cur_disp * 4 < post_hide_dist` and engages after 250ms.
+        let mut det_warp = WinSmartRelativeCursorDetector::default();
+        assert!(!det_warp.update(WinSmartRelativeCursorSample {
+            now_ms: 5000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 4900,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_warp.update(WinSmartRelativeCursorSample {
+            now_ms: 5120,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (1020, 540),
+            remote_move_dist_px: 60,
+            last_remote_move_ms: 5120,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det_warp.update(WinSmartRelativeCursorSample {
+            now_ms: 5380,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (970, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 5380,
+            last_remote_key_ms: 0,
         }));
     }
 
     #[test]
-    fn win_smart_relative_detector_ignores_unclipped_typing_or_mode_switch_hide_with_hcursor() {
+    fn win_smart_relative_detector_rejects_sub_monitor_clip_typing_hide_and_idle_first_nudge() {
+        // 4. Work-area `is_sub_monitor_clip` + `SPI_GETMOUSEVANISH` typing hide (`cursor_showing = false`,
+        //    `has_hcursor = true`) MUST be rejected even with sustained remote motion.
         let mut det = WinSmartRelativeCursorDetector::default();
-        for t in [1000u64, 1150, 1300, 1800, 2500] {
+        for t in [1000u64, 1150, 1300, 1800, 2600] {
             assert!(!det.update(WinSmartRelativeCursorSample {
                 now_ms: t,
                 mouse_present: true,
@@ -4923,20 +5661,157 @@ mod tests {
                 cursor_showing: false,
                 has_hcursor: true,
                 is_tight_clip: false,
-                is_sub_monitor_clip: false,
+                is_sub_monitor_clip: true,
+                cursor_in_clip_rect: true,
+                is_shell_foreground: false,
+                cursor_pos: (500, 500),
+                remote_move_dist_px: t - 1000,
                 last_remote_move_ms: t,
+                last_remote_key_ms: t,
             }));
         }
-        // Tight or sub-monitor clip still engages even if `has_hcursor == true`.
-        assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 2600,
+
+        // 5. Idle-hide first-nudge: after a long idle hide, first motion does NOT fire in 8ms
+        //    (requires 250ms of sustained post-hide motion + pinned/warped cursor).
+        let mut det_idle = WinSmartRelativeCursorDetector::default();
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
-            has_hcursor: true,
+            has_hcursor: false,
             is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 2600,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 500,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 620,
+            last_remote_move_ms: 6000,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6008,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 640,
+            last_remote_move_ms: 6008,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6249,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 700,
+            last_remote_move_ms: 6249,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 700,
+            last_remote_move_ms: 6249,
+            last_remote_key_ms: 0,
+        }));
+
+        // 6. Recent typing (< 1200ms) blocks unclipped hidden-camera lock even when `!has_hcursor`
+        //    and cursor is pinned; once typing age reaches 1200ms it can engage.
+        let mut det_type = WinSmartRelativeCursorDetector::default();
+        assert!(!det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 1200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 120,
+            last_remote_move_ms: 1200,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 2199,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 2199,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 2200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 2199,
+            last_remote_key_ms: 1000,
         }));
     }
 
@@ -5122,5 +5997,366 @@ mod tests {
             vec![0xE1, 0xE2]
         );
         assert!(super::held_modifier_hid_usages_from_mask(0).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn win_pointer_touch_info_matches_win32_x64_abi_sizes() {
+        assert_eq!(std::mem::size_of::<super::WinPointerInfo>(), 96);
+        assert_eq!(std::mem::size_of::<super::WinPointerTouchInfo>(), 144);
+    }
+
+    #[test]
+    fn win_touch_state_single_tap_and_idle_sweep_noop() {
+        let mut st = super::WinTouchState::default();
+        // Idle 10-slot lift sweep is a complete no-op.
+        let sweep: Vec<_> = (0..10u32)
+            .map(|slot| super::WinTouchContactInput {
+                slot,
+                tracking_id: -1,
+                px: 0,
+                py: 0,
+                pressure: 0,
+            })
+            .collect();
+        let (pre, pri) = st.build_frames(&sweep);
+        assert!(pre.is_none());
+        assert!(pri.is_empty());
+        assert!(!st.has_active());
+
+        // Single finger DOWN.
+        let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: 7,
+            px: 400,
+            py: 300,
+            pressure: 500,
+        }]);
+        assert!(pre.is_none());
+        assert_eq!(pri.len(), 1);
+        assert_eq!(pri[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(pri[0].pressure, (500 * 1024) / 1000);
+        assert_eq!(pri[0].orientation, 90);
+        assert_eq!(
+            pri[0].rc_contact,
+            super::WinRect {
+                left: 398,
+                top: 298,
+                right: 402,
+                bottom: 302,
+            }
+        );
+        assert_eq!(
+            pri[0].touch_mask,
+            super::WIN_TOUCH_MASK_CONTACTAREA
+                | super::WIN_TOUCH_MASK_ORIENTATION
+                | super::WIN_TOUCH_MASK_PRESSURE
+        );
+        assert!(st.has_active());
+
+        // Lift with (0, 0) reuses last known coordinates (400, 300) and retains PRIMARY | CONFIDENCE.
+        let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: -1,
+            px: 0,
+            py: 0,
+            pressure: 0,
+        }]);
+        assert!(pre.is_none());
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[0].pointer_info.pt_pixel_location,
+            super::WinPoint { x: 400, y: 300 }
+        );
+        assert_eq!(pri[0].pressure, 0);
+        assert!(!st.has_active());
+
+        // Second tap on a different slot acquires PRIMARY cleanly after full lift.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 2,
+            tracking_id: 8,
+            px: 200,
+            py: 150,
+            pressure: 400,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(pri[0].pointer_info.pointer_id, 2);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+    }
+
+    #[test]
+    fn win_touch_state_pinch_preserves_untouched_active_finger_and_dedups() {
+        let mut st = super::WinTouchState::default();
+        let (_, pri) = st.build_frames(&[
+            super::WinTouchContactInput {
+                slot: 0,
+                tracking_id: 1,
+                px: 100,
+                py: 200,
+                pressure: 600,
+            },
+            super::WinTouchContactInput {
+                slot: 1,
+                tracking_id: 2,
+                px: 300,
+                py: 400,
+                pressure: 600,
+            },
+            // Out-of-range slot ignored, duplicate slot 1 last-entry wins.
+            super::WinTouchContactInput {
+                slot: 10,
+                tracking_id: 99,
+                px: 1,
+                py: 1,
+                pressure: 100,
+            },
+            super::WinTouchContactInput {
+                slot: 1,
+                tracking_id: 2,
+                px: 320,
+                py: 420,
+                pressure: 700,
+            },
+        ]);
+        assert_eq!(pri.len(), 2);
+        assert_eq!(
+            pri.iter()
+                .filter(|c| (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY) != 0)
+                .count(),
+            1
+        );
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert_eq!(pri[1].pointer_info.pt_pixel_location, super::WinPoint { x: 320, y: 420 });
+
+        // Update only slot 1; slot 0 must still be emitted as UPDATE | INRANGE | INCONTACT | CONFIDENCE | PRIMARY.
+        let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 1,
+            tracking_id: 2,
+            px: 360,
+            py: 460,
+            pressure: 700,
+        }]);
+        assert!(pre.is_none());
+        assert_eq!(pri.len(), 2);
+        assert_eq!(pri[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(pri[0].pointer_info.pt_pixel_location, super::WinPoint { x: 100, y: 200 });
+        assert_eq!(pri[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert_eq!(pri[1].pointer_info.pt_pixel_location, super::WinPoint { x: 360, y: 460 });
+
+        // Primary slot 0 lifts while slot 1 stays down: slot 0 keeps PRIMARY on UP,
+        // and slot 1 is NOT promoted mid-gesture.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: -1,
+            px: 0,
+            py: 0,
+            pressure: 0,
+        }]);
+        assert_eq!(pri.len(), 2);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 1,
+            tracking_id: 2,
+            px: 380,
+            py: 480,
+            pressure: 700,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY,
+            0
+        );
+    }
+
+    #[test]
+    fn win_touch_state_rollover_emits_pre_cancel_and_preserves_other_fingers() {
+        let mut st = super::WinTouchState::default();
+        let _ = st.build_frames(&[
+            super::WinTouchContactInput {
+                slot: 0,
+                tracking_id: 1,
+                px: 10,
+                py: 20,
+                pressure: 500,
+            },
+            super::WinTouchContactInput {
+                slot: 1,
+                tracking_id: 2,
+                px: 50,
+                py: 60,
+                pressure: 500,
+            },
+        ]);
+
+        // Slot 0 changes tracking_id from 1 -> 9 while slot 1 stays down.
+        let (pre_opt, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: 9,
+            px: 15,
+            py: 25,
+            pressure: 400,
+        }]);
+        let pre = pre_opt.expect("rollover must emit pre-cancel frame");
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pre[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CANCELED
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(pre[0].pointer_info.pt_pixel_location, super::WinPoint { x: 10, y: 20 });
+        assert_eq!(pre[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pre[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert!(
+            pre.iter()
+                .filter(|c| (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY) != 0)
+                .count()
+                <= 1
+        );
+
+        // Primary frame starts new DOWN on slot 0 and keeps slot 1 updated without promoting mid-gesture.
+        assert_eq!(pri.len(), 2);
+        assert_eq!(pri[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert_eq!(pri[0].pointer_info.pt_pixel_location, super::WinPoint { x: 15, y: 25 });
+        assert_eq!(pri[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+    }
+
+    #[test]
+    fn win_touch_state_build_cancel_all_frame_clears_active() {
+        let mut st = super::WinTouchState::default();
+        let _ = st.build_frames(&[
+            super::WinTouchContactInput {
+                slot: 0,
+                tracking_id: 1,
+                px: 10,
+                py: 20,
+                pressure: 500,
+            },
+            super::WinTouchContactInput {
+                slot: 3,
+                tracking_id: 4,
+                px: 70,
+                py: 80,
+                pressure: 500,
+            },
+        ]);
+        let cancel = st.build_cancel_all_frame();
+        assert_eq!(cancel.len(), 2);
+        assert_eq!(
+            cancel[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CANCELED
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            cancel[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP | super::WIN_POINTER_FLAG_CANCELED
+        );
+        for c in &cancel {
+            assert_eq!(c.pressure, 0);
+        }
+        assert!(!st.has_active());
+        assert!(st.build_cancel_all_frame().is_empty());
+
+        // Subsequent touch after cancel-all acquires PRIMARY cleanly on the new lowest slot.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 3,
+            tracking_id: 10,
+            px: 90,
+            py: 100,
+            pressure: 500,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
     }
 }

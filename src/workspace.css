@@ -474,7 +474,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-stage-toolbar .kr-pro-transport-chip { background:var(--muted); border-color:var(--border); color:var(--foreground); font-weight:500; }
 .ku-stage-toolbar .kr-pro-control-btn, .ku-stage-toolbar .kr-pro-control-btn.active { background:var(--primary); border-color:transparent; color:var(--primary-foreground); height:28px; padding-inline:9px; }
 .ku-stage-toolbar .kr-pro-control-btn:hover { opacity:.85; }
-:root .ku-stage-toolbar .kr-pro-popover { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); border-radius:var(--radius-lg); padding:14px; max-height:calc(100dvh - 50px); box-shadow:var(--shadow-lg); overflow:auto; }
+:root .ku-stage-toolbar .kr-pro-popover { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); border-radius:var(--radius-lg); padding:14px; max-height:calc(100dvh - 50px); box-shadow:var(--shadow-lg); overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; touch-action:pan-y; -webkit-overflow-scrolling:touch; scrollbar-width:thin; }
 .ku-stage-toolbar .ku-stage-panel { width:min(408px,calc(100vw - 28px)); overflow:hidden; padding:14px; gap:14px; }
 .ku-stage-panel > [role=tablist] { flex-shrink:0; }
 .ku-stage-panel > [role=tablist] > [role=tab] { font-size:12px; padding-inline:7px; }
@@ -1125,8 +1125,14 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   border-color: var(--input); color: var(--foreground); font-variant-numeric: tabular-nums;
   font-weight: 500; border-radius: 6px; box-shadow: var(--shadow-sm);
 }
+.kr-kuku-kbd-dock .kr-kuku-pckey {
+  gap: 0; line-height: 1; overflow: hidden;
+}
 .kr-kuku-kbd-dock :is(.kr-kuku-mod-btn.active, .kr-kuku-pckey:active) {
   background: var(--primary); border-color: var(--primary); color: var(--primary-foreground);
+}
+.kr-kuku-kbd-dock :is(.kr-kuku-pckey-top, .kr-kuku-pckey-main) {
+  display: block; line-height: 1; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
 .kr-kuku-kbd-dock .kr-kuku-pckey-top { color: var(--muted-foreground); }
 .kr-kuku-kbd-dock .kr-kuku-pckey:active .kr-kuku-pckey-top { color: inherit; }

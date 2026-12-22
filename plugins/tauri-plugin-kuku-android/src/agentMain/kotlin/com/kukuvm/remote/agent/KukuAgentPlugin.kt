@@ -1006,50 +1006,57 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         val rawSigners = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val sInfo = pkgInfo.signingInfo
-            sInfo?.apkContentsSigners ?: sInfo?.signingCertificateHistory
+            val modern = sInfo?.apkContentsSigners?.takeIf { it.isNotEmpty() }
+                ?: sInfo?.signingCertificateHistory?.takeIf { it.isNotEmpty() }
+            modern ?: @Suppress("DEPRECATION") pkgInfo.signatures
         } else {
             @Suppress("DEPRECATION")
             pkgInfo.signatures
         }
-        if (rawSigners == null) return emptySet()
-        return rawSigners.mapNotNull { sig ->
-            val bytes = runCatching { sig.toByteArray() }.getOrNull() ?: return@mapNotNull null
-            md.digest(bytes).joinToString("") { "%02x".format(it) }
-        }.toSet()
+        if (rawSigners.isNullOrEmpty()) return emptySet()
+        val digests = HashSet<String>(rawSigners.size)
+        for (sig in rawSigners) {
+            val bytes = runCatching { sig.toByteArray() }.getOrNull() ?: return emptySet()
+            digests.add(md.digest(bytes).joinToString("") { "%02x".format(it) })
+        }
+        return digests
     }
 
     private fun verifySelfMatchesOfficialArchive(apkFile: File): Boolean {
         val pm = activity.packageManager
         val (archiveInfo, selfInfo) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             @Suppress("DEPRECATION")
-            val archive = pm.getPackageArchiveInfo(
-                apkFile.absolutePath,
-                PackageManager.GET_SIGNING_CERTIFICATES,
-            )
-            val self = pm.getPackageInfo(
-                activity.packageName,
-                PackageManager.GET_SIGNING_CERTIFICATES,
-            )
+            val flags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+            val archive = runCatching {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            }.getOrNull()
+            val self = runCatching {
+                pm.getPackageInfo(activity.packageName, flags)
+            }.getOrNull()
             archive to self
         } else {
             @Suppress("DEPRECATION")
-            val archive = pm.getPackageArchiveInfo(
-                apkFile.absolutePath,
-                PackageManager.GET_SIGNATURES,
-            )
+            val archive = runCatching {
+                pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.GET_SIGNATURES,
+                )
+            }.getOrNull()
             @Suppress("DEPRECATION")
-            val self = pm.getPackageInfo(
-                activity.packageName,
-                PackageManager.GET_SIGNATURES,
-            )
+            val self = runCatching {
+                pm.getPackageInfo(
+                    activity.packageName,
+                    PackageManager.GET_SIGNATURES,
+                )
+            }.getOrNull()
             archive to self
         }
-        if (archiveInfo == null || archiveInfo.packageName != activity.packageName) {
+        if (archiveInfo == null || selfInfo == null || archiveInfo.packageName != activity.packageName) {
             return false
         }
         val archiveDigests = certDigestsSha256(archiveInfo)
         val selfDigests = certDigestsSha256(selfInfo)
-        return archiveDigests.isNotEmpty() && selfDigests.isNotEmpty() && archiveDigests.any { it in selfDigests }
+        return archiveDigests.isNotEmpty() && selfDigests.isNotEmpty() && archiveDigests == selfDigests
     }
 
     @Command

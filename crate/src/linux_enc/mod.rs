@@ -599,6 +599,15 @@ impl LinuxVideoEncoder {
         let _ = self.backend.set_qp_bounds_live(qp_min, qp_max);
     }
 
+    pub fn set_quality_bounds_for_step(
+        &mut self,
+        qp_min: u8,
+        qp_max: u8,
+        _is_static_refinement: bool,
+    ) {
+        self.set_quality_bounds(qp_min, qp_max);
+    }
+
     pub(crate) fn is_warming_up(&self) -> bool {
         self.backend.is_warming_up()
     }

@@ -56,6 +56,22 @@ object KukuNativeBridge {
     }
 
     @JvmStatic
+    fun onRgbaFrame(
+        width: Int,
+        height: Int,
+        rotationDeg: Int,
+        rgba: ByteArray,
+    ): Boolean {
+        if (!ensureLoaded() || rgba.isEmpty() || width <= 0 || height <= 0) return false
+        return try {
+            nativeOnRgbaFrame(width, height, rotationDeg, rgba)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JvmStatic
     fun pushAudioPcm16(samples: ShortArray): Boolean {
         if (!ensureLoaded() || samples.isEmpty()) return false
         return try {
@@ -111,14 +127,16 @@ object KukuNativeBridge {
         normX: Float,
         normY: Float,
     ): Boolean {
-        val svc = KukuAccessibilityService.instance ?: return false
-        val phase = when (actionCode) {
-            0 -> PointerPhase.DOWN
-            1 -> PointerPhase.MOVE
-            2 -> PointerPhase.UP
-            else -> PointerPhase.CANCEL
-        }
-        return svc.dispatchNormalizedTouch(pointerId, phase, normX, normY)
+        return runCatching {
+            val svc = KukuAccessibilityService.instance ?: return false
+            val phase = when (actionCode) {
+                0 -> PointerPhase.DOWN
+                1 -> PointerPhase.MOVE
+                2 -> PointerPhase.UP
+                else -> PointerPhase.CANCEL
+            }
+            svc.dispatchNormalizedTouch(pointerId, phase, normX, normY)
+        }.getOrDefault(false)
     }
 
     @JvmStatic
@@ -128,46 +146,56 @@ object KukuNativeBridge {
         deltaNormX: Float,
         deltaNormY: Float,
     ): Boolean {
-        val svc = KukuAccessibilityService.instance ?: return false
-        return svc.dispatchNormalizedWheelScroll(anchorNormX, anchorNormY, deltaNormX, deltaNormY)
+        return runCatching {
+            val svc = KukuAccessibilityService.instance ?: return false
+            svc.dispatchNormalizedWheelScroll(anchorNormX, anchorNormY, deltaNormX, deltaNormY)
+        }.getOrDefault(false)
     }
 
     @JvmStatic
     fun performGlobalNavFromNative(actionCode: Int): Boolean {
-        val svc = KukuAccessibilityService.instance ?: return false
-        return when (actionCode) {
-            0 -> svc.performNav(GlobalNavAction.BACK)
-            1 -> svc.performNav(GlobalNavAction.HOME)
-            2 -> svc.performNav(GlobalNavAction.RECENTS)
-            3 -> svc.performNav(GlobalNavAction.LOCK_SCREEN)
-            4 -> svc.adjustSystemVolume(1)
-            5 -> svc.adjustSystemVolume(-1)
-            6 -> svc.wakeDeviceScreen()
-            7 -> svc.performNav(GlobalNavAction.NOTIFICATIONS)
-            else -> false
-        }
+        return runCatching {
+            val svc = KukuAccessibilityService.instance ?: return false
+            when (actionCode) {
+                0 -> svc.performNav(GlobalNavAction.BACK)
+                1 -> svc.performNav(GlobalNavAction.HOME)
+                2 -> svc.performNav(GlobalNavAction.RECENTS)
+                3 -> svc.performNav(GlobalNavAction.LOCK_SCREEN)
+                4 -> svc.adjustSystemVolume(1)
+                5 -> svc.adjustSystemVolume(-1)
+                6 -> svc.wakeDeviceScreen()
+                7 -> svc.performNav(GlobalNavAction.NOTIFICATIONS)
+                else -> false
+            }
+        }.getOrDefault(false)
     }
 
     @JvmStatic
     fun requestKeyframeFromNative() {
-        KukuMediaProjectionService.requestSyncFrame()
+        runCatching {
+            KukuMediaProjectionService.requestSyncFrame()
+        }
     }
 
     @JvmStatic
     fun updateBitrateFromNative(bitrateBps: Int) {
-        KukuMediaProjectionService.setBitrate(bitrateBps)
+        runCatching {
+            KukuMediaProjectionService.setBitrate(bitrateBps)
+        }
     }
 
     @JvmStatic
     fun updateStreamShapeFromNative(maxShortEdge: Int, fps: Int, useHevcCode: Int) {
-        val maxEdgeOpt = if (maxShortEdge >= 0) maxShortEdge else null
-        val fpsOpt = if (fps > 0) fps else null
-        val hevcOpt = when (useHevcCode) {
-            0 -> false
-            1 -> true
-            else -> null
+        runCatching {
+            val maxEdgeOpt = if (maxShortEdge >= 0) maxShortEdge else null
+            val fpsOpt = if (fps > 0) fps else null
+            val hevcOpt = when (useHevcCode) {
+                0 -> false
+                1 -> true
+                else -> null
+            }
+            KukuMediaProjectionService.setStreamShape(maxEdgeOpt, fpsOpt, hevcOpt)
         }
-        KukuMediaProjectionService.setStreamShape(maxEdgeOpt, fpsOpt, hevcOpt)
     }
 
     @JvmStatic
@@ -177,18 +205,65 @@ object KukuNativeBridge {
         body: String,
         requireAck: Boolean,
     ) {
-        KukuAccessibilityService.showSessionSafetyNotice(level, title, body, requireAck)
+        runCatching {
+            KukuAccessibilityService.showSessionSafetyNotice(level, title, body, requireAck)
+        }
     }
 
     @JvmStatic
     fun clearSessionSafetyNoticeFromNative() {
-        KukuAccessibilityService.clearSessionSafetyNotice()
+        runCatching {
+            KukuAccessibilityService.clearSessionSafetyNotice()
+        }
     }
 
     @JvmStatic
     fun setPrivacyShieldEnabledFromNative(enabled: Boolean) {
-        SensitiveAppPrivacyShield.setEnabled(enabled)
-        KukuAccessibilityService.refreshShieldState()
+        runCatching {
+            SensitiveAppPrivacyShield.setEnabled(enabled)
+            KukuAccessibilityService.refreshShieldState()
+        }
+    }
+
+    @JvmStatic
+    fun setCaptureModeFromNative(useH264: Boolean) {
+        runCatching {
+            KukuMediaProjectionService.setCaptureMode(useH264)
+        }
+    }
+
+    @JvmStatic
+    fun syncRemoteGuardStateFromNative(
+        activeCount: Int,
+        controllerName: String,
+        activityLabel: String,
+        overlayMode: String,
+        privacyShieldEnabled: Boolean,
+        standbyActive: Boolean,
+        pendingRequestId: String,
+        pendingClientName: String,
+        pendingClientPlatform: String,
+        pendingExpiresAtMs: Long,
+    ) {
+        runCatching {
+            SensitiveAppPrivacyShield.setEnabled(privacyShieldEnabled)
+            KukuAccessibilityService.updateRemoteGuardState(
+                count = activeCount,
+                controllerName = controllerName,
+                activityLabel = activityLabel,
+                overlayMode = overlayMode,
+                standbyActive = standbyActive,
+                pendingRequestId = pendingRequestId,
+                pendingClientName = pendingClientName,
+                pendingClientPlatform = pendingClientPlatform,
+                pendingExpiresAtMs = pendingExpiresAtMs,
+            )
+            KukuMediaProjectionService.updateLiveSessionNotice(
+                activeCount,
+                controllerName,
+                activityLabel,
+            )
+        }
     }
 
     @JvmStatic
@@ -215,6 +290,14 @@ object KukuNativeBridge {
         isKeyframe: Boolean,
         isHevc: Boolean,
         annexB: ByteArray,
+    )
+
+    @JvmStatic
+    private external fun nativeOnRgbaFrame(
+        width: Int,
+        height: Int,
+        rotationDeg: Int,
+        rgba: ByteArray,
     )
 
     @JvmStatic

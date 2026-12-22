@@ -18,15 +18,18 @@ object KukuBiometricBridge {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bm = activity.getSystemService(BiometricManager::class.java)
             if (bm != null) {
-                val res = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
-                return res == BiometricManager.BIOMETRIC_SUCCESS
+                return runCatching {
+                    bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+                        BiometricManager.BIOMETRIC_SUCCESS
+                }.getOrDefault(false)
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val bm = activity.getSystemService(BiometricManager::class.java)
             if (bm != null) {
                 @Suppress("DEPRECATION")
-                val res = bm.canAuthenticate()
-                return res == BiometricManager.BIOMETRIC_SUCCESS
+                return runCatching {
+                    bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+                }.getOrDefault(false)
             }
         }
         return activity.packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)

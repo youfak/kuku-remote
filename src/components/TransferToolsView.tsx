@@ -79,6 +79,10 @@ interface TransferToolsViewProps {
   onTogglePreset: (preset: BuiltinKeymapSummary) => void;
   onDisableKeymap: () => void;
   onShowToast: (msg: string) => void;
+  allFilesAccessGranted?: boolean;
+  isAndroidControllerOnly?: boolean;
+  onOpenAllFilesPermission?: () => void;
+  onRefreshAgentStatus?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -199,6 +203,8 @@ interface FileBrowserPaneProps {
   onDropPeerPaths?: (paths: string[]) => void;
   nativeExternalDragOver?: boolean;
   paneDomRef?: RefObject<HTMLDivElement | null>;
+  banner?: ReactNode;
+  singleTapOpenFolders?: boolean;
 }
 
 /** Dual-pane symmetric local/remote file browser with breadcrumbs and drag-drop upload. */
@@ -237,6 +243,8 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     onDropPeerPaths,
     nativeExternalDragOver = false,
     paneDomRef,
+    banner,
+    singleTapOpenFolders = false,
   } = props;
 
   const [pathDraft, setPathDraft] = useState("");
@@ -519,6 +527,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
         )}
       </div>
       {/* Column Headers */}
+      {banner}
       <div className="kr-fm-table-head">
         <div className="flex min-w-0 items-center gap-2">
           <Checkbox
@@ -649,6 +658,10 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                 }}
                 onClick={(e) => {
                   const hasMultiModifier = e.metaKey || e.ctrlKey || e.shiftKey;
+                  if (singleTapOpenFolders && entry.is_dir && !hasMultiModifier) {
+                    onNavigate(entry.path);
+                    return;
+                  }
                   onToggleSelect(entry, hasMultiModifier);
                 }}
                 onDoubleClick={() => {
@@ -712,7 +725,39 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     onTogglePreset,
     onDisableKeymap,
     onShowToast,
+    allFilesAccessGranted,
+    isAndroidControllerOnly = false,
+    onOpenAllFilesPermission,
+    onRefreshAgentStatus,
   } = props;
+
+  const [singleTapOpenFolders, setSingleTapOpenFolders] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return (
+      window.matchMedia("(pointer: coarse)").matches ||
+      window.matchMedia("(max-width: 900px)").matches
+    );
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mqCoarse = window.matchMedia("(pointer: coarse)");
+    const mqNarrow = window.matchMedia("(max-width: 900px)");
+    const sync = () => {
+      setSingleTapOpenFolders(mqCoarse.matches || mqNarrow.matches);
+    };
+    sync();
+    mqCoarse.addEventListener?.("change", sync);
+    mqNarrow.addEventListener?.("change", sync);
+    return () => {
+      mqCoarse.removeEventListener?.("change", sync);
+      mqNarrow.removeEventListener?.("change", sync);
+    };
+  }, []);
 
   const [subTab, setSubTab] = useState<"files" | "tools">(
     mode === "apps-only" ? "tools" : "files"
@@ -888,6 +933,26 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+
+  useEffect(() => {
+    if (
+      mode === "apps-only" ||
+      typeof document === "undefined" ||
+      (allFilesAccessGranted !== false && !isAndroidControllerOnly)
+    ) {
+      return;
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        onRefreshAgentStatus?.();
+        void loadLocalDir(localListingPathRef.current, false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [mode, allFilesAccessGranted, isAndroidControllerOnly, onRefreshAgentStatus, loadLocalDir]);
 
   useEffect(() => {
     if (
@@ -1305,6 +1370,92 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   // On a phone, put destination selection before local browsing until a peer
   // is connected. Key both panes so their state follows them when they move.
   const renderFilePanes = () => {
+    const localAndroidBanner =
+      allFilesAccessGranted === false ? (
+        <div
+          role="status"
+          data-android-all-files-banner
+          className="mx-2 mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs"
+        >
+          <AlertCircle
+            className="size-4 shrink-0 text-amber-600 dark:text-amber-400"
+            aria-hidden="true"
+          />
+          <div className="min-w-0 flex-1 leading-relaxed">
+            <div className="font-semibold text-foreground">
+              {t("drawer.fmAndroidAllFilesBannerTitle")}
+            </div>
+            <div className="text-muted-foreground">
+              {t("drawer.fmAndroidAllFilesBannerDesc")}
+            </div>
+          </div>
+          {onOpenAllFilesPermission && (
+            <Button
+              type="button"
+              size="sm"
+              className="shrink-0"
+              onClick={onOpenAllFilesPermission}
+            >
+              {t("drawer.fmAndroidAllFilesBannerBtn")}
+            </Button>
+          )}
+        </div>
+      ) : isAndroidControllerOnly ? (
+        <div
+          role="status"
+          data-android-controller-scoped-banner
+          className="mx-2 mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs"
+        >
+          <AlertCircle
+            className="size-4 shrink-0 text-sky-600 dark:text-sky-400"
+            aria-hidden="true"
+          />
+          <div className="min-w-0 flex-1 leading-relaxed">
+            <div className="font-semibold text-foreground">
+              {t("drawer.fmAndroidControllerScopedTitle")}
+            </div>
+            <div className="text-muted-foreground">
+              {t("drawer.fmAndroidControllerScopedDesc")}
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="shrink-0"
+            disabled={!isTargetLive}
+            onClick={() => genericFileInputRef.current?.click()}
+          >
+            {t("drawer.fmAndroidControllerScopedBtn")}
+          </Button>
+        </div>
+      ) : undefined;
+
+    const isRemoteAndroidHost = Boolean(
+      activeHost?.host_platform?.toLowerCase().includes("android") ||
+        activeTarget?.capabilities.node_kind === "android_device"
+    );
+    const remoteAndroidDirsOnlyHint =
+      isTargetLive &&
+      isRemoteAndroidHost &&
+      !remoteLoading &&
+      !remoteError &&
+      remoteListing &&
+      remoteListing.entries.length > 0 &&
+      remoteListing.entries.every((e) => e.is_dir) ? (
+        <div
+          role="status"
+          data-remote-android-dirs-only-hint
+          className="mx-2 mt-2 flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-1.5 text-[11.5px] leading-relaxed text-muted-foreground"
+        >
+          <AlertCircle
+            className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+            aria-hidden="true"
+          />
+          <span className="min-w-0 flex-1">{t("drawer.fmRemoteAndroidDirsOnlyHint")}</span>
+        </div>
+      ) : undefined;
+
     const local = (
       <FileBrowserPane
         key="local"
@@ -1316,6 +1467,8 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         loading={localLoading}
         error={localError}
         errorPermissionDenied={localPermDenied}
+        banner={localAndroidBanner}
+        singleTapOpenFolders={singleTapOpenFolders}
         canBack={localHistory.length > 0}
         selectedPaths={localSelected}
         transferDisabled={
@@ -1391,6 +1544,8 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         loading={remoteLoading}
         error={remoteError}
         errorPermissionDenied={remotePermDenied}
+        banner={remoteAndroidDirsOnlyHint}
+        singleTapOpenFolders={singleTapOpenFolders}
         disabled={!isTargetLive}
         disabledHint={t("drawer.fmSelectTargetHint")}
         devicePicker={devicePicker}

@@ -52,7 +52,7 @@ await describe("floatingMouseLayout", async () => {
     });
     const parsed = parseSavedMouseBtnLayout(savedJson);
     assert.deepEqual(parsed.portrait.wheelGroup, { xPct: 78.4, yPct: 74.2 });
-    assert.deepEqual(parsed.landscape.wheelGroup, { xPct: 94, yPct: 10 });
+    assert.deepEqual(parsed.landscape.wheelGroup, { xPct: 96, yPct: 5 });
     assert.deepEqual(parseSavedMouseBtnLayout("{broken"), DEFAULT_MOUSE_BTN_LAYOUT);
   });
 
@@ -87,7 +87,7 @@ await describe("floatingMouseLayout", async () => {
     });
     assert.deepEqual(zeroMove, { xPct: 83.3, yPct: 75.8 });
 
-    // Dragging hard to the left edge clamps so the 106px-wide group never clips off-screen (>= 6px margin)
+    // Dragging hard to the left edge clamps so the 106px-wide group never clips off-screen (>= 4px margin)
     const hardLeft = computeDraggedFloatingCoord({
       which: "middle",
       startCoord: start,
@@ -100,8 +100,35 @@ await describe("floatingMouseLayout", async () => {
       groupWidthPx: 106,
       groupHeightPx: 112,
     });
-    assert.equal(hardLeft.xPct, 15.1);
+    assert.equal(hardLeft.xPct, 14.6);
     assert.equal(hardLeft.yPct, 64);
+  });
+
+  await it("allows left/right floating buttons to hug landscape fullscreen edges with 4px margin", () => {
+    const hardLeft = computeDraggedFloatingCoord({
+      which: "left",
+      startCoord: { xPct: 50, yPct: 50 },
+      rawDx: -999,
+      rawDy: -999,
+      cssRotDeg: 0,
+      spanW: 924,
+      spanH: 426,
+      isLandscapeStage: true,
+    });
+    const hardRight = computeDraggedFloatingCoord({
+      which: "right",
+      startCoord: { xPct: 50, yPct: 50 },
+      rawDx: 999,
+      rawDy: 999,
+      cssRotDeg: 0,
+      spanW: 924,
+      spanH: 426,
+      isLandscapeStage: true,
+    });
+    assert.equal(hardLeft.xPct, 3);
+    assert.equal(hardLeft.yPct, 6.6);
+    assert.equal(hardRight.xPct, 97);
+    assert.equal(hardRight.yPct, 93.4);
   });
 
   await it("projects pointer delta accurately when stage is CSS-rotated 90 degrees", () => {

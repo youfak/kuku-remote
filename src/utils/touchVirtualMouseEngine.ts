@@ -86,11 +86,11 @@ export interface TouchVirtualMouseSavedLayout {
 
 export const DEFAULT_TOUCH_VMOUSE_LAYOUT: TouchVirtualMouseSavedLayout = {
   portrait: {
-    silent: { xRatio: 0.88, yRatio: 0.48 },
+    silent: { xRatio: 0.96, yRatio: 0.48 },
     expanded: { xRatio: 0.72, yRatio: 0.44 },
   },
   landscape: {
-    silent: { xRatio: 0.88, yRatio: 0.48 },
+    silent: { xRatio: 0.98, yRatio: 0.48 },
     expanded: { xRatio: 0.72, yRatio: 0.44 },
   },
 };
@@ -266,6 +266,18 @@ function structuredCloneLayout(
       expanded: { ...src.landscape.expanded },
     },
   };
+}
+
+/**
+ * Returns bounds for the draggable 48px collapsed mouse FAB. In landscape fullscreen,
+ * zero out horizontal cutout insets so the FAB can sit flush along both screen edges.
+ */
+export function resolveSilentFabBounds(
+  bounds: VirtualMouseContainerBounds,
+  isLandscapeStage: boolean
+): VirtualMouseContainerBounds {
+  if (!isLandscapeStage) return bounds;
+  return { ...bounds, safeLeft: 0, safeRight: 0 };
 }
 
 export function computeSilentClampRange(bounds: VirtualMouseContainerBounds): {

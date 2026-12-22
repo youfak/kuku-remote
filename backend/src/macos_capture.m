@@ -315,12 +315,13 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         CFRelease(avgNum);
     }
     // Apple `kVTCompressionPropertyKey_DataRateLimits` takes `[bytes_per_window, window_seconds]`
-    // in BYTES (never bits!): tighten burst allowance on narrowband <= 6 Mbps links (`1.6x`)
-    // so 3M–5M relays never choke on giant IDR spikes, while keeping `2.8x` headroom on fast links.
+    // in BYTES (never bits!): tighten burst allowance on narrowband <= 3 Mbps (`1.25x`) and
+    // capped/WAN <= 25 Mbps (`1.4x`) streams so relays and user caps never choke on sudden-motion
+    // or IDR spikes, while keeping `2.8x` headroom on high-bitrate LAN links (> 25 Mbps).
     double periodSecs = 1.0;
-    double burstMult = (clampedBps <= 3000000u) ? 1.25 : ((clampedBps <= 6000000u) ? 1.6 : 2.8);
+    double burstMult = (clampedBps <= 3000000u) ? 1.25 : ((clampedBps <= 25000000u) ? 1.4 : 2.8);
     int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * burstMult);
-    int64_t minWindowBytes = (clampedBps <= 3000000u) ? (56 * 1024) : ((clampedBps <= 6000000u) ? (128 * 1024) : (384 * 1024));
+    int64_t minWindowBytes = (clampedBps <= 3000000u) ? (56 * 1024) : ((clampedBps <= 25000000u) ? (128 * 1024) : (384 * 1024));
     if (rawWindowBytes < minWindowBytes) rawWindowBytes = minWindowBytes;
     if (rawWindowBytes > 48000000) rawWindowBytes = 48000000;
     int32_t burstBytes = (int32_t)rawWindowBytes;
@@ -3219,6 +3220,9 @@ static void kuku_reap_idle_secondary_captures(void) {
                 }
             }
         }
+        if (toStop.count > 0 && gCapturesByDisplay.count == 0) {
+            gDefaultMaxShortEdge = 0;
+        }
     }
     os_unfair_lock_unlock(&gInitLock);
 
@@ -4685,6 +4689,7 @@ void kuku_macos_capture_stop(void) {
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
         [gCapturesByDisplay removeAllObjects];
         gPrimaryDisplayId = 0;
+        gDefaultMaxShortEdge = 0;
         os_unfair_lock_unlock(&gInitLock);
 
         for (KukuMacCaptureOutput *cap in allCaps) {
@@ -4831,8 +4836,10 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
     @autoreleasepool {
         if (max_h > 0 && max_h < 720) max_h = 720;
         os_unfair_lock_lock(&gInitLock);
-        gDefaultMaxShortEdge = max_h;
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+        if (allCaps.count == 0 || max_h == 0) {
+            gDefaultMaxShortEdge = max_h;
+        }
         os_unfair_lock_unlock(&gInitLock);
 
         for (KukuMacCaptureOutput *cap in allCaps) {
@@ -7182,6 +7189,41 @@ void kuku_macos_install_power_sleep_observer(
             }];
         });
     }
+}
+
+static void (*sOnDisplayReconfig)(uint32_t display_id, uint32_t flags) = NULL;
+
+static void kuku_macos_display_reconfig_cb(
+    CGDirectDisplayID display,
+    CGDisplayChangeSummaryFlags flags,
+    void *userInfo
+) {
+    (void)userInfo;
+    // Ignore pre-commit notification (`kCGDisplayBeginConfigurationFlag`); only react after
+    // WindowServer has committed the new display topology, and dispatch off the CG callback
+    // queue because CoreGraphics forbids re-entering display config inside the callback.
+    if ((flags & kCGDisplayBeginConfigurationFlag) != 0) {
+        return;
+    }
+    void (*cb)(uint32_t, uint32_t) = sOnDisplayReconfig;
+    if (cb == NULL) {
+        return;
+    }
+    uint32_t did = (uint32_t)display;
+    uint32_t fl = (uint32_t)flags;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        cb(did, fl);
+    });
+}
+
+void kuku_macos_install_display_reconfig_observer(
+    void (*on_reconfig)(uint32_t display_id, uint32_t flags)
+) {
+    static dispatch_once_t sReconfigOnce;
+    sOnDisplayReconfig = on_reconfig;
+    dispatch_once(&sReconfigOnce, ^{
+        (void)CGDisplayRegisterReconfigurationCallback(kuku_macos_display_reconfig_cb, NULL);
+    });
 }
 
 @interface KukuPrivacyCurtainWindow : NSWindow

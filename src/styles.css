@@ -1369,7 +1369,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-rail-reveal-tab {
     position: absolute;
-    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: 0;
     top: 50%;
     transform: translateY(-50%);
     z-index: 23;
@@ -1393,13 +1393,14 @@ canvas[data-crisp-webkit="1"] {
   .kr-kuku-portrait-reveal-pill {
     position: absolute;
     left: 50%;
-    bottom: calc(2px + var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))));
+    bottom: var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
     transform: translateX(-50%);
     z-index: 23;
     width: 58px;
     height: 17px;
-    border-radius: 10px 10px 4px 4px;
+    border-radius: 10px 10px 0 0;
     border: 1px solid rgba(255, 255, 255, 0.16);
+    border-bottom: none;
     background: rgba(15, 19, 28, 0.74);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -1414,7 +1415,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-top-hud-reveal-tab {
     position: absolute;
-    left: calc(2px + var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))));
+    left: 0;
     transform: translateY(-50%);
     z-index: 23;
     width: 24px;
@@ -1441,7 +1442,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-edge-display-switcher {
     position: absolute;
-    right: calc(2px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    right: 0;
     top: 42%;
     transform: translateY(-50%);
     z-index: 23;
@@ -1497,7 +1498,7 @@ canvas[data-crisp-webkit="1"] {
     left: auto;
     top: 50%;
     bottom: auto;
-    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: 0;
     width: 46px;
     min-height: 0;
     max-height: calc(100% - 16px - var(--kr-stage-safe-top, 0px) - var(--kr-stage-safe-bottom, 0px));
@@ -1551,13 +1552,13 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-top-hud {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 6px);
-    left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 8px);
-    right: calc(56px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    left: 8px;
+    right: 54px;
   }
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-edge-display-switcher {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 8px);
-    right: calc(2px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    right: 0;
     transform: none;
     min-height: 54px;
     padding: 4px 0;
@@ -1604,7 +1605,8 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 .kr-kuku-top-hud,
   .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 .kr-kuku-top-hud {
-    left: calc(var(--kr-stage-safe-left) + 8px);
+    left: 8px;
+    right: 54px;
   }
 
   .kr-kuku-bar-btn {
@@ -2070,14 +2072,20 @@ canvas[data-crisp-webkit="1"] {
   }
 
   .kr-kuku-fullpc-deck .kr-kuku-pckey {
-    height: 34px;
+    min-height: 36px;
+    height: auto;
+    gap: 0;
     border-radius: 6px;
-    padding: 0 2px;
+    padding: 2px 2px;
+    overflow: hidden;
+    box-sizing: border-box;
   }
 
   .kr-kuku-fullpc-util-row .kr-kuku-pckey,
   .kr-kuku-fullpc-fn-strip .kr-kuku-pckey {
-    height: 26px;
+    min-height: 26px;
+    height: auto;
+    padding: 2px 2px;
     background: rgba(34, 37, 48, 0.68);
   }
 
@@ -2087,11 +2095,14 @@ canvas[data-crisp-webkit="1"] {
   }
 
   .kr-kuku-fullpc-deck .kr-kuku-pckey-top {
-    font-size: 8.5px;
+    font-size: 8px;
+    line-height: 1;
+    margin-bottom: 1px;
   }
 
   .kr-kuku-fullpc-deck .kr-kuku-pckey-main {
-    font-size: 12px;
+    font-size: 11.5px;
+    line-height: 1;
   }
 
   .kr-kuku-fullpc-mod.active,
@@ -2180,7 +2191,9 @@ canvas[data-crisp-webkit="1"] {
   }
 
   .kr-kuku-pckey {
-    height: 40px;
+    min-height: 40px;
+    height: auto;
+    gap: 0;
     border-radius: 7px;
     border: 1px solid rgba(255, 255, 255, 0.12);
     background: rgba(45, 48, 60, 0.58);
@@ -2189,8 +2202,10 @@ canvas[data-crisp-webkit="1"] {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 0 2px;
-    line-height: 1.05;
+    padding: 2px 2px;
+    line-height: 1;
+    overflow: hidden;
+    box-sizing: border-box;
     cursor: pointer;
     touch-action: manipulation;
   }
@@ -2200,11 +2215,25 @@ canvas[data-crisp-webkit="1"] {
     transform: scale(0.95);
   }
   .kr-kuku-pckey-top {
+    display: block;
     font-size: 9.5px;
+    line-height: 1;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
     color: rgba(212, 212, 216, 0.72);
   }
   .kr-kuku-pckey-main {
+    display: block;
     font-size: 13.5px;
+    line-height: 1;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
     font-weight: 500;
   }
 
@@ -2319,7 +2348,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-edge-zones {
     position: absolute;
-    left: var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
+    left: 0;
     top: 50%;
     transform: translateY(-50%);
     z-index: 17;
@@ -2434,13 +2463,18 @@ canvas[data-crisp-webkit="1"] {
     font-size: 11.5px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-pckey {
-    height: 29px;
+    min-height: 30px;
+    height: auto;
+    padding: 2px 2px;
+    gap: 0;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-pckey-top {
-    font-size: 8.5px;
+    font-size: 8px;
+    line-height: 1;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-pckey-main {
-    font-size: 12px;
+    font-size: 11.5px;
+    line-height: 1;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-fullpc-deck {
     padding: 4px 8px;
@@ -2452,17 +2486,25 @@ canvas[data-crisp-webkit="1"] {
     gap: 3px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-fullpc-deck .kr-kuku-pckey {
-    height: 26px;
+    min-height: 28px;
+    height: auto;
+    padding: 2px 1.5px;
+    gap: 0;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-fullpc-util-row .kr-kuku-pckey,
   .kr-stage-main.kr-landscape-mode .kr-kuku-fullpc-fn-strip .kr-kuku-pckey {
-    height: 22px;
+    min-height: 24px;
+    height: auto;
+    padding: 1px 2px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-fullpc-deck .kr-kuku-pckey-top {
     font-size: 7.5px;
+    line-height: 1;
+    margin-bottom: 1px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-fullpc-deck .kr-kuku-pckey-main {
-    font-size: 11px;
+    font-size: 10.5px;
+    line-height: 1;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-sheet-backdrop {
     padding: calc(8px + var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))))
@@ -3563,6 +3605,13 @@ canvas[data-crisp-webkit="1"] {
 .kr-pro-popover {
   position: absolute;
   z-index: 90;
+  max-height: calc(100dvh - 56px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
   border-radius: 12px;
   padding: 12px;
   background: rgba(24, 27, 36, 0.97);
@@ -6599,7 +6648,7 @@ canvas[data-crisp-webkit="1"] {
     left: auto;
     top: 50%;
     bottom: auto;
-    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: 0;
     width: 46px;
     min-height: 0;
     max-height: calc(100% - 16px - var(--kr-stage-safe-top, 0px) - var(--kr-stage-safe-bottom, 0px));
@@ -6652,7 +6701,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main .kr-kuku-edge-display-switcher {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 8px);
-    right: calc(2px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    right: 0;
     transform: none;
     min-height: 54px;
     padding: 4px 0;

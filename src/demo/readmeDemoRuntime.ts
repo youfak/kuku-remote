@@ -1337,6 +1337,7 @@ export async function demoInvoke<T>(
       } as unknown as T;
 
     case "export_remote_host_diagnostic_logs_zip":
+    case "fetch_remote_host_diagnostic_log_summary":
       throw new Error("remote_diag_export_unsupported");
 
     case "fetch_official_announcements":

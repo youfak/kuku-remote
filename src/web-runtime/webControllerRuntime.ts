@@ -5,6 +5,7 @@
  * Implements the full `remoteApi` controller command & event contract in pure browser TypeScript
  * backed by `krpTransport.worker.ts` + `kuku_web_wasm.wasm` and 100% browser-local persistence.
  */
+import { extractRemoteDiagSummaryFromZipBytes } from "../utils/feedbackRemoteDiag";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -28,6 +29,7 @@ import type {
   EntitlementPolicy,
   ExecCommandOutcome,
   ExportedDiagnosticZip,
+  RemoteHostDiagnosticLogSummary,
   HostTotpStatusView,
   HotUiBootDescriptor,
   InputDomainEvent,
@@ -4149,6 +4151,13 @@ export async function webInvoke<T>(
       )) as unknown as T;
     }
 
+    case "fetch_remote_host_diagnostic_log_summary": {
+      return (await fetchRemoteHostDiagnosticLogSummary(
+        String(args.hostId ?? ""),
+        typeof args.maxLines === "number" ? args.maxLines : 250
+      )) as unknown as T;
+    }
+
     case "get_pending_crash_report":
     case "record_frontend_fatal_error":
     case "take_pending_launch_uri":
@@ -4804,6 +4813,42 @@ export async function exportRemoteHostDiagnosticLogsZip(
     host_os: typeof bundle.host_os === "string" ? bundle.host_os : undefined,
     host_arch: typeof bundle.host_arch === "string" ? bundle.host_arch : undefined,
   };
+}
+
+export async function fetchRemoteHostDiagnosticLogSummary(
+  hostId: string,
+  maxLines = 250
+): Promise<RemoteHostDiagnosticLogSummary> {
+  const bundle = (await callWorker("export_remote_host_diagnostic_logs_zip", {
+    hostId,
+    includeCrashReports: false,
+  })) as Record<string, unknown>;
+
+  const zipBase64 = typeof bundle?.zip_base64 === "string" ? bundle.zip_base64.trim() : "";
+  if (!zipBase64) {
+    throw new Error("diag_export_invalid_base64: missing diagnostic zip payload");
+  }
+  if (zipBase64.length > MAX_REMOTE_DIAG_ZIP_BASE64_LEN) {
+    throw new Error(
+      `diag_export_too_large: base64 payload exceeds ${MAX_REMOTE_DIAG_ZIP_BASE64_LEN} chars`
+    );
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(zipBase64);
+  } catch {
+    throw new Error("diag_export_invalid_base64: failed to decode diagnostic zip payload");
+  }
+  return extractRemoteDiagSummaryFromZipBytes(
+    hostId,
+    {
+      host_version: typeof bundle.host_version === "string" ? bundle.host_version : undefined,
+      host_os: typeof bundle.host_os === "string" ? bundle.host_os : undefined,
+      host_arch: typeof bundle.host_arch === "string" ? bundle.host_arch : undefined,
+    },
+    bytes,
+    maxLines
+  );
 }
 
 export type { HotUiBootDescriptor };

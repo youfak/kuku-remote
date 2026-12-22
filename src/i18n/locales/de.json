@@ -528,6 +528,23 @@
     "fbImageTooLargeToast": "Jeder Screenshot muss unter 5 MB sein",
     "fbHistoryEmpty": "Noch keine Tickets.",
     "fbHistoryRefreshBtn": "Aktualisieren",
+    "fbHistorySearchPlaceholder": "ID, Beschreibung oder Antworten suchen...",
+    "fbHistoryClearSearch": "Suche löschen",
+    "fbHistoryFilterActive": "Aktiv ({count})",
+    "fbHistoryFilterArchived": "Archiviert ({count})",
+    "fbHistoryFilterAll": "Alle ({count})",
+    "fbHistoryCollapseAll": "Alle einklappen",
+    "fbHistoryExpandAll": "Alle ausklappen",
+    "fbHistoryArchiveResolved": "Gelöste archivieren",
+    "fbHistoryArchiveBtn": "Archivieren",
+    "fbHistoryUnarchiveBtn": "Wiederherstellen",
+    "fbHistoryServerArchivedHint": "Vom Support archiviert",
+    "fbHistoryThreadCount": "{count} Nachrichten",
+    "fbHistoryAllArchived": "Alle Feedback-Einträge sind archiviert.",
+    "fbHistoryViewArchived": "Archivierte anzeigen",
+    "fbHistoryEmptyArchived": "Noch keine archivierten Feedback-Einträge.",
+    "fbHistoryEmptySearch": "Keine passenden Feedback-Einträge gefunden.",
+    "fbHistoryArchivedResolvedToast": "{count} gelöste Einträge archiviert.",
     "fbStatusPending": "Offen",
     "fbStatusInProgress": "In Arbeit",
     "fbStatusReplied": "Beantwortet",
@@ -562,7 +579,16 @@
     "fbLiveReplyToast": "Neue Antwort auf Ihr Feedback. Siehe ‚Mein Feedback‘.",
     "fbLiveStatusToast": "Ticket-Status aktualisiert. Siehe ‚Mein Feedback‘.",
     "securityWarnAgent": "Warnung: In Full/Agent kann jedes Gerät dieses Kontos hier steuern und Apps installieren. Nur Ihr EIGENES KuKu-Konto nutzen!",
-    "securityWarnAck": "Ich bestätige, dass dies mein eigenes KuKu-Konto ist."
+    "securityWarnAck": "Ich bestätige, dass dies mein eigenes KuKu-Konto ist.",
+    "fbRemoteHostConsentLabel": "Diagnoseprotokoll-Zusammenfassung eines verbundenen Zielhosts anhängen (automatisch anonymisiert, kein Datei-Upload nötig)",
+    "fbRemoteHostNoneHint": "Derzeit ist kein Remote-Host verbunden. Stellen Sie zuerst eine Verbindung her, um dessen Protokollzusammenfassung anzuhängen.",
+    "fbRemoteHostSelectLabel": "Verbundener Remote-Host",
+    "fbRemoteHostLoading": "Anonymisierte Diagnoseprotokoll-Zusammenfassung wird vom Remote-Host abgerufen…",
+    "fbRemoteHostMeta": "{env} · {lines} Einträge · {alerts} Warnungen/Fehler",
+    "fbRemoteHostRefreshBtn": "Aktualisieren",
+    "fbRemoteHostDisabledErr": "Der Diagnoseprotokoll-Export ist auf diesem Remote-Host deaktiviert. Aktivieren Sie ihn im Sicherheitszentrum des Hosts.",
+    "fbRemoteHostUnsupportedErr": "Diese Version des Remote-Hosts unterstützt den Export von Diagnoseprotokollen noch nicht.",
+    "fbRemoteHostFetchFailedErr": "Fehler beim Abrufen der Diagnoseprotokolle vom Remote-Host: {err}"
   },
   "hosts": {
     "sectionTitle": "Geräte-Mesh",
@@ -1275,7 +1301,13 @@
     "pinTopHudAria": "Obere Leiste anpinnen",
     "unpinTopHudAria": "Obere Leiste lösen",
     "edgeDisplaySwitchAria": "Hoch/runter wischen zum Display-Wechsel",
-    "edgeDisplaySwitchedToast": "Gewechselt zu {name} ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "Gewechselt zu {name} ({cur}/{total})",
+    "winKeyHookBlockedTitle": "Systemtastenkürzel (Alt+Tab / Win) werden blockiert",
+    "winKeyHookBlockedBody": "Sicherheitssoftware von Drittanbietern scheint den Tastatur-Hook von KuKu Remote zu blockieren. Fügen Sie kuku-remote-app.exe zur Ausnahmeliste hinzu oder starten Sie als Administrator neu.",
+    "winKeyHookBlockedAdminBtn": "Als Administrator starten",
+    "winKeyHookBlockedDismiss": "Hinweis schließen",
+    "resOrientationLandscape": "Querformat",
+    "resOrientationPortrait": "Hochformat"
   },
   "drawer": {
     "targetDeviceLabel": "Zielgerät / VM",
@@ -1359,7 +1391,14 @@
     "activateKeymapBtn": "Aktivieren",
     "activeKeymapBtn": "HUD EIN",
     "disableKeymapBtn": "HUD aus",
-    "keymapActivated": "Keymap aktiv: {name}"
+    "keymapActivated": "Keymap aktiv: {name}",
+    "fmAndroidAllFilesBannerTitle": "Zugriff auf alle Dateien nicht aktiviert",
+    "fmAndroidAllFilesBannerDesc": "Ab Android 11 blendet das System fremde Dateien in Ordnern aus, bis der Zugriff auf alle Dateien erlaubt wird.",
+    "fmAndroidAllFilesBannerBtn": "Zugriff erlauben",
+    "fmAndroidControllerScopedTitle": "Direkte Ordneransicht eingeschränkt",
+    "fmAndroidControllerScopedDesc": "Durch Android Scoped Storage kann die Controller-Edition lokale Ordner nicht direkt auflisten. Nutze die Dateiauswahl zum Senden.",
+    "fmAndroidControllerScopedBtn": "Dateien wählen",
+    "fmRemoteAndroidDirsOnlyHint": "Es sind nur Ordner sichtbar. Falls Dateien fehlen, aktiviere auf dem Android-Host den Zugriff auf alle Dateien."
   },
   "agentShield": {
     "listeningBadge": "Schutzschild EIN",
@@ -1473,7 +1512,12 @@
     "linuxClosePortalOnIdleTitle": "Wayland-Freigabe im Leerlauf schließen (Empf.)",
     "linuxClosePortalOnIdleDesc": "Gibt PipeWire/Portal im Leerlauf automatisch frei.",
     "linuxClosePortalOnIdleOnToast": "Auto-Schließen im Leerlauf aktiviert",
-    "linuxClosePortalOnIdleOffToast": "Auto-Schließen im Leerlauf deaktiviert"
+    "linuxClosePortalOnIdleOffToast": "Auto-Schließen im Leerlauf deaktiviert",
+    "mobileUnsignedLanOnlyNotice": "Nur-LAN-Direktmodus: Ohne Anmeldung sind nur direkte Verbindungen im selben physischen LAN mit lokaler Verifizierung (5-Min.-Code, Passwort, Bestätigung oder TOTP) erlaubt. Internet, Relays und Overlay-Netze erfordern ein Konto.",
+    "mobileUnsignedLanAddrLabel": "LAN-Direktadresse",
+    "mobileUnsignedLanCopiedToast": "LAN-Adresse kopiert",
+    "mobileUnsignedLanSettingsTitle": "Physischer LAN-Modus ohne Anmeldung (Authentifizierung erforderlich)",
+    "mobileUnsignedLanSettingsDesc": "Ohne Anmeldung akzeptiert dieses Smartphone nur direkte Verbindungen im selben physischen LAN mit mindestens einer der folgenden Schutzmethoden. Nach der Anmeldung gilt wieder der strikte Gleiches-Konto-Schutz."
   },
   "mobile": {
     "tabDevices": "Geräte",
@@ -1589,6 +1633,8 @@
     "enableKeymap": "Keymap aktiv",
     "modeDirectTouch": "Touch",
     "modeMousePtr": "Mauszeiger",
+    "modeMultiTouch": "Multi-Touch",
+    "modeMultiTouchHint": "Sendet bis zu 10 native Berührungspunkte direkt an den entfernten Windows-PC (Zoomen, Zeichnen, Gesten).",
     "showMouseBtns": "Maustasten zeigen",
     "virtualMouse": "Virt. Maus",
     "vmouseSilentExpandAria": "Virtuelle Maus (tippen: öffnen, lang: ziehen)",
@@ -1753,6 +1799,7 @@
     "guideNext": "Weiter",
     "guideStart": "Start",
     "edgeRightClick": "Rechtsklick",
+    "edgeRightClickShort": "Rechts",
     "relaySwitchedToast": "Auf verschlüsseltes Relay gewechselt",
     "p2pUpgradedToast": "Auf direktes P2P gewechselt",
     "lanUpgradedToast": "Auf direktes LAN gewechselt",
@@ -2184,7 +2231,9 @@
     "appLockIdleOff": "Aus",
     "appLockIdleMins": "{mins} Min.",
     "appLockTopbarTooltip": "Client sperren (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "Sperrt die Client-Oberfläche bei Abwesenheit und verlangt PIN oder Passwort zum Entsperren (standardmäßig aus; Hostdienst läuft weiter)."
+    "appLockCardDescDesktop": "Sperrt die Client-Oberfläche bei Abwesenheit und verlangt PIN oder Passwort zum Entsperren (standardmäßig aus; Hostdienst läuft weiter).",
+    "winAdminServiceReadyElevate": "Dienst aktiv · Fenster erhöhen",
+    "winAdminServiceElevateDesc": "KuKuRemoteService (SYSTEM) ist für UAC, Task-Manager und Sperrbildschirm bereit. Starten Sie das Steuerfenster als Administrator neu, falls Systemtastenkürzel (Alt+Tab / Win) blockiert werden."
   },
   "proHome": {
     "toolbarBack": "Zurück",

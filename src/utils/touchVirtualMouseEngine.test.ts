@@ -53,6 +53,7 @@ import {
   resetZoom1EdgePan,
   resolveCursorTipClientPoint,
   resolveCursorTipRemoteNorm,
+  resolveSilentFabBounds,
   resolveWheelCrossLocalPoint,
   saveTouchVirtualMouseEnabled,
   saveTouchVirtualMouseLayout,
@@ -1741,5 +1742,35 @@ describe("kukuDesktopInput - pointer acceleration curve", () => {
       velocityPxPerMs: 1.5,
     });
     assert.ok(onWithVelocity.dnx > offWithVelocity.dnx * 2.0);
+  });
+
+  it("zeroes horizontal safe insets for silent FAB in landscape fullscreen while preserving portrait", () => {
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: 924,
+      wrapHeight: 426,
+      safeLeft: 44,
+      safeTop: 0,
+      safeRight: 44,
+      safeBottom: 20,
+      rightRailWidth: 46,
+      bottomBarHeight: 0,
+    };
+    const landscapeFab = resolveSilentFabBounds(bounds, true);
+    assert.deepEqual(landscapeFab, {
+      wrapWidth: 924,
+      wrapHeight: 426,
+      safeLeft: 0,
+      safeTop: 0,
+      safeRight: 0,
+      safeBottom: 20,
+      rightRailWidth: 46,
+      bottomBarHeight: 0,
+    });
+    const clampedMin = clampSilentButtonPos(0, 0, landscapeFab);
+    assert.equal(clampedMin.leftPx, 6);
+    const portraitFab = resolveSilentFabBounds(bounds, false);
+    assert.deepEqual(portraitFab, bounds);
+    assert.equal(DEFAULT_TOUCH_VMOUSE_LAYOUT.portrait.silent.xRatio, 0.96);
+    assert.equal(DEFAULT_TOUCH_VMOUSE_LAYOUT.landscape.silent.xRatio, 0.98);
   });
 });

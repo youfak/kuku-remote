@@ -148,8 +148,11 @@ export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
  */
 export function isHostOnLan(
   host:
-    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network">
+    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network"> & {
+        connected?: boolean | null;
+      }
     | {
+        connected?: boolean | null;
         addr?: string | null;
         transport_kind?: TransportPathKind | null;
         is_lan?: boolean | null;
@@ -158,7 +161,7 @@ export function isHostOnLan(
     | null
     | undefined
 ): boolean {
-  if (!host || host.transport_kind !== "direct_p2p") {
+  if (!host || host.connected === false || host.transport_kind !== "direct_p2p") {
     return false;
   }
   if (
@@ -182,8 +185,11 @@ export function isHostOnLan(
  */
 export function isHostDirectWanP2p(
   host:
-    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network">
+    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network"> & {
+        connected?: boolean | null;
+      }
     | {
+        connected?: boolean | null;
         addr?: string | null;
         transport_kind?: TransportPathKind | null;
         is_lan?: boolean | null;
@@ -192,7 +198,9 @@ export function isHostDirectWanP2p(
     | null
     | undefined
 ): boolean {
-  return Boolean(host && host.transport_kind === "direct_p2p" && !isHostOnLan(host));
+  return Boolean(
+    host && host.connected !== false && host.transport_kind === "direct_p2p" && !isHostOnLan(host)
+  );
 }
 
 /**

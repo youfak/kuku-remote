@@ -6945,7 +6945,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               </div>
                               <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
                                 {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
-                                  ? t("kuku.winAdminServiceDesc")
+                                  ? t("kuku.winAdminServiceElevateDesc")
                                   : t("kuku.winAdminDesc")}
                               </div>
                             </div>
@@ -6957,29 +6957,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   : "default"
                               }
                               size="sm"
-                              disabled={Boolean(
-                                desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                              )}
+                              disabled={Boolean(desktopPermissions.is_elevated)}
                               style={{
                                 flexShrink: 0,
-                                borderColor:
-                                  desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                                    ? "var(--online-border)"
-                                    : undefined,
-                                color:
-                                  desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                                    ? "var(--online-text)"
-                                    : undefined,
-                                cursor:
-                                  desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                                    ? "default"
-                                    : "pointer",
+                                borderColor: desktopPermissions.is_elevated
+                                  ? "var(--online-border)"
+                                  : undefined,
+                                color: desktopPermissions.is_elevated
+                                  ? "var(--online-text)"
+                                  : undefined,
+                                cursor: desktopPermissions.is_elevated
+                                  ? "default"
+                                  : "pointer",
                               }}
                               onClick={() => {
-                                if (
-                                  !desktopPermissions.is_elevated &&
-                                  !desktopPermissions.service_bridge_ready
-                                ) {
+                                if (!desktopPermissions.is_elevated) {
                                   onRequestWindowsAdmin?.();
                                 }
                               }}
@@ -6987,7 +6979,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {desktopPermissions.is_elevated
                                 ? t("kuku.winAdminReady")
                                 : desktopPermissions.service_bridge_ready
-                                  ? t("kuku.winAdminServiceReady")
+                                  ? t("kuku.winAdminServiceReadyElevate")
                                   : t("kuku.winAdminBtn")}
                             </Button>
                           </div>
@@ -7070,7 +7062,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
 
                       {/* Unified Coexisting Auth Policy Banner + Independent Dynamic Code & Custom Password Cards */}
-                      {agentHostStatus.mobile_self_account_only ? (
+                      {agentHostStatus.mobile_self_account_only && account?.signed_in ? (
                         <Alert
                           style={{
                             background: "rgba(245, 158, 11, 0.10)",
@@ -7087,6 +7079,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </Alert>
                       ) : (
                         <>
+                      {agentHostStatus.mobile_self_account_only && !account?.signed_in && (
+                        <Alert
+                          style={{
+                            background: "rgba(245, 158, 11, 0.10)",
+                            borderColor: "rgba(245, 158, 11, 0.36)",
+                          }}
+                        >
+                          <ShieldCheck className="size-4" />
+                          <AlertTitle style={{ fontSize: 12.5, fontWeight: 700 }}>
+                            {t("agentShield.mobileUnsignedLanSettingsTitle")}
+                          </AlertTitle>
+                          <AlertDescription style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                            {t("agentShield.mobileUnsignedLanSettingsDesc")}
+                          </AlertDescription>
+                        </Alert>
+                      )}
                       <div
                         style={{
                           padding: "9px 11px",
@@ -8926,7 +8934,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
                         {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
-                          ? t("kuku.winAdminServiceDesc")
+                          ? t("kuku.winAdminServiceElevateDesc")
                           : t("kuku.winAdminDesc")}
                       </div>
                     </div>
@@ -8938,29 +8946,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           : "default"
                       }
                       size="sm"
-                      disabled={Boolean(
-                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                      )}
+                      disabled={Boolean(desktopPermissions.is_elevated)}
                       style={{
                         flexShrink: 0,
-                        borderColor:
-                          desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                            ? "var(--online-border)"
-                            : undefined,
-                        color:
-                          desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                            ? "var(--online-text)"
-                            : undefined,
-                        cursor:
-                          desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                            ? "default"
-                            : "pointer",
+                        borderColor: desktopPermissions.is_elevated
+                          ? "var(--online-border)"
+                          : undefined,
+                        color: desktopPermissions.is_elevated
+                          ? "var(--online-text)"
+                          : undefined,
+                        cursor: desktopPermissions.is_elevated ? "default" : "pointer",
                       }}
                       onClick={() => {
-                        if (
-                          !desktopPermissions.is_elevated &&
-                          !desktopPermissions.service_bridge_ready
-                        ) {
+                        if (!desktopPermissions.is_elevated) {
                           onRequestWindowsAdmin?.();
                         }
                       }}
@@ -8968,7 +8966,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       {desktopPermissions.is_elevated
                         ? t("kuku.winAdminReady")
                         : desktopPermissions.service_bridge_ready
-                          ? t("kuku.winAdminServiceReady")
+                          ? t("kuku.winAdminServiceReadyElevate")
                           : t("kuku.winAdminBtn")}
                     </Button>
                   </div>

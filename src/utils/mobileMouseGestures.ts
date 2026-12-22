@@ -1,4 +1,3 @@
-import type { DesktopTouchMode } from "./kukuDesktopInput.ts";
 import type { MobileLongPressAction } from "./stageViewportPreferences.ts";
 
 export interface Point { x: number; y: number }
@@ -80,7 +79,7 @@ export function resolveFloatingWheelStripTapDy(
 
 /** All contact geometry is in local, orientation-corrected CSS pixels. */
 export interface MouseSurface {
-  mode: DesktopTouchMode;
+  mode: "trackpad" | "touch";
   longPressAction?: MobileLongPressAction;
   readOnly: boolean;
   mainButton: number;

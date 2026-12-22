@@ -86,14 +86,14 @@ export function parseSavedMouseBtnLayout(raw: string | null | undefined): SavedM
     const p = JSON.parse(raw) as Partial<SavedMouseBtnLayout>;
     return {
       portrait: {
-        left: clampCoord(p.portrait?.left, DEFAULT_MOUSE_BTN_LAYOUT.portrait.left, 8, 92, 10, 86),
-        right: clampCoord(p.portrait?.right, DEFAULT_MOUSE_BTN_LAYOUT.portrait.right, 8, 92, 10, 86),
-        wheelGroup: clampOptionalCoord(p.portrait?.wheelGroup, 8, 94, 10, 88),
+        left: clampCoord(p.portrait?.left, DEFAULT_MOUSE_BTN_LAYOUT.portrait.left, 2, 98, 3, 97),
+        right: clampCoord(p.portrait?.right, DEFAULT_MOUSE_BTN_LAYOUT.portrait.right, 2, 98, 3, 97),
+        wheelGroup: clampOptionalCoord(p.portrait?.wheelGroup, 4, 96, 5, 95),
       },
       landscape: {
-        left: clampCoord(p.landscape?.left, DEFAULT_MOUSE_BTN_LAYOUT.landscape.left, 8, 90, 10, 84),
-        right: clampCoord(p.landscape?.right, DEFAULT_MOUSE_BTN_LAYOUT.landscape.right, 8, 90, 10, 84),
-        wheelGroup: clampOptionalCoord(p.landscape?.wheelGroup, 8, 94, 10, 88),
+        left: clampCoord(p.landscape?.left, DEFAULT_MOUSE_BTN_LAYOUT.landscape.left, 2, 98, 3, 97),
+        right: clampCoord(p.landscape?.right, DEFAULT_MOUSE_BTN_LAYOUT.landscape.right, 2, 98, 3, 97),
+        wheelGroup: clampOptionalCoord(p.landscape?.wheelGroup, 4, 96, 5, 95),
       },
     };
   } catch {
@@ -164,19 +164,21 @@ export function computeDraggedFloatingCoord(params: {
   const effDx = cssRotDeg === 90 ? rawDy : cssRotDeg === -90 ? -rawDy : rawDx;
   const effDy = cssRotDeg === 90 ? -rawDx : cssRotDeg === -90 ? rawDx : rawDy;
 
-  let minXPct = 8;
-  let maxXPct = isLandscapeStage ? 90 : 92;
-  let minYPct = 10;
-  let maxYPct = isLandscapeStage ? 84 : 85;
+  const circleHalf = 24;
+  const edgeMargin = 4;
+  let minXPct = Math.min(20, Math.max(2, ((circleHalf + edgeMargin) / safeW) * 100));
+  let maxXPct = Math.max(80, Math.min(98, 100 - ((circleHalf + edgeMargin) / safeW) * 100));
+  let minYPct = Math.min(20, Math.max(3, ((circleHalf + edgeMargin) / safeH) * 100));
+  let maxYPct = Math.max(80, Math.min(97, 100 - ((circleHalf + edgeMargin) / safeH) * 100));
 
   if (which === "middle") {
     const halfW = (groupWidthPx && groupWidthPx > 0 ? groupWidthPx : 106) / 2;
     const halfH =
       (groupHeightPx && groupHeightPx > 0 ? groupHeightPx : isLandscapeStage ? 92 : 112) / 2;
-    minXPct = Math.min(45, Math.max(8, ((halfW + 6) / safeW) * 100));
-    maxXPct = Math.max(55, Math.min(94, 100 - ((halfW + 6) / safeW) * 100));
-    minYPct = Math.min(45, Math.max(10, ((halfH + 8) / safeH) * 100));
-    maxYPct = Math.max(55, Math.min(88, 100 - ((halfH + 8) / safeH) * 100));
+    minXPct = Math.min(45, Math.max(4, ((halfW + edgeMargin) / safeW) * 100));
+    maxXPct = Math.max(55, Math.min(96, 100 - ((halfW + edgeMargin) / safeW) * 100));
+    minYPct = Math.min(45, Math.max(5, ((halfH + edgeMargin) / safeH) * 100));
+    maxYPct = Math.max(55, Math.min(95, 100 - ((halfH + edgeMargin) / safeH) * 100));
   }
 
   const nextXPct = Math.min(maxXPct, Math.max(minXPct, startCoord.xPct + (effDx / safeW) * 100));

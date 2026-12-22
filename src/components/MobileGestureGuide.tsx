@@ -275,13 +275,14 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         </svg>
       </button>
       {[
-        { bit: 0, label: t("kuku.edgeRightClick") },
+        { bit: 0, label: t("kuku.edgeRightClickShort"), ariaLabel: t("kuku.edgeRightClick") },
         { bit: 2, label: "Shift" },
         { bit: command, label: isMacTarget ? "⌘" : "Ctrl" },
-      ].map(({ bit, label }) => {
+      ].map(({ bit, label, ariaLabel }) => {
         const pressed = bit ? Boolean(modifiers & bit) : rightClickModeHeld;
         return (
           <Button variant="ghost" size="sm" key={bit} type="button" aria-pressed={pressed}
+            aria-label={ariaLabel} title={ariaLabel}
             className={`kr-kuku-edge-pill kr-kuku-floating-ctl ${pressed ? "pressed" : ""}`} {...hold(bit)}>
             {label}
           </Button>

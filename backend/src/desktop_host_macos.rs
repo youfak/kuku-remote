@@ -367,6 +367,7 @@ unsafe extern "C" {
         cb: extern "C" fn(),
     ) -> i32;
     fn kuku_macos_unregister_disconnect_hotkey();
+    fn kuku_macos_install_display_reconfig_observer(cb: extern "C" fn(u32, u32));
     #[cfg(test)]
     fn kuku_macos_selftest_audio_planar_f32_decode(
         out_frames_pushed: *mut u32,
@@ -386,6 +387,8 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGDisplayIsOnline(display: u32) -> u32;
+    fn CGDisplayIsActive(display: u32) -> u32;
     fn CGDisplayIsBuiltin(display: u32) -> u32;
     fn CGDisplayVendorNumber(display: u32) -> u32;
     fn CGDisplayScreenSize(display: u32) -> CGSize;
@@ -457,6 +460,12 @@ static MAC_AUTO_HEADLESS_DISPLAY_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 static MAC_AUTO_HEADLESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
+static MAC_HAS_REMOTE_CONTROLLER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAC_HAD_PHYSICAL_DISPLAY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAC_RECLAIM_DEBOUNCE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 const K_MAC_VENDOR_UNKNOWN: u32 = 0x756e_6b6e; // 'unkn'
 const K_MAC_VENDOR_APPLE: u32 = 0x0610;
@@ -490,6 +499,28 @@ fn is_macos_synthetic_headless_fallback(p: MacDisplayHealthProbe) -> bool {
         || p.screen_mm_w <= 1
         || p.screen_mm_h <= 1
         || (p.cur_width == 1920 && p.cur_height == 1080 && !p.cur_is_hidpi)
+}
+
+fn is_macos_real_physical_display(p: MacDisplayHealthProbe) -> bool {
+    !p.is_kuku_virtual && !is_macos_synthetic_headless_fallback(p)
+}
+
+fn should_reclaim_macos_auto_headless_display(
+    probes: &[MacDisplayHealthProbe],
+    auto_headless_did: u32,
+) -> bool {
+    auto_headless_did != 0
+        && probes
+            .iter()
+            .any(|&p| is_macos_real_physical_display(p) && !p.is_asleep)
+}
+
+fn should_skip_idle_headless_spawn_on_mac(
+    had_physical_display: bool,
+    has_remote_controller: bool,
+    allow_when_online_asleep: bool,
+) -> bool {
+    had_physical_display && !has_remote_controller && !allow_when_online_asleep
 }
 
 fn is_macos_unusable_for_resolution_control(p: MacDisplayHealthProbe) -> bool {
@@ -663,9 +694,127 @@ fn probe_macos_display_health(did: u32) -> MacDisplayHealthProbe {
     }
 }
 
+fn wake_sleeping_macos_physical_displays_if_any() {
+    if cfg!(test) {
+        return;
+    }
+    let mut online_ids = [0u32; 16];
+    let mut online_count = 0u32;
+    let st = unsafe {
+        CGGetOnlineDisplayList(
+            online_ids.len() as u32,
+            online_ids.as_mut_ptr(),
+            &mut online_count,
+        )
+    };
+    if st != 0 || online_count == 0 {
+        return;
+    }
+    let has_asleep_physical = online_ids.iter().take(online_count as usize).any(|&d| {
+        let probe = probe_macos_display_health(d);
+        is_macos_real_physical_display(probe) && unsafe { CGDisplayIsAsleep(d) != 0 }
+    });
+    if has_asleep_physical {
+        unsafe {
+            let _ = kuku_macos_wake_display();
+        }
+    }
+}
+
+fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> bool {
+    if cfg!(test) || MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+    if auto_did == 0 {
+        return false;
+    }
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let mut st =
+        unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if st != 0 || count == 0 {
+        st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    }
+    if st != 0 || count == 0 {
+        return false;
+    }
+    let probes: Vec<MacDisplayHealthProbe> = ids
+        .iter()
+        .take(count as usize)
+        .map(|&d| probe_macos_display_health(d))
+        .collect();
+    if probes.iter().any(|&p| is_macos_real_physical_display(p)) {
+        MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if !should_reclaim_macos_auto_headless_display(&probes, auto_did) {
+        return false;
+    }
+    MAC_AUTO_HEADLESS_DISPLAY_ID.store(0, std::sync::atomic::Ordering::Release);
+    if let Some(vbase_lock) = MAC_VIRTUAL_BASE_SIZES.get()
+        && let Ok(mut g) = vbase_lock.lock()
+    {
+        g.remove(&auto_did);
+    }
+    let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
+    invalidate_monitor_topology_cache();
+    drop(guard);
+    wake_sleeping_macos_physical_displays_if_any();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "video.virtual_display",
+        &format!(
+            "macOS auto virtual display reclaimed after physical display returned (CGDirectDisplayID={auto_did}, reason={reason})"
+        ),
+    );
+    true
+}
+
+extern "C" fn macos_display_reconfig_cb(display_id: u32, flags: u32) {
+    invalidate_monitor_topology_cache();
+    if MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if display_id != 0
+        && unsafe { kuku_macos_is_virtual_display(display_id) == 0 && CGDisplayIsAsleep(display_id) != 0 }
+    {
+        unsafe {
+            let _ = kuku_macos_wake_display();
+        }
+    }
+    if MAC_RECLAIM_DEBOUNCE_PENDING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("kuku-mac-vdreclaim".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            MAC_RECLAIM_DEBOUNCE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            let _ = reclaim_auto_headless_virtual_display_if_physical_online(&format!(
+                "cg_reconfig:0x{flags:x}"
+            ));
+        })
+        .ok();
+}
+
 fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool {
     if cfg!(test) || !super::is_headless_virtual_display_enabled() {
         return false;
+    }
+    unsafe {
+        kuku_macos_install_display_reconfig_observer(macos_display_reconfig_cb);
     }
     let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
     if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
@@ -681,6 +830,19 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
                 .take(count as usize)
                 .map(|&d| probe_macos_display_health(d))
                 .collect();
+            if active_probes
+                .iter()
+                .any(|&p| is_macos_real_physical_display(p))
+            {
+                MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if should_skip_idle_headless_spawn_on_mac(
+                MAC_HAD_PHYSICAL_DISPLAY.load(std::sync::atomic::Ordering::Acquire),
+                MAC_HAS_REMOTE_CONTROLLER.load(std::sync::atomic::Ordering::Acquire),
+                allow_when_online_asleep,
+            ) {
+                return false;
+            }
             return should_spawn_macos_headless_display(&active_probes, allow_when_online_asleep);
         }
         if !allow_when_online_asleep {
@@ -700,10 +862,27 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
                     .take(online_count as usize)
                     .map(|&d| probe_macos_display_health(d))
                     .collect();
+                if online_probes
+                    .iter()
+                    .any(|&p| is_macos_real_physical_display(p))
+                {
+                    MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if should_skip_idle_headless_spawn_on_mac(
+                    MAC_HAD_PHYSICAL_DISPLAY.load(std::sync::atomic::Ordering::Acquire),
+                    MAC_HAS_REMOTE_CONTROLLER.load(std::sync::atomic::Ordering::Acquire),
+                    false,
+                ) {
+                    return false;
+                }
                 return should_spawn_macos_headless_display(&online_probes, false);
             }
         }
-        true
+        !should_skip_idle_headless_spawn_on_mac(
+            MAC_HAD_PHYSICAL_DISPLAY.load(std::sync::atomic::Ordering::Acquire),
+            MAC_HAS_REMOTE_CONTROLLER.load(std::sync::atomic::Ordering::Acquire),
+            allow_when_online_asleep,
+        )
     };
     if !check_needs_spawn() {
         return false;
@@ -797,9 +976,19 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             .take(count as usize)
             .map(|&d| probe_macos_display_health(d))
             .collect();
-        if should_spawn_macos_headless_display(&active_probes, false)
-            && ensure_headless_virtual_display_if_needed()
+        if active_probes
+            .iter()
+            .any(|&p| is_macos_real_physical_display(p))
         {
+            MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+        let reclaimed = should_reclaim_macos_auto_headless_display(&active_probes, auto_did)
+            && reclaim_auto_headless_virtual_display_if_physical_online("list_monitors");
+        let spawned = !reclaimed
+            && should_spawn_macos_headless_display(&active_probes, false)
+            && ensure_headless_virtual_display_if_needed();
+        if reclaimed || spawned {
             st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
         }
     } else {
@@ -821,6 +1010,12 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
                 .take(online_count as usize)
                 .map(|&d| probe_macos_display_health(d))
                 .collect();
+            if online_probes
+                .iter()
+                .any(|&p| is_macos_real_physical_display(p))
+            {
+                MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+            }
             if should_spawn_macos_headless_display(&online_probes, false)
                 && ensure_headless_virtual_display_if_needed()
             {
@@ -1628,6 +1823,46 @@ fn select_best_target_mode_index(
     best_fit.map(|(idx, _)| idx)
 }
 
+/// Wrapper around `select_best_target_mode_index` for physical displays that preserves the current
+/// refresh rate (within 500 mHz) and prefers `K_DISPLAY_MODE_DEFAULT_FLAG` among equivalent modes
+/// to avoid gratuitous DisplayPort link retraining on external USB-C DP monitors.
+fn select_best_target_mode_index_preserving_refresh(
+    req_w: u32,
+    req_h: u32,
+    hi_dpi_pref: Option<bool>,
+    preferred_refresh_milli: Option<u32>,
+    candidates: &[MacDisplayModeSpec],
+) -> Option<usize> {
+    let base_idx = select_best_target_mode_index(req_w, req_h, hi_dpi_pref, candidates)?;
+    let Some(pref_hz) = preferred_refresh_milli else {
+        return Some(base_idx);
+    };
+    let chosen = candidates[base_idx];
+    let mut best_idx = base_idx;
+    let mut best_rank = (
+        chosen.refresh_rate_milli.abs_diff(pref_hz) <= 500,
+        (chosen.io_flags & K_DISPLAY_MODE_DEFAULT_FLAG) != 0,
+    );
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.width == chosen.width
+            && c.height == chosen.height
+            && c.pixel_width == chosen.pixel_width
+            && c.pixel_height == chosen.pixel_height
+            && c.is_hidpi() == chosen.is_hidpi()
+        {
+            let rank = (
+                c.refresh_rate_milli.abs_diff(pref_hz) <= 500,
+                (c.io_flags & K_DISPLAY_MODE_DEFAULT_FLAG) != 0,
+            );
+            if rank > best_rank {
+                best_idx = idx;
+                best_rank = rank;
+            }
+        }
+    }
+    Some(best_idx)
+}
+
 unsafe fn apply_cg_display_mode_with_option(
     did: u32,
     mode_ptr: *const c_void,
@@ -2008,15 +2243,28 @@ pub fn set_monitor_display_resolution(
         });
     }
 
-    if !is_virtual && !cfg!(test) && super::is_headless_virtual_display_enabled() {
+    if !is_virtual && !cfg!(test) {
+        let phys_offline_or_asleep = unsafe {
+            CGDisplayIsOnline(did) == 0 || CGDisplayIsActive(did) == 0 || CGDisplayIsAsleep(did) != 0
+        };
         let probe = probe_macos_display_health(did);
-        if is_macos_unusable_for_resolution_control(probe) {
-            let _ = ensure_headless_virtual_display_inner(true);
-            let auto_did =
-                MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
-            if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
-                did = auto_did;
-                is_virtual = true;
+        if phys_offline_or_asleep || is_macos_unusable_for_resolution_control(probe) {
+            if super::is_headless_virtual_display_enabled() {
+                let _ = ensure_headless_virtual_display_inner(true);
+                let auto_did =
+                    MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+                if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
+                    did = auto_did;
+                    is_virtual = true;
+                } else if phys_offline_or_asleep {
+                    return Err(
+                        "物理显示器处于休眠或离线状态，已跳过分辨率切换以防止 DP 信号异常".into(),
+                    );
+                }
+            } else if phys_offline_or_asleep {
+                return Err(
+                    "物理显示器处于休眠或离线状态，已跳过分辨率切换以防止 DP 信号异常".into(),
+                );
             }
         }
     }
@@ -2331,8 +2579,19 @@ pub fn set_monitor_display_resolution(
                 }
             }
         };
-        let Some(best_idx) = select_best_target_mode_index(req_w, req_h, eff_pref, &mode_specs)
-        else {
+        let maybe_best_idx = if !is_virtual {
+            let pref_hz = cur_mode_spec.map(|s| s.refresh_rate_milli);
+            select_best_target_mode_index_preserving_refresh(
+                req_w,
+                req_h,
+                eff_pref,
+                pref_hz,
+                &mode_specs,
+            )
+        } else {
+            select_best_target_mode_index(req_w, req_h, eff_pref, &mode_specs)
+        };
+        let Some(best_idx) = maybe_best_idx else {
             if !arr.is_null() {
                 CFRelease(arr);
             }
@@ -2486,6 +2745,16 @@ pub fn set_monitor_display_resolution(
             CGDisplayModeRelease(retained);
         }
         if let Err(rc) = apply_res {
+            if !is_virtual {
+                let online = CGDisplayIsOnline(did) != 0;
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "video.display",
+                    &format!(
+                        "physical display modeset failed (did={did}, req={req_w}x{req_h}, CGError={rc}, online={online})"
+                    ),
+                );
+            }
             rollback_newly_saved();
             return Err(format!("切换分辨率失败 (CGError {rc})"));
         }
@@ -2545,6 +2814,7 @@ pub fn restore_all_display_resolutions() {
         }
         invalidate_monitor_topology_cache();
     }
+    wake_sleeping_macos_physical_displays_if_any();
     let Some(lock) = MAC_SAVED_MODES.get() else {
         return;
     };
@@ -2558,6 +2828,9 @@ pub fn restore_all_display_resolutions() {
     unsafe {
         let mut all_verified = true;
         for (did, saved) in &drained {
+            if CGDisplayIsOnline(*did) == 0 || CGDisplayIsAsleep(*did) != 0 {
+                continue;
+            }
             if !restore_single_macos_display(*did, saved) {
                 all_verified = false;
             }
@@ -2604,6 +2877,7 @@ extern "C" fn macos_power_will_poweroff_cb() {
 }
 
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
+    MAC_HAS_REMOTE_CONTROLLER.store(active_controllers > 0, std::sync::atomic::Ordering::Release);
     crate::keep_awake::record_host_power_args(listening, active_controllers);
     if cfg!(test) {
         return;
@@ -2614,6 +2888,7 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
             macos_power_did_wake_cb,
             macos_power_will_poweroff_cb,
         );
+        kuku_macos_install_display_reconfig_observer(macos_display_reconfig_cb);
     }
     if kuku_remote::cloud::is_host_power_suspended() {
         unsafe {
@@ -5023,6 +5298,21 @@ pub fn dispatch_input(
                 kuku_proto::DiagLevel::Warn,
                 "host.input",
                 "macOS Accessibility permission not granted (AXIsProcessTrusted=false); remote mouse/keyboard events will be ignored by macOS until granted",
+            );
+        }
+        let should_reject = !matches!(
+            packet,
+            KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                ..
+            } | KrpInputPacket::ReleaseAll
+                | KrpInputPacket::TargetBind { .. }
+        );
+        if should_reject {
+            return Err(
+                "macOS Accessibility permission not granted — please re-authorize KuKu Remote in System Settings -> Privacy & Security -> Accessibility"
+                    .to_owned(),
             );
         }
     }
@@ -7516,6 +7806,127 @@ mod macos_host_tests {
         assert_eq!(
             filter_displays_during_headless_takeover(&[fallback_1920], 0),
             vec![3]
+        );
+    }
+
+    #[test]
+    fn macos_auto_headless_reclaims_on_physical_return_and_skips_idle_spawn() {
+        let kuku_virt = MacDisplayHealthProbe {
+            display_id: 116,
+            is_kuku_virtual: true,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4b55,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 8,
+        };
+        let fallback_unkn = MacDisplayHealthProbe {
+            display_id: 115,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_UNKNOWN,
+            screen_mm_w: 0,
+            screen_mm_h: 0,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        let real_asleep = MacDisplayHealthProbe {
+            display_id: 2,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: true,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 112,
+        };
+        let real_awake = MacDisplayHealthProbe {
+            is_asleep: false,
+            ..real_asleep
+        };
+
+        assert!(!should_reclaim_macos_auto_headless_display(
+            &[real_awake, kuku_virt],
+            0
+        ));
+        assert!(!should_reclaim_macos_auto_headless_display(
+            &[kuku_virt, fallback_unkn],
+            116
+        ));
+        assert!(!should_reclaim_macos_auto_headless_display(
+            &[kuku_virt, real_asleep],
+            116
+        ));
+        assert!(should_reclaim_macos_auto_headless_display(
+            &[real_awake, kuku_virt],
+            116
+        ));
+
+        // Idle monitor-off on a Mac that previously had a real physical monitor must NOT churn
+        // virtual displays with no controller attached; headless Macs and active sessions still spawn.
+        assert!(should_skip_idle_headless_spawn_on_mac(true, false, false));
+        assert!(!should_skip_idle_headless_spawn_on_mac(false, false, false));
+        assert!(!should_skip_idle_headless_spawn_on_mac(true, true, false));
+        assert!(!should_skip_idle_headless_spawn_on_mac(true, false, true));
+    }
+
+    #[test]
+    fn macos_physical_mode_selection_preserves_current_refresh_and_default_flag() {
+        let modes = [
+            MacDisplayModeSpec {
+                width: 1920,
+                height: 1080,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                refresh_rate_milli: 165_000,
+                io_flags: 0x0000_0003,
+            },
+            MacDisplayModeSpec {
+                width: 1920,
+                height: 1080,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x0000_0003,
+            },
+            MacDisplayModeSpec {
+                width: 1920,
+                height: 1080,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x0000_0003 | K_DISPLAY_MODE_DEFAULT_FLAG,
+            },
+        ];
+        assert_eq!(
+            select_best_target_mode_index_preserving_refresh(
+                1920,
+                1080,
+                Some(false),
+                Some(120_000),
+                &modes
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            select_best_target_mode_index_preserving_refresh(
+                1920,
+                1080,
+                Some(false),
+                Some(165_000),
+                &modes
+            ),
+            Some(0)
         );
     }
 

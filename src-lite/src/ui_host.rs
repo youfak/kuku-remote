@@ -1,5 +1,6 @@
 //! Controlled Host (`本机被控`) & Security Management view for `kuku-remote-lite`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cpui::{IconName, Ui};
@@ -8,6 +9,16 @@ use kuku_remote_backend::ops;
 use crate::state::{short_id, LiteAppState, LiteMsg};
 #[cfg(feature = "cloud")]
 use crate::state::localize_lite_error;
+
+static PENDING_RESUME_HOSTING_AFTER_PERM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mark_pending_resume_hosting_after_perm() {
+    PENDING_RESUME_HOSTING_AFTER_PERM.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_pending_resume_hosting_after_perm() -> bool {
+    PENDING_RESUME_HOSTING_AFTER_PERM.swap(false, Ordering::AcqRel)
+}
 
 pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -48,17 +59,48 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 cfg!(target_os = "windows") && !perm.is_elevated && !perm.service_bridge_ready;
             let is_linux_wayland =
                 perm.platform == "linux" && perm.session_type.as_deref() == Some("wayland");
+            let wayland_missing_restore_token = is_linux_wayland
+                && perm.portal_session_active == Some(true)
+                && perm.wayland_restore_token_saved == Some(false);
             let linux_prelogin_snap = state.linux_prelogin.clone();
-            if needs_screen || needs_input || needs_admin {
+            if needs_screen || needs_input || needs_admin || wayland_missing_restore_token {
                 ui.card().w_fill().children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.icon(IconName::Warning).size(18).text_color(theme.warning);
-                            ui.heading(lang.pick(
-                                "系统权限或提权未就绪（可能无法点击/操作本机）",
-                                "OS Permissions or Elevation Required",
-                            ));
+                            if !needs_screen && !needs_input && !needs_admin && wayland_missing_restore_token {
+                                ui.heading(lang.pick(
+                                    "Wayland 未签发持久化 RestoreToken（建议安装 Root 守护服务）",
+                                    "Wayland RestoreToken Not Persisted (Root Service Recommended)",
+                                ));
+                            } else {
+                                ui.heading(lang.pick(
+                                    "系统权限或提权未就绪（可能无法点击/操作本机）",
+                                    "OS Permissions or Elevation Required",
+                                ));
+                            }
                         });
+                        let can_show_install_root_btn = perm.platform == "linux"
+                            && linux_prelogin_snap.as_ref().is_some_and(|ls| {
+                                ls.supported
+                                    && (!ls.service_installed || !ls.service_running)
+                                    && !ls.is_appimage
+                            });
+                        if wayland_missing_restore_token && !needs_screen && !needs_input {
+                            ui.text(if can_show_install_root_btn {
+                                lang.pick(
+                                    "当前 Wayland 桌面未签发持久化 RestoreToken，重启后将无法自动静默恢复被控。点击下方安装隔离的 Root DRM/KMS 守护服务，即可支持重启自动恢复与锁屏/登录界面被控（UI 保持普通用户权限，仅通过 SO_PEERCRED 本地 IPC 通信）。",
+                                    "This Wayland desktop did not issue a persistent RestoreToken, so hosting cannot silently restore after restart. Install the isolated Root DRM/KMS daemon to enable automatic restart recovery and lockscreen/login-screen hosting (UI stays unprivileged via SO_PEERCRED IPC).",
+                                )
+                            } else {
+                                lang.pick(
+                                    "当前 Wayland 桌面未签发持久化 RestoreToken，重启后将无法自动静默恢复被控。如需重启自动恢复或锁屏被控，请在支持 systemd 的系统中使用 .deb 安装包部署隔离的 Root DRM/KMS 守护服务。",
+                                    "This Wayland desktop did not issue a persistent RestoreToken, so hosting cannot silently restore after restart. Use a .deb installation on a systemd host to deploy the isolated Root DRM/KMS daemon for unattended restart and lockscreen hosting.",
+                                )
+                            })
+                            .text_sm()
+                            .muted();
+                        }
                         if needs_screen || needs_input {
                             if perm.platform == "linux" {
                                 ui.row().gap(6).flex_wrap().children(|ui| {
@@ -229,15 +271,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 }
                             }
                             if perm.platform == "linux"
-                                && (needs_screen || needs_input)
+                                && (needs_screen || needs_input || wayland_missing_restore_token)
                                 && let Some(ref ls) = linux_prelogin_snap
                                 && ls.supported
                                 && (!ls.service_installed || !ls.service_running)
                                 && !ls.is_appimage
                                 && ui
                                     .button(lang.pick(
-                                        "安装隔离 Root 守护服务（锁屏/无人值守）",
-                                        "Install Isolated Root Service (Lockscreen)",
+                                        "安装隔离 Root 守护服务",
+                                        "Install Isolated Root Service",
                                     ))
                                     .outline()
                                     .small()
@@ -715,8 +757,25 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .permissions
                                 .as_ref()
                                 .is_some_and(|p| !p.is_elevated && !p.service_bridge_ready);
+                        let linux_wayland_needs_perm = cfg!(target_os = "linux")
+                            && state.permissions.as_ref().is_some_and(|p| {
+                                p.platform == "linux"
+                                    && p.session_type.as_deref() == Some("wayland")
+                                    && (!p.screen_capture_granted || !p.input_control_granted)
+                            });
                         if win_needs_admin {
                             state.win_host_elevate_prompt_open = true;
+                        } else if linux_wayland_needs_perm {
+                            mark_pending_resume_hosting_after_perm();
+                            crate::ui_service::mark_pending_perm_feedback(
+                                crate::ui_service::PermRequestKind::All,
+                            );
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::DesktopPermissions(
+                                    ops::request_desktop_permission("all".to_owned(), &b).await,
+                                )
+                            });
                         } else {
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {

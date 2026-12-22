@@ -528,6 +528,23 @@
     "fbImageTooLargeToast": "Cada captura deve ter menos de 5 MB",
     "fbHistoryEmpty": "Nenhum ticket de feedback ainda.",
     "fbHistoryRefreshBtn": "Atualizar respostas",
+    "fbHistorySearchPlaceholder": "Buscar por ID, descrição ou respostas...",
+    "fbHistoryClearSearch": "Limpar busca",
+    "fbHistoryFilterActive": "Ativos ({count})",
+    "fbHistoryFilterArchived": "Arquivados ({count})",
+    "fbHistoryFilterAll": "Todos ({count})",
+    "fbHistoryCollapseAll": "Recolher tudo",
+    "fbHistoryExpandAll": "Expandir tudo",
+    "fbHistoryArchiveResolved": "Arquivar resolvidos",
+    "fbHistoryArchiveBtn": "Arquivar",
+    "fbHistoryUnarchiveBtn": "Desarquivar",
+    "fbHistoryServerArchivedHint": "Arquivado pelo suporte",
+    "fbHistoryThreadCount": "{count} mensagens",
+    "fbHistoryAllArchived": "Todos os feedbacks estão arquivados.",
+    "fbHistoryViewArchived": "Ver arquivados",
+    "fbHistoryEmptyArchived": "Nenhum feedback arquivado ainda.",
+    "fbHistoryEmptySearch": "Nenhum feedback correspondente encontrado.",
+    "fbHistoryArchivedResolvedToast": "{count} tickets resolvidos arquivados.",
     "fbStatusPending": "Aguardando análise",
     "fbStatusInProgress": "Em andamento",
     "fbStatusReplied": "Respondido",
@@ -562,7 +579,16 @@
     "fbLiveReplyToast": "Seu feedback recebeu uma nova resposta oficial. Abra 'Meu feedback' para ver.",
     "fbLiveStatusToast": "O status do seu ticket de feedback foi atualizado. Abra 'Meu feedback' para ver.",
     "securityWarnAgent": "Aviso de segurança: nas edições Full/Agente, qualquer dispositivo conectado a esta conta pode ver, controlar e instalar apps remotamente aqui. Entre apenas na SUA PRÓPRIA conta KuKu — usar conta de terceiros traz risco de sequestro do dispositivo!",
-    "securityWarnAck": "Confirmo que esta é minha própria conta KuKu (compartilhamento entre contas é desativado)."
+    "securityWarnAck": "Confirmo que esta é minha própria conta KuKu (compartilhamento entre contas é desativado).",
+    "fbRemoteHostConsentLabel": "Incluir resumo do log de diagnóstico de um host remoto conectado (mascarado automaticamente, sem enviar arquivos)",
+    "fbRemoteHostNoneHint": "Nenhum host remoto conectado no momento. Conecte-se primeiro ao host para anexar seu resumo de diagnóstico.",
+    "fbRemoteHostSelectLabel": "Host remoto conectado",
+    "fbRemoteHostLoading": "Buscando resumo do log de diagnóstico do host remoto…",
+    "fbRemoteHostMeta": "{env} · {lines} registros · {alerts} alertas/erros",
+    "fbRemoteHostRefreshBtn": "Atualizar",
+    "fbRemoteHostDisabledErr": "A exportação de logs está desativada neste host remoto. Ative-a na Central de Segurança do host.",
+    "fbRemoteHostUnsupportedErr": "Esta versão do host remoto ainda não suporta exportação remota de logs de diagnóstico.",
+    "fbRemoteHostFetchFailedErr": "Falha ao buscar os logs do host remoto: {err}"
   },
   "hosts": {
     "sectionTitle": "Malha de dispositivos",
@@ -1275,7 +1301,13 @@
     "pinTopHudAria": "Fixar barra de status superior",
     "unpinTopHudAria": "Desafixar barra de status superior",
     "edgeDisplaySwitchAria": "Deslize para cima ou baixo para trocar monitor",
-    "edgeDisplaySwitchedToast": "Alterado para {name} ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "Alterado para {name} ({cur}/{total})",
+    "winKeyHookBlockedTitle": "Os atalhos do sistema (Alt+Tab / Win) estão bloqueados",
+    "winKeyHookBlockedBody": "Um software de segurança de terceiros parece estar bloqueando o hook de teclado do KuKu Remote. Adicione kuku-remote-app.exe à lista de permissões ou reinicie como administrador.",
+    "winKeyHookBlockedAdminBtn": "Executar como administrador",
+    "winKeyHookBlockedDismiss": "Dispensar aviso",
+    "resOrientationLandscape": "Paisagem",
+    "resOrientationPortrait": "Retrato"
   },
   "drawer": {
     "targetDeviceLabel": "Dispositivo / VM alvo",
@@ -1359,7 +1391,14 @@
     "activateKeymapBtn": "Ativar",
     "activeKeymapBtn": "HUD ATIVO",
     "disableKeymapBtn": "Desativar HUD de teclas",
-    "keymapActivated": "Mapeamento ativado: {name}"
+    "keymapActivated": "Mapeamento ativado: {name}",
+    "fmAndroidAllFilesBannerTitle": "Acesso a todos os arquivos desativado",
+    "fmAndroidAllFilesBannerDesc": "No Android 11+, arquivos fora do app ficam ocultos até que esta permissão seja concedida.",
+    "fmAndroidAllFilesBannerBtn": "Permitir acesso",
+    "fmAndroidControllerScopedTitle": "Listagem direta de pastas limitada",
+    "fmAndroidControllerScopedDesc": "O armazenamento com escopo do Android restringe a listagem direta na edição Controlador. Use o seletor de arquivos para enviar.",
+    "fmAndroidControllerScopedBtn": "Escolher arquivos",
+    "fmRemoteAndroidDirsOnlyHint": "Apenas pastas estão visíveis. Se faltarem arquivos, conceda acesso a todos os arquivos no celular Android remoto."
   },
   "agentShield": {
     "listeningBadge": "Escudo antiespionagem ATIVO",
@@ -1473,7 +1512,12 @@
     "linuxClosePortalOnIdleTitle": "Fechar sessão Wayland quando ocioso (recomendado)",
     "linuxClosePortalOnIdleDesc": "Libera PipeWire/Portal automaticamente sem sessão ativa para evitar conflito com outras ferramentas (como RustDesk).",
     "linuxClosePortalOnIdleOnToast": "Fechamento automático Wayland ao ficar ocioso ativado",
-    "linuxClosePortalOnIdleOffToast": "Fechamento automático Wayland ao ficar ocioso desativado"
+    "linuxClosePortalOnIdleOffToast": "Fechamento automático Wayland ao ficar ocioso desativado",
+    "mobileUnsignedLanOnlyNotice": "Modo direto apenas LAN: sem login, apenas conexões diretas na mesma LAN física com verificação local (código de 5 min, senha, aprovação ou TOTP) são permitidas. Internet, relays e redes overlay exigem conta oficial.",
+    "mobileUnsignedLanAddrLabel": "Endereço direto LAN",
+    "mobileUnsignedLanCopiedToast": "Endereço LAN copiado",
+    "mobileUnsignedLanSettingsTitle": "Modo LAN física sem login (autenticação obrigatória)",
+    "mobileUnsignedLanSettingsDesc": "Sem login, este celular aceita apenas conexões na mesma LAN física com pelo menos um método abaixo. Entrar em uma conta oficial restaura automaticamente a proteção de mesma conta."
   },
   "mobile": {
     "tabDevices": "Dispositivos",
@@ -1589,6 +1633,8 @@
     "enableKeymap": "Ativar mapeamento de teclas",
     "modeDirectTouch": "Toque na tela",
     "modeMousePtr": "Cursor mouse",
+    "modeMultiTouch": "Multitoque",
+    "modeMultiTouchHint": "Envia até 10 pontos de toque nativos diretamente para o PC Windows remoto para pinça, desenho e gestos.",
     "showMouseBtns": "Mostrar botões mouse",
     "virtualMouse": "Mouse virtual",
     "vmouseSilentExpandAria": "Mouse virtual (toque p/ expandir, segure p/ arrastar)",
@@ -1753,6 +1799,7 @@
     "guideNext": "Próximo",
     "guideStart": "Iniciar",
     "edgeRightClick": "Clique dir.",
+    "edgeRightClickShort": "Dir.",
     "relaySwitchedToast": "Alterado para conexão relay criptografada",
     "p2pUpgradedToast": "Atualizado para conexão P2P direta",
     "lanUpgradedToast": "Atualizado para conexão LAN direta",
@@ -2184,7 +2231,9 @@
     "appLockIdleOff": "Desativado",
     "appLockIdleMins": "{mins} min",
     "appLockTopbarTooltip": "Bloquear cliente (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "Bloqueia a interface quando você se afasta e exige PIN ou senha para voltar (desativado por padrão; o host continua ativo)."
+    "appLockCardDescDesktop": "Bloqueia a interface quando você se afasta e exige PIN ou senha para voltar (desativado por padrão; o host continua ativo).",
+    "winAdminServiceReadyElevate": "Serviço ativo · Elevar janela",
+    "winAdminServiceElevateDesc": "O KuKuRemoteService (SYSTEM) está pronto para UAC, Gerenciador de Tarefas e tela de bloqueio. Reinicie a janela de controle como administrador se os atalhos do sistema (Alt+Tab / Win) forem bloqueados."
   },
   "proHome": {
     "toolbarBack": "Voltar",

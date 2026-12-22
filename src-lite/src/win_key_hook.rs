@@ -500,10 +500,31 @@ mod imp {
             });
     }
 
+    fn drain_swallowed_releases_to(cli: &Arc<KrpRemoteClient>) {
+        let releases = FILTER
+            .get()
+            .and_then(|l| l.lock().ok())
+            .map(|mut f| f.drain_swallowed_releases())
+            .unwrap_or_default();
+        let tx = EVENT_TX.get();
+        for evt in releases {
+            let item = HookDispatchItem {
+                client: Some(Arc::clone(cli)),
+                event: evt,
+            };
+            if let Some(sender) = tx
+                && sender.try_send(item).is_ok()
+            {
+                continue;
+            }
+            let _ = cli.send_hid_key_with_modifiers(evt.hid_usage, false, evt.modifiers);
+        }
+    }
+
     pub fn update_capture_state(armed: bool, client: Option<Arc<KrpRemoteClient>>) {
         if armed {
             ensure_hook_started();
-            if let Some(lock) = ACTIVE_CLIENT.get()
+            let prev_client = if let Some(lock) = ACTIVE_CLIENT.get()
                 && let Ok(mut g) = lock.lock()
             {
                 let same = match (g.as_ref(), client.as_ref()) {
@@ -512,8 +533,15 @@ mod imp {
                     _ => false,
                 };
                 if !same {
-                    *g = client;
+                    std::mem::replace(&mut *g, client)
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(cli) = prev_client {
+                drain_swallowed_releases_to(&cli);
             }
             HOOK_ARMED.store(true, Ordering::Release);
         } else {
@@ -522,31 +550,10 @@ mod imp {
                 .get()
                 .and_then(|l| l.lock().ok())
                 .and_then(|mut g| g.take());
-            if was_armed {
-                let releases = FILTER
-                    .get()
-                    .and_then(|l| l.lock().ok())
-                    .map(|mut f| f.drain_swallowed_releases())
-                    .unwrap_or_default();
-                if let Some(cli) = prev_client {
-                    let tx = EVENT_TX.get();
-                    for evt in releases {
-                        let item = HookDispatchItem {
-                            client: Some(Arc::clone(&cli)),
-                            event: evt,
-                        };
-                        if let Some(sender) = tx
-                            && sender.try_send(item).is_ok()
-                        {
-                            continue;
-                        }
-                        let _ = cli.send_hid_key_with_modifiers(
-                            evt.hid_usage,
-                            false,
-                            evt.modifiers,
-                        );
-                    }
-                }
+            if was_armed
+                && let Some(cli) = prev_client
+            {
+                drain_swallowed_releases_to(&cli);
             }
         }
     }

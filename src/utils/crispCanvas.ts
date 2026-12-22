@@ -828,6 +828,316 @@ export class CrispFrameRenderer {
     return false;
   }
 
+  /**
+   * Captures the currently displayed frame into a detached 2D canvas (capped to `maxLongEdge`)
+   * BEFORE `dispose()` tears down WebGL textures or offscreen surfaces, returning the original
+   * logical remote dimensions alongside the snapshot canvas.
+   */
+  public captureSnapshotCanvas(
+    maxLongEdge = 1920
+  ): { canvas: HTMLCanvasElement; w: number; h: number } | null {
+    if (typeof document === "undefined") return null;
+
+    const copyToSnapshot = (
+      src: CanvasImageSource,
+      sx: number,
+      sy: number,
+      sw: number,
+      sh: number,
+      logicalW: number,
+      logicalH: number
+    ): { canvas: HTMLCanvasElement; w: number; h: number } | null => {
+      if (sw <= 0 || sh <= 0 || logicalW <= 0 || logicalH <= 0) return null;
+      let outW = Math.round(sw);
+      let outH = Math.round(sh);
+      if (maxLongEdge > 0 && Math.max(outW, outH) > maxLongEdge) {
+        const scale = maxLongEdge / Math.max(outW, outH);
+        outW = Math.max(1, Math.round(outW * scale));
+        outH = Math.max(1, Math.round(outH * scale));
+      }
+      if (outW <= 0 || outH <= 0) return null;
+      const out = document.createElement("canvas");
+      out.width = outW;
+      out.height = outH;
+      const ctx =
+        (out.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        out.getContext("2d");
+      if (!ctx) {
+        out.width = 0;
+        out.height = 0;
+        return null;
+      }
+      ctx.imageSmoothingEnabled = outW !== sw || outH !== sh;
+      if (ctx.imageSmoothingEnabled) {
+        ctx.imageSmoothingQuality = "high";
+      }
+      try {
+        ctx.drawImage(src, sx, sy, sw, sh, 0, 0, outW, outH);
+        return { canvas: out, w: logicalW, h: logicalH };
+      } catch {
+        out.width = 0;
+        out.height = 0;
+        return null;
+      }
+    };
+
+    // Direct-2D Hybrid path
+    if (
+      this.preferDirect2dVideo &&
+      this.hybridEnabled &&
+      this.hybridCanvasW > 0 &&
+      this.hybridCanvasH > 0
+    ) {
+      const hw = this.hybridCanvasW;
+      const hh = this.hybridCanvasH;
+      if (
+        !this.offscreen2dDirtyFromMain &&
+        this.offscreen2dHasFrame &&
+        this.offscreen2dCanvas &&
+        this.offscreen2dCanvas.width >= hw &&
+        this.offscreen2dCanvas.height >= hh
+      ) {
+        const snap = copyToSnapshot(this.offscreen2dCanvas, 0, 0, hw, hh, hw, hh);
+        if (snap) return snap;
+      }
+      if (this.canvas.width > 0 && this.canvas.height > 0) {
+        const snap = copyToSnapshot(
+          this.canvas,
+          0,
+          0,
+          this.canvas.width,
+          this.canvas.height,
+          hw,
+          hh
+        );
+        if (snap) return snap;
+      }
+    }
+
+    // Direct-2D Standard path
+    if (this.preferDirect2dVideo) {
+      const logicalW = this.last2dFrameW;
+      const logicalH = this.last2dFrameH;
+      if (logicalW > 0 && logicalH > 0) {
+        const useMain = this.offscreen2dDirtyFromMain || !this.offscreen2dHasFrame;
+        const src = useMain ? this.canvas : this.offscreen2dCanvas;
+        if (src && src.width > 0 && src.height > 0) {
+          const snap = copyToSnapshot(src, 0, 0, src.width, src.height, logicalW, logicalH);
+          if (snap) return snap;
+        }
+      }
+    }
+
+    // WebGL2 / WebGL1 path (preserveDrawingBuffer: false requires synchronous redraw first)
+    if (!this.preferDirect2dVideo && this.gl && !this.gl.isContextLost()) {
+      let logicalW = 0;
+      let logicalH = 0;
+      let didDrawToGl = false;
+      if (
+        this.lastRenderWasDualYuv444 &&
+        this.yuvProgram &&
+        this.yuvTexW > 0 &&
+        this.yuvTexH > 0
+      ) {
+        this.redrawResidentDualYuv444WebGL();
+        logicalW = this.yuvTexW;
+        logicalH = this.yuvTexH;
+        didDrawToGl = true;
+      } else if (this.hybridEnabled && this.hybridCanvasW > 0 && this.hybridCanvasH > 0) {
+        const useGl2Hybrid =
+          this.isWebGL2 &&
+          this.texture &&
+          this.texW === this.hybridCanvasW &&
+          this.texH === this.hybridCanvasH;
+        if (useGl2Hybrid) {
+          this.presentHybridCanvas();
+          logicalW = this.hybridCanvasW;
+          logicalH = this.hybridCanvasH;
+          didDrawToGl = true;
+        } else if (
+          this.offscreen2dHasFrame &&
+          this.offscreen2dCanvas &&
+          this.offscreen2dCanvas.width >= this.hybridCanvasW &&
+          this.offscreen2dCanvas.height >= this.hybridCanvasH
+        ) {
+          const snap = copyToSnapshot(
+            this.offscreen2dCanvas,
+            0,
+            0,
+            this.hybridCanvasW,
+            this.hybridCanvasH,
+            this.hybridCanvasW,
+            this.hybridCanvasH
+          );
+          if (snap) return snap;
+        } else if (this.program && this.texture && this.texW > 0 && this.texH > 0) {
+          this.redrawResidentWebGLTexture(true);
+          logicalW = this.texW;
+          logicalH = this.texH;
+          didDrawToGl = true;
+        }
+      } else if (this.program && this.texture && this.texW > 0 && this.texH > 0) {
+        this.redrawResidentWebGLTexture(true);
+        logicalW = this.texW;
+        logicalH = this.texH;
+        didDrawToGl = true;
+      }
+
+      if (didDrawToGl && logicalW > 0 && logicalH > 0 && this.canvas.width > 0 && this.canvas.height > 0) {
+        const cw = this.canvas.width;
+        const ch = this.canvas.height;
+        const rawVx = this.glLayout.vw > 0 ? this.glLayout.vx : 0;
+        const rawVy = this.glLayout.vh > 0 ? this.glLayout.vy : 0;
+        const rawVw = this.glLayout.vw > 0 ? this.glLayout.vw : cw;
+        const rawVh = this.glLayout.vh > 0 ? this.glLayout.vh : ch;
+        const sx = Math.max(0, Math.min(cw - 1, Math.round(rawVx)));
+        // WebGL viewport origin is bottom-left while Canvas2D drawImage source origin is top-left.
+        const rawTopY = ch - rawVy - rawVh;
+        const sy = Math.max(0, Math.min(ch - 1, Math.round(rawTopY)));
+        const sw = Math.max(1, Math.min(cw - sx, Math.round(rawVw)));
+        const sh = Math.max(1, Math.min(ch - sy, Math.round(rawVh)));
+        const snap = copyToSnapshot(this.canvas, sx, sy, sw, sh, logicalW, logicalH);
+        if (snap) return snap;
+      }
+    }
+
+    // Software RGBA fallback
+    if (this.lastRgbaSnapshot) {
+      const { data, w, h } = this.lastRgbaSnapshot;
+      const expected = w * h * 4;
+      if (w > 0 && h > 0 && data.byteLength >= expected) {
+        const staging = document.createElement("canvas");
+        staging.width = w;
+        staging.height = h;
+        const sCtx =
+          (staging.getContext("2d", {
+            alpha: false,
+          } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+          staging.getContext("2d");
+        if (sCtx) {
+          try {
+            const clamped = new Uint8ClampedArray(data.buffer as ArrayBuffer, data.byteOffset, expected);
+            sCtx.putImageData(new ImageData(clamped, w, h), 0, 0);
+            const snap = copyToSnapshot(staging, 0, 0, w, h, w, h);
+            staging.width = 0;
+            staging.height = 0;
+            if (snap) return snap;
+          } catch {
+            staging.width = 0;
+            staging.height = 0;
+          }
+        } else {
+          staging.width = 0;
+          staging.height = 0;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Paints a previously captured tab snapshot onto this renderer's canvas without altering
+   * `hybridCanvasW` / `hybridCanvasH` (so the first live KuKu-GFX hybrid frame cleanly triggers
+   * `canvasChanged = true` -> keyframe reset).
+   */
+  public renderSnapshot(
+    source: HTMLCanvasElement,
+    logicalW: number,
+    logicalH: number,
+    sharpen = true
+  ): boolean {
+    if (!source || source.width <= 0 || source.height <= 0 || logicalW <= 0 || logicalH <= 0) {
+      return false;
+    }
+    this.lastRgbaSnapshot = null;
+    const isPix = this.resolveIsPixelated();
+
+    // WebGL path (NEVER call getContext("2d") on a WebGL-bound canvas!)
+    if (!this.preferDirect2dVideo) {
+      if (this.gl && !this.gl.isContextLost() && (!this.program || !this.texture)) {
+        this.initWebGL();
+      }
+      if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
+        const gl = this.gl;
+        this.syncWebGLFilter(isPix);
+        const { targetW, targetH } = this.computeWebGLBackingViewport(logicalW, logicalH, isPix);
+        if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+          this.canvas.width = targetW;
+          this.canvas.height = targetH;
+        }
+        try {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.texture);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+          if (this.vbo) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          }
+        } catch {
+          return false;
+        }
+        this.texW = source.width;
+        this.texH = source.height;
+        this.lastRenderWasDualYuv444 = false;
+        // Intentionally leave `this.hybridCanvasW` / `this.hybridCanvasH` untouched (0 on fresh renderer)
+        // so the first live KuKu-GFX hybrid frame triggers `canvasChanged = true` -> `isKf = true`.
+        this.drawWebGLQuad(gl, logicalW, logicalH, isPix, sharpen);
+        return true;
+      }
+      // Do not fall through to getContext("2d") if a WebGL context is already bound to this canvas.
+      if (this.gl) {
+        return false;
+      }
+    }
+
+    // Direct-2D path
+    this.last2dFrameW = logicalW;
+    this.last2dFrameH = logicalH;
+    const { targetW, targetH } = this.compute2dBackingSize(logicalW, logicalH, isPix);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+      this.reusableImageData = null;
+    }
+    if (!this.ctx2d) {
+      this.ctx2d =
+        (this.canvas.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        this.canvas.getContext("2d");
+    }
+    if (!this.ctx2d) return false;
+    this.ctx2d.imageSmoothingEnabled = !isPix;
+    if (!isPix) {
+      this.ctx2d.imageSmoothingQuality = "high";
+    }
+    try {
+      this.ctx2d.drawImage(source, 0, 0, targetW, targetH);
+    } catch {
+      return false;
+    }
+    const offCtx = this.ensureOffscreen2dSurface(logicalW, logicalH);
+    if (offCtx && this.offscreen2dCanvas) {
+      offCtx.imageSmoothingEnabled = !isPix;
+      if (!isPix) {
+        offCtx.imageSmoothingQuality = "high";
+      }
+      try {
+        offCtx.drawImage(source, 0, 0, logicalW, logicalH);
+        this.offscreen2dHasFrame = true;
+        this.offscreen2dDirtyFromMain = false;
+      } catch {
+        this.offscreen2dDirtyFromMain = true;
+      }
+    }
+    return true;
+  }
+
   private releaseHeldVideoFrame() {
     // No-op: hardware `VideoFrame`s are now closed immediately after render on every platform
     // so bounded decoder output pools (`Android AImageReader`, `Windows D3D11VA`, `VT`) never starve.

@@ -963,10 +963,12 @@ pub fn resample_rgba_bilinear(
     }
 }
 
-/// Caches the most recent bilinear-scaled RGBA framebuffer keyed by `(revision, src_dims, dst_dims)`
-/// so UI hover/repaint ticks over a static screen reuse the already filtered buffer at 0 CPU cost.
+/// Caches the most recent bilinear-scaled RGBA framebuffer keyed by `(session_uid, revision, src_dims, dst_dims)`
+/// so UI hover/repaint ticks over a static screen reuse the already filtered buffer at 0 CPU cost
+/// without bleeding stale scaled pixels across concurrent remote session tabs.
 #[derive(Default)]
 pub struct ScaledVideoCache {
+    session_uid: u64,
     revision: u64,
     src_w: u32,
     src_h: u32,
@@ -978,6 +980,7 @@ pub struct ScaledVideoCache {
 impl ScaledVideoCache {
     pub fn get_or_scale<'a>(
         &'a mut self,
+        session_uid: u64,
         revision: u64,
         frame: &'a SharedVideoFrame,
         dst_w: u32,
@@ -996,7 +999,8 @@ impl ScaledVideoCache {
         let expected_dst = (dst_w as usize)
             .saturating_mul(dst_h as usize)
             .saturating_mul(4);
-        if self.revision != revision
+        if self.session_uid != session_uid
+            || self.revision != revision
             || self.src_w != frame.width
             || self.src_h != frame.height
             || self.dst_w != dst_w
@@ -1011,6 +1015,7 @@ impl ScaledVideoCache {
                 dst_h,
                 &mut self.rgba,
             );
+            self.session_uid = session_uid;
             self.revision = revision;
             self.src_w = frame.width;
             self.src_h = frame.height;
@@ -1526,5 +1531,35 @@ mod tests {
             );
             assert_eq!(out[3], 255);
         }
+    }
+
+    #[test]
+    fn scaled_video_cache_invalidates_when_session_uid_changes() {
+        let mut cache = ScaledVideoCache::default();
+        let make_frame = |r: u8, g: u8, b: u8| {
+            let mut rgba = vec![0u8; 4 * 4 * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[r, g, b, 255]);
+            }
+            SharedVideoFrame {
+                width: 4,
+                height: 4,
+                codec_label: "Lossless RGBA",
+                last_frame_yuv444: false,
+                rgba: Arc::new(rgba),
+            }
+        };
+
+        let frame_a = make_frame(220, 20, 30);
+        let frame_b = make_frame(20, 40, 230);
+
+        let scaled_a = cache.get_or_scale(1, 7, &frame_a, 2, 2);
+        assert_eq!(scaled_a.len(), 2 * 2 * 4);
+        assert_eq!(&scaled_a[0..4], &[220, 20, 30, 255]);
+
+        // Same revision, src_w, src_h, dst_w, dst_h, but different session_uid -> must rescale.
+        let scaled_b = cache.get_or_scale(2, 7, &frame_b, 2, 2);
+        assert_eq!(scaled_b.len(), 2 * 2 * 4);
+        assert_eq!(&scaled_b[0..4], &[20, 40, 230, 255]);
     }
 }

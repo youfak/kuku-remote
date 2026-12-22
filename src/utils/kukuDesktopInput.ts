@@ -1,6 +1,6 @@
 /** Geometry shared by direct touch, the mobile pointer and external mice. */
 
-export type DesktopTouchMode = "trackpad" | "touch";
+export type DesktopTouchMode = "trackpad" | "touch" | "multitouch";
 
 export const DESKTOP_TOUCH_MODE_KEY = "kuku.remote.desktopTouchMode.v1";
 
@@ -34,7 +34,7 @@ export function loadDesktopTouchMode(
     const raw = storage.getItem(DESKTOP_TOUCH_MODE_KEY);
     if (raw === null) return fallback;
     const trimmed = raw.trim();
-    if (trimmed === "trackpad" || trimmed === "touch") {
+    if (trimmed === "trackpad" || trimmed === "touch" || trimmed === "multitouch") {
       return trimmed;
     }
     return fallback;
@@ -44,7 +44,7 @@ export function loadDesktopTouchMode(
 }
 
 export function saveDesktopTouchMode(mode: DesktopTouchMode): void {
-  if (mode !== "trackpad" && mode !== "touch") return;
+  if (mode !== "trackpad" && mode !== "touch" && mode !== "multitouch") return;
   try {
     const storage = getStorageSafe();
     if (!storage) return;

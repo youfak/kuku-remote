@@ -2552,21 +2552,20 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
 }
 
 #[cfg(target_os = "linux")]
-static HELPER_DRM_SCREEN_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+static HELPER_DRM_SCREEN_CACHE: OnceLock<Mutex<(Option<Instant>, bool)>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
 fn helper_has_screen_capture_ready() -> bool {
-    let cell = HELPER_DRM_SCREEN_CACHE
-        .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), false)));
+    let cell = HELPER_DRM_SCREEN_CACHE.get_or_init(|| Mutex::new((None, false)));
     if let Ok(g) = cell.lock()
-        && g.0.elapsed() < Duration::from_secs(3)
+        && g.0.is_some_and(|ts| ts.elapsed() < Duration::from_secs(3))
     {
         return g.1;
     }
     let ready = crate::linux::helper_ipc::helper_list_drm_monitors()
         .is_some_and(|resp| resp.probe.active_crtcs > 0 || !resp.monitors.is_empty());
     if let Ok(mut g) = cell.lock() {
-        *g = (Instant::now(), ready);
+        *g = (Some(Instant::now()), ready);
     }
     ready
 }
@@ -2755,14 +2754,15 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
 }
 
 #[cfg(target_os = "linux")]
-static LINUX_PERM_CACHE: OnceLock<Mutex<(Instant, DesktopPermissionStatus)>> = OnceLock::new();
+static LINUX_PERM_CACHE: OnceLock<Mutex<(Option<Instant>, DesktopPermissionStatus)>> =
+    OnceLock::new();
 
 #[cfg(target_os = "linux")]
 fn invalidate_permission_status_cache() {
     if let Some(cell) = LINUX_PERM_CACHE.get()
         && let Ok(mut g) = cell.lock()
     {
-        g.0 = Instant::now() - Duration::from_secs(60);
+        g.0 = None;
     }
 }
 
@@ -2772,11 +2772,26 @@ pub fn invalidate_linux_capture_caches() {
         if let Some(cell) = HELPER_DRM_SCREEN_CACHE.get()
             && let Ok(mut g) = cell.lock()
         {
-            g.0 = Instant::now() - Duration::from_secs(60);
+            g.0 = None;
         }
         crate::linux::helper_ipc::invalidate_helper_avail_cache();
         invalidate_permission_status_cache();
         invalidate_monitor_cache();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn invalidate_negative_screen_capture_cache() {
+    let neg_perm = LINUX_PERM_CACHE
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .is_some_and(|g| !g.1.screen_capture_granted);
+    let neg_helper_drm = HELPER_DRM_SCREEN_CACHE
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .is_some_and(|g| !g.1);
+    if neg_perm || neg_helper_drm {
+        invalidate_linux_capture_caches();
     }
 }
 
@@ -2787,7 +2802,7 @@ pub fn is_screen_capture_granted_fast() -> bool {
     }
     if let Some(cell) = LINUX_PERM_CACHE.get()
         && let Ok(g) = cell.lock()
-        && g.0.elapsed() < Duration::from_millis(2500)
+        && g.0.is_some_and(|ts| ts.elapsed() < Duration::from_millis(2500))
     {
         return g.1.screen_capture_granted;
     }
@@ -2797,14 +2812,15 @@ pub fn is_screen_capture_granted_fast() -> bool {
 pub fn permission_status() -> DesktopPermissionStatus {
     #[cfg(target_os = "linux")]
     {
-        let cell = LINUX_PERM_CACHE
-            .get_or_init(|| Mutex::new((Instant::now(), compute_linux_permission_status(true))));
+        let cell = LINUX_PERM_CACHE.get_or_init(|| {
+            Mutex::new((Some(Instant::now()), compute_linux_permission_status(true)))
+        });
         if let Ok(mut g) = cell.lock() {
-            if g.0.elapsed() < Duration::from_millis(2500) {
+            if g.0.is_some_and(|ts| ts.elapsed() < Duration::from_millis(2500)) {
                 return g.1.clone();
             }
             let fresh = compute_linux_permission_status(true);
-            *g = (Instant::now(), fresh.clone());
+            *g = (Some(Instant::now()), fresh.clone());
             return fresh;
         }
         compute_linux_permission_status(true)
@@ -3111,6 +3127,7 @@ pub(crate) fn notify_capture_worker() {
 #[cfg(target_os = "linux")]
 struct CaptureControlState {
     active: bool,
+    capture_epoch: u64,
     defer_portal_close: bool,
     force_seed_frame: bool,
     pending_frame_wake: bool,
@@ -3128,6 +3145,7 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
         (
             Mutex::new(CaptureControlState {
                 active: false,
+                capture_epoch: 0,
                 defer_portal_close: false,
                 force_seed_frame: true,
                 pending_frame_wake: false,
@@ -3644,6 +3662,63 @@ fn capture_wayland_grim_full_desktop() -> Option<(u32, u32, Vec<u8>)> {
 
 #[cfg(any(target_os = "linux", test))]
 #[inline]
+fn should_run_idle_teardown(active: bool, current_epoch: u64, stop_epoch: u64) -> bool {
+    !active && current_epoch == stop_epoch
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn is_idle_teardown_still_valid(stop_epoch: u64) -> bool {
+    capture_ctrl()
+        .0
+        .lock()
+        .ok()
+        .is_some_and(|g| should_run_idle_teardown(g.active, g.capture_epoch, stop_epoch))
+}
+
+#[cfg(any(target_os = "linux", test))]
+const CAPTURE_NO_FRAME_BACKOFF_MS: u64 = 50;
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn compute_capture_wait_duration(
+    budget: Duration,
+    elapsed: Duration,
+    no_frame_produced: bool,
+) -> Option<Duration> {
+    let rem = budget.checked_sub(elapsed);
+    if no_frame_produced {
+        let backoff = Duration::from_millis(CAPTURE_NO_FRAME_BACKOFF_MS);
+        Some(rem.map_or(backoff, |r| r.max(backoff)))
+    } else {
+        rem.filter(|r| !r.is_zero())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_force_pipewire_refresh(
+    force_seed: bool,
+    has_emitted_seed: bool,
+    slot_empty: bool,
+) -> bool {
+    force_seed || !has_emitted_seed || slot_empty
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_emit_captured_frame(
+    has_emitted_seed: bool,
+    force_seed: bool,
+    slot_empty: bool,
+    cur_hash: u64,
+    last_dirty_hash: u64,
+) -> bool {
+    !has_emitted_seed || force_seed || slot_empty || cur_hash != last_dirty_hash
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
 fn should_use_direct_root_drm_fallback(
     captured_already: bool,
     portal_unchanged: bool,
@@ -3674,7 +3749,7 @@ fn linux_capture_worker_loop() {
     ensure_linux_lockscreen_watcher();
 
     loop {
-        let (mon, force_seed) = {
+        let (mon, force_seed, tick_epoch) = {
             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 let idle_expired = monotonic_ms().saturating_sub(LINUX_LAST_POLL_MS.load(Ordering::Acquire))
@@ -3684,20 +3759,34 @@ fn linux_capture_worker_loop() {
                         && (idle_expired || !g.defer_portal_close);
                     g.active = false;
                     LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
+                    let stop_epoch = g.capture_epoch;
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
                     // Close the Wayland Portal Session when idle (only when a rotated restore_token
                     // makes reopen safe) so GNOME/KDE's screencast indicator disappears, or keep it
                     // open with paused PipeWire streams during the disconnect grace window / fallback.
-                    if should_close_portal {
-                        crate::linux::pipewire_capture::shutdown_portal_session_on_idle();
-                    } else {
-                        crate::linux::pipewire_capture::pause_portal_streams_idle();
+                    // Re-check capture_epoch atomically inside PORTAL_OPEN_LOCK / PORTAL_MANAGER
+                    // so a rapid Session-2 resume is never paused or closed (lock order:
+                    // PORTAL_OPEN_LOCK -> PORTAL_MANAGER -> capture_ctrl()).
+                    if is_idle_teardown_still_valid(stop_epoch) {
+                        if should_close_portal {
+                            crate::linux::pipewire_capture::shutdown_portal_session_on_idle_if(
+                                || is_idle_teardown_still_valid(stop_epoch),
+                            );
+                        } else {
+                            crate::linux::pipewire_capture::pause_portal_streams_idle_if(|| {
+                                is_idle_teardown_still_valid(stop_epoch)
+                            });
+                        }
+                        if is_idle_teardown_still_valid(stop_epoch)
+                            && crate::linux_service::is_linux_prelogin_service_mode()
+                        {
+                            crate::linux::drm_capture::release_drm_card_pool();
+                        }
+                        if is_idle_teardown_still_valid(stop_epoch) {
+                            ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                        }
                     }
-                    if crate::linux_service::is_linux_prelogin_service_mode() {
-                        crate::linux::drm_capture::release_drm_card_pool();
-                    }
-                    ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
                     x11_sess = None;
                     x11_multi_sessions.clear();
                     x11_multi_sessions.shrink_to_fit();
@@ -3716,8 +3805,9 @@ fn linux_capture_worker_loop() {
                 }
                 let m = g.monitor.clone().unwrap();
                 let fs = g.force_seed_frame;
+                let ep = g.capture_epoch;
                 g.force_seed_frame = false;
-                break (m, fs);
+                break (m, fs, ep);
             }
         };
 
@@ -3734,6 +3824,8 @@ fn linux_capture_worker_loop() {
         }
 
         let tick_start = Instant::now();
+        let slot_empty = LINUX_CAPTURE_SEQ.load(Ordering::Acquire) == 0;
+        let mut frame_published = false;
         let mut captured_dims: Option<(u32, u32)> = None;
         let mut tried_helper_drm = false;
         let mut portal_arc_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)> = None;
@@ -3810,16 +3902,23 @@ fn linux_capture_worker_loop() {
                 if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
                     invalidate_monitor_cache();
                 }
-            } else if session_locked
-                && wayland_sess
+            } else if (prefer_drm || (session_locked && wayland_sess))
                 && last_lock_drm_fallback_warn_at
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
             {
                 last_lock_drm_fallback_warn_at = Some(Instant::now());
+                let msg = format!(
+                    "helper_capture_drm_into returned None monitor_id={} session_locked={} prefer_drm={} wayland_sess={}; falling back",
+                    mon.id, session_locked, prefer_drm, wayland_sess
+                );
                 tracing::warn!(
                     monitor_id = %mon.id,
-                    "[video.linux] helper_capture_drm_into returned None while Wayland session is locked; falling back to PipeWire capture"
+                    session_locked,
+                    prefer_drm,
+                    wayland_sess,
+                    "[video.linux] {msg}"
                 );
+                kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "video.capture", &msg);
             }
         }
 
@@ -3830,7 +3929,7 @@ fn linux_capture_worker_loop() {
                 &mon,
                 max_short,
                 include_cursor,
-                force_seed || !has_emitted_seed,
+                should_force_pipewire_refresh(force_seed, has_emitted_seed, slot_empty),
             ) {
                 Some(crate::linux::pipewire_capture::PortalCaptureOutcome::NewFrame {
                     width,
@@ -4108,29 +4207,44 @@ fn linux_capture_worker_loop() {
             ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
         }
 
+        let had_portal_arc_frame = portal_arc_frame.is_some();
         if let Some((out_w, out_h, candidate_arc)) = portal_arc_frame {
             // Event-driven PipeWire frames are already dirty-gated by the compositor and delivered
             // zero-copy via `Arc<Vec<u8>>`; skip full-frame memcpy and dirty grid hashing.
-            has_emitted_seed = true;
-            let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
-            if next_seq == 0 {
-                next_seq = 1;
-            }
+            let mut stale_arc = None;
             let evicted = if let Ok(mut g) = lock.lock() {
-                g.latest_slot.replace(CapturedRgbaSlot {
-                    width: out_w,
-                    height: out_h,
-                    seq: next_seq,
-                    rgba: candidate_arc,
-                })
+                if g.active && g.capture_epoch == tick_epoch {
+                    let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
+                    if next_seq == 0 {
+                        next_seq = 1;
+                    }
+                    let prev = g.latest_slot.replace(CapturedRgbaSlot {
+                        width: out_w,
+                        height: out_h,
+                        seq: next_seq,
+                        rgba: candidate_arc,
+                    });
+                    LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+                    frame_published = true;
+                    has_emitted_seed = true;
+                    prev
+                } else {
+                    stale_arc = Some(candidate_arc);
+                    None
+                }
             } else {
+                stale_arc = Some(candidate_arc);
                 None
             };
             if let Some(old) = evicted {
                 recycle_rgba_arc(old.rgba);
             }
-            LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
-            notify_frame_waiters();
+            if let Some(unused) = stale_arc {
+                recycle_rgba_arc(unused);
+            }
+            if frame_published {
+                notify_frame_waiters();
+            }
         } else if let Some((raw_w, raw_h)) = captured_dims {
             let scaled_opt = if !already_scaled {
                 super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
@@ -4143,38 +4257,62 @@ fn linux_capture_worker_loop() {
                 (raw_w, raw_h, hash_rgba_dirty_grid(&scratch_rgba, raw_w, raw_h))
             };
 
-            let must_emit = !has_emitted_seed || force_seed || cur_hash != last_dirty_hash;
+            let must_emit = should_emit_captured_frame(
+                has_emitted_seed,
+                force_seed,
+                slot_empty,
+                cur_hash,
+                last_dirty_hash,
+            );
             if must_emit {
-                last_dirty_hash = cur_hash;
-                has_emitted_seed = true;
                 let candidate_arc = if let Some((_, _, scaled)) = scaled_opt {
                     std::sync::Arc::new(scaled)
                 } else {
                     let next_scratch = take_pooled_rgba_vec(0);
                     std::sync::Arc::new(std::mem::replace(&mut scratch_rgba, next_scratch))
                 };
-                let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
-                if next_seq == 0 {
-                    next_seq = 1;
-                }
+                let mut stale_arc = None;
                 let evicted = if let Ok(mut g) = lock.lock() {
-                    g.latest_slot.replace(CapturedRgbaSlot {
-                        width: out_w,
-                        height: out_h,
-                        seq: next_seq,
-                        rgba: candidate_arc,
-                    })
+                    if g.active && g.capture_epoch == tick_epoch {
+                        let mut next_seq =
+                            LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
+                        if next_seq == 0 {
+                            next_seq = 1;
+                        }
+                        let prev = g.latest_slot.replace(CapturedRgbaSlot {
+                            width: out_w,
+                            height: out_h,
+                            seq: next_seq,
+                            rgba: candidate_arc,
+                        });
+                        LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+                        last_dirty_hash = cur_hash;
+                        has_emitted_seed = true;
+                        frame_published = true;
+                        prev
+                    } else {
+                        stale_arc = Some(candidate_arc);
+                        None
+                    }
                 } else {
+                    stale_arc = Some(candidate_arc);
                     None
                 };
                 if let Some(old) = evicted {
                     recycle_rgba_arc(old.rgba);
                 }
-                LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
-                notify_frame_waiters();
+                if let Some(unused) = stale_arc {
+                    recycle_rgba_arc(unused);
+                }
+                if frame_published {
+                    notify_frame_waiters();
+                }
             }
         }
 
+        let should_relatch_force_seed = force_seed && !frame_published;
+        let no_frame_produced =
+            captured_dims.is_none() && !had_portal_arc_frame && !portal_unchanged;
         let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 144);
         let eff_fps = if using_wayland_grim {
             req_fps.min(20)
@@ -4183,18 +4321,30 @@ fn linux_capture_worker_loop() {
         };
         let budget = Duration::from_micros(1_000_000 / u64::from(eff_fps.max(1)));
         let elapsed = tick_start.elapsed();
-        if let Some(rem) = budget.checked_sub(elapsed)
-            && !rem.is_zero()
-        {
+        if let Some(wait_dur) = compute_capture_wait_duration(budget, elapsed, no_frame_produced) {
             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
             if g.active && !g.force_seed_frame && !g.pending_frame_wake {
-                let (mut waited, _) = cvar.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                let (mut waited, _) = cvar
+                    .wait_timeout(g, wait_dur)
+                    .unwrap_or_else(|p| p.into_inner());
                 waited.pending_frame_wake = false;
+                if should_relatch_force_seed
+                    && waited.active
+                    && waited.capture_epoch == tick_epoch
+                {
+                    waited.force_seed_frame = true;
+                }
             } else {
                 g.pending_frame_wake = false;
+                if should_relatch_force_seed && g.active && g.capture_epoch == tick_epoch {
+                    g.force_seed_frame = true;
+                }
             }
         } else if let Ok(mut g) = lock.lock() {
             g.pending_frame_wake = false;
+            if should_relatch_force_seed && g.active && g.capture_epoch == tick_epoch {
+                g.force_seed_frame = true;
+            }
         }
     }
 }
@@ -4209,6 +4359,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
         LINUX_TARGET_FPS.store(fps.clamp(12, 144), Ordering::Relaxed);
         let (lock, cvar) = capture_ctrl();
         let mut spawn_worker = false;
+        let mut need_reset_backoff = false;
         if let Ok(mut g) = lock.lock() {
             let mon_changed = g.monitor.as_ref().is_none_or(|prev| {
                 prev.id != monitor.id
@@ -4221,7 +4372,8 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
                 g.force_seed_frame = true;
             }
             if !g.active {
-                crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
+                g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                need_reset_backoff = true;
             }
             g.monitor = Some(monitor.clone());
             g.defer_portal_close = false;
@@ -4231,6 +4383,9 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
                 g.worker_started = true;
                 spawn_worker = true;
             }
+        }
+        if need_reset_backoff {
+            crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
         }
         if spawn_worker {
             let _ = std::thread::Builder::new()
@@ -4249,17 +4404,21 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn stop_capture_inner(defer_portal_close: bool) {
-    // 1. Mark inactive and clear frame slots FIRST so the capture worker cannot race to reopen
-    //    a Wayland portal session while teardown is in progress.
+    // 1. Mark inactive, snapshot capture_epoch, and clear frame slots + LINUX_CAPTURE_SEQ
+    //    atomically under capture_ctrl() so the capture worker cannot race to publish a
+    //    stale frame or reopen a Wayland portal session while teardown is in progress.
     let (lock, cvar) = capture_ctrl();
-    let evicted = if let Ok(mut g) = lock.lock() {
+    let (evicted, stop_epoch) = if let Ok(mut g) = lock.lock() {
         g.active = false;
         LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
         g.defer_portal_close = defer_portal_close;
-        g.latest_slot.take()
+        let prev = g.latest_slot.take();
+        LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
+        (prev, Some(g.capture_epoch))
     } else {
         LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
-        None
+        LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
+        (None, None)
     };
     if let Some(old) = evicted {
         recycle_rgba_arc(old.rgba);
@@ -4269,17 +4428,24 @@ fn stop_capture_inner(defer_portal_close: bool) {
     {
         p.clear();
     }
-    LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
     crate::linux::audio_capture::on_capture_stopped();
     cvar.notify_all();
 
-    // 2. Now safely pause or close the portal session (serialized under PORTAL_OPEN_LOCK).
-    if !defer_portal_close && super::is_linux_close_portal_on_idle() {
-        crate::linux::pipewire_capture::shutdown_portal_session_on_idle();
-    } else {
-        crate::linux::pipewire_capture::pause_portal_streams_idle();
+    // 2. Re-verify capture stayed inactive on the same epoch inside PORTAL_OPEN_LOCK /
+    //    PORTAL_MANAGER before pausing/closing the portal session or releasing DRM pool.
+    let still_stopped = || stop_epoch.is_none_or(is_idle_teardown_still_valid);
+    if !still_stopped() {
+        return;
     }
-    if !defer_portal_close && crate::linux_service::is_linux_prelogin_service_mode() {
+    if !defer_portal_close && super::is_linux_close_portal_on_idle() {
+        crate::linux::pipewire_capture::shutdown_portal_session_on_idle_if(still_stopped);
+    } else {
+        crate::linux::pipewire_capture::pause_portal_streams_idle_if(still_stopped);
+    }
+    if !defer_portal_close
+        && still_stopped()
+        && crate::linux_service::is_linux_prelogin_service_mode()
+    {
         crate::linux::drm_capture::release_drm_card_pool();
     }
 }
@@ -4348,27 +4514,53 @@ pub fn wake_capture(wake_fps: u32) {
             LINUX_TARGET_FPS.store(wake_fps.clamp(12, 144), Ordering::Relaxed);
         }
         let (lock, cvar) = capture_ctrl();
+        let mut need_monitor_probe = false;
+        let mut need_reset_backoff = false;
+        let mut spawn_worker = false;
         if let Ok(mut g) = lock.lock() {
             g.force_seed_frame = true;
-            if !g.active
-                && let Some(first_mon) = g.monitor.clone().or_else(|| list_monitors().into_iter().next())
+            if !g.active {
+                if g.monitor.is_some() {
+                    let needs_spawn = !g.worker_started;
+                    g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                    need_reset_backoff = true;
+                    g.defer_portal_close = false;
+                    g.active = true;
+                    LINUX_CAPTURE_ACTIVE.store(true, Ordering::Release);
+                    g.worker_started = true;
+                    spawn_worker = needs_spawn;
+                } else {
+                    need_monitor_probe = true;
+                }
+            }
+        }
+        if need_monitor_probe {
+            // Probe outside capture_ctrl() so D-Bus/IPC monitor listing never blocks the worker.
+            let fallback_mon = list_monitors().into_iter().next();
+            if let Some(first_mon) = fallback_mon
+                && let Ok(mut g) = lock.lock()
+                && !g.active
             {
+                if g.monitor.is_none() {
+                    g.monitor = Some(first_mon);
+                }
                 let needs_spawn = !g.worker_started;
-                crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
-                g.monitor = Some(first_mon);
+                g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                need_reset_backoff = true;
                 g.defer_portal_close = false;
                 g.active = true;
                 LINUX_CAPTURE_ACTIVE.store(true, Ordering::Release);
                 g.worker_started = true;
-                drop(g);
-                if needs_spawn {
-                    let _ = std::thread::Builder::new()
-                        .name("kuku-linux-cap".into())
-                        .spawn(linux_capture_worker_loop);
-                }
-                cvar.notify_all();
-                return;
+                spawn_worker = needs_spawn;
             }
+        }
+        if need_reset_backoff {
+            crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
+        }
+        if spawn_worker {
+            let _ = std::thread::Builder::new()
+                .name("kuku-linux-cap".into())
+                .spawn(linux_capture_worker_loop);
         }
         cvar.notify_all();
     }
@@ -8879,6 +9071,12 @@ static LINUX_LOCK_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static LINUX_LOCK_WATCHER_HEALTHY: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
+pub(crate) fn is_session_locked_fast() -> bool {
+    LINUX_LOCK_WATCHER_HEALTHY.load(Ordering::Acquire)
+        && LINUX_SESSION_LOCKED_CACHE.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
 async fn next_zbus_stream_item<S>(stream: &mut S) -> Option<S::Item>
 where
     S: zbus::export::futures_core::Stream + Unpin,
@@ -10187,5 +10385,61 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert!(!should_use_direct_root_drm_fallback(false, false, true, false, true));
         assert!(!should_use_direct_root_drm_fallback(false, false, false, true, true));
         assert!(!should_use_direct_root_drm_fallback(false, false, false, false, false));
+    }
+
+    #[test]
+    fn capture_epoch_idle_teardown_guard_prevents_stale_stop() {
+        assert!(should_run_idle_teardown(false, 3, 3));
+        assert!(!should_run_idle_teardown(true, 3, 3));
+        assert!(!should_run_idle_teardown(false, 4, 3));
+        assert!(!should_run_idle_teardown(true, 4, 3));
+    }
+
+    #[test]
+    fn slot_empty_forces_seed_emission_for_pipewire_and_drm_x11() {
+        // PipeWire force_refresh
+        assert!(!should_force_pipewire_refresh(false, true, false));
+        assert!(should_force_pipewire_refresh(true, true, false));
+        assert!(should_force_pipewire_refresh(false, false, false));
+        assert!(should_force_pipewire_refresh(false, true, true));
+
+        // DRM / Helper / X11 must_emit
+        assert!(!should_emit_captured_frame(true, false, false, 42, 42));
+        assert!(should_emit_captured_frame(false, false, false, 42, 42));
+        assert!(should_emit_captured_frame(true, true, false, 42, 42));
+        assert!(should_emit_captured_frame(true, false, true, 42, 42));
+        assert!(should_emit_captured_frame(true, false, false, 99, 42));
+    }
+
+    #[test]
+    fn capture_wait_duration_applies_backoff_only_when_no_frame_produced() {
+        let budget = Duration::from_millis(7); // ~144Hz
+        // Frame produced: normal pacing
+        assert_eq!(
+            compute_capture_wait_duration(budget, Duration::from_millis(2), false),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            compute_capture_wait_duration(budget, Duration::from_millis(10), false),
+            None
+        );
+        // No frame produced: sleep >= CAPTURE_NO_FRAME_BACKOFF_MS even when budget already expired
+        assert_eq!(
+            compute_capture_wait_duration(budget, Duration::from_millis(2), true),
+            Some(Duration::from_millis(CAPTURE_NO_FRAME_BACKOFF_MS))
+        );
+        assert_eq!(
+            compute_capture_wait_duration(budget, Duration::from_millis(10), true),
+            Some(Duration::from_millis(CAPTURE_NO_FRAME_BACKOFF_MS))
+        );
+        // Longer budget remainder still honored
+        assert_eq!(
+            compute_capture_wait_duration(
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+                true,
+            ),
+            Some(Duration::from_millis(90))
+        );
     }
 }

@@ -40,6 +40,7 @@ import {
   loadMobileAutoHideToolbar,
   loadMobileAutoVddOnAspectMismatch,
   loadMobileEdgeShortcutsVisible,
+  loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadPreferYuv444,
   loadStageDisplayPreferencesStore,
@@ -58,6 +59,7 @@ import {
   saveMobileAutoHideToolbar,
   saveMobileAutoVddOnAspectMismatch,
   saveMobileEdgeShortcutsVisible,
+  saveMobileFloatingMouseVisible,
   saveMobileShowMicInQuickBar,
   savePreferYuv444,
   saveStageDisplayPreferences,
@@ -602,9 +604,11 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       assert.equal(loadMobileEdgeShortcutsVisible(), true);
       assert.equal(loadMobileAutoHideToolbar(), false);
       assert.equal(loadMobileShowMicInQuickBar(), false);
+      assert.equal(loadMobileFloatingMouseVisible(), true);
       assert.equal(saveMobileEdgeShortcutsVisible(false), false);
       assert.equal(saveMobileAutoHideToolbar(true), true);
       assert.equal(saveMobileShowMicInQuickBar(true), true);
+      assert.equal(saveMobileFloatingMouseVisible(false), false);
     } finally {
       if (prevWindowDesc) {
         Object.defineProperty(globalThis, "window", prevWindowDesc);
@@ -618,19 +622,26 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(loadMobileEdgeShortcutsVisible(), true);
     assert.equal(loadMobileAutoHideToolbar(), false);
     assert.equal(loadMobileShowMicInQuickBar(), false);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
 
     assert.equal(saveMobileEdgeShortcutsVisible(false), false);
     assert.equal(saveMobileAutoHideToolbar(true), true);
     assert.equal(saveMobileShowMicInQuickBar(true), true);
+    assert.equal(saveMobileFloatingMouseVisible(false), false);
 
     assert.equal(loadMobileEdgeShortcutsVisible(), false);
     assert.equal(loadMobileAutoHideToolbar(), true);
     assert.equal(loadMobileShowMicInQuickBar(), true);
+    assert.equal(loadMobileFloatingMouseVisible(), false);
 
     const reloaded = loadStageShortcutPreferences();
     assert.equal(reloaded.mobileEdgeShortcutsVisible, false);
     assert.equal(reloaded.mobileAutoHideToolbar, true);
     assert.equal(reloaded.mobileShowMicInQuickBar, true);
+    assert.equal(reloaded.mobileFloatingMouseVisible, false);
+
+    assert.equal(saveMobileFloatingMouseVisible(true), true);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
 
     // Corrupt non-boolean values fall back to defaults
     store.set(
@@ -639,11 +650,13 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         mobileEdgeShortcutsVisible: "invalid",
         mobileAutoHideToolbar: 1,
         mobileShowMicInQuickBar: null,
+        mobileFloatingMouseVisible: "no",
       })
     );
     assert.equal(loadMobileEdgeShortcutsVisible(), true);
     assert.equal(loadMobileAutoHideToolbar(), false);
     assert.equal(loadMobileShowMicInQuickBar(), false);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
   });
 
   void it("supports cover scaleMode, mobileAutoVddOnAspectMismatch, and preferYuv444 persistence", () => {
@@ -761,7 +774,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         maxHeightPx: 1440,
       }
     );
-    // forceNative1To1 promotes to "original" across LAN/P2P, Private Cloud, and Official Relay (legacy relay cap removed)
+    // forceNative1To1 keeps "auto" with maxHeightPx=null so native 1:1 resolution preserves BBR & bitrate caps (fb_2bd0fcb7)
     assert.deepEqual(
       resolveStreamQualityWire("auto", {
         forceNative1To1: true,
@@ -769,7 +782,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         isSelfHostedRelay: true,
       }),
       {
-        wirePreset: "original",
+        wirePreset: "auto",
         maxHeightPx: null,
       }
     );
@@ -781,7 +794,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         yuv444: false,
       }),
       {
-        wirePreset: "original",
+        wirePreset: "auto",
         maxHeightPx: null,
       }
     );
