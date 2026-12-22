@@ -896,4 +896,215 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
     assert.equal(rowLenSet[1], 0);
     renderer.dispose();
   });
+
+  void it("trips cpu_overload circuit breaker on 6 consecutive >=28ms batches, 3 >=120ms spikes, or EMA >=22ms after 12 batches", () => {
+    const origNow = performance.now.bind(performance);
+    let fakeNow = 0;
+    let deltaMs = 0;
+    (performance as { now: () => number }).now = () => fakeNow;
+    const attachPresentCost = (gl: WebGL2RenderingContext) => {
+      const origDrawArrays = gl.drawArrays.bind(gl);
+      gl.drawArrays = (...args: Parameters<WebGL2RenderingContext["drawArrays"]>) => {
+        origDrawArrays(...args);
+        // Advance clock inside presentHybridCanvas() drawArrays so totalMs must include present time.
+        fakeNow += deltaMs;
+      };
+    };
+
+    try {
+      const solidTile = (r: number) => new Uint8Array([0b00_000_0_0_1, r, 30, 30]);
+      const makeBatch = (seq: number, r: number, withPatch = true) => ({
+        sourceId: 0,
+        refFrameSeq: seq,
+        canvasW: 128,
+        canvasH: 64,
+        moveRects: [],
+        patches: withPatch ? [{ gridX: 0, gridY: 0, payload: solidTile(r) }] : [],
+      });
+
+      // 1) Streak breaker: 5 slow (>=28ms), 1 fast (<28ms) resets streak, 0-tile batch ignored, then 6th slow trips.
+      const reasons1: string[] = [];
+      const rec1 = createMockWebGL2();
+      attachPresentCost(rec1.gl);
+      const renderer1 = new CrispFrameRenderer(createMockCanvas(rec1.gl), false);
+      renderer1.setHybridGfxEnabled(true, (r) => reasons1.push(r));
+      deltaMs = 30;
+      for (let i = 1; i <= 5; i++) {
+        assert.equal(renderer1.applyHybridTilePatchBatch(makeBatch(i, i)), true);
+      }
+      assert.equal(reasons1.length, 0);
+      // Fast batch resets streak
+      deltaMs = 5;
+      assert.equal(renderer1.applyHybridTilePatchBatch(makeBatch(6, 6)), true);
+      // 0-tile batch does not advance or trip
+      deltaMs = 200;
+      assert.equal(renderer1.applyHybridTilePatchBatch(makeBatch(7, 7, false)), false);
+      assert.equal(reasons1.length, 0);
+      // 5 slow batches still OK, 6th trips
+      deltaMs = 30;
+      for (let i = 8; i <= 12; i++) {
+        assert.equal(renderer1.applyHybridTilePatchBatch(makeBatch(i, i)), true);
+      }
+      assert.equal(reasons1.length, 0);
+      assert.equal(renderer1.applyHybridTilePatchBatch(makeBatch(13, 13)), false);
+      assert.equal(reasons1.length, 1);
+      assert.equal(reasons1[0], "cpu_overload");
+      assert.equal(renderer1.isHybridGfxEnabled(), false);
+      renderer1.dispose();
+
+      // 2) Severe spike breaker: sliding 30s window — 3 spikes spaced >30s apart do NOT trip,
+      //    while 3 spikes within 30s DO trip.
+      const reasons2a: string[] = [];
+      const rec2a = createMockWebGL2();
+      attachPresentCost(rec2a.gl);
+      const renderer2a = new CrispFrameRenderer(createMockCanvas(rec2a.gl), false);
+      renderer2a.setHybridGfxEnabled(true, (r) => reasons2a.push(r));
+      fakeNow = 0;
+      deltaMs = 130;
+      assert.equal(renderer2a.applyHybridTilePatchBatch(makeBatch(1, 1)), true);
+      fakeNow += 31_000;
+      assert.equal(renderer2a.applyHybridTilePatchBatch(makeBatch(2, 2)), true);
+      fakeNow += 31_000;
+      assert.equal(renderer2a.applyHybridTilePatchBatch(makeBatch(3, 3)), true);
+      assert.equal(reasons2a.length, 0, "spikes > 30s apart must decay out of window");
+      renderer2a.dispose();
+
+      const reasons2: string[] = [];
+      const rec2 = createMockWebGL2();
+      attachPresentCost(rec2.gl);
+      const renderer2 = new CrispFrameRenderer(createMockCanvas(rec2.gl), false);
+      renderer2.setHybridGfxEnabled(true, (r) => reasons2.push(r));
+      fakeNow = 0;
+      deltaMs = 130;
+      assert.equal(renderer2.applyHybridTilePatchBatch(makeBatch(1, 1)), true);
+      deltaMs = 2;
+      assert.equal(renderer2.applyHybridTilePatchBatch(makeBatch(2, 2)), true);
+      deltaMs = 125;
+      assert.equal(renderer2.applyHybridTilePatchBatch(makeBatch(3, 3)), true);
+      deltaMs = 2;
+      assert.equal(renderer2.applyHybridTilePatchBatch(makeBatch(4, 4)), true);
+      assert.equal(reasons2.length, 0);
+      deltaMs = 120;
+      assert.equal(renderer2.applyHybridTilePatchBatch(makeBatch(5, 5)), false);
+      assert.equal(reasons2.length, 1);
+      assert.equal(reasons2[0], "cpu_overload");
+      renderer2.dispose();
+
+      // 3) EMA breaker: 24ms constant batches (below 28ms streak threshold) trip on batch #12.
+      const reasons3: string[] = [];
+      const rec3 = createMockWebGL2();
+      attachPresentCost(rec3.gl);
+      const renderer3 = new CrispFrameRenderer(createMockCanvas(rec3.gl), false);
+      renderer3.setHybridGfxEnabled(true, (r) => reasons3.push(r));
+      deltaMs = 24;
+      for (let i = 1; i <= 11; i++) {
+        assert.equal(renderer3.applyHybridTilePatchBatch(makeBatch(i, i)), true);
+        assert.equal(reasons3.length, 0);
+      }
+      assert.equal(renderer3.applyHybridTilePatchBatch(makeBatch(12, 12)), false);
+      assert.equal(reasons3.length, 1);
+      assert.equal(reasons3[0], "cpu_overload");
+      renderer3.dispose();
+    } finally {
+      (performance as { now: () => number }).now = origNow;
+    }
+  });
+
+  void it("caps Android Canvas2D backing size to <= 2560x1440 while keeping aspect ratio and clears tile stage canvas", () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        userAgent: "Mozilla/5.0 (Linux; Android 17; Pixel 10) AppleWebKit/537.36 Chrome/135.0 Mobile Safari/537.36",
+        platform: "Linux armv8l",
+        maxTouchPoints: 5,
+      },
+    });
+    const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const createdCanvases: Array<{ width: number; height: number }> = [];
+    const makeCtx2d = () => ({
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high",
+      fillStyle: "",
+      fillRect: () => {},
+      drawImage: () => {},
+      putImageData: () => {},
+      createImageData: (w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        createElement: (tag: string) => {
+          if (tag === "canvas") {
+            const c = {
+              width: 0,
+              height: 0,
+              getContext: (id: string) => (id === "2d" ? makeCtx2d() : null),
+            };
+            createdCanvases.push(c);
+            return c;
+          }
+          return {};
+        },
+      },
+    });
+
+    try {
+      const canvas = {
+        width: 3840,
+        height: 2160,
+        dataset: { pixelated: "1" },
+        style: { width: "3840px", height: "2160px" },
+        getBoundingClientRect: () => ({ width: 3840, height: 2160 }),
+        getContext: (id: string) => (id === "2d" ? makeCtx2d() : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      } as unknown as HTMLCanvasElement;
+      const renderer = new CrispFrameRenderer(canvas, true);
+      renderer.setHybridGfxEnabled(true);
+      // Verify backing size cap via applyHybridTilePatchBatch with a 3840x2160 frame.
+      const bilevel = new Uint8Array(1 + 6 + 512);
+      bilevel[0] = 0b00_001_0_0_1;
+      const ok = renderer.applyHybridTilePatchBatch({
+        sourceId: 0,
+        refFrameSeq: 1,
+        canvasW: 3840,
+        canvasH: 2160,
+        moveRects: [],
+        patches: [{ gridX: 0, gridY: 0, payload: bilevel }],
+      });
+      assert.equal(ok, true);
+      assert.ok(canvas.width <= 2560, `expected Android width <= 2560, got ${canvas.width}`);
+      assert.ok(canvas.height <= 1440, `expected Android height <= 1440, got ${canvas.height}`);
+      assert.ok(
+        canvas.width * canvas.height <= 2560 * 1440,
+        `expected Android area <= ${2560 * 1440}, got ${canvas.width * canvas.height}`
+      );
+      assert.equal(canvas.width % 2, 0, "capped width must stay even");
+      assert.equal(canvas.height % 2, 0, "capped height must stay even");
+      // Ensure non-offscreen tile stage canvas was allocated, then zeroed on disable.
+      assert.ok(createdCanvases.length >= 2, "expected offscreen + tile stage canvas allocations");
+      const stageCanvas = createdCanvases[createdCanvases.length - 1];
+      assert.ok(stageCanvas.width > 0 && stageCanvas.height > 0);
+      renderer.setHybridGfxEnabled(false);
+      assert.equal(stageCanvas.width, 0, "hybrid2dTileStageCanvas width must be zeroed on disable");
+      assert.equal(stageCanvas.height, 0, "hybrid2dTileStageCanvas height must be zeroed on disable");
+      renderer.dispose();
+    } finally {
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+      if (origDoc) {
+        Object.defineProperty(globalThis, "document", origDoc);
+      } else {
+        delete (globalThis as { document?: unknown }).document;
+      }
+    }
+  });
 });

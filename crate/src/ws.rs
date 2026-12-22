@@ -1168,10 +1168,35 @@ fn abort_losing_ws_reader(reader: BufReader<WsStream>) {
 fn ecmp_race_width_for_ip(ip: &std::net::IpAddr) -> usize {
     if ip.is_loopback() {
         1
-    } else if is_private_lan_ip(ip) {
+    } else if is_private_lan_ip(ip)
+        || matches!(
+            ip.to_canonical(),
+            std::net::IpAddr::V6(v6) if crate::discovery::is_ipv6_on_local_lan(v6)
+        )
+    {
         ECMP_RACE_WIDTH_LAN
     } else {
         // Public WAN IPv4/IPv6, Carrier CGNAT / `100.64.0.0/10` SD-WAN overlays
+        ECMP_RACE_WIDTH_WAN
+    }
+}
+
+#[cfg(test)]
+fn ecmp_race_width_for_ip_with_prefixes(
+    ip: &std::net::IpAddr,
+    local_v6_prefixes: &[[u16; 4]],
+) -> usize {
+    if ip.is_loopback() {
+        1
+    } else if is_private_lan_ip(ip)
+        || matches!(
+            ip.to_canonical(),
+            std::net::IpAddr::V6(v6)
+                if crate::discovery::is_ipv6_on_local_lan_with_prefixes(v6, local_v6_prefixes)
+        )
+    {
+        ECMP_RACE_WIDTH_LAN
+    } else {
         ECMP_RACE_WIDTH_WAN
     }
 }
@@ -3366,5 +3391,30 @@ mod tests {
             let _ = srv.await;
             invalidate_dns_cache_host(&host_key);
         }
+    }
+
+    #[test]
+    fn ecmp_race_width_treats_same_64_ipv6_as_lan() {
+        let local_prefixes = [[0x2409, 0x8a34, 0x1122, 0x3344]];
+        let same_64_v6: std::net::IpAddr = "2409:8a34:1122:3344::42".parse().unwrap();
+        let diff_64_v6: std::net::IpAddr = "2409:8a34:1122:3345::42".parse().unwrap();
+        let lan_v4: std::net::IpAddr = "192.168.1.5".parse().unwrap();
+        let wan_v4: std::net::IpAddr = "114.240.10.20".parse().unwrap();
+        assert_eq!(
+            ecmp_race_width_for_ip_with_prefixes(&same_64_v6, &local_prefixes),
+            ECMP_RACE_WIDTH_LAN
+        );
+        assert_eq!(
+            ecmp_race_width_for_ip_with_prefixes(&diff_64_v6, &local_prefixes),
+            ECMP_RACE_WIDTH_WAN
+        );
+        assert_eq!(
+            ecmp_race_width_for_ip_with_prefixes(&lan_v4, &local_prefixes),
+            ECMP_RACE_WIDTH_LAN
+        );
+        assert_eq!(
+            ecmp_race_width_for_ip_with_prefixes(&wan_v4, &local_prefixes),
+            ECMP_RACE_WIDTH_WAN
+        );
     }
 }

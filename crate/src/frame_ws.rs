@@ -37,6 +37,18 @@ const TICKET_TTL: Duration = Duration::from_secs(15);
 const MAX_ACTIVE_TICKETS: usize = 64;
 const MAX_DOWNSTREAM_BURST_FRAMES: usize = 8;
 const MAX_DOWNSTREAM_BURST_BYTES: usize = 1024 * 1024;
+const MAX_DOWNSTREAM_BURST_TILES: usize = 4;
+const MAX_DOWNSTREAM_BURST_TILE_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn should_stop_tile_burst(sent_count: usize, sent_bytes: usize, next_batch_len: usize) -> bool {
+    if sent_count == 0 {
+        return false;
+    }
+    sent_count >= MAX_DOWNSTREAM_BURST_TILES
+        || sent_bytes >= MAX_DOWNSTREAM_BURST_TILE_BYTES
+        || sent_bytes.saturating_add(next_batch_len) > MAX_DOWNSTREAM_BURST_TILE_BYTES
+}
 
 pub type ClientsMap = Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>;
 pub type BoundTargetSlot = Arc<Mutex<Option<String>>>;
@@ -561,10 +573,16 @@ async fn handle_ws_client(
         }
 
         let (tile_pkts, gap_detected) = active_frames.drain_tile_packets_with_seq(last_tile_seq);
+        let mut has_more_tiles = false;
         if !tile_pkts.is_empty() {
             let mut tile_write_err = false;
             let mut stamp_first = gap_detected || pending_tile_epoch_reset;
-            for (pseq, tpkt) in tile_pkts {
+            let mut sent_tile_bytes = 0usize;
+            for (sent_tile_count, (pseq, tpkt)) in tile_pkts.into_iter().enumerate() {
+                if should_stop_tile_burst(sent_tile_count, sent_tile_bytes, tpkt.len()) {
+                    has_more_tiles = true;
+                    break;
+                }
                 let res = if stamp_first && tpkt.len() >= 8 {
                     let mut copy = (*tpkt).clone();
                     if gap_detected {
@@ -584,6 +602,7 @@ async fn handle_ws_client(
                     break;
                 }
                 last_tile_seq = pseq;
+                sent_tile_bytes = sent_tile_bytes.saturating_add(tpkt.len());
                 last_ws_keepalive_at = std::time::Instant::now();
             }
             if tile_write_err {
@@ -601,7 +620,7 @@ async fn handle_ws_client(
             continue;
         }
 
-        if active_frames.has_ready_h264_after(last_seq) {
+        if active_frames.has_ready_h264_after(last_seq) || has_more_tiles {
             tokio::task::yield_now().await;
             continue;
         }
@@ -2151,5 +2170,37 @@ mod tests {
         drop(ws1);
         client.disconnect();
         let _ = shut_tx.send(true);
+    }
+
+    #[test]
+    fn should_stop_tile_burst_bounds_count_bytes_and_allows_first_large_batch() {
+        assert!(
+            !should_stop_tile_burst(0, 0, MAX_DOWNSTREAM_BURST_TILE_BYTES * 2),
+            "must always send at least one batch even if it exceeds 256 KiB"
+        );
+        assert!(
+            !should_stop_tile_burst(3, 1024, 1024),
+            "must allow sending the 4th batch while under byte budget"
+        );
+        assert!(
+            should_stop_tile_burst(MAX_DOWNSTREAM_BURST_TILES, 1024, 1024),
+            "must stop once 4 batches have been sent"
+        );
+        assert!(
+            should_stop_tile_burst(1, MAX_DOWNSTREAM_BURST_TILE_BYTES, 1),
+            "must stop once cumulative bytes reach 256 KiB"
+        );
+        assert!(
+            should_stop_tile_burst(1, MAX_DOWNSTREAM_BURST_TILE_BYTES + 1024, 1),
+            "must stop after a single oversized batch"
+        );
+        assert!(
+            should_stop_tile_burst(1, 200 * 1024, 100 * 1024),
+            "must stop before pushing cumulative bytes past 256 KiB"
+        );
+        assert!(
+            !should_stop_tile_burst(1, 128 * 1024, 128 * 1024),
+            "must allow a second batch that lands exactly on 256 KiB"
+        );
     }
 }

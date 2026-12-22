@@ -2830,6 +2830,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               onShowToast?.(t("bento.powerUpgradeHostHint"));
                               return;
                             }
+                            setMobileDetail(null);
+                            setSheetDeleteConfirm(false);
                             setPowerConfirmAction({
                               action,
                               hostId:

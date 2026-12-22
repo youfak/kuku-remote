@@ -1445,6 +1445,11 @@ export default function App() {
   const [hybridGfxMaxPatchKbps, setHybridGfxMaxPatchKbps] = useState<number>(12_000);
   const hybridGfxMaxPatchKbpsRef = useRef<number>(hybridGfxMaxPatchKbps);
   hybridGfxMaxPatchKbpsRef.current = hybridGfxMaxPatchKbps;
+  const getEffectiveHybridMaxPatchKbps = useCallback((): number => {
+    const configured = hybridGfxMaxPatchKbpsRef.current;
+    // Strictly below 12_000 on mobile so even 0.1.9.032 hosts never apply the LAN 36 Mbps boost.
+    return isMobileClient() ? Math.min(configured, 6_000) : configured;
+  }, [isMobileClient]);
   const [liveHybridGfxActive, setLiveHybridGfxActive] = useState<boolean>(false);
   const [liveHybridPipelineMode, setLiveHybridPipelineMode] = useState<
     "classic_video" | "hybrid_gfx_v1" | "pure_tile_lite"
@@ -11101,6 +11106,7 @@ export default function App() {
       setLiveHybridGfxActive(false);
       setLiveHybridPipelineMode("classic_video");
       setHybridSharpCoveragePct(0);
+      setHybridTileDecodeMs(0);
       renderedFramesInSessionRef.current = 0;
       streamDimsRef.current = { w: 0, h: 0 };
       lastAndroidFrameOrientationRef.current = null;
@@ -11268,6 +11274,26 @@ export default function App() {
     tileHistoryCacheRef.current = tileHistoryCache;
     epochResetGraceRef.current = { untilMs: 0, remainingDrops: 0 };
     let tileWindowBytes = 0;
+    let lastHybridUiSyncAt = 0;
+    const syncHybridMetricsUi = (glRenderer: CrispFrameRenderer, force = false) => {
+      if (!hybridGfxEnabledRef.current) {
+        if (force) {
+          lastHybridUiSyncAt = 0;
+          setHybridSharpCoveragePct((prev) => (prev === 0 ? prev : 0));
+          setHybridTileDecodeMs((prev) => (prev === 0 ? prev : 0));
+        }
+        return;
+      }
+      const nowUi = performance.now();
+      if (!force && nowUi - lastHybridUiSyncAt < 500) {
+        return;
+      }
+      lastHybridUiSyncAt = nowUi;
+      const pct = glRenderer.getHybridSharpCoveragePct();
+      setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
+      const decMs = glRenderer.getHybridTileDecodeMs();
+      setHybridTileDecodeMs((prev) => (Math.abs(prev - decMs) < 0.01 ? prev : decMs));
+    };
     const handleRendererHybridCircuitBreak = (reason: string) => {
       if (cancelled) return;
       const snap = renderer?.takeHybridDiagSnapshot(false) ?? activeRendererRef.current?.takeHybridDiagSnapshot(false);
@@ -11568,9 +11594,8 @@ export default function App() {
             maskMeta,
             !willDrainTiles
           );
-          if (hybridGfxEnabledRef.current) {
-            const pct = glRenderer.getHybridSharpCoveragePct();
-            setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
+          if (!willDrainTiles) {
+            syncHybridMetricsUi(glRenderer);
           }
         } else {
           nextVf.frame.close();
@@ -11600,12 +11625,7 @@ export default function App() {
             drawScheduledAt = performance.now();
             rafId = window.requestAnimationFrame(drawLatest);
           }
-          if (hybridGfxEnabledRef.current) {
-            const pct = glRenderer.getHybridSharpCoveragePct();
-            setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
-            const decMs = glRenderer.getHybridTileDecodeMs();
-            setHybridTileDecodeMs((prev) => (Math.abs(prev - decMs) < 0.01 ? prev : decMs));
-          }
+          syncHybridMetricsUi(glRenderer);
         }
         return;
       }
@@ -11650,11 +11670,8 @@ export default function App() {
           notifyFrameAlive();
           recordFrameDelivered(appliedW, appliedH);
         }
-        if (glRenderer && hybridGfxEnabledRef.current) {
-          const pct = glRenderer.getHybridSharpCoveragePct();
-          setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
-          const decMs = glRenderer.getHybridTileDecodeMs();
-          setHybridTileDecodeMs((prev) => (Math.abs(prev - decMs) < 0.01 ? prev : decMs));
+        if (glRenderer) {
+          syncHybridMetricsUi(glRenderer);
         }
         return;
       }
@@ -11689,7 +11706,16 @@ export default function App() {
       recordFrameDelivered(w, h);
     };
 
-    const scheduleDrawLatest = (nowDraw: number) => {
+    const scheduleDrawLatest = (nowDraw: number, isTileOnly = false) => {
+      if (isTileOnly && !pendingVideoFrame && !pendingYuv444) {
+        // Never cancel an active rAF or drain tile-only batches synchronously inside ws.onmessage.
+        if (!drawScheduled && !cancelled) {
+          drawScheduled = true;
+          drawScheduledAt = nowDraw;
+          rafId = requestAnimationFrame(drawLatest);
+        }
+        return;
+      }
       const desiredFps = Math.max(
         15,
         latestQualityConfigRef.current.targetStreamFps ||
@@ -12091,7 +12117,7 @@ export default function App() {
                 targetIdToSub,
                 true,
                 !isHotMonitorSwitch,
-                hybridGfxMaxPatchKbpsRef.current,
+                getEffectiveHybridMaxPatchKbps(),
                 allowPureTileLite
               )
               .then((st) => {
@@ -12492,14 +12518,22 @@ export default function App() {
               return;
             }
             lastVideoPacketAt = nowPerf;
-            if (pendingTileBatches.length >= 128) {
+            const mobileClient = isMobileClient();
+            const maxPendingTileBatches = mobileClient ? 32 : 128;
+            if (pendingTileBatches.length >= maxPendingTileBatches) {
+              if (mobileClient) {
+                pendingTileBatches.length = 0;
+                tileHistoryCache.clear();
+                handleRendererHybridCircuitBreak("tile_ring_overflow");
+                return;
+              }
               const oldest = pendingTileBatches.shift()!;
               if (oldest.moveRects.length > 0) {
                 getRenderer()?.applyHybridTilePatchBatch(oldest, false);
               }
             }
             pendingTileBatches.push(batch);
-            scheduleDrawLatest(nowPerf);
+            scheduleDrawLatest(nowPerf, true);
           }
         }
         return;
@@ -16328,7 +16362,7 @@ export default function App() {
             tid,
             nextEnabled,
             true,
-            hybridGfxMaxPatchKbpsRef.current,
+            getEffectiveHybridMaxPatchKbps(),
             allowPureTileLite
           )
           .then((res) => {
@@ -16440,7 +16474,7 @@ export default function App() {
         activeTargetId,
         true,
         true,
-        hybridGfxMaxPatchKbpsRef.current,
+        getEffectiveHybridMaxPatchKbps(),
         allowPureTileLite
       )
       .then((res) => {
@@ -16630,7 +16664,7 @@ export default function App() {
                   activeTarget.id,
                   true,
                   true,
-                  hybridGfxMaxPatchKbpsRef.current,
+                  getEffectiveHybridMaxPatchKbps(),
                   allowPureTileLite
                 )
                 .then((res) => {

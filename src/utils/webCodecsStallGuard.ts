@@ -31,6 +31,26 @@ export function isDecoderQueueWedged(
 }
 
 /**
+ * Returns the effective in-flight `VideoDecoder` queue depth:
+ * - Freshly opened decoders (`decodedFramesInCurrentDecoder <= 0`) and multi-threaded software
+ *   decoders (`prefer-software`) need priming headroom (`>= 6`) so frame-threaded FFmpeg/D3D11
+ *   pipelines never deadlock at `qSize=2` while JS holds chunk #3 in `pendingChunks`.
+ * - Once a hardware decoder has emitted at least one frame, enforce `baseHwMax` (`2` on Desktop,
+ *   `4` on Android) to preserve steady-state low latency.
+ */
+export function getEffectiveMaxInFlightDecodes(
+  baseHwMax: number,
+  hwAccel: SilentStallHwAccel,
+  decodedFramesInCurrentDecoder: number
+): number {
+  const safeBase = Number.isFinite(baseHwMax) ? Math.max(1, Math.floor(baseHwMax)) : 1;
+  if (hwAccel === "prefer-software" || decodedFramesInCurrentDecoder <= 0) {
+    return Math.max(safeBase, 6);
+  }
+  return safeBase;
+}
+
+/**
  * Decides the next recovery escalation step when WebCodecs accepts chunks without
  * emitting decoded `VideoFrame` outputs.
  */
@@ -39,14 +59,27 @@ export function decideSilentStallAction(input: {
   hwAccel: SilentStallHwAccel;
   consecutiveStalls: number;
   hadAltCodecHangInSession: boolean;
+  allowSoftwareFallback?: boolean;
+  hasDecodedAnyFrame?: boolean;
 }): SilentStallAction {
   if (input.activeCodec !== "h264") {
     return "drop_alt_codec_to_h264";
   }
+  const hasDecodedAnyFrame = input.hasDecodedAnyFrame === true;
   if (input.hwAccel !== "prefer-software") {
-    return input.hadAltCodecHangInSession || input.consecutiveStalls >= 2
-      ? "switch_to_software_h264"
-      : "reopen_same";
+    if (input.consecutiveStalls >= 2) {
+      if (input.allowSoftwareFallback === false) {
+        if (!hasDecodedAnyFrame && input.consecutiveStalls >= 4) {
+          return "fatal_fallback";
+        }
+        return "reopen_same";
+      }
+      return "switch_to_software_h264";
+    }
+    return "reopen_same";
   }
-  return input.consecutiveStalls >= 3 ? "fatal_fallback" : "reopen_same";
+  if (!hasDecodedAnyFrame && input.consecutiveStalls >= 3) {
+    return "fatal_fallback";
+  }
+  return "reopen_same";
 }

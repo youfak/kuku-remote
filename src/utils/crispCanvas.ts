@@ -157,6 +157,9 @@ export class CrispFrameRenderer {
   private hybridMoveFboBoundH = 0;
   private hybridGlFailed = false;
   private hybridTileDecodeEmaMs = 0;
+  private hybridSlowBatchStreak = 0;
+  private hybridSevereSpikeTimestamps: number[] = [];
+  private hybridDecodedBatchCount = 0;
   private hybridDiagKeyframes = 0;
   private hybridDiagMaskedFrames = 0;
   private hybridDiagBatches = 0;
@@ -479,6 +482,21 @@ export class CrispFrameRenderer {
         );
         targetW = Math.max(64, Math.floor(targetW * capScale) & ~1);
         targetH = Math.max(64, Math.floor(targetH * capScale) & ~1);
+      }
+    }
+
+    // Cap Android Canvas2D backing canvas so pinch-zoom or isPix never allocates a 4K (33.2 MB) software surface.
+    if (this.isAndroid) {
+      const maxEdge = 2560;
+      const maxArea = 2560 * 1440; // 3_686_400 px
+      if (targetW > maxEdge || targetH > maxEdge || targetW * targetH > maxArea) {
+        const capScale = Math.min(
+          maxEdge / targetW,
+          maxEdge / targetH,
+          Math.sqrt(maxArea / (targetW * targetH))
+        );
+        targetW = Math.max(16, Math.floor(targetW * capScale) & ~1);
+        targetH = Math.max(16, Math.floor(targetH * capScale) & ~1);
       }
     }
 
@@ -1502,20 +1520,15 @@ export class CrispFrameRenderer {
       this.hybridCanvasW = 0;
       this.hybridCanvasH = 0;
       this.hybridTileDecodeEmaMs = 0;
+      this.resetHybridCpuBreakerCounters();
       this.resetHybridDiagCounters();
       this.hybridDecoder?.dispose();
       this.hybridDecoder = null;
-      this.hybrid2dPatchImageData = null;
-      this.hybridStripBuf = null;
-      this.hybrid2dStripImageData = null;
-      if (this.hybrid2dMoveScratchCanvas) {
-        this.hybrid2dMoveScratchCanvas.width = 0;
-        this.hybrid2dMoveScratchCanvas.height = 0;
-        this.hybrid2dMoveScratchCanvas = null;
-        this.hybrid2dMoveScratchCtx = null;
-      }
+      this.clearHybrid2dScratch();
     } else {
       this.hybridGlFailed = false;
+      this.hybridTileDecodeEmaMs = 0;
+      this.resetHybridCpuBreakerCounters();
       this.resetHybridDiagCounters();
       this.ensureHybridDecoder();
       if (
@@ -1566,6 +1579,79 @@ export class CrispFrameRenderer {
   public getHybridTileDecodeMs(): number {
     if (!this.hybridEnabled) return 0;
     return Math.round(this.hybridTileDecodeEmaMs * 100) / 100;
+  }
+
+  private resetHybridCpuBreakerCounters(): void {
+    this.hybridSlowBatchStreak = 0;
+    this.hybridSevereSpikeTimestamps = [];
+    this.hybridDecodedBatchCount = 0;
+  }
+
+  private clearHybrid2dScratch(): void {
+    this.hybrid2dPatchImageData = null;
+    this.hybridStripBuf = null;
+    this.hybrid2dStripImageData = null;
+    if (this.hybrid2dMoveScratchCanvas) {
+      this.hybrid2dMoveScratchCanvas.width = 0;
+      this.hybrid2dMoveScratchCanvas.height = 0;
+      this.hybrid2dMoveScratchCanvas = null;
+      this.hybrid2dMoveScratchCtx = null;
+    }
+    if (this.hybrid2dTileStageCanvas) {
+      this.hybrid2dTileStageCanvas.width = 0;
+      this.hybrid2dTileStageCanvas.height = 0;
+      this.hybrid2dTileStageCanvas = null;
+      this.hybrid2dTileStageCtx = null;
+    }
+  }
+
+  private recordHybridBatchTiming(
+    decodeStartMs: number,
+    tilesApplied: number,
+    present: boolean
+  ): boolean {
+    if (present) {
+      this.presentHybridCanvas();
+    }
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const totalMs = Math.max(0, nowMs - decodeStartMs);
+    this.hybridTileDecodeEmaMs =
+      this.hybridTileDecodeEmaMs > 0
+        ? this.hybridTileDecodeEmaMs * 0.75 + totalMs * 0.25
+        : totalMs;
+    if (totalMs > this.hybridDiagMaxDecodeMs) {
+      this.hybridDiagMaxDecodeMs = totalMs;
+    }
+    this.hybridDiagBatches++;
+    this.hybridDiagTilesApplied += tilesApplied;
+    this.hybridDecodedBatchCount++;
+    if (totalMs >= 120) {
+      this.hybridSevereSpikeTimestamps.push(nowMs);
+    }
+    if (this.hybridSevereSpikeTimestamps.length > 0) {
+      const cutoff = nowMs - 30_000;
+      let keep = 0;
+      for (let i = 0; i < this.hybridSevereSpikeTimestamps.length; i++) {
+        if (this.hybridSevereSpikeTimestamps[i] >= cutoff) {
+          this.hybridSevereSpikeTimestamps[keep++] = this.hybridSevereSpikeTimestamps[i];
+        }
+      }
+      this.hybridSevereSpikeTimestamps.length = keep;
+    }
+    if (totalMs >= 28) {
+      this.hybridSlowBatchStreak++;
+    } else {
+      this.hybridSlowBatchStreak = 0;
+    }
+    if (
+      this.hybridSevereSpikeTimestamps.length >= 3 ||
+      this.hybridSlowBatchStreak >= 6 ||
+      (this.hybridDecodedBatchCount >= 12 && this.hybridTileDecodeEmaMs >= 22)
+    ) {
+      this.tripHybridCircuitBreaker("cpu_overload");
+      return false;
+    }
+    return true;
   }
 
   private resetHybridDiagCounters(): void {
@@ -1694,17 +1780,10 @@ export class CrispFrameRenderer {
     this.hybridWatermarks.reset();
     this.hybridCanvasW = 0;
     this.hybridCanvasH = 0;
+    this.resetHybridCpuBreakerCounters();
     this.hybridDecoder?.dispose();
     this.hybridDecoder = null;
-    this.hybrid2dPatchImageData = null;
-    this.hybridStripBuf = null;
-    this.hybrid2dStripImageData = null;
-    if (this.hybrid2dMoveScratchCanvas) {
-      this.hybrid2dMoveScratchCanvas.width = 0;
-      this.hybrid2dMoveScratchCanvas.height = 0;
-      this.hybrid2dMoveScratchCanvas = null;
-      this.hybrid2dMoveScratchCtx = null;
-    }
+    this.clearHybrid2dScratch();
     const cb = this.onHybridCircuitBreak;
     if (cb) {
       try {
@@ -2487,24 +2566,9 @@ void main() {
         exitScissorFbo();
       }
       if (applied > 0) {
-        const decodeMs = Math.max(
-          0,
-          (typeof performance !== "undefined" ? performance.now() : Date.now()) - decodeStartMs
-        );
-        this.hybridTileDecodeEmaMs =
-          this.hybridTileDecodeEmaMs > 0
-            ? this.hybridTileDecodeEmaMs * 0.75 + decodeMs * 0.25
-            : decodeMs;
-        if (decodeMs > this.hybridDiagMaxDecodeMs) {
-          this.hybridDiagMaxDecodeMs = decodeMs;
-        }
-        this.hybridDiagBatches++;
-        this.hybridDiagTilesApplied += validItems.length;
-        if (present) {
-          this.presentHybridCanvas();
-        }
+        return this.recordHybridBatchTiming(decodeStartMs, validItems.length, present);
       }
-      return applied > 0;
+      return false;
     }
 
     const offCtx = this.ensureOffscreen2dSurface(bw, bh);
@@ -2802,24 +2866,9 @@ void main() {
       vi2d++;
     }
     if (applied > 0) {
-      const decodeMs = Math.max(
-        0,
-        (typeof performance !== "undefined" ? performance.now() : Date.now()) - decodeStartMs
-      );
-      this.hybridTileDecodeEmaMs =
-        this.hybridTileDecodeEmaMs > 0
-          ? this.hybridTileDecodeEmaMs * 0.75 + decodeMs * 0.25
-          : decodeMs;
-      if (decodeMs > this.hybridDiagMaxDecodeMs) {
-        this.hybridDiagMaxDecodeMs = decodeMs;
-      }
-      this.hybridDiagBatches++;
-      this.hybridDiagTilesApplied += valid2d.length;
-      if (present) {
-        this.presentHybridCanvas();
-      }
+      return this.recordHybridBatchTiming(decodeStartMs, valid2d.length, present);
     }
-    return applied > 0;
+    return false;
   }
 
   public presentAndRetainVideoFrame(
@@ -3708,17 +3757,10 @@ void main() {
     this.hybridFboBoundH = 0;
     this.hybridMoveFboBoundW = 0;
     this.hybridMoveFboBoundH = 0;
+    this.resetHybridCpuBreakerCounters();
     this.hybridDecoder?.dispose();
     this.hybridDecoder = null;
-    this.hybrid2dPatchImageData = null;
-    this.hybridStripBuf = null;
-    this.hybrid2dStripImageData = null;
-    if (this.hybrid2dMoveScratchCanvas) {
-      this.hybrid2dMoveScratchCanvas.width = 0;
-      this.hybrid2dMoveScratchCanvas.height = 0;
-      this.hybrid2dMoveScratchCanvas = null;
-      this.hybrid2dMoveScratchCtx = null;
-    }
+    this.clearHybrid2dScratch();
     this.vbo = null;
     if (!preserveCanvasPixels) {
       this.canvas.width = 0;

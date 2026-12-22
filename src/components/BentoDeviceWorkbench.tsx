@@ -1209,6 +1209,21 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     if (!powerConfirmAction || powerBusy) return;
     setPowerBusy(true);
     try {
+      if (isVm && selectedItem.kind === "connected") {
+        const hostId = selectedItem.host.host_id;
+        const targetId = selectedItem.target.id;
+        if (powerConfirmAction === "reboot") {
+          onControlTarget(hostId, targetId, "stop");
+          window.setTimeout(
+            () => onControlTarget(hostId, targetId, "start"),
+            1200
+          );
+        } else {
+          onControlTarget(hostId, targetId, "stop");
+        }
+        setPowerConfirmAction(null);
+        return;
+      }
       const conn = await ensureConnectedHostAndTarget();
       if (!conn) return;
       const msg = await remoteApi.hostPowerControl(
@@ -1268,16 +1283,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 
   const requestReboot = () => {
     if (isVm && selectedItem.kind === "connected") {
-      onControlTarget(selectedItem.host.host_id, selectedItem.target.id, "stop");
-      window.setTimeout(
-        () =>
-          onControlTarget(
-            selectedItem.host.host_id,
-            selectedItem.target.id,
-            "start"
-          ),
-        1200
-      );
+      setPowerConfirmAction("reboot");
       return;
     }
     if (selectedItem.kind === "connected" && !supportsPowerControl) {
@@ -1288,11 +1294,15 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   };
   const requestShutdown = () => {
     if (isVm && selectedItem.kind === "connected") {
-      onControlTarget(
-        selectedItem.host.host_id,
-        selectedItem.target.id,
-        selectedItem.online ? "stop" : "start"
-      );
+      if (!selectedItem.online) {
+        onControlTarget(
+          selectedItem.host.host_id,
+          selectedItem.target.id,
+          "start"
+        );
+        return;
+      }
+      setPowerConfirmAction("shutdown");
       return;
     }
     if (selectedItem.kind === "connected" && !supportsPowerControl) {

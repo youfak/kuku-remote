@@ -10048,27 +10048,27 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
                             v6.segments()[3],
                         ]) =>
                 {
-                    0u8
+                    1u8
                 }
                 std::net::IpAddr::V4(v4)
                     if has_matching_routed_campus_rfc1918(v4, &my_lan_prefixes) =>
                 {
-                    1u8
+                    2u8
                 }
-                std::net::IpAddr::V4(v4) if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) => 2u8,
+                std::net::IpAddr::V4(v4) if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) => 3u8,
                 std::net::IpAddr::V6(v6)
                     if local_has_ipv6 && crate::discovery::is_usable_direct_ipv6(v6) =>
                 {
-                    2u8
+                    3u8
                 }
                 std::net::IpAddr::V4(v4)
                     if !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4)) =>
                 {
-                    if is_udp_cand { 3u8 } else { 4u8 }
+                    if is_udp_cand { 4u8 } else { 5u8 }
                 }
-                _ => 5u8,
+                _ => 6u8,
             })
-            .unwrap_or(6u8)
+            .unwrap_or(7u8)
     });
 
     let mut lan_only_direct: Vec<String> = Vec::new();
@@ -10550,6 +10550,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
     let has_local_lan_nic = !my_lan_prefixes.is_empty();
     let my_lan_prefixes_for_p2p = my_lan_prefixes.clone();
     let my_lan_prefixes_for_probe = my_lan_prefixes.clone();
+    let my_v6_prefixes_for_probe = my_global_v6_prefixes.clone();
     let my_lan_prefixes_for_extra = my_lan_prefixes.clone();
     let my_v6_prefixes_for_extra = my_global_v6_prefixes.clone();
 
@@ -10699,7 +10700,16 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             (false, false)
                         }
                     }
-                    std::net::IpAddr::V6(_) => (false, false),
+                    std::net::IpAddr::V6(v6) => {
+                        let segs = v6.segments();
+                        let is_same_lan_v6 = v6.is_loopback()
+                            || (allow_ipv6_ctrl
+                                && crate::discovery::is_usable_direct_ipv6(v6)
+                                && !is_ula_overlay_v6(v6)
+                                && my_v6_prefixes_for_probe
+                                    .contains(&[segs[0], segs[1], segs[2], segs[3]]));
+                        (is_same_lan_v6, false)
+                    }
                 })
                 .unwrap_or((false, false));
             let probe_timeout = if is_same_subnet_v4 {
@@ -10753,17 +10763,24 @@ async fn smart_connect_mesh_node_internal_unboxed(
         //    whenever `target_device_id` is known so peers with stale/empty Cloud `lan_addrs` or
         //    proxy-polluted `wan_addrs` are still discovered directly on the local LAN!
         let mut wan_direct = wan_direct;
-        let mut lan_tcp_candidates: Vec<String> = Vec::new();
+        let mut lan_v4_tcp_candidates: Vec<String> = Vec::new();
+        let mut lan_v6_tcp_candidates: Vec<String> = Vec::new();
         let mut lan_udp_candidates: Vec<String> = Vec::new();
         for addr in &lan_only_direct {
             if addr.starts_with("udp://") {
                 lan_udp_candidates.push(addr.clone());
+            } else if addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|sa| matches!(sa.ip(), std::net::IpAddr::V6(v6) if !v6.is_loopback()))
+            {
+                lan_v6_tcp_candidates.push(addr.clone());
             } else {
-                lan_tcp_candidates.push(addr.clone());
+                lan_v4_tcp_candidates.push(addr.clone());
             }
         }
-        let has_lan_tcp_cands = !lan_tcp_candidates.is_empty();
-        for addr in &lan_tcp_candidates {
+        let has_lan_v4_tcp_cands = !lan_v4_tcp_candidates.is_empty();
+        let has_lan_tcp_cands = has_lan_v4_tcp_cands || !lan_v6_tcp_candidates.is_empty();
+        for addr in &lan_v4_tcp_candidates {
             if tried.insert(addr.clone()) {
                 spawn_probe(
                     &mut set,
@@ -10776,6 +10793,27 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 );
             }
         }
+        // Give same-subnet IPv4 LAN TCP a 120ms head-start over same-/64 Global IPv6 LAN so
+        // dual-stack SameLan connects over `192.168.x.x` (connected UDP fast-path) cleanly.
+        let mut lan_v6_launched = !has_lan_v4_tcp_cands || lan_v6_tcp_candidates.is_empty();
+        if lan_v6_launched {
+            for addr in &lan_v6_tcp_candidates {
+                if tried.insert(addr.clone()) {
+                    spawn_probe(
+                        &mut set,
+                        addr.clone(),
+                        Some((
+                            Arc::clone(&lan_tcp_inflight),
+                            Arc::clone(&lan_tcp_done_notify),
+                        )),
+                        false,
+                    );
+                }
+            }
+        }
+        let lan_v6_defer_sleep =
+            tokio::time::sleep(Duration::from_millis(if lan_v6_launched { 0 } else { 120 }));
+        tokio::pin!(lan_v6_defer_sleep);
         let mut lan_udp_launched = !has_lan_tcp_cands || lan_udp_candidates.is_empty();
         if lan_udp_launched {
             for addr in &lan_udp_candidates {
@@ -11861,7 +11899,26 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let mut punch_fut = Box::pin(punch_fut);
 
         loop {
+            if !lan_v6_launched
+                && lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0
+            {
+                lan_v6_launched = true;
+                for addr in &lan_v6_tcp_candidates {
+                    if tried.insert(addr.clone()) {
+                        spawn_probe(
+                            &mut set,
+                            addr.clone(),
+                            Some((
+                                Arc::clone(&lan_tcp_inflight),
+                                Arc::clone(&lan_tcp_done_notify),
+                            )),
+                            false,
+                        );
+                    }
+                }
+            }
             if !lan_udp_launched
+                && lan_v6_launched
                 && lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0
             {
                 lan_udp_launched = true;
@@ -11871,7 +11928,12 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
             }
-            if !wan_launched && lan_udp_launched && set.is_empty() && !lan_beacon_pending {
+            if !wan_launched
+                && lan_v6_launched
+                && lan_udp_launched
+                && set.is_empty()
+                && !lan_beacon_pending
+            {
                 wan_launched = true;
                 for addr in &wan_direct {
                     if tried.insert(addr.clone()) {
@@ -11884,6 +11946,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
             if !punch_pending
                 && !lan_beacon_pending
+                && lan_v6_launched
                 && lan_udp_launched
                 && wan_launched
                 && set.is_empty()
@@ -11894,6 +11957,22 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 );
             }
             tokio::select! {
+                _ = &mut lan_v6_defer_sleep, if !lan_v6_launched => {
+                    lan_v6_launched = true;
+                    for addr in &lan_v6_tcp_candidates {
+                        if tried.insert(addr.clone()) {
+                            spawn_probe(
+                                &mut set,
+                                addr.clone(),
+                                Some((
+                                    Arc::clone(&lan_tcp_inflight),
+                                    Arc::clone(&lan_tcp_done_notify),
+                                )),
+                                false,
+                            );
+                        }
+                    }
+                }
                 _ = &mut lan_udp_defer_sleep, if !lan_udp_launched => {
                     lan_udp_launched = true;
                     for addr in &lan_udp_candidates {
@@ -11902,12 +11981,29 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
-                _ = lan_tcp_done_notify.notified(), if !lan_udp_launched => {
+                _ = lan_tcp_done_notify.notified(), if !lan_v6_launched || !lan_udp_launched => {
                     if lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                        lan_udp_launched = true;
-                        for addr in &lan_udp_candidates {
-                            if tried.insert(addr.clone()) {
-                                spawn_probe(&mut set, addr.clone(), None, false);
+                        if !lan_v6_launched {
+                            lan_v6_launched = true;
+                            for addr in &lan_v6_tcp_candidates {
+                                if tried.insert(addr.clone()) {
+                                    spawn_probe(
+                                        &mut set,
+                                        addr.clone(),
+                                        Some((
+                                            Arc::clone(&lan_tcp_inflight),
+                                            Arc::clone(&lan_tcp_done_notify),
+                                        )),
+                                        false,
+                                    );
+                                }
+                            }
+                        } else if !lan_udp_launched {
+                            lan_udp_launched = true;
+                            for addr in &lan_udp_candidates {
+                                if tried.insert(addr.clone()) {
+                                    spawn_probe(&mut set, addr.clone(), None, false);
+                                }
                             }
                         }
                     }
@@ -15762,6 +15858,38 @@ mod tests {
                 &["180.168.55.90:17582".to_owned()],
             ),
             PeerLanLocality::OverlayMesh
+        );
+
+        // 8. Dual-stack SameLan must sort same-subnet RFC1918 IPv4 ahead of same-/64 Global IPv6
+        //    so `192.168.x.x` wins over IPv6 on LAN.
+        let ds_my_local = vec![
+            "192.168.31.10:0".to_owned(),
+            "[2409:8a34:1122:3344::10]:0".to_owned(),
+        ];
+        let ds_peer_lan = vec![
+            "[2409:8a34:1122:3344::20]:17582".to_owned(),
+            "192.168.31.20:17582".to_owned(),
+        ];
+        let ds_part = partition_smart_connect_direct_candidates_with_tun_state(
+            &ds_my_local,
+            &ds_peer_lan,
+            &[],
+            kuku_proto::DEFAULT_KRP_PORT,
+            PeerLanLocality::SameLan,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            ds_part.lan_only_direct,
+            vec![
+                "192.168.31.20:17582".to_owned(),
+                "[2409:8a34:1122:3344::20]:17582".to_owned(),
+            ],
+            "same-subnet IPv4 LAN must sort ahead of same-/64 Global IPv6"
         );
     }
 

@@ -2098,7 +2098,10 @@ impl HostUdpSessionHandle {
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
         let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
-        let fast_burst_cap = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
+        let lan_loss_active = is_lan_peer && fec_group_size > 0;
+        let fast_burst_cap = if lan_loss_active {
+            8
+        } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
             32
         } else if low_rtt_lan {
             16
@@ -2128,15 +2131,18 @@ impl HostUdpSessionHandle {
             // use a high-throughput `<= 10ms` / 32-dgram stride (400/240 Mbps) so 4K60 bursts stay
             // within a 16.6ms frame interval instead of falling back to 25..=45ms WAN pacing.
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
-            let (pace_us, max_pace_budget) = compute_udp_pacing_params_for_sndbuf(
+            let (pace_us, max_pace_budget) = compute_udp_pacing_params_for_sndbuf_with_loss(
                 is_lan_peer,
                 srtt_ms,
                 cur_bps,
                 total_dgrams,
                 burst_wire_bytes,
                 actual_sndbuf,
+                lan_loss_active,
             );
-            let pace_stride = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
+            let pace_stride = if lan_loss_active {
+                8
+            } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
                 32
             } else if !is_lan_peer {
                 6
@@ -2189,6 +2195,7 @@ fn compute_udp_pacing_params(
 }
 
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_udp_pacing_params_for_sndbuf(
     is_lan_peer: bool,
     srtt_ms: u32,
@@ -2197,6 +2204,34 @@ fn compute_udp_pacing_params_for_sndbuf(
     burst_wire_bytes: usize,
     actual_udp_sndbuf: usize,
 ) -> (u64, Duration) {
+    compute_udp_pacing_params_for_sndbuf_with_loss(
+        is_lan_peer,
+        srtt_ms,
+        cur_bps,
+        total_dgrams,
+        burst_wire_bytes,
+        actual_udp_sndbuf,
+        false,
+    )
+}
+
+#[inline]
+fn compute_udp_pacing_params_for_sndbuf_with_loss(
+    is_lan_peer: bool,
+    srtt_ms: u32,
+    cur_bps: u32,
+    total_dgrams: usize,
+    burst_wire_bytes: usize,
+    actual_udp_sndbuf: usize,
+    lan_loss_active: bool,
+) -> (u64, Duration) {
+    if is_lan_peer && lan_loss_active {
+        let pace_bps = (u64::from(cur_bps) * 2).clamp(24_000_000, 64_000_000);
+        let stride = 8u64;
+        let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
+        let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, 2_800);
+        return (pace_us, Duration::from_millis(12));
+    }
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
     let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
@@ -2319,6 +2354,11 @@ fn route_wildcard_v6_socket_for_dest(
 }
 
 impl HostUdpMux {
+    /// Returns `true` when this mux can send and receive IPv6 UDP datagrams.
+    pub fn has_ipv6_socket(&self) -> bool {
+        self.socket_v6.is_some() || self.socket.local_addr().is_ok_and(|a| a.is_ipv6())
+    }
+
     fn prepare_outbound_route(&self, dst: SocketAddr) {
         if !self.is_wildcard_listener {
             return;
@@ -4697,5 +4737,45 @@ mod tests {
         );
         assert_eq!(wan_udp_cache_ttl(&non_empty, true, 111, 222), None);
         assert_eq!(wan_udp_cache_ttl(&non_empty, false, 111, 222), None);
+    }
+
+    #[test]
+    fn lan_loss_active_backs_off_from_400mbps_burst_pacing() {
+        let (pace_clean, budget_clean) = compute_udp_pacing_params_for_sndbuf_with_loss(
+            true,
+            2,
+            24_000_000,
+            200,
+            220 * 1024,
+            212_992,
+            false,
+        );
+        let (pace_loss, budget_loss) = compute_udp_pacing_params_for_sndbuf_with_loss(
+            true,
+            2,
+            24_000_000,
+            200,
+            220 * 1024,
+            212_992,
+            true,
+        );
+        assert_eq!(budget_clean, Duration::from_millis(10));
+        assert_eq!(budget_loss, Duration::from_millis(12));
+        assert!(
+            pace_loss > pace_clean,
+            "loss-active campus LAN pacing must slow down burst cadence (clean={pace_clean}us, loss={pace_loss}us)"
+        );
+        assert!((200..=2_800).contains(&pace_loss));
+
+        // Non-loss path delegates identically
+        let (pace_legacy, budget_legacy) = compute_udp_pacing_params_for_sndbuf(
+            true,
+            2,
+            24_000_000,
+            200,
+            220 * 1024,
+            212_992,
+        );
+        assert_eq!((pace_legacy, budget_legacy), (pace_clean, budget_clean));
     }
 }

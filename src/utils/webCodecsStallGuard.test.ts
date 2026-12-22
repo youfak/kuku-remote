@@ -1,5 +1,6 @@
 import {
   decideSilentStallAction,
+  getEffectiveMaxInFlightDecodes,
   isDecoderQueueWedged,
 } from "./webCodecsStallGuard.ts";
 
@@ -85,7 +86,46 @@ describe("webCodecsStallGuard.decideSilentStallAction", () => {
         consecutiveStalls: 1,
         hadAltCodecHangInSession: true,
       }),
+      "reopen_same"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "no-preference",
+        consecutiveStalls: 2,
+        hadAltCodecHangInSession: true,
+      }),
       "switch_to_software_h264"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-hardware",
+        consecutiveStalls: 2,
+        hadAltCodecHangInSession: true,
+        allowSoftwareFallback: false,
+      }),
+      "reopen_same"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-hardware",
+        consecutiveStalls: 3,
+        hadAltCodecHangInSession: false,
+        allowSoftwareFallback: false,
+      }),
+      "reopen_same"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-hardware",
+        consecutiveStalls: 4,
+        hadAltCodecHangInSession: false,
+        allowSoftwareFallback: false,
+      }),
+      "fatal_fallback"
     );
   });
 
@@ -117,5 +157,60 @@ describe("webCodecsStallGuard.decideSilentStallAction", () => {
       }),
       "fatal_fallback"
     );
+  });
+
+  it("never falls back fatally mid-session once H.264 has decoded frames", () => {
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-hardware",
+        consecutiveStalls: 4,
+        hadAltCodecHangInSession: false,
+        allowSoftwareFallback: false,
+        hasDecodedAnyFrame: true,
+      }),
+      "reopen_same"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-software",
+        consecutiveStalls: 3,
+        hadAltCodecHangInSession: false,
+        hasDecodedAnyFrame: true,
+      }),
+      "reopen_same"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-software",
+        consecutiveStalls: 10,
+        hadAltCodecHangInSession: true,
+        hasDecodedAnyFrame: true,
+      }),
+      "reopen_same"
+    );
+    assert.equal(
+      decideSilentStallAction({
+        activeCodec: "h264",
+        hwAccel: "prefer-hardware",
+        consecutiveStalls: 2,
+        hadAltCodecHangInSession: false,
+        hasDecodedAnyFrame: true,
+      }),
+      "switch_to_software_h264"
+    );
+  });
+});
+
+describe("webCodecsStallGuard.getEffectiveMaxInFlightDecodes", () => {
+  it("grants priming headroom on fresh decoders and software decode", () => {
+    assert.equal(getEffectiveMaxInFlightDecodes(2, "prefer-hardware", 0), 6);
+    assert.equal(getEffectiveMaxInFlightDecodes(2, "prefer-hardware", 1), 2);
+    assert.equal(getEffectiveMaxInFlightDecodes(4, "prefer-hardware", 1), 4);
+    assert.equal(getEffectiveMaxInFlightDecodes(2, "prefer-software", 0), 6);
+    assert.equal(getEffectiveMaxInFlightDecodes(2, "prefer-software", 10), 6);
+    assert.equal(getEffectiveMaxInFlightDecodes(4, "prefer-software", 10), 6);
   });
 });

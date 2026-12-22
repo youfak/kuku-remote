@@ -2000,6 +2000,35 @@ pub(crate) fn try_coalesce_pointer_mouse(base: &mut [u8], next: &[u8]) -> bool {
     true
 }
 
+/// Coalesces consecutive `OP_INPUT_WHEEL_SCROLL` packets sharing identical `line_units`
+/// and non-gesture phase (`phase == 0` when 11-byte), summing `dx`/`dy` deltas so rapid
+/// wheel bursts never flood TCP or host `SendInput` while preserving gesture boundaries.
+pub(crate) fn try_coalesce_wheel_scroll(acc: &mut [u8], next: &[u8]) -> bool {
+    if acc.len() != next.len()
+        || (acc.len() != 10 && acc.len() != 11)
+        || acc[0] != kuku_proto::OP_INPUT_WHEEL_SCROLL
+        || next[0] != kuku_proto::OP_INPUT_WHEEL_SCROLL
+        || acc[1] != next[1]
+    {
+        return false;
+    }
+    if acc.len() == 11 && (acc[10] != 0 || next[10] != 0) {
+        return false;
+    }
+    let dx0 = f32::from_le_bytes([acc[2], acc[3], acc[4], acc[5]]);
+    let dy0 = f32::from_le_bytes([acc[6], acc[7], acc[8], acc[9]]);
+    let dx1 = f32::from_le_bytes([next[2], next[3], next[4], next[5]]);
+    let dy1 = f32::from_le_bytes([next[6], next[7], next[8], next[9]]);
+    if !dx0.is_finite() || !dy0.is_finite() || !dx1.is_finite() || !dy1.is_finite() {
+        return false;
+    }
+    let sum_dx = (dx0 + dx1).clamp(-4096.0, 4096.0);
+    let sum_dy = (dy0 + dy1).clamp(-4096.0, 4096.0);
+    acc[2..6].copy_from_slice(&sum_dx.to_le_bytes());
+    acc[6..10].copy_from_slice(&sum_dy.to_le_bytes());
+    true
+}
+
 fn default_port_forward_mode_str() -> String {
     "tcp".to_owned()
 }
@@ -2188,7 +2217,10 @@ struct UdpFastEndpoint {
     sock: RwLock<Arc<tokio::net::UdpSocket>>,
     cipher: Arc<crate::udp_fast::KrpUdpCipher>,
     peer_addr: std::net::SocketAddr,
+    /// `true` when socket is not `connect()`-ed to `peer_addr` (shared mux or unconnected IPv6).
     is_unconnected_mux: bool,
+    /// `true` only when sharing the mux socket owned by `UdpReliableStream` (never rebind here).
+    is_shared_mux: bool,
     rebind_tx: watch::Sender<u64>,
     relay_meter: Option<Arc<crate::ws::RelayByteMeter>>,
 }
@@ -2658,10 +2690,12 @@ pub struct KrpRemoteClient {
     last_udp_video_frag_rx_ms: AtomicU64,
     first_orphan_frag_ms: AtomicU64,
     last_input_sent_ms: AtomicU64,
+    first_unanswered_req_ms: AtomicU64,
     last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
     tcp_video_frames_rx: AtomicU64,
     last_tcp_video_rx_ms: AtomicU64,
+    last_tile_rx_ms: AtomicU64,
     tcp_frames_at_udp_act: AtomicU64,
     latest_qos_telemetry: RwLock<QosPipelineTelemetry>,
     rx_arrival_stats: Mutex<ClientRxArrivalStats>,
@@ -2759,6 +2793,7 @@ fn should_send_probe_ack_rx_confirm(
         && (last_confirm_ms == 0 || now_ms.saturating_sub(last_confirm_ms) >= 1_000)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn should_demote_udp_on_post_activation_drought(
     now_ms: u64,
@@ -2769,6 +2804,59 @@ fn should_demote_udp_on_post_activation_drought(
     first_orphan_frag_ms: u64,
     last_req_ms: u64,
     last_tcp_v_ms: u64,
+) -> bool {
+    should_demote_udp_on_post_activation_drought_with_tiles(
+        now_ms,
+        act_ms,
+        sub_ms,
+        last_v_ms,
+        last_frag_ms,
+        first_orphan_frag_ms,
+        last_req_ms,
+        last_tcp_v_ms,
+        0,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn should_demote_udp_on_post_activation_drought_with_tiles(
+    now_ms: u64,
+    act_ms: u64,
+    sub_ms: u64,
+    last_v_ms: u64,
+    last_frag_ms: u64,
+    first_orphan_frag_ms: u64,
+    last_req_ms: u64,
+    last_tcp_v_ms: u64,
+    last_tile_rx_ms: u64,
+) -> bool {
+    should_demote_udp_on_post_activation_drought_with_first_req(
+        now_ms,
+        act_ms,
+        sub_ms,
+        last_v_ms,
+        last_frag_ms,
+        first_orphan_frag_ms,
+        last_req_ms,
+        0,
+        last_tcp_v_ms,
+        last_tile_rx_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_demote_udp_on_post_activation_drought_with_first_req(
+    now_ms: u64,
+    act_ms: u64,
+    sub_ms: u64,
+    last_v_ms: u64,
+    last_frag_ms: u64,
+    first_orphan_frag_ms: u64,
+    last_req_ms: u64,
+    first_unanswered_req_ms: u64,
+    last_tcp_v_ms: u64,
+    last_tile_rx_ms: u64,
 ) -> bool {
     if is_reliable_stream_video_active(now_ms, last_v_ms, last_tcp_v_ms) {
         return false;
@@ -2783,14 +2871,87 @@ fn should_demote_udp_on_post_activation_drought(
         && last_frag_ms >= baseline_ms
         && now_ms.saturating_sub(last_frag_ms) <= 1_200
         && last_frag_ms.saturating_sub(first_orphan_frag_ms) >= 1_000;
-    let req_age_ms = now_ms.saturating_sub(last_req_ms);
-    let active_silence = last_v_ms > 0
+    let tile_stream_alive = last_tile_rx_ms > 0
+        && (last_tile_rx_ms >= last_req_ms || now_ms.saturating_sub(last_tile_rx_ms) <= 3_500);
+    let effective_first_req_ms =
+        if first_unanswered_req_ms > last_v_ms && first_unanswered_req_ms <= last_req_ms {
+            first_unanswered_req_ms
+        } else {
+            last_req_ms
+        };
+    let first_req_age_ms = now_ms.saturating_sub(effective_first_req_ms);
+    let last_req_age_ms = now_ms.saturating_sub(last_req_ms);
+    let active_silence = !tile_stream_alive
+        && last_v_ms > 0
         && last_v_ms >= baseline_ms
         && now_ms.saturating_sub(last_v_ms) >= 3_000
         && last_req_ms > last_v_ms
         && last_req_ms >= baseline_ms
-        && (1_500..=4_000).contains(&req_age_ms);
+        && first_req_age_ms >= 1_500
+        && last_req_age_ms <= 4_000;
     frag_drought || active_silence
+}
+
+const UDP_UNACTIVATED_REBIND_CAP: u32 = 3;
+const UDP_REBIND_BACKOFF_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
+const UDP_RECV_TIMEOUT_REBIND_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[inline]
+fn is_udp_unreachable_or_refused(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::PermissionDenied
+    ) || matches!(err.raw_os_error(), Some(111 | 113 | 101))
+}
+
+#[inline]
+fn next_udp_rebind_backoff_ms(attempt_idx: u32) -> u64 {
+    UDP_REBIND_BACKOFF_MS[(attempt_idx as usize).min(UDP_REBIND_BACKOFF_MS.len() - 1)]
+}
+
+#[inline]
+fn should_attempt_udp_rebind(
+    udp_activated_at_ms: u64,
+    unactivated_rebind_attempts: u32,
+    tcp_video_flowing: bool,
+) -> bool {
+    if udp_activated_at_ms == 0 {
+        !tcp_video_flowing && unactivated_rebind_attempts < UDP_UNACTIVATED_REBIND_CAP
+    } else {
+        true
+    }
+}
+
+/// Filters source addresses for unconnected client UDP sockets (used for IPv6 direct KRP-UDP so
+/// SLAAC temporary privacy addresses on the same `/64` can deliver replies without `ECONNREFUSED`
+/// while rejecting random off-link or mismatched-port spoofers before AEAD decryption).
+fn should_accept_unconnected_udp_peer(
+    src: std::net::SocketAddr,
+    expected_peer: std::net::SocketAddr,
+) -> bool {
+    if src.port() != expected_peer.port() {
+        return false;
+    }
+    match (src.ip().to_canonical(), expected_peer.ip().to_canonical()) {
+        (std::net::IpAddr::V4(s4), std::net::IpAddr::V4(e4)) => s4 == e4,
+        (std::net::IpAddr::V6(s6), std::net::IpAddr::V6(e6)) => {
+            if s6 == e6 {
+                return true;
+            }
+            let is_same_64_eligible = |ip: std::net::Ipv6Addr| -> bool {
+                let s = ip.segments();
+                crate::discovery::is_global_unicast_ipv6(ip)
+                    || ((s[0] & 0xff00) == 0xfd00 && !(s[0] == 0xfd7a && s[1] == 0x115c))
+            };
+            is_same_64_eligible(s6)
+                && is_same_64_eligible(e6)
+                && s6.segments()[0..4] == e6.segments()[0..4]
+        }
+        _ => false,
+    }
 }
 
 #[inline]
@@ -2875,26 +3036,76 @@ fn should_skip_udp_rebind(demoted_until_ms: u64, now_ms: u64) -> bool {
 }
 
 #[inline]
+/// Records the earliest unanswered active input/keyframe request after `last_v_ms` so continuous
+/// rapid scrolling does not indefinitely reset the `active_silence` UDP drought watchdog.
+fn note_first_unanswered_req_ms(
+    first_unanswered_req_ms: &AtomicU64,
+    last_v_ms: u64,
+    now_ms: u64,
+) {
+    if now_ms <= last_v_ms {
+        return;
+    }
+    let mut cur = first_unanswered_req_ms.load(Ordering::Relaxed);
+    while cur <= last_v_ms {
+        match first_unanswered_req_ms.compare_exchange_weak(
+            cur,
+            now_ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+#[inline]
 /// Updates `last_input_sent_ms` only for non-hover input so passive mouse movement over a
 /// static desktop (where local-cursor mode emits 0 video frames) does not arm the UDP drought
-/// watchdog and falsely demote healthy LAN UDP to TCP.
+/// watchdog and falsely demote healthy LAN UDP to TCP. Returns `(is_udp_hover, is_active_input)`.
+fn update_input_activity_classify(
+    packet: &KrpInputPacket,
+    last_dispatched_mouse_buttons: &AtomicU8,
+    last_input_sent_ms: &AtomicU64,
+    now_ms: u64,
+) -> (bool, bool) {
+    let (is_udp_hover, is_passive_hover) =
+        update_and_classify_hover_activity(packet, last_dispatched_mouse_buttons);
+    let is_active_input = !is_passive_hover;
+    if is_active_input {
+        last_input_sent_ms.store(now_ms, Ordering::Relaxed);
+    }
+    (is_udp_hover, is_active_input)
+}
+
+#[cfg(test)]
+#[inline]
 fn update_input_activity_and_is_pure_hover(
     packet: &KrpInputPacket,
     last_dispatched_mouse_buttons: &AtomicU8,
     last_input_sent_ms: &AtomicU64,
     now_ms: u64,
 ) -> bool {
-    let is_pure_hover = update_and_classify_pure_hover_input(packet, last_dispatched_mouse_buttons);
-    if !is_pure_hover {
-        last_input_sent_ms.store(now_ms, Ordering::Relaxed);
-    }
-    is_pure_hover
+    update_input_activity_classify(packet, last_dispatched_mouse_buttons, last_input_sent_ms, now_ms).0
 }
 
+#[cfg(test)]
 fn update_and_classify_pure_hover_input(
     packet: &KrpInputPacket,
     last_dispatched_mouse_buttons: &AtomicU8,
 ) -> bool {
+    update_and_classify_hover_activity(packet, last_dispatched_mouse_buttons).0
+}
+
+/// Returns `(is_udp_hover, is_passive_hover)`:
+/// - `is_udp_hover`: eligible for lossy UDP fast-path (absolute `relative: false`, `0 -> 0`).
+/// - `is_passive_hover`: exempted from arming `last_input_sent_ms` / `active_silence` watchdog
+///   (both absolute and relative hover when `buttons == 0 && prev_buttons == 0`).
+fn update_and_classify_hover_activity(
+    packet: &KrpInputPacket,
+    last_dispatched_mouse_buttons: &AtomicU8,
+) -> (bool, bool) {
     match packet {
         KrpInputPacket::PointerMouse {
             relative: false,
@@ -2902,21 +3113,24 @@ fn update_and_classify_pure_hover_input(
             ..
         } => {
             let prev = last_dispatched_mouse_buttons.swap(*buttons, Ordering::AcqRel);
-            *buttons == 0 && prev == 0
+            let is_hover = *buttons == 0 && prev == 0;
+            (is_hover, is_hover)
         }
         KrpInputPacket::PointerMouse {
             relative: true,
             buttons,
             ..
         } => {
-            last_dispatched_mouse_buttons.store(*buttons, Ordering::Release);
-            false
+            let prev = last_dispatched_mouse_buttons.swap(*buttons, Ordering::AcqRel);
+            // Relative hover stays on reliable TCP so deltas are never lost/reordered, yet must
+            // not arm the `active_silence` UDP drought watchdog on a static desktop.
+            (false, *buttons == 0 && prev == 0)
         }
         KrpInputPacket::ReleaseAll => {
             last_dispatched_mouse_buttons.store(0, Ordering::Release);
-            false
+            (false, false)
         }
-        _ => false,
+        _ => (false, false),
     }
 }
 
@@ -4002,6 +4216,23 @@ impl KrpRemoteClient {
                             }
                             OutboundItem::Binary(b)
                         }
+                        OutboundItem::Binary(mut b)
+                            if (b.len() == 10 || b.len() == 11)
+                                && b[0] == kuku_proto::OP_INPUT_WHEEL_SCROLL
+                                && (b.len() == 10 || b[10] == 0) =>
+                        {
+                            while let Ok(more) = high_rx.try_recv() {
+                                match more {
+                                    OutboundItem::Binary(ref next_b)
+                                        if try_coalesce_wheel_scroll(&mut b, next_b) => {}
+                                    other => {
+                                        stashed_high = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            OutboundItem::Binary(b)
+                        }
                         other => {
                             if let OutboundItem::Binary(ref b) = other
                                 && matches!(
@@ -4148,6 +4379,7 @@ impl KrpRemoteClient {
                             cipher: Arc::new(ucipher),
                             peer_addr: su.peer_addr,
                             is_unconnected_mux: su.is_shared_mux,
+                            is_shared_mux: su.is_shared_mux,
                             rebind_tx,
                             relay_meter: relay_ctrl_meter.clone(),
                         }));
@@ -4174,7 +4406,8 @@ impl KrpRemoteClient {
                                 sock: RwLock::new(Arc::new(tok_udp)),
                                 cipher: Arc::new(ucipher),
                                 peer_addr: peer_sock,
-                                is_unconnected_mux: false,
+                                is_unconnected_mux: peer_sock.is_ipv6(),
+                                is_shared_mux: false,
                                 rebind_tx,
                                 relay_meter: relay_ctrl_meter,
                             }));
@@ -4272,10 +4505,12 @@ impl KrpRemoteClient {
             last_udp_video_frag_rx_ms: AtomicU64::new(0),
             first_orphan_frag_ms: AtomicU64::new(0),
             last_input_sent_ms: AtomicU64::new(0),
+            first_unanswered_req_ms: AtomicU64::new(0),
             last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
             tcp_video_frames_rx: AtomicU64::new(0),
             last_tcp_video_rx_ms: AtomicU64::new(0),
+            last_tile_rx_ms: AtomicU64::new(0),
             tcp_frames_at_udp_act: AtomicU64::new(0),
             latest_qos_telemetry: RwLock::new(QosPipelineTelemetry::default()),
             rx_arrival_stats: Mutex::new(ClientRxArrivalStats::default()),
@@ -4380,7 +4615,7 @@ impl KrpRemoteClient {
                                         }
                                     }
                                 } else if !cli_bh.pure_tile_lite_active.load(Ordering::Relaxed)
-                                    && should_demote_udp_on_post_activation_drought(
+                                    && should_demote_udp_on_post_activation_drought_with_first_req(
                                     now_ms,
                                     act_ms,
                                     sub_ms,
@@ -4391,7 +4626,9 @@ impl KrpRemoteClient {
                                         .last_input_sent_ms
                                         .load(Ordering::Relaxed)
                                         .max(cli_bh.last_keyframe_req_ms.load(Ordering::Relaxed)),
+                                    cli_bh.first_unanswered_req_ms.load(Ordering::Relaxed),
                                     cli_bh.last_tcp_video_rx_ms.load(Ordering::Relaxed),
+                                    cli_bh.last_tile_rx_ms.load(Ordering::Relaxed),
                                 ) {
                                     demote_reason = Some(format!(
                                         "post-activation UDP video drought ({}ms without complete frame, last_frag_ms={last_frag_ms} first_orphan_frag_ms={first_orphan_frag_ms} last_v_ms={last_v_ms})",
@@ -4412,6 +4649,7 @@ impl KrpRemoteClient {
                                         Ordering::Relaxed,
                                     );
                                     cli_bh.udp_active.store(false, Ordering::Relaxed);
+                                    cli_bh.first_unanswered_req_ms.store(0, Ordering::Relaxed);
                                     cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                     cli_bh.clear_all_stores_reasm_inflight();
                                     cli_bh.send_reliable_udp_demotion_signal();
@@ -4513,6 +4751,7 @@ impl KrpRemoteClient {
                     }
                 }
                 let mut unactivated_ticks = 0u32;
+                let mut probe_unact_rebinds = 0u32;
                 let mut logged_lan_udp_inactive = false;
                 let mut ticker = tokio::time::interval(Duration::from_millis(1000));
                 ticker.tick().await;
@@ -4560,8 +4799,10 @@ impl KrpRemoteClient {
                                 break;
                             }
                             let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
+                            let mut reliable_active = false;
                             if rx_ok {
                                 unactivated_ticks = 0;
+                                probe_unact_rebinds = 0;
                             } else {
                                 unactivated_ticks = unactivated_ticks.saturating_add(1);
                                 if !logged_lan_udp_inactive
@@ -4586,8 +4827,8 @@ impl KrpRemoteClient {
                                     );
                                 }
                                 // Silently retry rebinding onto fresh physical/virtual NIC routes every 4s
-                                // when KRP-UDP is idle and not yet activated, and keep lightweight
-                                // 2s recovery probes running whenever TCP reliable video is active
+                                // when KRP-UDP is idle and not yet activated (capped at 3 attempts), and keep
+                                // lightweight 2s recovery probes running whenever TCP reliable video is active
                                 // (without rebinding) so post-cooldown Tailscale/NAT links re-confirm
                                 // `rx_confirmed = true` on the host instead of deadlocking on TCP.
                                 let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
@@ -4598,17 +4839,24 @@ impl KrpRemoteClient {
                                     cli_probe.last_udp_video_rx_ms.load(Ordering::Relaxed);
                                 let last_tcp_v_ms =
                                     cli_probe.last_tcp_video_rx_ms.load(Ordering::Relaxed);
-                                let reliable_active = act_ms > 0
-                                    && is_reliable_stream_video_active(
-                                        now_ms,
-                                        last_v_ms,
-                                        last_tcp_v_ms,
-                                    );
+                                reliable_active = is_reliable_stream_video_active(
+                                    now_ms,
+                                    last_v_ms,
+                                    last_tcp_v_ms,
+                                );
                                 if unactivated_ticks.is_multiple_of(4)
-                                    && !reliable_active
+                                    && should_attempt_udp_rebind(
+                                        act_ms,
+                                        probe_unact_rebinds,
+                                        reliable_active,
+                                    )
                                     && !should_skip_udp_rebind(demoted_until, now_ms)
                                 {
-                                    let prefer_phys = !cli_probe.via_relay && ((unactivated_ticks / 4) % 2 == 1);
+                                    let prefer_phys =
+                                        !cli_probe.via_relay && ((unactivated_ticks / 4) % 2 == 1);
+                                    if act_ms == 0 {
+                                        probe_unact_rebinds = probe_unact_rebinds.saturating_add(1);
+                                    }
                                     let _ = cli_probe.rebind_udp_fast_path_with_mode(prefer_phys);
                                 }
                                 if !should_send_recovery_udp_probe(
@@ -4633,7 +4881,19 @@ impl KrpRemoteClient {
                                 );
                                 bind_seq = bind_seq.wrapping_add(1);
                                 if ep_probe.send_dgram(&sock_probe, &bpkt).await.is_err() {
-                                    cli_probe.rebind_udp_fast_path();
+                                    let act_ms =
+                                        cli_probe.udp_activated_at_ms.load(Ordering::Relaxed);
+                                    if should_attempt_udp_rebind(
+                                        act_ms,
+                                        probe_unact_rebinds,
+                                        reliable_active,
+                                    ) {
+                                        if act_ms == 0 {
+                                            probe_unact_rebinds =
+                                                probe_unact_rebinds.saturating_add(1);
+                                        }
+                                        cli_probe.rebind_udp_fast_path();
+                                    }
                                     continue;
                                 }
                             }
@@ -4648,7 +4908,19 @@ impl KrpRemoteClient {
                                         m.tx_bytes.fetch_add(probe.len() as u64, Ordering::Relaxed);
                                     }
                                 } else {
-                                    cli_probe.rebind_udp_fast_path();
+                                    let act_ms =
+                                        cli_probe.udp_activated_at_ms.load(Ordering::Relaxed);
+                                    if should_attempt_udp_rebind(
+                                        act_ms,
+                                        probe_unact_rebinds,
+                                        reliable_active,
+                                    ) {
+                                        if act_ms == 0 {
+                                            probe_unact_rebinds =
+                                                probe_unact_rebinds.saturating_add(1);
+                                        }
+                                        cli_probe.rebind_udp_fast_path();
+                                    }
                                 }
                             }
                         }
@@ -4662,6 +4934,9 @@ impl KrpRemoteClient {
                 let mut observed_reasm_epoch = cli_udp.frames.stream_epoch();
                 let mut last_udp_rx = Instant::now();
                 let mut last_pli_at = Instant::now() - Duration::from_secs(2);
+                let mut unreach_backoff_step = 0u32;
+                let mut unactivated_rebind_attempts = 0u32;
+                let mut last_rebind_at: Option<Instant> = None;
                 let mut tlp_tick = tokio::time::interval(Duration::from_millis(14));
                 tlp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut shared_silence_tick = tokio::time::interval(Duration::from_secs(2));
@@ -4678,6 +4953,7 @@ impl KrpRemoteClient {
                                                 observed_reasm_epoch: &mut u64,
                                                 last_udp_rx: &mut Instant,
                                                 last_pli_at: &mut Instant,
+                                                unreach_backoff_step: &mut u32,
                                                 cur_sock: &Arc<tokio::net::UdpSocket>| {
                     let n = pkt.len();
                     if n >= 20
@@ -4699,6 +4975,7 @@ impl KrpRemoteClient {
                         cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
                     if is_authenticated_udp {
                         *last_udp_rx = Instant::now();
+                        *unreach_backoff_step = 0;
                         let is_udp_video_pkt = matches!(
                             kind,
                             crate::udp_fast::UDP_PKT_VIDEO_FRAG
@@ -4843,6 +5120,7 @@ impl KrpRemoteClient {
                                 cli_udp
                                     .last_udp_video_rx_ms
                                     .store(cur_mono_ms, Ordering::Relaxed);
+                                cli_udp.first_unanswered_req_ms.store(0, Ordering::Relaxed);
                                 cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                 ingest_inbound_video_packet(&cli_udp, &full_pkt);
                             } else if reasm.has_inflight() {
@@ -4922,13 +5200,13 @@ impl KrpRemoteClient {
                             let Some(mut first_pkt) = shared_pkt else {
                                 break;
                             };
-                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut unreach_backoff_step, &cur_sock);
                             if let Some(ref mut rx) = shared_udp_fast_rx {
                                 for _ in 0..31 {
                                     let Ok(mut next_pkt) = rx.try_recv() else {
                                         break;
                                     };
-                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut unreach_backoff_step, &cur_sock);
                                 }
                             }
                         }
@@ -4942,17 +5220,47 @@ impl KrpRemoteClient {
                                 let _ = cli_udp.rebind_udp_fast_path();
                             }
                         }
-                        res = tokio::time::timeout(Duration::from_secs(2), cur_sock.recv(&mut buf)), if shared_udp_fast_rx.is_none() => {
+                        res = tokio::time::timeout(Duration::from_secs(2), async {
+                            if ep_rx.is_unconnected_mux {
+                                cur_sock
+                                    .recv_from(&mut buf)
+                                    .await
+                                    .map(|(n, src)| (n, Some(src)))
+                            } else {
+                                cur_sock.recv(&mut buf).await.map(|n| (n, None))
+                            }
+                        }), if shared_udp_fast_rx.is_none() => {
                             match res {
-                                Ok(Ok(mut n)) if n > 0 => {
+                                Ok(Ok((mut n, mut src))) if n > 0 => {
                                     for batch_i in 0..32usize {
                                         if batch_i > 0 {
-                                            match cur_sock.try_recv(&mut buf) {
-                                                Ok(next_n) if next_n > 0 => n = next_n,
-                                                _ => break,
+                                            if ep_rx.is_unconnected_mux {
+                                                match cur_sock.try_recv_from(&mut buf) {
+                                                    Ok((next_n, next_src)) if next_n > 0 => {
+                                                        n = next_n;
+                                                        src = Some(next_src);
+                                                    }
+                                                    _ => break,
+                                                }
+                                            } else {
+                                                match cur_sock.try_recv(&mut buf) {
+                                                    Ok(next_n) if next_n > 0 => {
+                                                        n = next_n;
+                                                        src = None;
+                                                    }
+                                                    _ => break,
+                                                }
                                             }
                                         }
-                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                                        if let Some(peer_src) = src
+                                            && !should_accept_unconnected_udp_peer(
+                                                peer_src,
+                                                ep_rx.peer_addr,
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut unreach_backoff_step, &cur_sock);
                                     }
                                 }
                                 Ok(Err(e))
@@ -4961,13 +5269,83 @@ impl KrpRemoteClient {
                                 {
                                     // Transient Windows Winsock ICMP Port Unreachable: ignore without tearing down fast-path
                                 }
-                                Ok(Err(_)) => {
-                                    // OS interface switch invalidated previous UDP socket: self-heal onto new route!
+                                Ok(Err(e)) if is_udp_unreachable_or_refused(&e) => {
                                     cli_udp.udp_active.store(false, Ordering::Relaxed);
                                     cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                     cli_udp.clear_all_stores_reasm_inflight();
-                                    if !cli_udp.rebind_udp_fast_path() {
-                                        break;
+                                    let backoff_ms = next_udp_rebind_backoff_ms(unreach_backoff_step);
+                                    unreach_backoff_step = unreach_backoff_step.saturating_add(1);
+                                    tokio::select! {
+                                        _ = dead_rx_udp.changed() => break,
+                                        changed = rebind_rx_reader.changed() => {
+                                            if changed.is_err() || !cli_udp.is_connected() {
+                                                break;
+                                            }
+                                            let _ = rebind_rx_reader.borrow_and_update();
+                                            if let Ok(g) = ep_rx.sock.read() {
+                                                cur_sock = Arc::clone(&g);
+                                            }
+                                            continue;
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                    }
+                                    let act_ms =
+                                        cli_udp.udp_activated_at_ms.load(Ordering::Relaxed);
+                                    let tcp_video_flowing =
+                                        cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed) > 0;
+                                    if should_attempt_udp_rebind(
+                                        act_ms,
+                                        unactivated_rebind_attempts,
+                                        tcp_video_flowing,
+                                    ) && last_rebind_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1_500))
+                                    {
+                                        if act_ms == 0 {
+                                            unactivated_rebind_attempts =
+                                                unactivated_rebind_attempts.saturating_add(1);
+                                        }
+                                        last_rebind_at = Some(Instant::now());
+                                        last_udp_rx = Instant::now();
+                                        let _ = cli_udp.rebind_udp_fast_path();
+                                    }
+                                }
+                                Ok(Err(_)) => {
+                                    // OS interface switch invalidated previous UDP socket: self-heal with backoff guard.
+                                    cli_udp.udp_active.store(false, Ordering::Relaxed);
+                                    cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                    cli_udp.clear_all_stores_reasm_inflight();
+                                    let backoff_ms = next_udp_rebind_backoff_ms(unreach_backoff_step);
+                                    unreach_backoff_step = unreach_backoff_step.saturating_add(1);
+                                    tokio::select! {
+                                        _ = dead_rx_udp.changed() => break,
+                                        changed = rebind_rx_reader.changed() => {
+                                            if changed.is_err() || !cli_udp.is_connected() {
+                                                break;
+                                            }
+                                            let _ = rebind_rx_reader.borrow_and_update();
+                                            if let Ok(g) = ep_rx.sock.read() {
+                                                cur_sock = Arc::clone(&g);
+                                            }
+                                            continue;
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                    }
+                                    let act_ms =
+                                        cli_udp.udp_activated_at_ms.load(Ordering::Relaxed);
+                                    let tcp_video_flowing =
+                                        cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed) > 0;
+                                    if should_attempt_udp_rebind(
+                                        act_ms,
+                                        unactivated_rebind_attempts,
+                                        tcp_video_flowing,
+                                    ) {
+                                        if act_ms == 0 {
+                                            unactivated_rebind_attempts =
+                                                unactivated_rebind_attempts.saturating_add(1);
+                                        }
+                                        last_rebind_at = Some(Instant::now());
+                                        last_udp_rx = Instant::now();
+                                        let _ = cli_udp.rebind_udp_fast_path();
                                     }
                                 }
                                 _ => {
@@ -4975,7 +5353,29 @@ impl KrpRemoteClient {
                                         cli_udp.udp_active.store(false, Ordering::Relaxed);
                                         cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                         cli_udp.clear_all_stores_reasm_inflight();
-                                        let _ = cli_udp.rebind_udp_fast_path();
+                                        let act_ms =
+                                            cli_udp.udp_activated_at_ms.load(Ordering::Relaxed);
+                                        let tcp_video_flowing =
+                                            cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed)
+                                                > 0;
+                                        let cooldown_ok = last_rebind_at.is_none_or(|t| {
+                                            t.elapsed() >= UDP_RECV_TIMEOUT_REBIND_COOLDOWN
+                                        });
+                                        if cooldown_ok
+                                            && should_attempt_udp_rebind(
+                                                act_ms,
+                                                unactivated_rebind_attempts,
+                                                tcp_video_flowing,
+                                            )
+                                        {
+                                            if act_ms == 0 {
+                                                unactivated_rebind_attempts =
+                                                    unactivated_rebind_attempts.saturating_add(1);
+                                            }
+                                            last_rebind_at = Some(Instant::now());
+                                            last_udp_rx = Instant::now();
+                                            let _ = cli_udp.rebind_udp_fast_path();
+                                        }
                                     }
                                 }
                             }
@@ -5405,6 +5805,16 @@ impl KrpRemoteClient {
                                     let is_cursor = ext_pkt.ext_id
                                         == kuku_proto::EXT_ID_GFX_CURSOR_BITMAP_V1
                                         && ext_pkt.payload.len() >= 20;
+                                    if is_tile {
+                                        let now_ms = client_reader
+                                            .session_started_at
+                                            .elapsed()
+                                            .as_millis()
+                                            .max(1) as u64;
+                                        client_reader
+                                            .last_tile_rx_ms
+                                            .store(now_ms, Ordering::Relaxed);
+                                    }
                                     if is_tile || is_cursor {
                                         let source_id = u16::from_le_bytes([
                                             ext_pkt.payload[0],
@@ -6240,11 +6650,12 @@ impl KrpRemoteClient {
         let Some(ref ep) = self.udp_fast_tx else {
             return false;
         };
-        if self.addr.trim().starts_with("udp://") || ep.is_unconnected_mux {
+        if self.addr.trim().starts_with("udp://") || ep.is_shared_mux {
             ep.rebind_tx.send_modify(|v| *v = v.wrapping_add(1));
             return true;
         }
-        crate::preflight::invalidate_udp_preflight_cache();
+        // Use the cached UDP preflight report here instead of synchronously invalidating and
+        // re-probing on a Tokio worker thread during routine/unactivated retries.
         if !crate::preflight::execute_udp_preflight().allows_peer(ep.peer_addr) {
             return false;
         }
@@ -6294,12 +6705,19 @@ impl KrpRemoteClient {
             return Err("remote peer disconnected".into());
         }
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
-        let is_pure_hover = update_input_activity_and_is_pure_hover(
+        let (is_pure_hover, is_active_input) = update_input_activity_classify(
             packet,
             &self.last_dispatched_mouse_buttons,
             &self.last_input_sent_ms,
             now_ms,
         );
+        if is_active_input {
+            note_first_unanswered_req_ms(
+                &self.first_unanswered_req_ms,
+                self.last_udp_video_rx_ms.load(Ordering::Relaxed),
+                now_ms,
+            );
+        }
         let encoded = packet.encode();
         if is_pure_hover
             && can_use_udp_fast_path_for_hover(
@@ -6567,6 +6985,11 @@ impl KrpRemoteClient {
             }
             let now_ms = cli.session_started_at.elapsed().as_millis().max(1) as u64;
             cli.last_keyframe_req_ms.store(now_ms, Ordering::Relaxed);
+            note_first_unanswered_req_ms(
+                &cli.first_unanswered_req_ms,
+                cli.last_udp_video_rx_ms.load(Ordering::Relaxed),
+                now_ms,
+            );
             let ack = VideoFrameAck {
                 acked_seq: cli.frames.last_delivered_h264_seq(),
                 flags,
@@ -6598,6 +7021,11 @@ impl KrpRemoteClient {
         }
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         self.last_keyframe_req_ms.store(now_ms, Ordering::Relaxed);
+        note_first_unanswered_req_ms(
+            &self.first_unanswered_req_ms,
+            self.last_udp_video_rx_ms.load(Ordering::Relaxed),
+            now_ms,
+        );
         let acked_seq = self.frames.last_delivered_h264_seq();
         let ack = VideoFrameAck {
             acked_seq,
@@ -10806,7 +11234,12 @@ fn bind_connected_client_udp_socket_with_mode(
             }
             let std_udp: std::net::UdpSocket = raw_sock.into();
             let _ = std_udp.set_nonblocking(true);
-            std_udp.connect(peer_sock).ok()?;
+            // Keep IPv6 client UDP sockets unconnected so SLAAC temporary/privacy addresses on the
+            // same `/64` can deliver replies via `recv_from()` without `ECONNREFUSED` or silent
+            // source-IP mismatch drops. IPv4 keeps connected UDP semantics unchanged.
+            if !peer_sock.is_ipv6() {
+                std_udp.connect(peer_sock).ok()?;
+            }
             Some(std_udp)
         };
 
@@ -12980,5 +13413,222 @@ mod tests {
             9_999
         ));
         assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 3_000);
+        // Relative hover (0 -> 0) stays on reliable TCP (`is_pure_hover == false`) yet does NOT
+        // arm `last_input_sent_ms` / the `active_silence` UDP drought watchdog.
+        assert!(!update_input_activity_and_is_pure_hover(
+            &rel_move,
+            &activity_buttons,
+            &last_input_sent_ms,
+            12_000
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 3_000);
+        // Relative move with button pressed DOES arm `last_input_sent_ms`.
+        let rel_drag = KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: 1,
+            x_or_dx: 4,
+            y_or_dy: -3,
+        };
+        assert!(!update_input_activity_and_is_pure_hover(
+            &rel_drag,
+            &activity_buttons,
+            &last_input_sent_ms,
+            13_000
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 13_000);
+        // Relative release (1 -> 0) counts as active input.
+        assert!(!update_input_activity_and_is_pure_hover(
+            &rel_move,
+            &activity_buttons,
+            &last_input_sent_ms,
+            14_000
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 14_000);
+    }
+
+    #[test]
+    fn udp_demote_suppressed_by_recent_or_post_req_tile_activity() {
+        // Without tile activity, active_silence demotes at 4100ms after req at 2200ms.
+        assert!(should_demote_udp_on_post_activation_drought_with_tiles(
+            4_100, 500, 500, 1_000, 1_000, 0, 2_200, 0, 0
+        ));
+        // Tile arriving after last_req_ms suppresses active_silence demotion.
+        assert!(!should_demote_udp_on_post_activation_drought_with_tiles(
+            4_100, 500, 500, 1_000, 1_000, 0, 2_200, 0, 2_500
+        ));
+        // Tile arriving within 3500ms of now suppresses active_silence demotion even if before last_req_ms.
+        assert!(!should_demote_udp_on_post_activation_drought_with_tiles(
+            4_100, 500, 500, 1_000, 1_000, 0, 2_200, 0, 700
+        ));
+        // Stale tile (>3500ms old and before last_req_ms) must NOT suppress demotion.
+        assert!(should_demote_udp_on_post_activation_drought_with_tiles(
+            8_000, 500, 500, 1_000, 1_000, 0, 6_000, 0, 4_000
+        ));
+        // Real partial-fragment drought MUST still demote even with active tiles.
+        assert!(should_demote_udp_on_post_activation_drought_with_tiles(
+            3_500, 500, 500, 1_000, 2_500, 1_500, 0, 0, 3_400
+        ));
+    }
+
+    #[test]
+    fn continuous_scroll_does_not_blind_udp_active_silence_drought() {
+        let first_unanswered = AtomicU64::new(0);
+        // Earlier request before latest UDP frame is ignored.
+        note_first_unanswered_req_ms(&first_unanswered, 25_206, 25_100);
+        assert_eq!(first_unanswered.load(Ordering::Relaxed), 0);
+        // First unanswered scroll event after last_v_ms=25_206 is preserved across rapid scrolling.
+        note_first_unanswered_req_ms(&first_unanswered, 25_206, 25_300);
+        note_first_unanswered_req_ms(&first_unanswered, 25_206, 26_100);
+        note_first_unanswered_req_ms(&first_unanswered, 25_206, 28_200);
+        assert_eq!(first_unanswered.load(Ordering::Relaxed), 25_300);
+        // Continuous scrolling (last_req_age=50ms) MUST still demote immediately once
+        // now - last_v >= 3000ms and now - first_unanswered >= 1500ms.
+        assert!(should_demote_udp_on_post_activation_drought_with_first_req(
+            28_250,
+            500,
+            500,
+            25_206,
+            25_206,
+            0,
+            28_200,
+            first_unanswered.load(Ordering::Relaxed),
+            0,
+            0,
+        ));
+        // Once a fresh UDP frame arrives (last_v_ms=29_000), a new request cleanly re-arms.
+        note_first_unanswered_req_ms(&first_unanswered, 29_000, 29_150);
+        assert_eq!(first_unanswered.load(Ordering::Relaxed), 29_150);
+        // Single fresh click after idle (fb_17b474b3) must still NOT falsely demote.
+        assert!(!should_demote_udp_on_post_activation_drought_with_first_req(
+            6_280, 500, 500, 2_338, 2_240, 0, 6_200, 6_200, 0, 0,
+        ));
+    }
+
+    #[test]
+    fn udp_rebind_backoff_and_unactivated_cap() {
+        assert_eq!(next_udp_rebind_backoff_ms(0), 2_000);
+        assert_eq!(next_udp_rebind_backoff_ms(1), 5_000);
+        assert_eq!(next_udp_rebind_backoff_ms(2), 15_000);
+        assert_eq!(next_udp_rebind_backoff_ms(3), 30_000);
+        assert_eq!(next_udp_rebind_backoff_ms(99), 30_000);
+
+        assert!(should_attempt_udp_rebind(0, 0, false));
+        assert!(should_attempt_udp_rebind(0, 2, false));
+        assert!(!should_attempt_udp_rebind(0, 3, false));
+        assert!(!should_attempt_udp_rebind(0, 0, true));
+        assert!(should_attempt_udp_rebind(1_200, 10, true));
+
+        assert!(is_udp_unreachable_or_refused(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(is_udp_unreachable_or_refused(&std::io::Error::from(
+            std::io::ErrorKind::HostUnreachable
+        )));
+        assert!(is_udp_unreachable_or_refused(&std::io::Error::from(
+            std::io::ErrorKind::NetworkUnreachable
+        )));
+        assert!(is_udp_unreachable_or_refused(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(is_udp_unreachable_or_refused(
+            &std::io::Error::from_raw_os_error(111)
+        ));
+        assert!(is_udp_unreachable_or_refused(
+            &std::io::Error::from_raw_os_error(113)
+        ));
+        assert!(is_udp_unreachable_or_refused(
+            &std::io::Error::from_raw_os_error(101)
+        ));
+        assert!(!is_udp_unreachable_or_refused(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+    }
+
+    #[test]
+    fn should_accept_unconnected_udp_peer_filters_port_and_v6_prefix() {
+        let exp_v6: std::net::SocketAddr = "[2409:8a34:1122:3344::10]:17582".parse().unwrap();
+        // Exact match accepted.
+        assert!(should_accept_unconnected_udp_peer(exp_v6, exp_v6));
+        // Same /64 global IPv6 + same port (SLAAC temp addr) accepted.
+        let same_64: std::net::SocketAddr = "[2409:8a34:1122:3344:abcd:ef01:2345:6789]:17582"
+            .parse()
+            .unwrap();
+        assert!(should_accept_unconnected_udp_peer(same_64, exp_v6));
+        // Different port rejected.
+        let diff_port: std::net::SocketAddr = "[2409:8a34:1122:3344::10]:17583".parse().unwrap();
+        assert!(!should_accept_unconnected_udp_peer(diff_port, exp_v6));
+        // Different /64 rejected.
+        let diff_64: std::net::SocketAddr = "[2409:8a34:1122:3345::10]:17582".parse().unwrap();
+        assert!(!should_accept_unconnected_udp_peer(diff_64, exp_v6));
+        // Same /64 non-Tailscale ULA (fd00::/8) + same port accepted.
+        let exp_ula: std::net::SocketAddr = "[fd12:3456:789a:bcde::10]:17582".parse().unwrap();
+        let same_ula_64: std::net::SocketAddr =
+            "[fd12:3456:789a:bcde:abcd:ef01:2345:6789]:17582"
+                .parse()
+                .unwrap();
+        assert!(should_accept_unconnected_udp_peer(same_ula_64, exp_ula));
+        let diff_ula_64: std::net::SocketAddr = "[fd12:3456:789a:bcdf::10]:17582".parse().unwrap();
+        assert!(!should_accept_unconnected_udp_peer(diff_ula_64, exp_ula));
+        // Tailscale ULA (fd7a:115c::/32): exact match accepted, different IID rejected.
+        let exp_ts: std::net::SocketAddr = "[fd7a:115c:a1e0::10]:17582".parse().unwrap();
+        let other_ts: std::net::SocketAddr = "[fd7a:115c:a1e0::20]:17582".parse().unwrap();
+        assert!(should_accept_unconnected_udp_peer(exp_ts, exp_ts));
+        assert!(!should_accept_unconnected_udp_peer(other_ts, exp_ts));
+        // Family mismatch rejected.
+        let v4_same_port: std::net::SocketAddr = "192.168.1.10:17582".parse().unwrap();
+        assert!(!should_accept_unconnected_udp_peer(v4_same_port, exp_v6));
+        // IPv4 exact match + canonical IPv4-mapped match accepted.
+        let exp_v4: std::net::SocketAddr = "192.168.1.10:17582".parse().unwrap();
+        let mapped_v4: std::net::SocketAddr = "[::ffff:192.168.1.10]:17582".parse().unwrap();
+        assert!(should_accept_unconnected_udp_peer(mapped_v4, exp_v4));
+        let other_v4: std::net::SocketAddr = "192.168.1.11:17582".parse().unwrap();
+        assert!(!should_accept_unconnected_udp_peer(other_v4, exp_v4));
+    }
+
+    #[test]
+    fn coalesce_wheel_scroll_sums_matching_mouse_wheel_and_preserves_phase_boundaries() {
+        let mk10 = |line_units: u8, dx: f32, dy: f32| {
+            let mut b = vec![kuku_proto::OP_INPUT_WHEEL_SCROLL, line_units];
+            b.extend_from_slice(&dx.to_le_bytes());
+            b.extend_from_slice(&dy.to_le_bytes());
+            b
+        };
+        let mk11 = |line_units: u8, dx: f32, dy: f32, phase: u8| {
+            let mut b = mk10(line_units, dx, dy);
+            b.push(phase);
+            b
+        };
+        let read_dx_dy = |b: &[u8]| {
+            (
+                f32::from_le_bytes([b[2], b[3], b[4], b[5]]),
+                f32::from_le_bytes([b[6], b[7], b[8], b[9]]),
+            )
+        };
+
+        // 10-byte matching line_units sum deltas and clamp to [-4096, 4096]
+        let mut a = mk10(1, 1.5, -3.0);
+        let b = mk10(1, 2.5, -4.5);
+        assert!(try_coalesce_wheel_scroll(&mut a, &b));
+        assert_eq!(read_dx_dy(&a), (4.0, -7.5));
+        let huge = mk10(1, 5000.0, -5000.0);
+        assert!(try_coalesce_wheel_scroll(&mut a, &huge));
+        assert_eq!(read_dx_dy(&a), (4096.0, -4096.0));
+
+        // 11-byte phase=0 coalesces; non-zero phase boundaries rejected
+        let mut p0 = mk11(0, 10.0, 20.0, 0);
+        assert!(try_coalesce_wheel_scroll(&mut p0, &mk11(0, 5.0, -8.0, 0)));
+        assert_eq!(read_dx_dy(&p0), (15.0, 12.0));
+        assert!(!try_coalesce_wheel_scroll(&mut p0, &mk11(0, 1.0, 1.0, 1)));
+        let mut p1 = mk11(0, 1.0, 1.0, 1);
+        assert!(!try_coalesce_wheel_scroll(&mut p1, &mk11(0, 1.0, 1.0, 0)));
+
+        // Mismatched line_units, length, opcode, and non-finite floats rejected
+        assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(0, 1.0, 1.0)));
+        assert!(!try_coalesce_wheel_scroll(&mut a, &mk11(1, 1.0, 1.0, 0)));
+        let mut bad_op = mk10(1, 1.0, 1.0);
+        bad_op[0] = OP_INPUT_POINTER_MOUSE;
+        assert!(!try_coalesce_wheel_scroll(&mut a, &bad_op));
+        assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(1, f32::NAN, 1.0)));
+        assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(1, 1.0, f32::INFINITY)));
     }
 }

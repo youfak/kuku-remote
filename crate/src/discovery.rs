@@ -2126,7 +2126,29 @@ struct UnixIpv4IfaceEntry {
 /// which is 100% permitted by Android SELinux and lets `IP_UNICAST_IF` (`oif wlan0`) hit Android
 /// `ip rule 17000` ahead of global `VpnService` `tun0` (`ip rule 24000`)!
 #[cfg(unix)]
+#[allow(clippy::type_complexity)]
+static UNIX_IPV4_IFACES_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(Instant, Vec<UnixIpv4IfaceEntry>, bool)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
 fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
+    let cache = UNIX_IPV4_IFACES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref entries, tun_detected)) = *guard
+        && ts.elapsed() < TUN_PHYS_EGRESS_CACHE_TTL
+    {
+        return (entries.clone(), tun_detected);
+    }
+    let result = collect_unix_ipv4_ifaces_and_tun_state_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), result.0.clone(), result.1));
+    }
+    result
+}
+
+#[cfg(unix)]
+fn collect_unix_ipv4_ifaces_and_tun_state_uncached() -> (Vec<UnixIpv4IfaceEntry>, bool) {
     use std::ffi::CStr;
     let mut entries: Vec<UnixIpv4IfaceEntry> = Vec::new();
     let mut tun_detected = false;
@@ -3008,6 +3030,12 @@ pub fn invalidate_local_lan_ip_cache() {
     {
         *g = None;
     }
+    #[cfg(unix)]
+    if let Some(u4_lock) = UNIX_IPV4_IFACES_CACHE.get()
+        && let Ok(mut g) = u4_lock.lock()
+    {
+        *g = None;
+    }
 }
 
 fn probe_udp_route_v4(target: SocketAddr) -> Option<std::net::Ipv4Addr> {
@@ -3500,7 +3528,9 @@ fn collect_local_non_tun_lan_ipv6_prefixes_64() -> Vec<[u16; 4]> {
                 }
                 let scope = u8::from_str_radix(hex_scope, 16).unwrap_or(0xff);
                 let ifa_flags = u8::from_str_radix(hex_flags, 16).unwrap_or(0xff);
-                if scope != 0 || (ifa_flags & 0xe0) != 0 {
+                // Reject deprecated (0x20), tentative (0x40), and DAD-failed (0x08) addresses
+                // while keeping permanent/static (0x80) IPv6 addresses.
+                if scope != 0 || (ifa_flags & 0x68) != 0 {
                     continue;
                 }
                 let mut oct = [0u8; 16];
@@ -3789,14 +3819,21 @@ pub fn is_endpoint_on_local_lan(endpoint: &str, via_relay: bool) -> bool {
     })
 }
 
-fn is_ipv6_on_local_lan(v6: std::net::Ipv6Addr) -> bool {
+pub(crate) fn is_ipv6_on_local_lan(v6: std::net::Ipv6Addr) -> bool {
+    is_ipv6_on_local_lan_with_prefixes(v6, &cached_local_global_ipv6_prefixes_64())
+}
+
+pub(crate) fn is_ipv6_on_local_lan_with_prefixes(
+    v6: std::net::Ipv6Addr,
+    local_prefixes: &[[u16; 4]],
+) -> bool {
     if v6.is_loopback() || v6.is_unicast_link_local() {
         return true;
     }
     let s = v6.segments();
     is_usable_direct_ipv6(v6)
         && !(s[0] == 0xfd7a && s[1] == 0x115c)
-        && cached_local_global_ipv6_prefixes_64().contains(&[s[0], s[1], s[2], s[3]])
+        && local_prefixes.contains(&[s[0], s[1], s[2], s[3]])
 }
 
 /// Check the selected source as well as the destination so a VPN route overlapping a

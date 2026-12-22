@@ -35,7 +35,7 @@ pub fn compute_scaled_even_dims(src_w: u32, src_h: u32, max_short_edge_px: u32) 
     let short_cap = max_short_edge_px.clamp(160, H264_HW_MAX_AXIS);
     let long_cap = if short_cap <= 1088 {
         // Strict H.264 Level 4.2 ceiling (`120 * 68 = 8,160 <= 8,192` macroblocks)
-        (((u64::from(short_cap) * 16) / 9)
+        ((u64::from(short_cap) * 16).div_ceil(9)
             .max(u64::from(short_cap))
             .min(1920)) as u32
     } else {
@@ -6627,7 +6627,7 @@ mod win_mf {
                 });
             }
             let is_hi_res_kf = u64::from(self.width).saturating_mul(u64::from(self.height))
-                > 1920 * 1200
+                >= 1920 * 1000
                 && has_keyframe;
             is_hi_res_kf.then_some(2_500)
         }
@@ -7834,6 +7834,8 @@ mod cross_platform_h264_tests {
         assert_eq!(compute_scaled_even_dims(3440, 1440, 1440), (3440, 1440));
         assert_eq!(compute_scaled_even_dims(3200, 1440, 1440), (3200, 1440));
         assert_eq!(compute_scaled_even_dims(3840, 2160, 2160), (3840, 2160));
+        // Standard 1366x768 laptop panels must stay native 1366x768 (not 1364x766 subpixel blur).
+        assert_eq!(compute_scaled_even_dims(1366, 768, 768), (1366, 768));
         // Tiny/zero/odd & u32::MAX inputs never panic or underflow 16x16
         assert_eq!(compute_scaled_even_dims(0, 0, 0), (16, 16));
         assert_eq!(compute_scaled_even_dims(1, 15, 1080), (16, 16));
