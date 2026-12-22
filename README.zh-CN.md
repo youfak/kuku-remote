@@ -9,7 +9,7 @@
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
-> **分支说明**：这是 [youfak/kuku-remote](https://github.com/youfak/kuku-remote) 的 Cloudflare 自建中继适配版，基于 [kukuvm/kuku-remote](https://github.com/kukuvm/kuku-remote)。上方徽章及下文官方下载、验真和更新说明指向上游。使用本分支的原生端改动需从本分支构建，不要把上游发布包当成本分支构建。
+> **分支说明**：这是 [youfak/kuku-remote](https://github.com/youfak/kuku-remote) 的 Cloudflare 自建中继适配版，基于 [kukuvm/kuku-remote](https://github.com/kukuvm/kuku-remote)。上方徽章及下文官方发布、验真和更新说明指向上游。本分支的构建请到 [Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml) 下载。
 
 <p align="center">
   <img src="./assets/readme/zh/home.png" alt="KuKu 远程桌面端首页（全景工作台）" width="900" />
@@ -254,6 +254,14 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 ---
 
 ## 下载与验真
+
+**本仓库社区版**：每次推送到 `main` 自动打包，也可在 [Actions → Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml) 手动选择 **Run workflow**。登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载并解压对应平台的包（保留 14 天，附 `SHA256SUMS`）。
+
+- `kuku-remote-windows-x64`：NSIS 安装程序、MSI、Lite 和 CLI。
+- `kuku-remote-linux-x64`：DEB、Lite 和 CLI；`kuku-remote-macos-arm64`：Apple Silicon 的应用包、Lite 和 CLI。
+- `kuku-remote-web`：Web 主控静态站点。`desktop-frontend` 是构建中间文件，不是安装包。
+
+社区包不使用官方签名或公证凭证，不自动发布到 Releases。以下下载和验真步骤仅针对**上游官方版**。
 
 前往 **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** 下载（国内推荐高速镜像 **[yc.kukuvm.com](https://yc.kukuvm.com)**）：
 

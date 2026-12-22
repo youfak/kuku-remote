@@ -9,7 +9,7 @@
 
 **KuKu Remote** is an open-source, end-to-end encrypted remote desktop for **Windows, macOS, Linux, Android, iOS/iPadOS and the browser**, written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.28 Linux) in the fleet.
 
-> **Fork notice:** This is the Cloudflare relay adaptation in [youfak/kuku-remote](https://github.com/youfak/kuku-remote), based on [kukuvm/kuku-remote](https://github.com/kukuvm/kuku-remote). The badges, official downloads, attestation and update instructions refer to upstream. Build this branch from source to use its native client changes.
+> **Fork notice:** This is the Cloudflare relay adaptation in [youfak/kuku-remote](https://github.com/youfak/kuku-remote), based on [kukuvm/kuku-remote](https://github.com/kukuvm/kuku-remote). The badges, official downloads, attestation and update instructions refer to upstream. Download fork builds from [Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml).
 
 <p align="center">
   <img src="./assets/readme/en/home.png" alt="KuKu Remote desktop home (Bento workbench)" width="900" />
@@ -254,6 +254,14 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 ---
 
 ## Download & verify
+
+**Community builds:** Pushes to `main` trigger [Actions → Community packages](https://github.com/youfak/kuku-remote/actions/workflows/community-build.yml). You can also select **Run workflow**. Sign in, open a successful run and download the matching **Artifact** (14 days, includes `SHA256SUMS`).
+
+- `kuku-remote-windows-x64`: NSIS installer, MSI, Lite and CLI.
+- `kuku-remote-linux-x64`: DEB, Lite and CLI. `kuku-remote-macos-arm64`: Apple Silicon app, Lite and CLI.
+- `kuku-remote-web`: static web controller. The separate `desktop-frontend` artifact is an intermediate build, not an installer.
+
+Community builds do not use official signing or notarization credentials or publish to Releases. The instructions below are for **upstream releases**.
 
 Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** (mainland China mirror: **[yc.kukuvm.com](https://yc.kukuvm.com)**).
 
