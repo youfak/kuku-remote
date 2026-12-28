@@ -1,0 +1,323 @@
+//! 自建中继池：只读定向查询与已验证候选的连接。查询本身不触发打洞或传输控制凭据。
+use super::*;
+use tokio::sync::oneshot;
+
+type PrivateClients = (reqwest::Client, reqwest::Client);
+static CLIENTS: RwLock<Option<PrivateClients>> = RwLock::new(None);
+type PinCache = HashMap<String, (String, Instant)>;
+static PINS: OnceLock<RwLock<PinCache>> = OnceLock::new();
+
+pub(super) fn clients() -> PrivateClients {
+    if let Ok(r) = CLIENTS.read()
+        && let Some(pair) = r.as_ref()
+    {
+        return pair.clone();
+    }
+    let mut w = CLIENTS.write().unwrap_or_else(|e| e.into_inner());
+    w.get_or_insert_with(|| {
+        (
+            make_http_client_for_origin(false, 4, true),
+            make_http_client_for_origin(true, 4, true),
+        )
+    })
+    .clone()
+}
+
+pub(super) fn reset() {
+    if let Ok(mut w) = CLIENTS.write() {
+        *w = None;
+    }
+    if let Some(cache) = PINS.get()
+        && let Ok(mut w) = cache.write()
+    {
+        w.clear();
+    }
+}
+
+pub(super) fn elapsed_ms(at: Instant) -> u32 {
+    at.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32
+}
+
+fn latest_rtt(tel: &RwLock<SelfHostedStandbyLiveState>) -> Option<u32> {
+    tel.read()
+        .ok()?
+        .rtt_ms
+        .filter(|ms| (1..=30_000).contains(ms))
+}
+
+pub(super) fn rtt_ext(tel: &RwLock<SelfHostedStandbyLiveState>) -> kuku_proto::KrpExtBag {
+    let mut ext = kuku_proto::KrpExtBag::new();
+    if let Some(ms) = latest_rtt(tel) {
+        let _ = ext.insert_checked("relay_rtt_ms", ms.into());
+    }
+    ext
+}
+
+pub(super) fn heartbeat_json(
+    hb: &SelfHostedSignalEnvelope,
+    tel: &RwLock<SelfHostedStandbyLiveState>,
+) -> serde_json::Result<String> {
+    let Some(ms) = latest_rtt(tel) else {
+        return serde_json::to_string(hb);
+    };
+    let mut value = serde_json::to_value(hb)?;
+    value["payload"]["relay_rtt_ms"] = ms.into();
+    serde_json::to_string(&value)
+}
+
+// standby 的完成通知与配对通知分离。切换节点时立即结束空槽，但不打断已建立的会话。
+pub(super) async fn run_slot(
+    connect: impl std::future::Future<Output = Result<(), String>>,
+    mut shutdown: watch::Receiver<bool>,
+    paired: oneshot::Receiver<()>,
+    notify: oneshot::Sender<()>,
+) -> Result<(), String> {
+    tokio::pin!(connect);
+    tokio::select! {
+        biased;
+        result = paired => {
+            if result.is_ok() {
+                let _ = notify.send(());
+            }
+            connect.await
+        }
+        _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => Ok(()),
+        result = &mut connect => result,
+    }
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    const LIMIT: usize = 256 * 1024;
+    if !response.status().is_success() {
+        return Err(format!("private relay HTTP {}", response.status().as_u16()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "private relay read failed")?
+    {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err("private relay response too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// 使用不带访问密钥的健康检查先确认固定公钥；缓存以服务地址隔离，避免多节点互相覆盖。
+pub(super) async fn verify_pin(node: &SelfHostedRelayNode) -> Result<(), String> {
+    let Some(pin) = node
+        .server_pubkey_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if !valid_key(pin) {
+        return Err("self-hosted relay public key mismatch".into());
+    }
+    let url = ws_to_http_base(&kuku_proto::normalize_private_node_ws_url(&node.ws_url)?);
+    let pins = PINS.get_or_init(Default::default);
+    if let Ok(g) = pins.read()
+        && let Some((expected, at)) = g.get(&url)
+        && expected.eq_ignore_ascii_case(pin)
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return Ok(());
+    }
+    for path in ["/healthz", "/v1/rendezvous/whoami"] {
+        let response = send_private_node_resilient(|http| {
+            http.get(format!("{url}{path}"))
+                .timeout(Duration::from_millis(1800))
+        })
+        .await
+        .map_err(|_| "self-hosted relay pubkey check failed")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND && path == "/healthz" {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_slice(&read_body(response).await?)
+            .map_err(|_| "invalid relay pubkey response")?;
+        let Some(pk) = value["node_pubkey_hex"]
+            .as_str()
+            .or_else(|| value["server_pubkey_hex"].as_str())
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        else {
+            continue;
+        };
+        if !pk.eq_ignore_ascii_case(pin) {
+            break;
+        }
+        if let Ok(mut g) = pins.write() {
+            if g.len() >= 64 {
+                g.clear();
+            }
+            g.insert(url, (pin.to_owned(), Instant::now()));
+        }
+        return Ok(());
+    }
+    Err("self-hosted relay public key mismatch".into())
+}
+
+/// 一次定向查询的结果。包含内部访问凭据，禁止序列化及写入日志。
+#[derive(Clone)]
+pub struct PrivatePoolHit {
+    pub device_id: String,
+    pub host_public_key_hex: Option<String>,
+    pub rtt_ms: u64,
+    pub load_percent: Option<u8>,
+    pub host_rtt_ms: Option<u64>,
+    node: SelfHostedRelayNode,
+    peer: Box<SelfHostedPeerSummary>,
+}
+
+impl PrivatePoolHit {
+    pub fn node(&self) -> &SelfHostedRelayNode {
+        &self.node
+    }
+}
+
+fn parse_hit(
+    node: SelfHostedRelayNode,
+    target: &str,
+    response: SelfHostedPunchResponse,
+    rtt_ms: u64,
+) -> Result<Option<PrivatePoolHit>, String> {
+    if !response.ok {
+        return Err("private relay lookup failed".into());
+    }
+    let Some(mut peer) = response.peer.filter(|p| p.online) else {
+        return Ok(None);
+    };
+    let code = kuku_proto::normalize_peer_code(target);
+    let matches = if code.len() == 9 && code.bytes().all(|c| c.is_ascii_digit()) {
+        derive_peer_code(&peer.device_id) == code
+    } else {
+        peer.device_id == target
+    };
+    if !matches
+        || peer.device_id.trim().is_empty()
+        || peer.device_id.len() > 128
+        || peer.device_id.chars().any(char::is_control)
+        || peer.room_id.len() > 128
+        || !peer
+            .room_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+    {
+        return Err("private relay peer identity mismatch".into());
+    }
+    if let Some(key) = &mut peer.public_key_hex {
+        if !valid_key(key) {
+            return Err("invalid host public key".into());
+        }
+        key.make_ascii_lowercase();
+    }
+    let number = |name| response.ext.get(name).and_then(serde_json::Value::as_u64);
+    Ok(Some(PrivatePoolHit {
+        device_id: peer.device_id.clone(),
+        host_public_key_hex: peer.public_key_hex.clone(),
+        rtt_ms,
+        load_percent: number("relay_load_percent")
+            .filter(|v| *v <= 100)
+            .map(|v| v as u8),
+        host_rtt_ms: number("host_rtt_ms").filter(|v| (1..=30_000).contains(v)),
+        node,
+        peer: Box::new(peer),
+    }))
+}
+
+/// 仅查询明确保存的安全节点。空地址、无 punch_token 的请求不会触发远端打洞。
+pub async fn probe_private_pool_peer(
+    node: &SelfHostedRelayNode,
+    target: &str,
+) -> Result<Option<PrivatePoolHit>, String> {
+    Box::pin(async {
+        let mut node = node.clone();
+        node.ws_url = kuku_proto::normalize_private_node_ws_url(&node.ws_url)?;
+        let url = reqwest::Url::parse(&node.ws_url).map_err(|_| "invalid private relay URL")?;
+        if !(url.scheme() == "wss" || cfg!(test) && node.ws_url.starts_with("ws://127.0.0.1:"))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !is_trusted_local_self_hosted_authority(&node.ws_url)
+        {
+            return Err("untrusted private relay URL".into());
+        }
+        let target = target.trim();
+        if target.is_empty() || target.len() > 128 || target.chars().any(char::is_control) {
+            return Err("invalid peer ID".into());
+        }
+        let key = kuku_proto::validate_self_hosted_access_key(node.access_token.as_deref())?;
+        verify_pin(&node).await?;
+        let lookup = format!("{}/v1/self-hosted/punch", ws_to_http_base(&node.ws_url));
+        let body = SelfHostedPunchRequest {
+            target: target.to_owned(),
+            session_id: None,
+            controller_device_id: String::new(),
+            controller_addrs: Vec::new(),
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+        let started = Instant::now();
+        let response = send_private_node_resilient(|client| {
+            client
+                .post(&lookup)
+                .header("x-kuku-relay-key", &key)
+                .timeout(Duration::from_millis(1500))
+                .json(&body)
+        })
+        .await
+        .map_err(|_| "private relay lookup unavailable")?;
+        let caps = response
+            .headers()
+            .get("x-kuku-relay-caps")
+            .and_then(|h| serde_json::from_slice::<serde_json::Value>(h.as_bytes()).ok());
+        let data: SelfHostedPunchResponse = serde_json::from_slice(&read_body(response).await?)
+            .map_err(|_| "invalid private relay lookup")?;
+        if let Some(caps) = caps {
+            crate::preflight::record_self_hosted_stun_capabilities(&node.ws_url, &caps);
+        }
+        parse_hit(node, target, data, elapsed_ms(started) as u64)
+    })
+    .await
+}
+
+/// 复用已认证的查询结果，只向胜出节点发起实际连接，遵循本机与节点的 P2P 策略。
+pub async fn connect_private_pool_hit(
+    hit: &PrivatePoolHit,
+    self_device_id: &str,
+    client_name: &str,
+    client_platform: &str,
+    security_pin: Option<String>,
+    route: Option<crate::p2p_config::ConnectionRouteMode>,
+    transport: Option<crate::p2p_config::RelayTransportMode>,
+) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    Box::pin(async move {
+        let key = kuku_proto::validate_self_hosted_access_key(hit.node.access_token.as_deref())?;
+        let scope = private_node_scope_id(Some(&key));
+        let peer = self_hosted_peer_to_mesh_summary(&hit.node.ws_url, &scope, *hit.peer.clone());
+        smart_connect_local_peer(
+            Some(&scope),
+            self_device_id,
+            client_name,
+            client_platform,
+            &peer,
+            security_pin,
+            Some(&hit.node),
+            route,
+            transport,
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

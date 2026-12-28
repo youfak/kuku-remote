@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod private_pool;
+
 use kuku_core::{BUILTIN_PROFILES, InputDomainEvent, KeymapProfile, TouchSlotCommand, builtin_profile};
 use kuku_proto::{
     DEFAULT_DISCOVERY_UDP_PORT, EntitlementPolicy, KrpRpcRequest, MeshNodeSummary, NavActionCode,
@@ -1259,6 +1261,19 @@ async fn connect_private_cloud_peer_id_attempt(
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
     let effective_code_hint = if is_host_id { "" } else { clean_code };
 
+    if private_pool::enabled(state, None) {
+        // 选池时不把自建识别码发给官方目录；即使账号已登录也只查询指定节点。
+        let route = is_host_id.then(|| state.device_route_override(raw_trimmed)).flatten();
+        let (client, kind) = Box::pin(private_pool::connect(
+            state, clean_code, is_host_id.then_some(raw_trimmed), &local_client_name,
+            pin_opt.as_deref(), route, None,
+        )).await?;
+        let addr = (kind == TransportPathKind::DirectP2p).then(|| client.active_addr());
+        return finalize_peer_id_connect(
+            state, app, client, kind, (addr, None), effective_code_hint, pin_opt,
+        );
+    }
+
     let active_sh_opt = resolve_preferred_self_hosted_relay(state, None);
 
     // 1. Official Cloud Password / Security-Code Connect (`密码连接` — works out-of-the-box without Self-Hosted!).
@@ -1683,6 +1698,8 @@ async fn smart_connect_mesh_node_inner(
         .is_some_and(|s| !s.trim().is_empty())
         && token_opt.as_deref().is_some_and(|s| !s.trim().is_empty());
     let mut chosen_sh = resolve_preferred_self_hosted_relay(&state, self_hosted_relay_id.as_deref());
+    let use_pool = private_pool::enabled(&state, self_hosted_relay_id.as_deref())
+        && !(is_signed_in && is_mobile_mesh_target(&node));
     if is_signed_in && is_mobile_mesh_target(&node) {
         chosen_sh = None;
     }
@@ -1844,7 +1861,21 @@ async fn smart_connect_mesh_node_inner(
     if let Some(ref addr) = clean_pinned_addr {
         explicit_custom_addrs.push(addr.clone());
     }
-    let connect_res = {
+    let connect_res = if use_pool && clean_pinned_addr.is_none() {
+        let code = kuku_proto::derive_peer_code(&effective_node.device_id);
+        let attempt = kuku_remote::with_explicit_custom_direct_addrs(
+            explicit_custom_addrs.clone(),
+            kuku_remote::with_auto_reconnect_connect(is_auto, private_pool::connect(
+                &state, &code, Some(&effective_node.device_id), &local_client_name,
+                clean_pin.as_deref(), route_ov, relay_transport_ov,
+            )),
+        );
+        tokio::select! {
+            biased;
+            _ = wait_direct_connect_cancelled(&mut cancel_rx) => Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned()),
+            out = Box::pin(attempt) => out,
+        }
+    } else {
         #[cfg(feature = "cloud")]
         let primary_res = kuku_remote::with_pinned_direct_addr(
             clean_pinned_addr.clone(),
@@ -4367,6 +4398,9 @@ async fn reconnect_host_via_relay_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
+    if state.is_lan_only_mode() {
+        return Err("cancelled: 当前为仅局域网模式，已暂停中继重连".into());
+    }
     let clean_hid = host_id.trim().to_owned();
     if clean_hid.is_empty() {
         return Err("host_id cannot be empty".into());
@@ -4455,120 +4489,146 @@ async fn reconnect_host_via_relay_inner(
     let mut last_sh_name: Option<String> = None;
     let mut last_sh_err: Option<String> = None;
 
-    // 1. Try Unified Self-Hosted Relay first (preferred self-hosted relay -> saved nodes).
-    let prefs = kuku_remote_backend::ops::get_ui_preferences(&state);
-    let mut sh_candidates: Vec<(String, String, Option<String>)> = Vec::new();
-    if let Some(pref_id) = prefs
-        .preferred_self_hosted_relay_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != OFFICIAL_RELAY_OVERRIDE_ID)
-        && let Some(pref_node) = saved_sh_nodes.iter().find(|n| n.id == pref_id)
-    {
-        sh_candidates.push((
-            pref_node.name.clone(),
-            pref_node.ws_url.clone(),
-            pref_node.access_token.clone(),
-        ));
-    }
-    for node in &saved_sh_nodes {
-        if !sh_candidates.iter().any(|(_, u, _)| u == &node.ws_url) {
+    let pool = private_pool::enabled(&state, None);
+    let mut connected = None;
+    if pool {
+        // 复用原有断线恢复流程。只在原节点确实断线时降低其优先级。
+        private_pool::penalize_disconnected(&state, &clean_hid);
+        let (_pending, mut cancelled) = register_pending_direct_connect(
+            &clean_hid, &clean_hid, Some(&clean_hid), false,
+        );
+        let attempt = private_pool::connect(
+            &state, &peer_code, Some(&clean_hid), &local_client_name,
+            pin_opt.as_deref(), Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay), None,
+        );
+        let result = tokio::select! {
+            biased;
+            _ = wait_direct_connect_cancelled(&mut cancelled) => Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned()),
+            out = Box::pin(attempt) => out,
+        };
+        match result {
+            Ok((client, _)) => connected = Some(client),
+            Err(err) => {
+                if let Some(pin) = pin_opt.as_mut() {
+                    kuku_remote::zeroize_string(pin);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        // 1. Try Unified Self-Hosted Relay first (preferred self-hosted relay -> saved nodes).
+        let prefs = kuku_remote_backend::ops::get_ui_preferences(&state);
+        let mut sh_candidates: Vec<(String, String, Option<String>)> = Vec::new();
+        if let Some(pref_id) = prefs
+            .preferred_self_hosted_relay_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != OFFICIAL_RELAY_OVERRIDE_ID)
+            && let Some(pref_node) = saved_sh_nodes.iter().find(|n| n.id == pref_id)
+        {
             sh_candidates.push((
-                node.name.clone(),
-                node.ws_url.clone(),
-                node.access_token.clone(),
+                pref_node.name.clone(),
+                pref_node.ws_url.clone(),
+                pref_node.access_token.clone(),
             ));
         }
-    }
-
-    for (sh_name, ws_url, access_tok) in sh_candidates {
-        match connect_self_hosted_room_relay_only(
-            &ws_url,
-            &peer_code,
-            access_tok.as_deref(),
-            &local_client_name,
-            current_os_label(),
-            pin_opt.clone(),
-        )
-        .await
-        {
-            Ok(client) => {
-                if client.host_id != clean_hid {
+        for node in &saved_sh_nodes {
+            if !sh_candidates.iter().any(|(_, u, _)| u == &node.ws_url) {
+                sh_candidates.push((
+                    node.name.clone(),
+                    node.ws_url.clone(),
+                    node.access_token.clone(),
+                ));
+            }
+        }
+        for (sh_name, ws_url, access_tok) in sh_candidates {
+            match connect_self_hosted_room_relay_only(
+                &ws_url,
+                &peer_code,
+                access_tok.as_deref(),
+                &local_client_name,
+                current_os_label(),
+                pin_opt.clone(),
+            )
+            .await
+            {
+                Ok(client) if client.host_id == clean_hid => {
+                    connected = Some(client);
+                    break;
+                }
+                Ok(client) => {
                     client.disconnect();
                     last_sh_name = Some(sh_name);
                     last_sh_err = Some(format!(
                         "self-hosted relay host mismatch: expected '{clean_hid}', got '{}'",
                         client.host_id
                     ));
-                    continue;
                 }
-                if let Err(err) = kuku_remote_backend::ops::ensure_not_circular_control_target(
-                    &state,
-                    &client.host_id,
-                ) {
-                    client.disconnect();
-                    if let Some(ref mut p) = pin_opt {
-                        kuku_remote::zeroize_string(p);
-                    }
-                    return Err(err);
+                Err(err) => {
+                    last_sh_name = Some(if sh_name.trim().is_empty() { ws_url } else { sh_name });
+                    last_sh_err = Some(err);
                 }
-                let existing_for_clone = state
-                    .clients
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&client.host_id).cloned())
-                    .filter(|c| c.is_connected());
-                if let Some(ref prev_cli) = existing_for_clone {
-                    client.clone_stream_state_from(prev_cli).await;
-                }
-                if let Some(live_view) = recovered_direct_p2p_view_if_superseded(
-                    &state,
-                    &clean_hid,
-                    prev_client_ptr,
-                ) {
-                    client.disconnect();
-                    if let Some(ref mut p) = pin_opt {
-                        kuku_remote::zeroize_string(p);
-                    }
-                    return Ok(live_view);
-                }
-                let view = build_connected_host_view(
-                    &client,
-                    client.active_addr(),
-                    client.is_connected(),
-                    TransportPathKind::SelfHostedRelay,
-                    client.cached_policy(),
-                );
-                state.record_authorized_session_lease(
-                    &client,
-                    None,
-                    lease_opt.as_ref().and_then(|l| l.mesh_node.clone()),
-                    Some(peer_code),
-                    pin_opt.as_deref(),
-                );
-                if let Some(ref mut p) = pin_opt {
-                    kuku_remote::zeroize_string(p);
-                }
-                record_silent_upgrade_failure(&state, &client.host_id);
-                if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
-                    &state,
-                    &app,
-                    &client,
-                    prev_client_ptr,
-                ) {
-                    return Ok(live_view);
-                }
-                return Ok(view);
-            }
-            Err(err) => {
-                last_sh_name = Some(if sh_name.trim().is_empty() {
-                    ws_url
-                } else {
-                    sh_name
-                });
-                last_sh_err = Some(err);
             }
         }
+    }
+    if let Some(client) = connected {
+        if let Err(err) = kuku_remote_backend::ops::ensure_not_circular_control_target(
+            &state,
+            &client.host_id,
+        ) {
+            client.disconnect();
+            if let Some(ref mut p) = pin_opt {
+                kuku_remote::zeroize_string(p);
+            }
+            return Err(err);
+        }
+        let existing_for_clone = state
+            .clients
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&client.host_id).cloned())
+            .filter(|c| c.is_connected());
+        if let Some(ref prev_cli) = existing_for_clone {
+            client.clone_stream_state_from(prev_cli).await;
+        }
+        if let Some(live_view) = recovered_direct_p2p_view_if_superseded(
+            &state,
+            &clean_hid,
+            prev_client_ptr,
+        ) {
+            client.disconnect();
+            if let Some(ref mut p) = pin_opt {
+                kuku_remote::zeroize_string(p);
+            }
+            return Ok(live_view);
+        }
+        let view = build_connected_host_view(
+            &client,
+            client.active_addr(),
+            client.is_connected(),
+            TransportPathKind::SelfHostedRelay,
+            client.cached_policy(),
+        );
+        state.record_authorized_session_lease(
+            &client,
+            None,
+            lease_opt.as_ref().and_then(|l| l.mesh_node.clone()),
+            Some(peer_code),
+            pin_opt.as_deref(),
+        );
+        if let Some(ref mut p) = pin_opt {
+            kuku_remote::zeroize_string(p);
+        }
+        record_silent_upgrade_failure(&state, &client.host_id);
+        if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
+            &state,
+            &app,
+            &client,
+            prev_client_ptr,
+        ) {
+            return Ok(live_view);
+        }
+        return Ok(view);
     }
 
     if is_healthy_direct_p2p {
@@ -16070,6 +16130,7 @@ mod tests {
             cloud: Default::default(),
             standby_sh_config: RwLock::new(None),
             standby_sh_shutdown: Mutex::new(None),
+            standby_pool_telemetry: RwLock::new(Vec::new()),
             standby_sh_telemetry: Arc::new(RwLock::new(
                 kuku_remote::SelfHostedStandbyLiveState::default(),
             )),

@@ -520,9 +520,15 @@ import {
   isMeteredRelayTransportKind,
   isRelayTransportKind,
   OFFICIAL_RELAY_OVERRIDE_ID,
+  PRIVATE_RELAY_POOL_ID,
   resolveStreamQualityWire,
   supportsCaptureExcludedPrivacyBlackout,
 } from "./types/remote";
+import {
+  canRetryPrivatePool,
+  resolveSelfHostedPriority,
+  shouldReconnectViaPrivatePool,
+} from "./utils/privateRelayPriority";
 import {
   computeClipboardContentSignature,
   decodedBase64ByteLength,
@@ -1419,24 +1425,10 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const effectiveSelfHostedRelayId = useMemo<string | null>(() => {
-    if (selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID) {
-      return OFFICIAL_RELAY_OVERRIDE_ID;
-    }
-    if (
-      selectedSelfHostedId &&
-      selfHostedNodes.some((n) => n.id === selectedSelfHostedId)
-    ) {
-      return selectedSelfHostedId;
-    }
-    if (selfHostedNodes.length > 0) {
-      const withKey = selfHostedNodes.find((n) =>
-        Boolean(n.access_token && n.access_token.trim())
-      );
-      return withKey?.id ?? selfHostedNodes[0].id;
-    }
-    return null;
-  }, [selectedSelfHostedId, selfHostedNodes]);
+  const effectiveSelfHostedRelayId = useMemo(
+    () => resolveSelfHostedPriority(selectedSelfHostedId, selfHostedNodes),
+    [selectedSelfHostedId, selfHostedNodes]
+  );
   const [shNameInput, setShNameInput] = useState("");
   const [shUrlInput, setShUrlInput] = useState("");
   const [shLinkModeInput, setShLinkModeInput] = useState<"auto" | "https_stream" | "https_poll">("auto");
@@ -2070,11 +2062,11 @@ export default function App() {
   const rebootExpectedUntilRef = useRef<Map<string, number>>(new Map());
   const autoConnectingIdsRef = useRef<Set<string>>(new Set());
   const knownConnectedRef = useRef<
-    Map<string, { addr: string; pin?: string | null; isDirect: boolean }>
+    Map<string, { addr: string; pin?: string | null; transport?: TransportPathKind }>
   >(new Map());
   const savedAddrPinsRef = useRef<Map<string, string>>(new Map());
   const pendingReconnectRef = useRef<
-    Map<string, { hostId: string; addr: string; pin?: string | null; attempts: number; lastTryAt: number }>
+    Map<string, { hostId: string; addr: string; pin?: string | null; transport?: TransportPathKind; attempts: number; lastTryAt: number }>
   >(new Map());
   const MAX_CONSECUTIVE_ZERO_FRAME_RECONNECTS = 3;
   const consecutiveZeroFrameReconnectsRef = useRef<Map<string, number>>(new Map());
@@ -4488,7 +4480,7 @@ export default function App() {
         knownConnectedRef.current.set(h.host_id, {
           addr: h.addr,
           pin: savedAddrPinsRef.current.get(h.addr) ?? null,
-          isDirect: h.transport_kind === "direct_p2p",
+          transport: h.transport_kind,
         });
       }
       for (const [hostId, meta] of knownConnectedRef.current.entries()) {
@@ -4514,6 +4506,7 @@ export default function App() {
             hostId,
             addr: meta.addr,
             pin: meta.pin,
+            transport: meta.transport,
             attempts: 0,
             lastTryAt: 0,
           });
@@ -5642,7 +5635,11 @@ export default function App() {
           const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
           const meshMatch = cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
           const rebootGrace = (rebootExpectedUntilRef.current.get(hostId) ?? 0) > now;
-          if (meshMatch && !meshMatch.online && !discoveredMatch && !rebootGrace && entry.attempts >= 2) {
+          const usePool = shouldReconnectViaPrivatePool(
+            selectedSelfHostedLatestRef.current, entry.transport,
+            Boolean(agentHostStatusRef.current?.lan_only_mode), Boolean(getDevicePreferredEndpoint(hostId))
+          );
+          if (!usePool && meshMatch && !meshMatch.online && !discoveredMatch && !rebootGrace && entry.attempts >= 2) {
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
             continue;
@@ -5652,8 +5649,9 @@ export default function App() {
           entry.attempts += 1;
           entry.lastTryAt = now;
           autoConnectingIdsRef.current.add(hostId);
-          const reconnectPromise =
-            !forceRelayForHost && discoveredMatch && (!meshMatch || entry.attempts <= 1)
+          const reconnectPromise = usePool
+            ? remoteApi.reconnectHostViaRelay(hostId, entry.pin ?? null, false)
+            : !forceRelayForHost && discoveredMatch && (!meshMatch || entry.attempts <= 1)
               ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
               : meshMatch
               ? remoteApi.smartConnectMeshNode(
@@ -5683,6 +5681,7 @@ export default function App() {
             })
             .catch((err) => {
               if (
+                (usePool && !canRetryPrivatePool(err)) ||
                 /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
                   String(err)
                 )
@@ -6937,9 +6936,30 @@ export default function App() {
               }
             }
           };
+          // 已断开的自建中继会话只在选定的池内重连；禁止顺带请求官方中继。
+          const usePool = shouldReconnectViaPrivatePool(
+            selectedSelfHostedLatestRef.current, targetHost.transport_kind,
+            lanOnlyMode, Boolean(getDevicePreferredEndpoint(hostId))
+          );
           const useDirectMeshAttempt1 =
             attempt === 1 && !lanOnlyMode && Boolean(cachedMeshNode);
-          if (useDirectMeshAttempt1 && cachedMeshNode) {
+          if (usePool) {
+            reconnectedView = await remoteApi
+              .reconnectHostViaRelay(hostId, savedPin, false)
+              .catch((err) => {
+                if (!canRetryPrivatePool(err)) kickedOrPausedByHost = err;
+                return checkHostRejected(err);
+              });
+            const action = resolveReconnectCompletionAction({
+              cancelled,
+              manuallyDisconnected: manualDisconnectIdsRef.current.has(hostId),
+              reconnectedConnected: Boolean(reconnectedView?.connected),
+            });
+            if (action === "disconnect_stale" && reconnectedView) {
+              void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
+            }
+            if (action === "disconnect_stale" || action === "abort_retry") return;
+          } else if (useDirectMeshAttempt1 && cachedMeshNode) {
             refreshCloudNodesInBackground();
             reconnectedView = await remoteApi
               .smartConnectMeshNode(
@@ -6994,7 +7014,7 @@ export default function App() {
             }
           }
 
-          if (!reconnectedView && !kickedOrPausedByHost && !useDirectMeshAttempt1) {
+          if (!reconnectedView && !kickedOrPausedByHost && !useDirectMeshAttempt1 && !usePool) {
             const canRefreshCloud =
               Boolean(accountLatestRef.current?.signed_in) &&
               Boolean(accountLatestRef.current?.cloud_url);
@@ -25480,7 +25500,7 @@ export default function App() {
         );
         setSelfHostedNodes(next);
         const created = next.length > 0 ? next[next.length - 1] : undefined;
-        if (created) {
+        if (created && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) {
           handleChangeSelectedSelfHostedId(created.id);
         }
         if (relaySyncEnabledRef.current) {
@@ -25728,7 +25748,7 @@ export default function App() {
             )
             .then((next) => {
               setSelfHostedNodes(next);
-              if (next.length > 0) {
+              if (next.length > 0 && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) {
                 handleChangeSelectedSelfHostedId(next[next.length - 1].id);
               }
               if (relaySyncEnabledRef.current) {

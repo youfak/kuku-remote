@@ -19,13 +19,14 @@ import { normalizeLocaleCode } from "../i18n/localeUtils";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
+import { PrivateRelayPrioritySelect } from "./PrivateRelayPrioritySelect";
 import { localizeSelfHostedFallbackDetail } from "../utils/errorLocalizer";
 import {
   decodeRelayQuickCodeSync,
   isEncryptedRelayBundleCode,
 } from "../utils/relayNodeCode";
 import {
-  OFFICIAL_RELAY_OVERRIDE_ID,
+  PRIVATE_RELAY_POOL_ID,
   type AccountSessionView,
   type ConnectedHostView,
   type DeviceEnrollTokenView,
@@ -1057,39 +1058,12 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     ]}
                   />
                 )}
-                <KrSelect
-                  className="kr-input"
-                  ariaLabel={t("hosts.selfHostedSelectLabel")}
-                  value={
-                    selfHostedNodes.length === 0
-                      ? ""
-                      : selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID
-                        ? OFFICIAL_RELAY_OVERRIDE_ID
-                        : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
-                          ? selectedSelfHostedId
-                          : (selfHostedNodes.find((s) => s.access_token)?.id ??
-                            selfHostedNodes[0]?.id ??
-                            "")
-                  }
-                  onChange={(val) => setSelectedSelfHostedId(val)}
-                  options={
-                    selfHostedNodes.length === 0
-                      ? [{ value: "", label: t("hosts.selfHostedDisabledOpt") }]
-                      : [
-                          ...selfHostedNodes.map((sh) => ({
-                            value: sh.id,
-                            label: `${sh.name} (${
-                              sh.link_mode && sh.link_mode !== "auto" && sh.https_url
-                                ? sh.https_url
-                                : sh.ws_url
-                            })`,
-                          })),
-                          {
-                            value: OFFICIAL_RELAY_OVERRIDE_ID,
-                            label: t("hosts.selfHostedOfficialOverrideOpt"),
-                          },
-                        ]
-                  }
+                <PrivateRelayPrioritySelect
+                  nodes={selfHostedNodes}
+                  selectedId={selectedSelfHostedId}
+                  onChange={setSelectedSelfHostedId}
+                  t={t}
+                  showAddress
                 />
                 <details
                   style={{
@@ -1186,7 +1160,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     {t("hosts.addSelfHostedBtn")}
                   </Button>
                 </div>
-                {(selectedSelfHostedId || shUrlInput.trim()) && (
+                {((selectedSelfHostedId && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) || shUrlInput.trim()) && (
                   <div style={{ display: "flex", gap: 6 }}>
                     <Input
                       value={shRoomInput}

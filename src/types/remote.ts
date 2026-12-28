@@ -233,6 +233,7 @@ export type RelayLinkMode = "auto" | "https_stream" | "https_poll";
 export type RelayConnectionMode = "auto" | "relay_only";
 
 export const OFFICIAL_RELAY_OVERRIDE_ID = "__official__";
+export const PRIVATE_RELAY_POOL_ID = "__pool__";
 
 export const SELF_HOSTED_FALLBACK_CONSENT_PREFIX =
   "SELF_HOSTED_RELAY_FALLBACK_CONSENT_REQUIRED";
@@ -362,6 +363,7 @@ export interface SelfHostedRelayProbeResult {
 }
 
 export interface PrivateCloudStatusView {
+  pool_nodes?: { id: string; connection_state: string; rtt_ms?: number | null }[];
   enabled: boolean;
   ws_url: string;
   has_key: boolean;

@@ -57,6 +57,9 @@ use crate::server::{RemoteHostBackend, connect_host_to_relay_ws_with_paired_noti
 use crate::ws::try_pop_ws_frame;
 use crate::ws::{WsFrame, client_ws_connect, write_ws_frame};
 
+mod private_pool;
+pub use private_pool::{PrivatePoolHit, connect_private_pool_hit, probe_private_pool_peer};
+
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1055,8 +1058,7 @@ where
     F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 {
     Box::pin(async move {
-        let proxy_client = shared_http_client();
-        let direct_client = direct_http_client();
+        let (proxy_client, direct_client) = private_pool::clients();
         let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
             == crate::system_proxy::NetworkProxyMode::Custom;
         let prefer_direct =
@@ -1794,7 +1796,9 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
         let tel_meta = Arc::clone(&telemetry);
         let mut shut_rx_meta = shut_rx.clone();
         crate::spawn_detached("kuku-self-hosted-meta", async move {
-            let mut iv = tokio::time::interval(Duration::from_secs(60));
+            // 常态延迟从信令 ACK 计算。版本与能力只在启动及每五分钟刷新。
+            let mut iv = tokio::time::interval(Duration::from_secs(300));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = shut_rx_meta.changed() => {
@@ -1806,8 +1810,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         if is_host_power_suspended() {
                             continue;
                         }
-                        let rtt = measure_relay_rtt_ms(&ws_meta).await;
                         let hz_url = format!("{http_base_meta}/healthz");
+                        let started = Instant::now();
                         let hz_opt = send_private_node_resilient(|client| {
                             client.get(&hz_url).timeout(Duration::from_secs(4))
                         })
@@ -1833,8 +1837,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             }
                         }
                         if let Ok(mut t) = tel_meta.write() {
-                            if let Some(r) = rtt {
-                                t.rtt_ms = Some(r);
+                            if !t.signal_online && (ver.is_some() || pk.is_some()) {
+                                t.rtt_ms = Some(private_pool::elapsed_ms(started));
                             }
                             if ver.is_some() {
                                 t.server_version = ver;
@@ -1897,10 +1901,12 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
             let u = host_url.clone();
             let b = Arc::clone(&backend_ws);
             let slot_started_at = Instant::now();
+            let slot_stop = shut_rx_ws.clone();
             crate::spawn_detached("kuku-self-hosted-slot", async move {
                 let _permit = permit;
-                let res =
-                    connect_host_to_relay_ws_with_paired_notify(&u, b, None, Some(paired_tx)).await;
+                let (notify, paired) = tokio::sync::oneshot::channel();
+                let connect = connect_host_to_relay_ws_with_paired_notify(&u, b, None, Some(notify));
+                let res = private_pool::run_slot(connect, slot_stop, paired, paired_tx).await;
                 let _ = done_tx.send(res);
             });
             if fail_backoff_ms == 0
@@ -2079,12 +2085,13 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                 wan_addrs: cur_wan.clone(),
                                 requires_pin: backend_sig.requires_pin(),
                                 targets: backend_sig.list_targets(),
-                                ext: kuku_proto::KrpExtBag::new(),
+                                ext: private_pool::rtt_ext(&tel_sig),
                             },
                         };
                         const SELF_HOSTED_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
                         const SELF_HOSTED_SIGNAL_ACK_TIMEOUT: Duration = Duration::from_secs(35);
 
+                        let mut sent_at = Some(Instant::now());
                         if let Ok(json) = serde_json::to_string(&reg_env)
                             && matches!(
                                 tokio::time::timeout(
@@ -2097,7 +2104,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         {
                             let mut rx_frag: Option<(u8, Vec<u8>)> = None;
                             let mut chunk = [0u8; 4096];
-                            let mut hb_iv = tokio::time::interval(Duration::from_secs(12));
+                            let mut hb_iv = tokio::time::interval(Duration::from_secs(15));
+                            hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             hb_iv.tick().await;
                             let mut hb_ticks: u32 = 0;
                             let mut last_ack_at = Instant::now();
@@ -2148,6 +2156,9 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                         std::sync::atomic::Ordering::SeqCst,
                                                     );
                                                     if let Ok(mut t) = tel_sig.write() {
+                                                        if let Some(at) = sent_at.take() {
+                                                            t.rtt_ms = Some(private_pool::elapsed_ms(at));
+                                                        }
                                                         t.signal_online = true;
                                                         t.last_connected_at_ms = now_epoch_ms();
                                                         t.last_error = None;
@@ -2415,9 +2426,10 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                             wan_addrs: cur_wan.clone(),
                                             targets: Some(backend_sig.list_targets()),
                                         };
-                                        let Ok(hjson) = serde_json::to_string(&hb) else {
+                                        let Ok(hjson) = private_pool::heartbeat_json(&hb, &tel_sig) else {
                                             continue;
                                         };
+                                        sent_at = Some(Instant::now());
                                         if !matches!(
                                             tokio::time::timeout(
                                                 SELF_HOSTED_WS_WRITE_TIMEOUT,
@@ -2514,7 +2526,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
     let tel_ann = Arc::clone(&telemetry);
     let pin_ann = pin_node_for_verify;
     crate::spawn_detached("kuku-self-hosted-announce", async move {
-        let mut iv = tokio::time::interval(Duration::from_secs(12));
+        let mut iv = tokio::time::interval(Duration::from_secs(15));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut fail_backoff_ms = 0u64;
         let mut retry_after: Option<Instant> = None;
         loop {
@@ -2564,12 +2577,10 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         wan_addrs,
                         requires_pin: backend.requires_pin(),
                         targets: backend.list_targets(),
-                        ext: kuku_proto::KrpExtBag::new(),
+                        ext: private_pool::rtt_ext(&tel_ann),
                     };
-                    let announce_url = match clean_key {
-                        Some(ref k) => format!("{http_base}/v1/self-hosted/announce?token={}", percent_encode(k)),
-                        None => format!("{http_base}/v1/self-hosted/announce"),
-                    };
+                    let announce_url = format!("{http_base}/v1/self-hosted/announce");
+                    let started = Instant::now();
                     let announce_err = match send_private_node_resilient(|client| {
                         let mut req = client
                             .post(&announce_url)
@@ -2587,6 +2598,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             retry_after = None;
                             if let Ok(mut t) = tel_ann.write() {
                                 t.announce_ok = true;
+                                t.rtt_ms = Some(private_pool::elapsed_ms(started));
                                 t.last_connected_at_ms = now_epoch_ms();
                                 t.last_error = None;
                             }
@@ -2733,10 +2745,7 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
     }
 
     let http_base = ws_to_http_base(&clean_ws);
-    let url = format!(
-        "{http_base}/v1/self-hosted/punch?token={}",
-        percent_encode(&clean_key)
-    );
+    let url = format!("{http_base}/v1/self-hosted/punch");
     let mut req_ext = kuku_proto::KrpExtBag::new();
     let prioritized_ctrl_addrs = prepare_controller_punch_ext_and_addrs(
         &mut req_ext,
@@ -4341,8 +4350,6 @@ static NEAREST_RELAY_CACHE: OnceLock<
 static CACHED_OFFICIAL_RELAY_CERTS: OnceLock<
     RwLock<Option<(String, Option<String>, Vec<OfficialRelayNodeCert>, Instant)>>,
 > = OnceLock::new();
-static SELF_HOSTED_PUBKEY_CACHE: OnceLock<RwLock<Option<(String, String, Instant)>>> =
-    OnceLock::new();
 
 #[cfg(feature = "cloud")]
 const HEALTHY_ORIGIN_PRIMARY_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
@@ -4601,6 +4608,10 @@ fn cached_official_relay_certs(base_url: &str, max_age: Duration) -> Option<Vec<
 }
 
 fn make_http_client_inner_with_pool(bypass_proxy: bool, pool_max_idle: usize) -> reqwest::Client {
+    make_http_client_for_origin(bypass_proxy, pool_max_idle, false)
+}
+
+fn make_http_client_for_origin(bypass_proxy: bool, pool_max_idle: usize, private: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_millis(4500))
@@ -4610,6 +4621,9 @@ fn make_http_client_inner_with_pool(bypass_proxy: bool, pool_max_idle: usize) ->
         .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
     // Note: reqwest 0.13 in this workspace uses `default-features = false, features = ["json", "rustls"]`
     // without `http2`, so `http2_keep_alive_interval` / `http2_keep_alive_timeout` are cfg-gated out.
+    if private {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if bypass_proxy {
         builder = builder.no_proxy();
     } else {
@@ -4622,6 +4636,9 @@ fn make_http_client_inner_with_pool(bypass_proxy: bool, pool_max_idle: usize) ->
     }
     builder.build().unwrap_or_else(|_| {
         let mut fb = reqwest::Client::builder();
+        if private {
+            fb = fb.redirect(reqwest::redirect::Policy::none());
+        }
         if bypass_proxy {
             fb = fb.no_proxy();
         }
@@ -4720,6 +4737,7 @@ pub fn reset_network_transports() {
 
 #[cfg_attr(not(feature = "cloud"), allow(unused_variables))]
 fn reset_network_transports_inner(reset_ota_clients: bool) {
+    private_pool::reset();
     crate::discovery::invalidate_local_lan_ip_cache();
     crate::system_proxy::invalidate_cache();
     crate::ws::flush_dns_cache();
@@ -9360,54 +9378,7 @@ async fn stream_single_response_to_file(
 }
 
 async fn verify_self_hosted_pubkey_if_pinned(sh: &SelfHostedRelayNode) -> Result<(), String> {
-    let Some(ref expected) = sh.server_pubkey_hex else {
-        return Ok(());
-    };
-    let clean_expected = expected.trim().to_ascii_lowercase();
-    if clean_expected.is_empty() {
-        return Ok(());
-    }
-    let http_base = sh
-        .ws_url
-        .trim()
-        .trim_end_matches('/')
-        .replacen("wss://", "https://", 1)
-        .replacen("ws://", "http://", 1);
-    let cache = SELF_HOSTED_PUBKEY_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read()
-        && let Some((ref base, ref pin_hex, ts)) = *guard
-            && base == &http_base
-                && pin_hex == &clean_expected
-                && ts.elapsed() < Duration::from_secs(60)
-            {
-                return Ok(());
-            }
-    let mut req = shared_http_client()
-        .get(format!("{http_base}/v1/rendezvous/whoami"))
-        .timeout(Duration::from_millis(2500));
-    if let Some(tok) = sh.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header("x-kuku-relay-key", tok);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("self-hosted relay pubkey check failed: {e}"))?;
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let got = body["node_pubkey_hex"]
-        .as_str()
-        .or_else(|| body["server_pubkey_hex"].as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if got != clean_expected {
-        return Err(format!(
-            "self-hosted relay public key mismatch (expected {clean_expected}, got {got})"
-        ));
-    }
-    if let Ok(mut guard) = cache.write() {
-        *guard = Some((http_base, clean_expected, Instant::now()));
-    }
-    Ok(())
+    private_pool::verify_pin(sh).await
 }
 
 /// Measures direct (`no_proxy`) HTTP/HTTPS round-trip latency (ms) to a `kuku-relay` node

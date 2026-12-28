@@ -683,6 +683,8 @@
     "relayLinkModeHttpsStream": "Stream HTTPS (HTTP/2)",
     "relayLinkModeHttpsPoll": "Long-poll HTTPS (contorna proxy)",
     "selfHostedSelectLabel": "Prioridade padrão de relay deste dispositivo",
+    "privateRelayPool": "Grupo de relays privados (automático)",
+    "privateRelayPoolHint": "Use apenas relays confiáveis. Os cinco primeiros endereços WSS distintos com chave ficam em espera simultaneamente. O cliente consulta esses nós para localizar o dispositivo de destino e escolhe a melhor rota disponível.",
     "selfHostedDisabledOpt": "Usar Relay Oficial na WAN",
     "selfHostedOfficialOverrideOpt": "Usar Relay Oficial / Comunitário na WAN (substituir aqui)",
     "relayConnModeAuto": "P2P direto primeiro + fallback Relay Próprio (recomendado)",

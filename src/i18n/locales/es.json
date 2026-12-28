@@ -683,6 +683,8 @@
     "relayLinkModeHttpsStream": "Flujo HTTPS (HTTP/2)",
     "relayLinkModeHttpsPoll": "Sondeo HTTPS (omitir proxy)",
     "selfHostedSelectLabel": "Prioridad de relé predeterminada",
+    "privateRelayPool": "Grupo de relés privados (automático)",
+    "privateRelayPoolHint": "Usa solo relés de confianza. Las primeras cinco direcciones WSS distintas con clave estarán en espera simultáneamente. El cliente buscará el dispositivo de destino en esos nodos y elegirá la mejor ruta disponible.",
     "selfHostedDisabledOpt": "Usar relé oficial en WAN",
     "selfHostedOfficialOverrideOpt": "Usar relé oficial / comunitario en WAN",
     "relayConnModeAuto": "P2P primero + respaldo relé propio (rec.)",

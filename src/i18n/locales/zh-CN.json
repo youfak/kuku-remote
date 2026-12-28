@@ -682,6 +682,8 @@
     "relayLinkModeHttpsStream": "HTTPS 流式链接（HTTP/2）",
     "relayLinkModeHttpsPoll": "HTTPS 长轮询链接（穿透代理）",
     "selfHostedSelectLabel": "本机跨网中继优先策略",
+    "privateRelayPool": "自建节点池（自动择优）",
+    "privateRelayPoolHint": "请只添加可信节点。前 5 个地址不同且已配密钥的 WSS 节点会同时待命。连接时仅向这些节点查询目标设备，自动选择可用的最佳线路。",
     "selfHostedDisabledOpt": "跨网默认走官方验签节点",
     "selfHostedOfficialOverrideOpt": "跨网改走官方 / 社区中继（本机覆盖）",
     "relayConnModeAuto": "P2P 直连优先 + 自建中继保底（推荐）",

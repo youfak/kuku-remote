@@ -683,6 +683,8 @@
     "relayLinkModeHttpsStream": "HTTPS 스트림 (HTTP/2)",
     "relayLinkModeHttpsPoll": "HTTPS 롱 폴링 (프록시 우회)",
     "selfHostedSelectLabel": "이 기기의 기본 릴레이 우선순위",
+    "privateRelayPool": "자체 중계 노드 풀 (자동 선택)",
+    "privateRelayPoolHint": "신뢰할 수 있는 노드만 추가하세요. 키가 설정된 서로 다른 WSS 주소 중 처음 5개에서 동시에 대기합니다. 연결할 때 해당 노드에 대상 기기를 조회하고 사용 가능한 최적 경로를 선택합니다.",
     "selfHostedDisabledOpt": "WAN에서 공식 릴레이 사용",
     "selfHostedOfficialOverrideOpt": "WAN에서 공식 / 커뮤니티 릴레이 사용 (이 기기 재정의)",
     "relayConnModeAuto": "P2P 직접 우선 + 자체 호스팅 릴레이 폴백 (권장)",

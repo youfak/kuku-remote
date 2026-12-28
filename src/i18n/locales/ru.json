@@ -683,6 +683,8 @@
     "relayLinkModeHttpsStream": "Поток HTTPS (HTTP/2)",
     "relayLinkModeHttpsPoll": "Опрос HTTPS (обход прокси)",
     "selfHostedSelectLabel": "Приоритет ретрансляции",
+    "privateRelayPool": "Пул своих ретрансляторов (автовыбор)",
+    "privateRelayPoolHint": "Добавляйте только доверенные узлы. Первые пять разных адресов WSS с ключами одновременно работают в режиме ожидания. Клиент запрашивает целевое устройство у этих узлов и выбирает лучший доступный маршрут.",
     "selfHostedDisabledOpt": "Официальный узел в WAN",
     "selfHostedOfficialOverrideOpt": "Официальный / узел сообщества (для этого устройства)",
     "relayConnModeAuto": "Сначала P2P + резерв свой узел (рек.)",

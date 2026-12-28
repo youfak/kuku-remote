@@ -766,6 +766,7 @@ pub struct RemoteAppState {
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pub standby_sh_telemetry: Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>,
+    pub standby_pool_telemetry: RwLock<Vec<(String, Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>)>>,
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
@@ -2379,6 +2380,7 @@ impl RemoteAppState {
             cloud,
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
+            standby_pool_telemetry: RwLock::new(Vec::new()),
             standby_sh_telemetry: Arc::new(RwLock::new(
                 kuku_remote::SelfHostedStandbyLiveState::default(),
             )),

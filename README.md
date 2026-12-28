@@ -231,6 +231,14 @@ Relays are shared with **encrypted share codes** (`kuku-relay://enc1/…`) and c
 
 ### Cloudflare relay
 
+**Optional private relay pool (native app):** Save trusted WSS relays on both ends and select the automatic private pool in Settings → Network → relay priority. The host registers with up to five distinct keyed endpoints. The controller queries just the target ID in parallel without sending a device PIN. At least one live endpoint must be common to both sides; the manually selected defaults need not match.
+
+The client ranks candidates using both reported and measured RTT, jitter, load and recent failures. Missing metrics use neutral estimates. Direct P2P remains preferred unless overridden. Network failures can move a connection to another eligible relay, using the existing bounded reconnect loop for disconnected sessions. This is not lossless migration. Identity or authorization failures stop connection attempts. The standalone Web controller does not use the pool.
+
+Healthy signals send a heartbeat about every 15 seconds per node instead of also announcing via HTTP. Metadata refreshes every five minutes. Discovery runs on demand with 4–32 s failure backoff. Each additional standby consumes quota.
+
+**Single relay setup:**
+
 1. Follow `cloudflare/README.md` in a revision of [youfak/kuku-relay](https://github.com/youfak/kuku-relay) that contains the Worker and Durable Objects. No VPS is required.
 2. Configure both devices with the same `wss://<worker>.<subdomain>.workers.dev` endpoint and access key, or import the generated `kuku-relay://v1/…` code. **Keep it private:** unlike encrypted share codes, it contains the access key.
 3. Set relay transport to **Auto**, test the key and connect by device code. Temporarily select relay-only routing to test the relay rather than a direct connection. A healthy endpoint alone does not verify pairing.

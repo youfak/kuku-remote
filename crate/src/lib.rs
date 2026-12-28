@@ -26,6 +26,7 @@ pub mod net_profile;
 pub(crate) mod nvenc_abi;
 pub mod p2p;
 pub mod p2p_config;
+pub mod relay_pool;
 #[cfg(feature = "piv")]
 pub mod piv;
 mod piv_software;

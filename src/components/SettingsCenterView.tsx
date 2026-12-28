@@ -71,6 +71,8 @@ import {
 } from "../api/remote";
 import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
+import { PrivateRelayPrioritySelect } from "./PrivateRelayPrioritySelect";
+import { resolveSelfHostedPriority } from "../utils/privateRelayPriority";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
@@ -88,7 +90,7 @@ import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import {
-  OFFICIAL_RELAY_OVERRIDE_ID,
+  PRIVATE_RELAY_POOL_ID,
   type AccountSessionView,
   type AgentHostStatusView,
   type BossKeyStatusView,
@@ -648,6 +650,18 @@ function SettingsDisclosure({ icon: Icon, title, hint, children, defaultOpen, id
       {children}
     </CollapsibleContent>
   </Collapsible>;
+}
+
+function standbyLabel(status: string, t: (key: string) => string): string {
+  switch (status) {
+    case "mobile_controller_only": return t("hosts.selfHostedStandbyMobileOnly");
+    case "online": return t("hosts.selfHostedStandbyOnline");
+    case "degraded": return t("hosts.selfHostedStandbyDegraded");
+    case "paused_lan_only":
+    case "paused_shield": return t("hosts.selfHostedStandbyPaused");
+    case "connecting": return t("hosts.selfHostedStandbyConnecting");
+    default: return t("hosts.selfHostedNotConfiguredShort");
+  }
 }
 
 export function SettingsCenterView(props: SettingsCenterViewProps) {
@@ -4853,17 +4867,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       : isConnecting || isPaused || isMobileOnly
                         ? "#f59e0b"
                         : "var(--text-muted)";
-                  const statusLabel = isMobileOnly
-                    ? t("hosts.selfHostedStandbyMobileOnly")
-                    : isOnline
-                      ? t("hosts.selfHostedStandbyOnline")
-                      : isDegraded
-                        ? t("hosts.selfHostedStandbyDegraded")
-                        : isPaused
-                          ? t("hosts.selfHostedStandbyPaused")
-                          : isConnecting
-                            ? t("hosts.selfHostedStandbyConnecting")
-                            : t("hosts.selfHostedNotConfiguredShort");
+                  const statusLabel = standbyLabel(isMobileOnly ? "mobile_controller_only" : st, t);
                   return (
                     <div
                       style={{
@@ -5252,19 +5256,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                 {/* Per-Device Self-Hosted Relay Priority Selector & Saved Node Cards */}
                 {(() => {
-                  const hasAnySelfHosted = selfHostedNodes.length > 0;
                   const effectiveSelfHostedSelectVal =
-                    !hasAnySelfHosted
-                      ? ""
-                      : selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID
-                        ? OFFICIAL_RELAY_OVERRIDE_ID
-                        : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
-                          ? selectedSelfHostedId
-                          : (selfHostedNodes.find((s) =>
-                              Boolean(s.access_token && s.access_token.trim())
-                            )?.id ??
-                            selfHostedNodes[0]?.id ??
-                            "");
+                    resolveSelfHostedPriority(selectedSelfHostedId, selfHostedNodes);
 
                   const handleUpdateNodeField = (patch: {
                     id: string;
@@ -5311,25 +5304,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
                           {t("hosts.selfHostedSelectLabel")}
                         </span>
-                        <KrSelect
-                          className="kr-input"
-                          ariaLabel={t("hosts.selfHostedSelectLabel")}
-                          value={effectiveSelfHostedSelectVal}
-                          onChange={(val) => setSelectedSelfHostedId(val)}
-                          options={
-                            !hasAnySelfHosted
-                              ? [{ value: "", label: t("hosts.selfHostedDisabledOpt") }]
-                              : [
-                                  ...selfHostedNodes.map((sh) => ({
-                                    value: sh.id,
-                                    label: sh.name,
-                                  })),
-                                  {
-                                    value: OFFICIAL_RELAY_OVERRIDE_ID,
-                                    label: t("hosts.selfHostedOfficialOverrideOpt"),
-                                  },
-                                ]
-                          }
+                        <PrivateRelayPrioritySelect
+                          nodes={selfHostedNodes}
+                          selectedId={selectedSelfHostedId}
+                          onChange={setSelectedSelfHostedId}
+                          t={t}
                         />
                       </div>
 
@@ -5345,6 +5324,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         const hasKey = Boolean(sh.access_token && sh.access_token.trim().length >= 8);
                         const hasPinnedPubkey = Boolean(sh.server_pubkey_hex && sh.server_pubkey_hex.trim());
                         const isDeviceDefault = sh.id === effectiveSelfHostedSelectVal;
+                        const member = effectiveSelfHostedSelectVal === PRIVATE_RELAY_POOL_ID
+                          ? privateCloud?.pool_nodes?.find((n) => n.id === sh.id)
+                          : undefined;
                         const isEditingNode = editingKeyNodeId === sh.id;
                         const probeRes = probeResultsByNodeId[sh.id];
 
@@ -5393,6 +5375,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 >
                                   {sh.name}
                                 </span>
+                                {member && (
+                                  <span style={{ fontSize: 11, color: member.connection_state === "online"
+                                    ? "var(--online-text)" : "var(--text-secondary)" }}>
+                                    {standbyLabel(member.connection_state, t)}
+                                    {typeof member.rtt_ms === "number" && ` · ${member.rtt_ms} ms`}
+                                  </span>
+                                )}
                                 {isDeviceDefault && (
                                   <span
                                     style={{
@@ -13404,7 +13393,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             params.connectionMode
           );
           const created = next.length > 0 ? next[next.length - 1] : undefined;
-          if (created) {
+          if (created && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) {
             setSelectedSelfHostedId(created.id);
           }
           onRefreshAgentStatus();

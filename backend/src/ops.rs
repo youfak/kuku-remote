@@ -34,6 +34,9 @@ use kuku_remote::{
 use crate::active_apk_flavor;
 use crate::{AccountSessionView, AgentHostStatusView, RemoteAppState, current_os_label, save_account};
 
+mod private_pool;
+pub use private_pool::{PRIVATE_RELAY_POOL_ID, PrivatePoolStatus, private_pool_nodes};
+
 #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
 type HostRegistrationTuple = (
     u16,
@@ -2734,7 +2737,7 @@ pub fn standby_cfg_to_relay_node(cfg: StandbySelfHostedConfig) -> SelfHostedRela
 /// - Explicit `Some("__official__")` -> `None` (user explicitly chose Official Relay on this device).
 /// - Else:
 ///   1) matching `explicit_relay_id` in `sh_list` (or `"private-cloud"` -> `standby_sh`), OR
-///   2) saved `ui_preferences.preferred_self_hosted_relay_id` (`"__official__"` -> `None`; else matching `id`), OR
+///   2) saved preference (`"__official__"` -> `None`; `"__pool__"` -> first eligible pool node or `None`), OR
 ///   3) first node in `sh_list` with a non-empty `access_token` (or `sh_list.first().cloned()`), OR
 ///   4) `standby_sh`.
 pub fn resolve_preferred_self_hosted_relay_from_parts(
@@ -2747,6 +2750,9 @@ pub fn resolve_preferred_self_hosted_relay_from_parts(
     if explicit_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
         return None;
     }
+    if explicit_clean == Some(PRIVATE_RELAY_POOL_ID) {
+        return private_pool::candidates(sh_list).into_iter().next();
+    }
     if let Some(req_id) = explicit_clean {
         if req_id == "private-cloud" && standby_sh.is_some() {
             return standby_sh;
@@ -2758,6 +2764,9 @@ pub fn resolve_preferred_self_hosted_relay_from_parts(
     let pref_clean = pref_relay_id.map(str::trim).filter(|s| !s.is_empty());
     if pref_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
         return None;
+    }
+    if pref_clean == Some(PRIVATE_RELAY_POOL_ID) {
+        return private_pool::candidates(sh_list).into_iter().next();
     }
     if let Some(pid) = pref_clean {
         if pid == "private-cloud" && standby_sh.is_some() {
@@ -2783,6 +2792,17 @@ pub fn resolve_preferred_self_hosted_relay(
     state: &RemoteAppState,
     explicit_relay_id: Option<&str>,
 ) -> Option<SelfHostedRelayNode> {
+    if explicit_relay_id.map(str::trim).unwrap_or_default().is_empty()
+        && private_pool::selected(state)
+    {
+        let nodes = private_pool_nodes(state);
+        let workers = state
+            .standby_pool_telemetry
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        return private_pool::status(nodes, &workers, None).0;
+    }
     let sh_list = state
         .self_hosted_relays
         .read()
@@ -3246,6 +3266,8 @@ pub fn remove_self_hosted_relay(
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PrivateCloudStatusView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_nodes: Vec<PrivatePoolStatus>,
     pub enabled: bool,
     pub ws_url: String,
     pub has_key: bool,
@@ -3272,13 +3294,6 @@ pub struct PrivateCloudStatusView {
 }
 
 fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusView {
-    let active_node = resolve_preferred_self_hosted_relay(state, None);
-    let telemetry = state
-        .standby_sh_telemetry
-        .read()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_default();
     let mobile_controller_only =
         crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir);
     #[cfg(feature = "role-agent")]
@@ -3289,6 +3304,35 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
     let shield_paused = state.agent_backend.is_shield_paused();
     #[cfg(not(feature = "role-agent"))]
     let shield_paused = false;
+
+    let (active_node, telemetry, pool_nodes) = if private_pool::selected(state) {
+        let paused = if mobile_controller_only {
+            Some("mobile_controller_only")
+        } else if lan_only {
+            Some("paused_lan_only")
+        } else if shield_paused {
+            Some("paused_shield")
+        } else {
+            None
+        };
+        let workers = state
+            .standby_pool_telemetry
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        private_pool::status(private_pool::configured(state), &workers, paused)
+    } else {
+        let live = state
+            .standby_sh_telemetry
+            .read()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        (
+            resolve_preferred_self_hosted_relay(state, None),
+            live,
+            Vec::new(),
+        )
+    };
 
     let has_key = active_node
         .as_ref()
@@ -3326,6 +3370,7 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
     });
 
     PrivateCloudStatusView {
+        pool_nodes,
         enabled,
         ws_url: active_node
             .as_ref()
@@ -3347,20 +3392,33 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
 }
 
 pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
-    if let Ok(mut guard) = state.standby_sh_shutdown.lock()
-        && let Some(prev) = guard.take()
-    {
+    // 串行替换整组，防止设置变更与防护切换交错后遗留孤立的待命任务。
+    let Ok(mut guard) = state.standby_sh_shutdown.lock() else {
+        return;
+    };
+    if let Some(prev) = guard.take() {
         let _ = prev.send(true);
+    }
+    if let Ok(mut workers) = state.standby_pool_telemetry.write() {
+        workers.clear();
     }
     if let Ok(mut t) = state.standby_sh_telemetry.write() {
         *t = kuku_remote::SelfHostedStandbyLiveState::default();
     }
-    let active_node = resolve_preferred_self_hosted_relay(state, None);
-    let cfg_opt = active_node
-        .as_ref()
-        .and_then(|n| relay_node_to_standby_cfg(n, &state.device_id));
+    let pool_enabled = private_pool::selected(state);
+    let nodes = if pool_enabled {
+        private_pool::configured(state)
+    } else {
+        resolve_preferred_self_hosted_relay(state, None)
+            .into_iter()
+            .collect()
+    };
+    let configs: Vec<_> = nodes
+        .iter()
+        .filter_map(|n| relay_node_to_standby_cfg(n, &state.device_id))
+        .collect();
     if let Ok(mut g) = state.standby_sh_config.write() {
-        *g = cfg_opt.clone();
+        *g = configs.first().cloned();
     }
     #[cfg(feature = "role-agent")]
     {
@@ -3391,7 +3449,7 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
         if !state.agent_backend.is_lan_only_mode()
             && !crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir)
             && !state.agent_backend.is_shield_paused()
-            && let Some(cfg) = cfg_opt
+            && !configs.is_empty()
         {
             let port = if state.agent_backend.krp_port() > 0 {
                 state.agent_backend.krp_port()
@@ -3400,30 +3458,38 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
                     .agent_backend
                     .start_lan_listener(state.agent_backend.preferred_krp_port())
             };
-            let tx = kuku_remote::spawn_private_node_standby_worker_with_telemetry(
-                cfg,
-                kuku_remote::PrivateNodeAnnounceMeta {
-                    node_kind: current_node_kind(),
-                    apk_flavor: Some(active_apk_flavor()),
-                    krp_port: port,
-                },
-                Arc::clone(&state.agent_backend) as Arc<dyn RemoteHostBackend>,
-                Arc::clone(&state.standby_sh_telemetry),
-            );
-            if let Ok(mut guard) = state.standby_sh_shutdown.lock() {
-                *guard = Some(tx);
+            let mut workers = Vec::with_capacity(configs.len());
+            let mut snapshots = Vec::new();
+            for cfg in configs {
+                let telemetry = if pool_enabled {
+                    let live = Arc::new(std::sync::RwLock::new(
+                        kuku_remote::SelfHostedStandbyLiveState::default(),
+                    ));
+                    snapshots.push((
+                        cfg.relay_node_id.clone().unwrap_or_default(),
+                        Arc::clone(&live),
+                    ));
+                    live
+                } else {
+                    Arc::clone(&state.standby_sh_telemetry)
+                };
+                workers.push(kuku_remote::spawn_private_node_standby_worker_with_telemetry(
+                    cfg,
+                    kuku_remote::PrivateNodeAnnounceMeta {
+                        node_kind: current_node_kind(),
+                        apk_flavor: Some(active_apk_flavor()),
+                        krp_port: port,
+                    },
+                    Arc::clone(&state.agent_backend) as Arc<dyn RemoteHostBackend>,
+                    telemetry,
+                ));
             }
+            if let Ok(mut live) = state.standby_pool_telemetry.write() {
+                *live = snapshots;
+            }
+            *guard = private_pool::group_shutdown(workers);
         }
-        #[cfg(not(any(
-            target_os = "android",
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "linux"
-        )))]
-        let _ = cfg_opt;
     }
-    #[cfg(not(feature = "role-agent"))]
-    let _ = cfg_opt;
 }
 
 pub fn get_private_cloud_config(state: &RemoteAppState) -> PrivateCloudStatusView {
