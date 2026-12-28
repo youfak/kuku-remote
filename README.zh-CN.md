@@ -301,6 +301,12 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 **需要覆盖升级**：在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 设置独立的社区签名密钥：`OSS_ANDROID_KEYSTORE_B64`（单行 Base64 编码的密钥库）、`OSS_ANDROID_STORE_PASS`、`OSS_ANDROID_KEY_ALIAS`，以及可选的 `OSS_ANDROID_KEY_PASS`（默认同密钥库密码）。仅 `main` 使用这些密钥生成 `*-community.apk`。保持同一签名和包名并使用不低于原包的版本号。不要提交密钥库或私钥。
 
+**自动重试与独立补包**：全量构建默认使用当前 `main` 的四段 `VERSION`，并核对 Cargo、前端与 Tauri 的基础版本。每六小时的同步任务也检查当前提交是否漏触发。前端失败重试一次；第一轮原生构建结束后，单独检查缺失的目标并补跑一次，macOS 可换另一架构的 Runner 交叉编译。若原任务失败，GitHub 仍可能显示红色，请核对 **Verify packages and publish** 和实际发布附件。
+
+- 在 **Run workflow → main** 选择 `target=all` 全量构建，或选择如 `macos-arm64` 单独补包。仅选平台时，独立发布预发布版，不覆盖最新完整版本。`target=android-only` 会发布三款安卓补包；旧选项 `android_only` 仅生成 Artifacts。
+- 要补齐同一提交的全量构建，选择目标并填写 `base_run`（原全量运行 URL 中 `/runs/` 后的数字，非序号）。仅复用同仓库、同工作流、同 main 提交、未过期的包；不同提交请重新全量构建。所有目标均验收后才标记 latest。缺整个平台会列明预发布缺项，校验和或文件内容不符合要求则阻止发布。
+- [Android 长期签名配置](docs/android-signing.md)：可用 `REQUIRE_ANDROID_SIGNING=true` 禁止临时签名，`OSS_ANDROID_CERT_SHA256` 固定证书。上游同步默认不使用长期密钥，审查上游代码后才能考虑显式开启 `SIGN_SYNC_ANDROID=true`。
+
 社区包不使用上游官方签名或公证凭证。以下下载和验真步骤仅针对**上游官方版**。
 
 前往 **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** 下载（国内推荐高速镜像 **[yc.kukuvm.com](https://yc.kukuvm.com)**）：

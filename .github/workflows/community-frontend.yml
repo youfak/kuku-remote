@@ -1,0 +1,63 @@
+name: Community frontend
+on:
+  workflow_call:
+    inputs:
+      version: {required: true, type: string}
+      web: {required: true, type: boolean}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  KUKU_COMMUNITY_BUILD: "1"
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Build the shared frontend
+        run: |
+          bash scripts/build-web-wasm.sh
+          pnpm install --frozen-lockfile
+          pnpm run i18n:check
+          pnpm run build
+          test -s dist/index.html
+      - name: Build web controller
+        if: ${{ inputs.web }}
+        run: |
+          pnpm run build:web
+          test -s dist-web/index.html
+          node -e "require('node:assert/strict').equal(require('./dist-web/version.json').version, require('node:fs').readFileSync('VERSION', 'utf8').trim())"
+          mkdir -p out
+          tar -czf out/kuku-remote-web.tar.gz -C dist-web .
+          (cd out && sha256sum *.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          overwrite: true
+          name: desktop-frontend
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: ${{ inputs.web }}
+        with:
+          overwrite: true
+          name: kuku-remote-web-v${{ inputs.version }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14

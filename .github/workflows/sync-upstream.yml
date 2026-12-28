@@ -73,15 +73,27 @@ jobs:
 
   packages:
     needs: sync
-    if: needs.sync.outputs.updated == 'true'
+    if: needs.sync.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write
       contents: read
     steps:
-      # GITHUB_TOKEN 推送不会触发普通 push 工作流，显式派发社区构建。
-      - name: Build synchronized main
+      # GITHUB_TOKEN 的 push 不会再触发 push 工作流。每轮同步也检查漏触发的 main。
+      - name: Ensure a full community build exists on main
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run community-build.yml --repo "$GITHUB_REPOSITORY" --ref main -f android_only=false -f upstream_sync=true
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/community-build.yml/runs?branch=main&head_sha=$sha&per_page=100"
+          gh api "$endpoint" --jq '.workflow_runs[] | select(.status != "completed" or .conclusion != "cancelled") | .display_title' > runs.txt
+          if grep -Fxq "Community · all · $sha" runs.txt; then
+            echo "Full build already scheduled for $sha" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh workflow run community-build.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f target=all -f upstream_sync=true
+          echo "Dispatched full community build for main ($sha)" >> "$GITHUB_STEP_SUMMARY"

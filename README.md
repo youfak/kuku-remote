@@ -289,6 +289,12 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 **For in-place updates:** configure a dedicated community keystore under **Settings → Secrets and variables → Actions**: `OSS_ANDROID_KEYSTORE_B64` (single-line Base64), `OSS_ANDROID_STORE_PASS`, `OSS_ANDROID_KEY_ALIAS` and optionally `OSS_ANDROID_KEY_PASS` (defaults to the store password). Only `main` uses these secrets to produce `*-community.apk`. Keep the same signing key and application ID and do not lower the version code. Never commit private keys or keystores.
 
+**Recovery and supplements:** The full workflow checks the four-part `VERSION` against the base Cargo, Tauri and frontend versions. The six-hour sync checks for missed main builds. The frontend and missing native artifacts get one retry; macOS can cross-build on the other runner architecture. See **Verify packages and publish** even if the original attempt is red.
+
+- Choose **Run workflow → main** with `target=all` or just one target such as `macos-arm64`. A single target or `target=android-only` publishes a separate pre-release. Legacy `android_only` produces artifacts only.
+- Supply `base_run` (numeric ID from the original full run URL) to combine the new target with unexpired packages from that exact main SHA and workflow. Otherwise start a new full build. Only verified complete sets become latest. Missing platforms are identified on pre-releases; invalid packages block publication.
+- [Persistent Android signing](docs/android-signing.md): set `REQUIRE_ANDROID_SIGNING=true` to disallow temporary keys. Optionally pin `OSS_ANDROID_CERT_SHA256`. Upstream sync does not use persistent signing secrets unless explicitly trusted via `SIGN_SYNC_ANDROID=true`.
+
 Community builds do not use upstream signing or notarization credentials. The instructions below are for **upstream releases**.
 
 Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** (mainland China mirror: **[yc.kukuvm.com](https://yc.kukuvm.com)**).
