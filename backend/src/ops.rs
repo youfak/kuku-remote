@@ -37,7 +37,10 @@ use crate::{AccountSessionView, AgentHostStatusView, RemoteAppState, current_os_
 mod private_pool;
 mod pool_journal;
 pub use pool_journal::{PoolEvent, PoolJournal};
-pub use private_pool::{PRIVATE_RELAY_POOL_ID, PrivatePoolStatus, private_pool_nodes};
+pub use private_pool::{
+    MIXED_RELAY_POOL_ID, PRIVATE_RELAY_POOL_ID, PrivatePoolStatus, LocalPoolSettings,
+    is_private_pool_id, private_pool_nodes, set_pool_ws_approval, set_pool_node_kind, set_pool_route_policy,
+};
 
 #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
 type HostRegistrationTuple = (
@@ -2752,7 +2755,8 @@ pub fn resolve_preferred_self_hosted_relay_from_parts(
     if explicit_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
         return None;
     }
-    if explicit_clean == Some(PRIVATE_RELAY_POOL_ID) {
+    // 此纯函数不持有本机授权状态，不能仅凭混合池标记启用明文节点。
+    if explicit_clean.is_some_and(is_private_pool_id) {
         return private_pool::candidates(sh_list).into_iter().next();
     }
     if let Some(req_id) = explicit_clean {
@@ -2767,7 +2771,7 @@ pub fn resolve_preferred_self_hosted_relay_from_parts(
     if pref_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
         return None;
     }
-    if pref_clean == Some(PRIVATE_RELAY_POOL_ID) {
+    if pref_clean.is_some_and(is_private_pool_id) {
         return private_pool::candidates(sh_list).into_iter().next();
     }
     if let Some(pid) = pref_clean {
@@ -2794,7 +2798,7 @@ pub fn resolve_preferred_self_hosted_relay(
     state: &RemoteAppState,
     explicit_relay_id: Option<&str>,
 ) -> Option<SelfHostedRelayNode> {
-    if explicit_relay_id.map(str::trim).unwrap_or_default().is_empty()
+    if explicit_relay_id.map(str::trim).is_none_or(|id| id.is_empty() || id == MIXED_RELAY_POOL_ID)
         && private_pool::selected(state)
     {
         let nodes = private_pool_nodes(state);
@@ -3268,6 +3272,10 @@ pub fn remove_self_hosted_relay(
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PrivateCloudStatusView {
+    pub device_binding_key: Option<String>,
+    pub node_kinds: std::collections::BTreeMap<String,String>,
+    pub route_policy: String,
+    pub approved_ws_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_events: Vec<PoolEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3373,7 +3381,16 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
             .and_then(|n| n.server_pubkey_hex.clone())
     });
 
+    let (approved_ws_ids,route_policy,node_kinds) = private_pool::settings_snapshot(state);
     PrivateCloudStatusView {
+        device_binding_key: if kuku_remote::portable::is_read_only_portable() {
+            None
+        } else {
+            kuku_remote::session_pop::relay_device_public_key_hex()
+        },
+        approved_ws_ids,
+        route_policy,
+        node_kinds,
         pool_events: state.pool_journal.lock().map(|j| j.recent(&pool_nodes)).unwrap_or_default(),
         pool_nodes,
         enabled,

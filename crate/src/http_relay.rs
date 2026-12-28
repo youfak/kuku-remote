@@ -119,7 +119,7 @@ impl Tunnel {
         })
     }
 
-    fn request(&self, op: &str, args: &[(&str, u64)]) -> RequestBuilder {
+    fn request(&self, op: &str, args: &[(&str, u64)]) -> io::Result<RequestBuilder> {
         let mut url = self.root.join(op).expect("fixed relay path");
         url.query_pairs_mut().append_pair("role", &self.role);
         for &(key, value) in args {
@@ -131,6 +131,9 @@ impl Tunnel {
         if key.is_none() {
             url.query_pairs_mut().append_pair("token", &self.token);
         }
+        let method = if op == "poll" { "GET" } else { "POST" };
+        let proof = crate::session_pop::RelayProof::prepare(method, url.as_str(), &self.token)
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
         let mut req = if op == "poll" {
             self.client.get(url)
         } else {
@@ -140,12 +143,15 @@ impl Tunnel {
             key.set_sensitive(true);
             req = req.header("x-kuku-relay-key", key);
         }
-        req
+        if let Some(proof) = proof {
+            req = req.header("x-kuku-device-proof", proof.value());
+        }
+        Ok(req)
     }
 
     async fn poll(&self, ack: u64, wait: u64) -> io::Result<Response> {
         let r = self
-            .request("poll", &[("ack", ack), ("wait_ms", wait)])
+            .request("poll", &[("ack", ack), ("wait_ms", wait)])?
             .timeout(Duration::from_millis(wait + 4500))
             .send()
             .await
@@ -238,7 +244,7 @@ impl Tunnel {
 
     async fn send_batch(&self, seq: u64, data: Vec<u8>) -> io::Result<()> {
         let res = self
-            .request("up", &[("seq", seq)])
+            .request("up", &[("seq", seq)])?
             .header("content-type", "application/octet-stream")
             .body(data)
             .send()
@@ -281,11 +287,9 @@ pub(super) async fn connect(
             tracing::debug!("KRP-HTTP channel ended: {e}");
         }
         drop(writer);
-        let _ = tunnel
-            .request("close", &[])
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await;
+        if let Ok(req) = tunnel.request("close", &[]) {
+            let _ = req.timeout(Duration::from_secs(2)).send().await;
+        }
     });
     Ok((WsStream::HttpTunnel(application), Vec::new(), Some(caps)))
 }

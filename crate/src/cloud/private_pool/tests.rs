@@ -25,6 +25,17 @@ fn lookup_requires_matching_identity_and_bounds_load_hints() {
             17,
         )
     };
+    let legacy = parse(json!({"ok":true,"peer":peer(),"relay_load_percent":81}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.load_kind, None);
+    for kind in ["signal_slots", "session_slots"] {
+        let typed =
+            parse(json!({"ok":true,"peer":peer(),"relay_load_percent":81,"relay_load_kind":kind}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(typed.load_kind, Some(kind));
+    }
     let hit = parse(json!({"ok":true,"peer":peer(),"relay_load_percent":81,"host_rtt_ms":19}))
         .unwrap()
         .unwrap();
@@ -37,7 +48,25 @@ fn lookup_requires_matching_identity_and_bounds_load_hints() {
         .unwrap()
         .unwrap();
     assert!(no_hint.load_percent.is_none() && no_hint.host_rtt_ms.is_none());
-    assert!(parse(json!({"ok":true})).unwrap().is_none());
+    for ambiguous in [
+        json!({"ok":true}),
+        json!({"ok":true,"standby_room_waiting":true}),
+        json!({"ok":true,"standby_room_waiting":"false"}),
+    ] {
+        assert!(
+            matches!(parse(ambiguous), Err(error) if error == crate::relay_pool::UNKNOWN_LOOKUP)
+        );
+    }
+    assert!(
+        parse(json!({"ok":true,"standby_room_waiting":false}))
+            .unwrap()
+            .is_none()
+    );
+    let mut offline = peer();
+    offline["online"] = json!(false);
+    assert!(parse(json!({"ok":true,"peer":offline})).unwrap().is_none());
+    offline["device_id"] = json!("other");
+    assert!(parse(json!({"ok":true,"peer":offline})).is_err());
     let mut mismatched = peer();
     mismatched["device_id"] = json!("unknown-host");
     assert!(parse(json!({"ok":true,"peer":mismatched})).is_err());

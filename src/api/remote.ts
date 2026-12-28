@@ -58,6 +58,8 @@ import type {
   PortMappingRuleRuntimeView,
   PortMappingSyncSnapshot,
   PortMappingUpsertInput,
+  PoolNodeKind,
+  PoolRoutePolicy,
   PrivateCloudStatusView,
   RelayConnectionMode,
   RelayLinkMode,
@@ -1545,6 +1547,18 @@ export const remoteApi = {
 
   getPrivateCloudConfig(): Promise<PrivateCloudStatusView> {
     return invoke<PrivateCloudStatusView>("get_private_cloud_config");
+  },
+
+  setPoolWsApproval(nodeId: string, wsUrl: string, approved: boolean): Promise<void> {
+    return invoke<void>("set_pool_ws_approval", { nodeId, wsUrl, approved });
+  },
+
+  setPoolRoutePolicy(policy: PoolRoutePolicy): Promise<void> {
+    return invoke<void>("set_pool_route_policy", { policy });
+  },
+
+  setPoolNodeKind(nodeId: string, wsUrl: string, kind: PoolNodeKind): Promise<void> {
+    return invoke<void>("set_pool_node_kind", { nodeId, wsUrl, kind });
   },
 
   setPrivateCloudConfig(nodeAddr: string, accessKey?: string | null): Promise<PrivateCloudStatusView> {

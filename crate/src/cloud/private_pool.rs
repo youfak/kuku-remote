@@ -282,6 +282,7 @@ pub struct PrivatePoolHit {
     pub host_public_key_hex: Option<String>,
     pub rtt_ms: u64,
     pub load_percent: Option<u8>,
+    pub load_kind: Option<&'static str>,
     pub host_rtt_ms: Option<u64>,
     node: SelfHostedRelayNode,
     peer: Box<SelfHostedPeerSummary>,
@@ -302,11 +303,21 @@ fn parse_hit(
     if !response.ok {
         return Err("private relay lookup failed".into());
     }
-    let Some(mut peer) = response.peer.filter(|p| p.online) else {
-        return Ok(None);
-    };
     let code = kuku_proto::normalize_peer_code(target);
-    let matches = if code.len() == 9 && code.bytes().all(|c| c.is_ascii_digit()) {
+    let nine_digits = code.len() == 9 && code.bytes().all(|c| c.is_ascii_digit());
+    // 旧节点可能未返回等待槽信息。只有明确的离线答复才允许抑制后续查询。
+    let waiting = response
+        .ext
+        .get("standby_room_waiting")
+        .and_then(serde_json::Value::as_bool);
+    let Some(mut peer) = response.peer else {
+        return if nine_digits && waiting == Some(false) {
+            Ok(None)
+        } else {
+            Err(crate::relay_pool::UNKNOWN_LOOKUP.into())
+        };
+    };
+    let matches = if nine_digits {
         derive_peer_code(&peer.device_id) == code
     } else {
         peer.device_id == target
@@ -329,11 +340,27 @@ fn parse_hit(
         }
         key.make_ascii_lowercase();
     }
+    if !peer.online {
+        return if nine_digits && waiting != Some(true) {
+            Ok(None)
+        } else {
+            Err(crate::relay_pool::UNKNOWN_LOOKUP.into())
+        };
+    }
     let number = |name| response.ext.get(name).and_then(serde_json::Value::as_u64);
     Ok(Some(PrivatePoolHit {
         device_id: peer.device_id.clone(),
         host_public_key_hex: peer.public_key_hex.clone(),
         rtt_ms,
+        load_kind: match response
+            .ext
+            .get("relay_load_kind")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("signal_slots") => Some("signal_slots"),
+            Some("session_slots") => Some("session_slots"),
+            _ => None,
+        },
         load_percent: number("relay_load_percent")
             .filter(|v| *v <= 100)
             .map(|v| v as u8),
@@ -350,11 +377,25 @@ pub async fn probe_private_pool_peer(
     node: &SelfHostedRelayNode,
     target: &str,
 ) -> Result<Option<PrivatePoolHit>, String> {
+    match probe_configured_pool_peer(node, target, false).await {
+        Err(error) if error == crate::relay_pool::UNKNOWN_LOOKUP => Ok(None),
+        result => result,
+    }
+}
+
+// 仅显式混合池接受已保存的 WS；绝不将 WSS 地址降级为 WS。
+pub(crate) async fn probe_configured_pool_peer(
+    node: &SelfHostedRelayNode,
+    target: &str,
+    allow_ws: bool,
+) -> Result<Option<PrivatePoolHit>, String> {
     Box::pin(async {
         let mut node = node.clone();
         node.ws_url = kuku_proto::normalize_private_node_ws_url(&node.ws_url)?;
         let url = reqwest::Url::parse(&node.ws_url).map_err(|_| "invalid private relay URL")?;
-        if !(url.scheme() == "wss" || cfg!(test) && node.ws_url.starts_with("ws://127.0.0.1:"))
+        let allowed_plain = url.scheme() == "ws"
+            && (allow_ws || (cfg!(test) && node.ws_url.starts_with("ws://127.0.0.1:")));
+        if !(url.scheme() == "wss" || allowed_plain)
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -377,13 +418,14 @@ pub async fn probe_private_pool_peer(
             controller_addrs: Vec::new(),
             ext: kuku_proto::KrpExtBag::new(),
         };
+        let proof = crate::session_pop::RelayProof::prepare("POST", &lookup, &key)?;
         let started = Instant::now();
         let response = send_private_node_resilient(|client| {
-            client
-                .post(&lookup)
-                .header("x-kuku-relay-key", &key)
-                .timeout(Duration::from_millis(1500))
-                .json(&body)
+            crate::session_pop::attach_relay_key(
+                client.post(&lookup).timeout(Duration::from_millis(1500)).json(&body),
+                &key,
+                proof.as_ref(),
+            )
         })
         .await
         .map_err(|_| "private relay lookup unavailable")?;

@@ -1,13 +1,23 @@
 use super::{RemoteAppState, SelfHostedRelayNode, normalize_self_hosted_relay_node};
 use kuku_remote::SelfHostedStandbyLiveState;
 use std::sync::{Arc, RwLock};
+mod settings;
+pub use settings::LocalPoolSettings;
 
 pub const PRIVATE_RELAY_POOL_ID: &str = "__pool__";
+pub const MIXED_RELAY_POOL_ID: &str = "__pool_mixed__";
+
+pub fn is_private_pool_id(id: &str) -> bool {
+    matches!(id, PRIVATE_RELAY_POOL_ID | MIXED_RELAY_POOL_ID)
+}
 const LIMIT: usize = 5;
 
 pub(super) fn selected(state: &RemoteAppState) -> bool {
     state.ui_preferences.read().is_ok_and(|prefs| {
-        prefs.preferred_self_hosted_relay_id.as_deref() == Some(PRIVATE_RELAY_POOL_ID)
+        prefs
+            .preferred_self_hosted_relay_id
+            .as_deref()
+            .is_some_and(is_private_pool_id)
     })
 }
 
@@ -20,14 +30,32 @@ pub fn private_pool_nodes(state: &RemoteAppState) -> Vec<SelfHostedRelayNode> {
 }
 
 pub(super) fn configured(state: &RemoteAppState) -> Vec<SelfHostedRelayNode> {
+    // 不能因保存了明文地址或显式连接参数就放行，必须由本机选择混合策略。
+    let Ok(preferences) = state.ui_preferences.read() else {
+        return Vec::new();
+    };
+    let mixed = match preferences.preferred_self_hosted_relay_id.as_deref() {
+        Some(MIXED_RELAY_POOL_ID) => true,
+        Some(PRIVATE_RELAY_POOL_ID) => false,
+        _ => return Vec::new(),
+    };
+    drop(preferences);
+    let list = super::list_self_hosted_relays(state);
     state
-        .self_hosted_relays
-        .read()
-        .map(|nodes| candidates(&nodes))
+        .pool_settings
+        .lock()
+        .map(|settings| settings.select(&list, mixed))
         .unwrap_or_default()
 }
 
 pub(super) fn candidates(saved: &[SelfHostedRelayNode]) -> Vec<SelfHostedRelayNode> {
+    candidates_with_policy(saved, None)
+}
+
+fn candidates_with_policy(
+    saved: &[SelfHostedRelayNode],
+    policy: Option<(&LocalPoolSettings, bool)>,
+) -> Vec<SelfHostedRelayNode> {
     let mut endpoints = Vec::with_capacity(LIMIT);
     let mut result = Vec::with_capacity(LIMIT);
     for entry in saved {
@@ -38,7 +66,9 @@ pub(super) fn candidates(saved: &[SelfHostedRelayNode]) -> Vec<SelfHostedRelayNo
             continue;
         };
         if node.access_token.is_none()
-            || !node.ws_url.starts_with("wss://")
+            || policy.is_some_and(|(p, _)| !p.accepts_kind(&node))
+            || !(node.ws_url.starts_with("wss://")
+                || policy.is_some_and(|(p, mixed)| mixed && p.contains(&node)))
             || node.ws_url.contains(['@', '\\', '?', '#'])
             || node.ws_url.chars().any(char::is_whitespace)
         {
@@ -57,13 +87,115 @@ pub(super) fn candidates(saved: &[SelfHostedRelayNode]) -> Vec<SelfHostedRelayNo
         {
             continue;
         }
-        endpoints.push(url);
-        result.push(node);
-        if result.len() == LIMIT {
-            break;
+        // 只有固定了相同的非空服务器公钥才视为同一身份；同 IP 不同端口可独立部署。
+        if let Some(pin) = node.server_pubkey_hex.as_deref().filter(|s| !s.is_empty())
+            && let Some(index) = result.iter().position(|other| {
+                other
+                    .server_pubkey_hex
+                    .as_deref()
+                    .is_some_and(|key| key.eq_ignore_ascii_case(pin))
+            })
+        {
+            if url.scheme() == "wss" && endpoints[index].scheme() == "ws" {
+                endpoints[index] = url;
+                result[index] = node;
+            }
+            continue;
+        }
+        if result.len() < LIMIT {
+            endpoints.push(url);
+            result.push(node);
         }
     }
     result
+}
+
+fn update(
+    state: &RemoteAppState,
+    change: impl FnOnce(&mut LocalPoolSettings, &[SelfHostedRelayNode]) -> Result<(), String>,
+) -> Result<(), String> {
+    {
+        let nodes = state
+            .self_hosted_relays
+            .read()
+            .map_err(|_| "节点列表不可用")?;
+        let mut settings = state.pool_settings.lock().map_err(|_| "节点池策略不可用")?;
+        let mut next = settings.clone();
+        next.retain(&nodes);
+        change(&mut next, &nodes)?;
+        next.save(&state.data_dir)?;
+        *settings = next;
+    }
+    if selected(state) {
+        super::reconfigure_private_cloud_standby(state);
+    }
+    Ok(())
+}
+
+fn saved<'a>(
+    nodes: &'a [SelfHostedRelayNode],
+    id: &str,
+    url: &str,
+) -> Result<&'a SelfHostedRelayNode, String> {
+    nodes
+        .iter()
+        .find(|n| n.id == id && n.ws_url == url)
+        .ok_or_else(|| "节点已变更，请刷新后重试".into())
+}
+
+pub fn set_pool_ws_approval(
+    state: &RemoteAppState,
+    id: &str,
+    url: &str,
+    approved: bool,
+) -> Result<(), String> {
+    update(state, |s, nodes| {
+        let n = saved(nodes, id, url)?;
+        if !n.ws_url.starts_with("ws://") {
+            return Err("只允许授权已保存的 WS 节点".into());
+        }
+        if approved {
+            let _ = kuku_proto::validate_self_hosted_access_key(n.access_token.as_deref())?;
+        }
+        s.set(n, approved);
+        Ok(())
+    })
+}
+
+pub fn set_pool_node_kind(
+    state: &RemoteAppState,
+    id: &str,
+    url: &str,
+    kind: &str,
+) -> Result<(), String> {
+    update(state, |s, nodes| s.set_kind(saved(nodes, id, url)?, kind))
+}
+
+pub fn set_pool_route_policy(state: &RemoteAppState, policy: &str) -> Result<(), String> {
+    update(state, |s, _| s.set_policy(policy))
+}
+
+pub(super) fn settings_snapshot(
+    state: &RemoteAppState,
+) -> (
+    Vec<String>,
+    String,
+    std::collections::BTreeMap<String, String>,
+) {
+    let nodes = super::list_self_hosted_relays(state);
+    let Ok(s) = state.pool_settings.lock() else {
+        return Default::default();
+    };
+    let approved = nodes
+        .iter()
+        .filter(|n| s.contains(n))
+        .map(|n| n.id.clone())
+        .collect();
+    let kinds = nodes
+        .iter()
+        .map(|n| (n.id.clone(), s.kind(n).to_owned()))
+        .collect();
+    (approved, s.policy().to_string(), kinds)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -167,6 +299,102 @@ mod tests {
             link_mode: None,
             updated_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn hybrid_policy_is_per_device_filters_before_limit_and_excludes_unclassified() {
+        let mut settings = LocalPoolSettings::default();
+        let list = [
+            node("a", "wss://a.example"),
+            node("b", "wss://b.example"),
+            node("c", "ws://c.example"),
+        ];
+        settings.set_kind(&list[0], "vps").unwrap();
+        settings.set_kind(&list[1], "cloudflare").unwrap();
+        settings.set_policy("cloudflare_only").unwrap();
+        assert_eq!(settings.select(&list, true)[0].id, "b");
+        assert_eq!(settings.select(&list, true).len(), 1);
+        settings.set_policy("vps_only").unwrap();
+        assert_eq!(settings.select(&list, true).len(), 1);
+        settings.set_kind(&list[2], "vps").unwrap();
+        assert_eq!(settings.select(&list, true).len(), 1);
+        settings.set(&list[2], true);
+        assert_eq!(settings.select(&list, true).len(), 2);
+        assert_eq!(settings.select(&list, false).len(), 1);
+        assert_eq!(LocalPoolSettings::default().select(&list, true).len(), 2);
+        assert!(settings.set_policy("bogus").is_err());
+    }
+
+    #[test]
+    fn mixed_pool_is_opt_in_and_does_not_rewrite_endpoints() {
+        let mut unkeyed = node("missing", "ws://missing.example:17690");
+        unkeyed.access_token = None;
+        let list = vec![
+            node("secure", "wss://secure.example"),
+            node("a", "ws://a.example:17690"),
+            node("dup", "ws://a.example:17690"),
+            unkeyed,
+            node("b", "ws://b.example:17690"),
+            node("c", "ws://c.example:17690"),
+            node("d", "ws://d.example:17690"),
+            node("extra", "ws://e.example:17690"),
+        ];
+        assert_eq!(candidates(&list).len(), 1);
+        let grants = LocalPoolSettings::default();
+        assert_eq!(grants.select(&list, true).len(), 1);
+        let mut grants = grants;
+        for n in &list[1..] {
+            grants.set(n, true);
+        }
+        let mixed = grants.select(&list, true);
+        assert_eq!(
+            mixed.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["secure", "a", "b", "c", "d"]
+        );
+        assert!(mixed[0].ws_url.starts_with("wss://"));
+        assert!(mixed[1].ws_url.starts_with("ws://"));
+        assert!(!is_private_pool_id("__official__"));
+    }
+
+    #[test]
+    fn private_pool_rejects_stale_or_revoked_ws_grants() {
+        let a = node("a", "ws://a.example:17690");
+        let mut grants = LocalPoolSettings::default();
+        grants.set(&a, true);
+        assert!(grants.contains(&a));
+        for changed in [
+            node("a", "ws://other.example:17690"),
+            node("b", "ws://a.example:17690"),
+            SelfHostedRelayNode {
+                updated_at_ms: 1,
+                ..a.clone()
+            },
+            SelfHostedRelayNode {
+                access_token: Some("replacement-test-token".into()),
+                ..a.clone()
+            },
+        ] {
+            assert!(!grants.contains(&changed));
+        }
+        assert!(candidates(std::slice::from_ref(&a)).is_empty());
+        grants.set(&a, false);
+        assert!(!grants.contains(&a));
+    }
+
+    #[test]
+    fn private_pool_prefers_tls_for_duplicate_pins_without_merging_distinct_ports() {
+        let mut a = node("plain", "ws://a.example:17690");
+        let mut b = node("secure", "wss://tls.example");
+        a.server_pubkey_hex = Some("ab".repeat(32));
+        b.server_pubkey_hex = Some("AB".repeat(32));
+        let mut grants = LocalPoolSettings::default();
+        grants.set(&a, true);
+        let nodes = [a, node("other", "wss://tls.example:17691"), b];
+        let selected = grants.select(&nodes, true);
+        assert_eq!(
+            selected.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["secure", "other"]
+        );
     }
 
     #[test]

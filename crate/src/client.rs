@@ -2134,6 +2134,8 @@ enum OutboundItem {
 
 struct ActiveFileTransferGuard<'a>(&'a std::sync::atomic::AtomicUsize);
 
+mod interactive;
+
 impl Drop for ActiveFileTransferGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -2848,6 +2850,7 @@ pub struct KrpRemoteClient {
     pub transport_kind: TransportPathKind,
     pub handshake_rtt_ms: u32,
     live_rtt_ms: AtomicU32,
+    accepted_video_bytes: AtomicU64,
     udp_active: Arc<AtomicBool>,
     pure_tile_lite_active: Arc<AtomicBool>,
     viewer_sends_acks: Arc<AtomicBool>,
@@ -4803,8 +4806,16 @@ impl KrpRemoteClient {
                 while let Ok(ready_hi) = high_rx.try_recv() {
                     enqueue_client_item(&mut frame_sched, ready_hi);
                 }
-                while let Ok(ready_lo) = rx.try_recv() {
+                // P4 生产者持续入队时不能无限抽取普通队列，先让已到达的按键出队。
+                for _ in 0..32 {
+                    if !high_rx.is_empty() {
+                        break;
+                    }
+                    let Ok(ready_lo) = rx.try_recv() else { break };
                     enqueue_client_item(&mut frame_sched, ready_lo);
+                }
+                while let Ok(ready_hi) = high_rx.try_recv() {
+                    enqueue_client_item(&mut frame_sched, ready_hi);
                 }
                 let next_item = if let Some(item) = stashed_high.take() {
                     Some(item)
@@ -5243,6 +5254,7 @@ impl KrpRemoteClient {
             transport_kind,
             handshake_rtt_ms,
             live_rtt_ms: AtomicU32::new(handshake_rtt_ms.clamp(1, 5000)),
+            accepted_video_bytes: AtomicU64::new(0),
             udp_active: Arc::clone(&udp_active),
             pure_tile_lite_active: Arc::new(AtomicBool::new(false)),
             viewer_sends_acks: Arc::clone(&viewer_sends_acks),
@@ -7533,6 +7545,9 @@ impl KrpRemoteClient {
                                                 ext_pkt.ext_id,
                                                 &ext_pkt.payload,
                                             );
+                                            if is_tile {
+                                                client_reader.note_video_payload(ext_pkt.payload.len());
+                                            }
                                         } else if let Some(slot_store) =
                                             client_reader.frames_for_slot(source_id)
                                         {
@@ -7540,6 +7555,9 @@ impl KrpRemoteClient {
                                                 ext_pkt.ext_id,
                                                 &ext_pkt.payload,
                                             );
+                                            if is_tile {
+                                                client_reader.note_video_payload(ext_pkt.payload.len());
+                                            }
                                         }
                                     }
                                 }
@@ -9766,8 +9784,9 @@ impl KrpRemoteClient {
             let mut buf = vec![0u8; APK_UPLOAD_CHUNK_BYTES];
             let mut offset = 0u64;
             loop {
+                let limit = self.interactive_file_chunk_limit(buf.len()).await;
                 let n = file
-                    .read(&mut buf)
+                    .read(&mut buf[..limit])
                     .map_err(|e| format!("chunk read failed: {e}"))?;
                 if n == 0 {
                     break;
@@ -12631,7 +12650,8 @@ impl KrpRemoteClient {
                 .map_err(|e| format!("unable to create local file {}: {e}", temp_dest.display()))?;
             let mut offset = 0u64;
             while offset < total_bytes {
-                let len = ((total_bytes - offset).min(APK_UPLOAD_CHUNK_BYTES as u64)) as u32;
+                let limit = self.interactive_file_chunk_limit(APK_UPLOAD_CHUNK_BYTES).await;
+                let len = ((total_bytes - offset).min(limit as u64)) as u32;
                 let msg = self
                     .call_rpc(
                         KrpRpcRequest::DownloadFileChunk {
@@ -14814,6 +14834,9 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
                 hybrid_prefix,
                 annex_b: Arc::new(body.to_vec()),
             });
+            if stored {
+                client.note_video_payload(body.len());
+            }
             return stored
                 && (hdr.keyframe
                     || (slot_store.has_decodable_initial_frame()
@@ -14825,6 +14848,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
                 decode_video_packet_with_state(bin, slot_prev.as_ref().map(|a| a.as_ref()))
             {
                 slot_store.store(decoded);
+                client.note_video_payload(body.len());
                 return true;
             } else if matches!(
                 hdr.codec,
@@ -14870,6 +14894,9 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
             hybrid_prefix,
             annex_b: Arc::new(body.to_vec()),
         });
+        if stored {
+            client.note_video_payload(body.len());
+        }
         let did_progress = stored
             && (hdr.keyframe
                 || (client.frames.has_decodable_initial_frame()
@@ -14897,6 +14924,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
         let dec_tenths = (t_dec.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
         client.decode_tenths_ms.store(dec_tenths, Ordering::Relaxed);
         client.frames.store(decoded);
+        client.note_video_payload(body.len());
         let ack = client.enrich_ack(VideoFrameAck {
             acked_seq: hdr.seq,
             flags: 0,

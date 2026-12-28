@@ -219,6 +219,93 @@ pub fn current_device_session_jkt() -> String {
     ensure_session_key(None).jkt
 }
 
+/// 用户显式绑定设备时只展示公钥。只读便携模式没有跨重启固定的身份。
+pub fn relay_device_public_key_hex() -> Option<String> {
+    if crate::portable::is_read_only_portable() {
+        return None;
+    }
+    let key = ensure_session_key(None);
+    let persisted = load_seed_from_file(&key.source_dir?.join(SESSION_POP_KEY_FILENAME))?;
+    (persisted == key.seed).then(|| hex_encode(&key.pubkey_bytes))
+}
+
+pub(crate) fn is_bound_relay_key(token: &str) -> bool {
+    token.strip_prefix("krb_").is_some_and(|suffix| {
+        suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+// 不持有原始访问密钥。每次真正发出请求时独立生成 nonce（包括代理重试）。
+pub(crate) struct RelayProof {
+    prefix: String,
+    token_hash: String,
+}
+
+impl RelayProof {
+    pub(crate) fn prepare(method: &str, endpoint: &str, token: &str) -> Result<Option<Self>, &'static str> {
+        use sha2::{Digest, Sha256};
+        if !is_bound_relay_key(token) {
+            return Ok(None);
+        }
+        if crate::portable::is_read_only_portable() {
+            return Err("bound relay needs a persistent device key");
+        }
+        let url = reqwest::Url::parse(endpoint).map_err(|_| "invalid private relay URL")?;
+        if !matches!(url.scheme(), "https" | "wss")
+            || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+            || !matches!(method, "GET" | "POST")
+            || !(url.path().starts_with("/v1/relay/") || url.path().starts_with("/v1/relay-http/")
+                || url.path().starts_with("/v1/self-hosted/") || url.path() == "/v1/rendezvous/whoami")
+        {
+            return Err("bound relay requires a trusted HTTPS/WSS endpoint");
+        }
+        let mut host = url.host_str().ok_or("missing private relay host")?.to_ascii_lowercase();
+        if let Some(port) = url.port() {
+            host.push_str(&format!(":{port}"));
+        }
+        let trusted = crate::cloud::is_trusted_local_self_hosted_authority(&format!("wss://{host}"))
+            || (url.port().is_none() && crate::cloud::is_trusted_local_self_hosted_authority(&format!("wss://{host}:443")));
+        if !trusted {
+            return Err("untrusted bound relay endpoint");
+        }
+        let query = without_relay_token(url.query().unwrap_or_default());
+        Ok(Some(Self {
+            prefix: format!("kuku-device-v1\n{method}\n{host}\n{}\n{query}", url.path()),
+            token_hash: hex_encode(&Sha256::digest(token.as_bytes())),
+        }))
+    }
+
+    fn sign(&self, key: &CachedSessionKey, seconds: u64, nonce: &str) -> String {
+        let input = format!("{}\n{seconds}\n{nonce}\n{}", self.prefix, self.token_hash);
+        let signature = SigningKey::from_bytes(&key.seed).sign(input.as_bytes());
+        format!("{seconds}.{nonce}.{}", hex_encode(&signature.to_bytes()))
+    }
+
+    pub(crate) fn value(&self) -> String {
+        let mut nonce = [0_u8; 16];
+        rand::rng().fill_bytes(&mut nonce);
+        self.sign(&ensure_session_key(None), crate::cloud::now_epoch_ms() / 1000, &hex_encode(&nonce))
+    }
+}
+
+pub(crate) fn without_relay_token(query: &str) -> String {
+    query.split('&')
+        .filter(|pair| pair.split('=').next() != Some("token"))
+        .collect::<Vec<_>>().join("&")
+}
+
+/// 不在请求构造器中复用已签过的证明；普通共享密钥/krd_ 请求不加证明。
+pub(crate) fn attach_relay_key(
+    request: reqwest::RequestBuilder, token: &str, proof: Option<&RelayProof>,
+) -> reqwest::RequestBuilder {
+    let req = request.header("x-kuku-relay-key", token);
+    if let Some(proof) = proof {
+        req.header("x-kuku-device-proof", proof.value())
+    } else {
+        req
+    }
+}
+
 /// Generates a compact unique `jti` token without heap-heavy formatting.
 fn next_dpop_jti() -> String {
     let seq = JTI_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -379,6 +466,54 @@ fn has_cloud_minted_relay_ticket(query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_device_proof_signs_exact_route_and_preserves_query_encoding() {
+        use sha2::{Digest, Sha256};
+        let token = format!("krb_{}", "a".repeat(64));
+        crate::cloud::register_trusted_self_hosted_ws_urls(["wss://proof-test.invalid:8443"]);
+        let target = format!(
+            "wss://Proof-Test.invalid:8443/v1/relay/test?role=controller&token={token}&name=A%20B&foo=1"
+        );
+        let proof = RelayProof::prepare("GET", &target, &token).unwrap().unwrap();
+        let key = build_cached_from_seed([7; 32], None);
+        let stamp = 1_798_000_000;
+        let nonce = "12".repeat(16);
+        let header = proof.sign(&key, stamp, &nonce);
+        let signature = header.strip_prefix(&format!("{stamp}.{nonce}.")).unwrap();
+        assert_eq!(signature.len(), 128);
+        let sig = ed25519_dalek::Signature::from_slice(&hex_decode_vec(signature).unwrap()).unwrap();
+        let input = format!(
+            "kuku-device-v1\nGET\nproof-test.invalid:8443\n/v1/relay/test\nrole=controller&name=A%20B&foo=1\n{stamp}\n{nonce}\n{}",
+            hex_encode(&Sha256::digest(token.as_bytes()))
+        );
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&key.pubkey_bytes).unwrap();
+        vk.verify_strict(input.as_bytes(), &sig).unwrap();
+        assert!(vk.verify_strict(input.replace("GET", "POST").as_bytes(), &sig).is_err());
+        assert!(!header.contains(&token));
+    }
+
+    #[test]
+    fn relay_device_proof_is_opt_in_and_rejects_untrusted_or_plaintext_hosts() {
+        let bound = format!("krb_{}", "b".repeat(64));
+        let legacy = format!("krd_{}", "b".repeat(64));
+        let url = "https://proof-default.invalid/v1/self-hosted/punch";
+        for key in [&legacy[..], "test-shared-key", "krb_short"] {
+            assert!(RelayProof::prepare("POST", url, key).unwrap().is_none());
+        }
+        assert!(RelayProof::prepare("POST", "https://never-trusted.invalid/v1/self-hosted/punch", &bound).is_err());
+        crate::cloud::register_trusted_self_hosted_ws_urls(["wss://proof-default.invalid:443"]);
+        let proof = RelayProof::prepare("POST", url, &bound).unwrap().unwrap();
+        assert_eq!(proof.prefix, "kuku-device-v1\nPOST\nproof-default.invalid\n/v1/self-hosted/punch\n");
+        for endpoint in [
+            "http://proof-default.invalid/v1/self-hosted/punch",
+            "ws://proof-default.invalid/v1/relay/link",
+            "https://proof-default.invalid/admin/api/status",
+            "https://proof-default.invalid:444/v1/self-hosted/punch",
+        ] {
+            assert!(RelayProof::prepare("POST", endpoint, &bound).is_err());
+        }
+    }
 
     #[test]
     fn session_key_persists_across_reloads_in_temp_dir() {

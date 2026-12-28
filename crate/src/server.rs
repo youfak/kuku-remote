@@ -21724,6 +21724,7 @@ pub(crate) struct VideoQosController {
     mild_overuse_streak: u8,
     congested_streak: u8,
     telemetry_delay_streak: u8,
+    codec_bound_samples: u8,
     in_active_congestion: bool,
     severe_cut_in_burst: bool,
     ratio_good_samples: u8,
@@ -21910,6 +21911,7 @@ impl VideoQosController {
             mild_overuse_streak: 0,
             congested_streak: 0,
             telemetry_delay_streak: 0,
+            codec_bound_samples: 0,
             in_active_congestion: false,
             severe_cut_in_burst: false,
             ratio_good_samples: 0,
@@ -22333,6 +22335,7 @@ impl VideoQosController {
         self.mild_overuse_streak = 0;
         self.congested_streak = 0;
         self.telemetry_delay_streak = 0;
+        self.codec_bound_samples = 0;
         self.in_active_congestion = false;
         self.severe_cut_in_burst = false;
         self.ratio_good_samples = 0;
@@ -24156,7 +24159,27 @@ impl VideoQosController {
             }
         }
         let dynamic_screen = self.recent_encode_times.len() > 2;
-        let eff_queue_ms = queue_delay_ms.max(render_bloat_ms);
+        let private_auto = self.preset == StreamQualityPreset::Auto
+            && self.link_profile == QosLinkProfile::PrivateCloudRelay;
+        // ACK 包含接收端显示等待。网络队列很短、无丢包且解码端积压时，先控帧，
+        // 不因纯解码耗时反复下砍链路带宽。实际网络压力出现立即交回拥塞控制器。
+        let codec_cost_ms = (f64::from(self.ewma_encode_tenths_ms) / 10.0).max(render_bloat_ms);
+        let codec_bound = private_auto
+            && self.is_fps_dynamic()
+            && !is_live_udp_loss
+            && queue_delay_ms < 25.0
+            && inst_queue_delay_ms < 35.0
+            && codec_cost_ms > (1200.0 / f64::from(self.fps_cap.clamp(1, 144))).max(30.0);
+        self.codec_bound_samples = if codec_bound {
+            self.codec_bound_samples.saturating_add(1)
+        } else {
+            0
+        };
+        let eff_queue_ms = if codec_bound {
+            queue_delay_ms
+        } else {
+            queue_delay_ms.max(render_bloat_ms)
+        };
 
         if eff_queue_ms >= 100.0 {
             self.high_queue_delay_since.get_or_insert(now);
@@ -24275,7 +24298,8 @@ impl VideoQosController {
                 && !trigger_congested
                 && cond_mild
                 && self.mild_overuse_streak >= 2;
-            let is_normal = !trigger_congested
+            let is_normal = !codec_bound
+                && !trigger_congested
                 && !trigger_mild
                 && eff_queue_ms < 25.0
                 && delay_gradient_ms <= 0.6;
@@ -24512,13 +24536,8 @@ impl VideoQosController {
                 self.in_active_congestion = false;
             }
 
-            // Resolution cap maintenance & upward-only ladder in normal `Auto` (`!data_saver`):
-            // - When `data_saver == false`, `StreamQualityPreset::Auto` NEVER dynamically downscales
-            //   spatial resolution mid-session across `LanDirect`, `PrivateCloudRelay`, `WanP2pDirect`,
-            //   or `OfficialRelay`. Congestion is absorbed strictly via Bitrate (QP) + FPS balancing
-            //   (`fps_cap -> 45 -> 30 -> 20 -> 15 -> 10`) + 110ms static refinement. Lower starting
-            //   caps (e.g. explicit narrowband relay init `<= 4.5 Mbps` or prior `Data Saver`) may
-            //   still promote upward (`720 -> 1080 -> 1440 -> native`) once bandwidth recovers.
+            // 普通 Auto 优先调码率、帧率。仅自建中继持续严重排队且已达低帧率时，
+            // 才允许无手动分辨率设置的 Auto 临时降至 720p；恢复沿用原回升阶梯。
             // - `Data Saver` (`data_saver == true`) caps spatial height at `<= 1080p` and retains
             //   `1080p -> 720p` step-down when `cur_bps < 1.35 Mbps` sustained >= 4s (plus
             //   `720p -> 1080p` recovery).
@@ -24567,15 +24586,23 @@ impl VideoQosController {
                 let mut demoted_this_ack = false;
                 let hold_for_slow_start = self.in_slow_start && !self.in_active_congestion;
 
-                // Never dynamically downscale spatial resolution mid-session when `!data_saver`.
-                if !self.data_saver || hold_for_slow_start {
+                let emergency = private_auto
+                    && self.manual_max_height_px.is_none()
+                    && !self.want_yuv444
+                    && self.current_fps <= 20
+                    && queue_delay_ms >= 150.0
+                    && inst_queue_delay_ms >= 100.0
+                    && render_bloat_ms < 34.0
+                    && dynamic_screen;
+                if (!self.data_saver && !emergency) || hold_for_slow_start {
                     self.res_demote_cond_since = None;
                 } else if self.auto_res_cap_px >= 1080 && (source_short == 0 || source_short > 720)
                 {
                     let demote_720_bps = 1_350_000.0 * eff_codec;
                     if cur_bps < demote_720_bps {
                         let since = *self.res_demote_cond_since.get_or_insert(now);
-                        if now.saturating_duration_since(since) >= Duration::from_secs(4) {
+                        let hold_seconds = if self.data_saver { 4 } else { 6 };
+                        if now.saturating_duration_since(since) >= Duration::from_secs(hold_seconds) {
                             self.auto_res_cap_px = 720;
                             self.res_demote_cond_since = None;
                             self.res_promote_eligible_since = None;
@@ -24703,6 +24730,12 @@ impl VideoQosController {
                 fps_cap.min(30)
             } else {
                 fps_cap
+            };
+            let eff_cap = if self.codec_bound_samples >= 3 {
+                let sustainable = (900.0 / codec_cost_ms).floor() as u32;
+                sustainable.clamp(Self::MIN_INTERACTIVE_FPS.min(eff_cap), eff_cap)
+            } else {
+                eff_cap
             };
             let cur_bps = if self.preset == StreamQualityPreset::Auto {
                 self.effective_auto_target_bps()
@@ -32866,6 +32899,31 @@ mod tests {
             (12_000_000..=26_000_000).contains(&bps),
             "expected BBR-governed bitrate ~14.8-22 Mbps on saturated Wi-Fi LAN, got {bps}"
         );
+    }
+
+    #[test]
+    fn private_pool_qos_codec_pressure_limits_fps_without_network_penalties() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_link_profile(QosLinkProfile::PrivateCloudRelay);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        qos.update_source_resolution(1920, 1080);
+        qos.apply_quality_preset(StreamQualityPreset::Auto, None, None);
+        qos.record_stage_timings(10, 500);
+        let t = Instant::now();
+        for seq in 1..=6 {
+            let at = t + Duration::from_millis(u64::from(seq) * 50);
+            qos.record_frame_enqueued(seq, 4096, true, at);
+            qos.on_ack(VideoFrameAck {
+                acked_seq: seq,
+                render_delay_ms: 4,
+                ..Default::default()
+            }, at + Duration::from_millis(20));
+        }
+        assert!(qos.codec_bound_samples >= 3);
+        assert!(qos.current_fps <= 18);
+        assert!(!qos.in_active_congestion);
+        assert!(qos.last_congestion_cut_at.is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::{Observation, SelfHostedRelayNode};
+use super::{Observation, RoutePolicy, SelfHostedRelayNode};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -15,9 +15,11 @@ pub struct PoolHealth {
     pub host_rtt_ms: Option<u64>,
     pub jitter_ms: u64,
     pub load_percent: Option<u8>,
+    pub load_kind: Option<&'static str>,
     pub failures: u32,
     pub retry_ms: u64,
     pub score: Option<u64>,
+    pub video_kbps: Option<u64>,
 }
 
 pub(super) type Key = [u8; 32];
@@ -44,15 +46,49 @@ pub(super) fn key(node: &SelfHostedRelayNode) -> Key {
 struct Health {
     last_event: Option<Instant>,
     version: u64,
+    throughput: Option<Throughput>,
     rtt: Option<u64>,
     host: Option<u64>,
     load: Option<u8>,
+    load_kind: Option<&'static str>,
     jitter: u64,
     failures: u32,
     failed: Option<Instant>,
     retry: Option<Instant>,
     half_open: bool,
     rejected: bool,
+}
+
+/// 只使用正在传输的视频实测值；不主动下载测速文件，不把短暂峰值当作可用带宽。
+#[derive(Clone, Copy)]
+struct Throughput {
+    last: Instant,
+    kbps: u64,
+    windows: u8,
+}
+
+impl Throughput {
+    fn update(previous: Option<Self>, now: Instant, kbps: u64) -> Self {
+        let Some(prev) = previous
+            .filter(|sample| now.saturating_duration_since(sample.last) <= Duration::from_secs(60))
+        else {
+            return Self {
+                last: now,
+                kbps,
+                windows: 1,
+            };
+        };
+        Self {
+            last: now,
+            kbps: (prev.kbps * 3 + kbps.min(prev.kbps.saturating_mul(2))) / 4,
+            windows: prev.windows.saturating_add(1),
+        }
+    }
+
+    fn sustained(self, now: Instant) -> Option<u64> {
+        (self.windows >= 2 && now.saturating_duration_since(self.last) <= Duration::from_secs(180))
+            .then_some(self.kbps)
+    }
 }
 
 impl Health {
@@ -95,7 +131,13 @@ impl Health {
     }
     fn score(&self, now: Instant, rtt: u64) -> u64 {
         let local = (rtt + self.rtt.unwrap_or(rtt)) / 2;
-        let load = u64::from(self.load.unwrap_or(50));
+        // 信令槽位数不等于转发容量。只在接近上限时增加压力惩罚。
+        // 旧节点或无容量上限的 VPS 沿用中性估值，不推断为空载。
+        let load = match (self.load_kind, self.load) {
+            (Some("session_slots"), Some(p)) => u64::from(p),
+            (Some("signal_slots"), Some(p)) => 50 + u64::from(p.saturating_sub(80)) * 2,
+            _ => 50,
+        };
         // 冷却结束后惩罚随时间衰减；读取状态和成功查目录均不续期。
         let penalty =
             u64::from(self.failures(now)) * 400 * DECAY / (DECAY + self.elapsed(now).min(600));
@@ -108,6 +150,7 @@ impl Health {
         self.rtt = Some((prev * 3 + rtt) / 4);
         self.host = hit.host.filter(|v| (1..=60_000).contains(v));
         self.load = hit.load.filter(|v| *v <= 100);
+        self.load_kind = hit.load_kind;
         self.last_event = Some(now);
         self.score(now, rtt)
     }
@@ -133,9 +176,11 @@ impl Health {
             host_rtt_ms: self.host,
             jitter_ms: self.jitter,
             load_percent: self.load,
+            load_kind: self.load_kind,
             failures,
             retry_ms,
             score: self.rtt.map(|rtt| self.score(now, rtt)),
+            video_kbps: self.throughput.and_then(|t| t.sustained(now)),
         }
     }
     fn expired(&self, now: Instant) -> bool {
@@ -147,6 +192,7 @@ impl Health {
 #[derive(Default)]
 struct Registry {
     entries: HashMap<Key, Health>,
+    last_relays: HashMap<Key, (Key, Instant)>,
     next: u64,
 }
 impl Registry {
@@ -176,7 +222,91 @@ fn history() -> std::sync::MutexGuard<'static, Registry> {
     HISTORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 pub(super) fn clear() {
-    history().entries.clear();
+    let mut db = history();
+    db.entries.clear();
+    db.last_relays.clear();
+}
+
+pub fn remember_relay(node: &SelfHostedRelayNode, target: &str) {
+    if target.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let target = Sha256::digest(target.as_bytes()).into();
+    let mut db = history();
+    db.last_relays
+        .retain(|_, (_, at)| now.saturating_duration_since(*at) < HISTORY_TTL);
+    if db.last_relays.len() >= 128
+        && !db.last_relays.contains_key(&target)
+        && let Some((&oldest, _)) = db.last_relays.iter().min_by_key(|(_, (_, at))| *at)
+    {
+        db.last_relays.remove(&oldest);
+    }
+    db.last_relays.insert(target, (key(node), now));
+}
+
+pub fn record_throughput(node: &SelfHostedRelayNode, bytes: u64, duration: Duration) {
+    VideoMeter::new(node).record(bytes, duration);
+}
+
+/// 采样任务仅需要不可逆的本地节点摘要，避免在任务中长期持有明文凭据。
+pub struct VideoMeter(Key);
+
+impl VideoMeter {
+    pub fn new(node: &SelfHostedRelayNode) -> Self {
+        Self(key(node))
+    }
+
+    pub fn record(&self, bytes: u64, duration: Duration) {
+        if bytes == 0 || !(2_000..=30_000).contains(&duration.as_millis()) {
+            return;
+        }
+        let now = Instant::now();
+        let kbps = (u128::from(bytes) * 8 / duration.as_millis()).min(1_000_000) as u64;
+        let mut db = history();
+        let h = db.get(self.0, now);
+        h.throughput = Some(Throughput::update(h.throughput, now, kbps));
+        h.last_event = Some(now);
+    }
+}
+
+/// 以毫秒为量纲，策略偏好只调整当前候选，不覆盖身份校验或已熔断的节点。
+pub(super) fn routing_cost<T>(
+    (node, target): super::QueryKey,
+    policy: RoutePolicy,
+    hit: &Observation<T>,
+    base: u64,
+) -> u64 {
+    if matches!(
+        policy,
+        RoutePolicy::Balanced | RoutePolicy::VpsOnly | RoutePolicy::CloudflareOnly
+    ) {
+        return base;
+    }
+    let now = Instant::now();
+    let db = history();
+    let Some(h) = db.entries.get(&node) else {
+        return base;
+    };
+    let previous = h.failures(now) == 0
+        && db
+            .last_relays
+            .get(&target)
+            .is_some_and(|(k, at)| *k == node && now.saturating_duration_since(*at) < HISTORY_TTL);
+    match policy {
+        RoutePolicy::Latency => {
+            base + (hit.rtt.min(60_000) + hit.host.unwrap_or(80).min(30_000)) * 3
+        }
+        RoutePolicy::Stability => base + h.jitter * 3 + if previous { 0 } else { 150 },
+        RoutePolicy::Quality => {
+            // 吞吐奖励最多 120ms，不能令劣质链路凭瞬时峰值跨过故障惩罚。
+            let credit = h.throughput.and_then(|t| t.sustained(now)).unwrap_or(0) / 100;
+            base + h.jitter + 120 - credit.min(120)
+        }
+        // 省流量模式下直连优先由连接方执行；对于必须中继的场景优先复用稳定路径。
+        RoutePolicy::Economy => base + h.jitter + if previous { 0 } else { 50 },
+        _ => base,
+    }
 }
 
 pub fn snapshot(node: &SelfHostedRelayNode) -> PoolHealth {

@@ -73,7 +73,14 @@ import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
 import { PrivateRelayPrioritySelect } from "./PrivateRelayPrioritySelect";
 import { PoolHealthLine, PoolHistory } from "./PrivateRelayMonitor";
-import { resolveSelfHostedPriority } from "../utils/privateRelayPriority";
+import {
+  POOL_ROUTE_LABELS,
+  poolBindingKey,
+  poolNodeKind,
+  poolRoutePolicy,
+  poolWsApproval,
+  resolveSelfHostedPriority,
+} from "../utils/privateRelayPriority";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
@@ -91,7 +98,7 @@ import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import {
-  PRIVATE_RELAY_POOL_ID,
+  isPrivateRelayPool,
   type AccountSessionView,
   type AgentHostStatusView,
   type BossKeyStatusView,
@@ -816,6 +823,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [editingWsUrlDraft, setEditingWsUrlDraft] = useState<string>("");
   const [editingPubkeyDraft, setEditingPubkeyDraft] = useState<string>("");
   const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
+  const [savingPoolSetting, setSavingPoolSetting] = useState(false);
   const [probeResultsByNodeId, setProbeResultsByNodeId] = useState<
     Record<string, { probe?: SelfHostedRelayProbeResult; error?: string }>
   >({});
@@ -5259,6 +5267,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 {(() => {
                   const effectiveSelfHostedSelectVal =
                     resolveSelfHostedPriority(selectedSelfHostedId, selfHostedNodes);
+                  const nativePool = !isWebControllerRuntime();
+                  const bindingKey = poolBindingKey(privateCloud?.device_binding_key, !nativePool);
+                  const savePoolSetting = async (
+                    update: () => Promise<void>,
+                    saved: (status: PrivateCloudStatusView) => boolean,
+                    failure = t("hosts.relayPreferenceFailed")
+                  ) => {
+                    if (!nativePool || savingPoolSetting) return;
+                    setSavingPoolSetting(true);
+                    try {
+                      await update();
+                      const status = await remoteApi.getPrivateCloudConfig();
+                      window.dispatchEvent(new CustomEvent("kuku-private-cloud-updated", { detail: { status } }));
+                      if (!saved(status)) onShowToast?.(failure);
+                    } catch {
+                      onShowToast?.(failure);
+                    } finally {
+                      setSavingPoolSetting(false);
+                    }
+                  };
 
                   const handleUpdateNodeField = (patch: {
                     id: string;
@@ -5313,7 +5341,55 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       </div>
 
-                      {effectiveSelfHostedSelectVal === PRIVATE_RELAY_POOL_ID && privateCloud?.pool_events && (
+                      {bindingKey && (
+                        <div style={{ display: "grid", gap: 4 }}>
+                          <label htmlFor="pool-binding-key" style={{ fontSize: 12, fontWeight: 600 }}>
+                            {t("hosts.poolBindingKey")}
+                          </label>
+                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <Input
+                              id="pool-binding-key" readOnly spellCheck={false} value={bindingKey}
+                              onFocus={(event) => event.currentTarget.select()}
+                              style={{ minWidth: 0, flex: 1, fontFamily: "ui-monospace, monospace", fontSize: 12 }}
+                            />
+                            <Button
+                              type="button" variant="outline" size="sm"
+                              onClick={async () => {
+                                const copied = await copyTextSafe(bindingKey).catch(() => false);
+                                onShowToast?.(copied ? t("hosts.poolBindingCopied") : t("desk.copyFailed"));
+                              }}
+                            >
+                              {t("hosts.copyBtn")}
+                            </Button>
+                          </div>
+                          <small style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            {t("hosts.poolBindingHint")}
+                          </small>
+                        </div>
+                      )}
+                      {nativePool && isPrivateRelayPool(effectiveSelfHostedSelectVal) && (
+                        <div style={{ display: "grid", gap: 4 }}>
+                          <span style={{ fontSize: 12, fontWeight: 600 }}>{t("hosts.poolPolicy")}</span>
+                          <KrSelect
+                            className="kr-input"
+                            ariaLabel={t("hosts.poolPolicy")}
+                            disabled={savingPoolSetting}
+                            value={poolRoutePolicy(privateCloud?.route_policy)}
+                            options={Object.entries(POOL_ROUTE_LABELS).map(([value, key]) => ({ value, label: t(key) }))}
+                            onChange={(value) => {
+                              const policy = poolRoutePolicy(value);
+                              void savePoolSetting(
+                                () => remoteApi.setPoolRoutePolicy(policy),
+                                (status) => status.route_policy === policy
+                              );
+                            }}
+                          />
+                          <small style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            {t("hosts.poolPolicyHint")}
+                          </small>
+                        </div>
+                      )}
+                      {nativePool && isPrivateRelayPool(effectiveSelfHostedSelectVal) && privateCloud?.pool_events && (
                         <PoolHistory events={privateCloud.pool_events} nodes={selfHostedNodes} t={t} />
                       )}
                       {selfHostedNodes.map((sh, index) => {
@@ -5328,9 +5404,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         const hasKey = Boolean(sh.access_token && sh.access_token.trim().length >= 8);
                         const hasPinnedPubkey = Boolean(sh.server_pubkey_hex && sh.server_pubkey_hex.trim());
                         const isDeviceDefault = sh.id === effectiveSelfHostedSelectVal;
-                        const member = effectiveSelfHostedSelectVal === PRIVATE_RELAY_POOL_ID
+                        const member = isPrivateRelayPool(effectiveSelfHostedSelectVal)
                           ? privateCloud?.pool_nodes?.find((n) => n.id === sh.id)
                           : undefined;
+                        const wsApproval = poolWsApproval(sh, privateCloud?.approved_ws_ids, isWebControllerRuntime());
                         const isEditingNode = editingKeyNodeId === sh.id;
                         const probeRes = probeResultsByNodeId[sh.id];
 
@@ -5453,6 +5530,52 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {modeVal === "auto" ? sh.ws_url : `${httpsAddr} (${sh.ws_url})`}
                             </div>
 
+                            {nativePool && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <span>{t("hosts.poolNodeKind")}</span>
+                                <KrSelect
+                                  className="kr-input"
+                                  style={{ width: "auto", height: 28, minHeight: 28, fontSize: 12 }}
+                                  ariaLabel={t("hosts.poolNodeKind")}
+                                  disabled={savingPoolSetting}
+                                  value={poolNodeKind(privateCloud?.node_kinds, sh.id)}
+                                  options={[
+                                    { value: "unknown", label: t("hosts.poolUnclassified") },
+                                    { value: "vps", label: "VPS" },
+                                    { value: "cloudflare", label: "Cloudflare" },
+                                  ]}
+                                  onChange={(value) => {
+                                    if (value !== "unknown" && value !== "vps" && value !== "cloudflare") return;
+                                    void savePoolSetting(
+                                      () => remoteApi.setPoolNodeKind(sh.id, sh.ws_url, value),
+                                      (status) => poolNodeKind(status.node_kinds, sh.id) === value
+                                    );
+                                  }}
+                                />
+                              </div>
+                            )}
+                            {wsApproval && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={savingPoolSetting || (!hasKey && !wsApproval.approved)}
+                                  onClick={() => {
+                                    const approved = !wsApproval.approved;
+                                    if (approved && !window.confirm(t("hosts.wsPoolApprovalConfirm") + "\n\n" + wsApproval.host)) return;
+                                    void savePoolSetting(
+                                      () => remoteApi.setPoolWsApproval(sh.id, sh.ws_url, approved),
+                                      (status) => Boolean(status.approved_ws_ids?.includes(sh.id)) === approved,
+                                      t("hosts.wsPoolApprovalFailed")
+                                    );
+                                  }}
+                                >
+                                  {t(wsApproval.approved ? "hosts.wsPoolRevoke" : "hosts.wsPoolApprove")}
+                                </Button>
+                                <span>{t(wsApproval.approved ? "hosts.wsPoolApproved" : "hosts.wsPoolNotApproved")}</span>
+                              </div>
+                            )}
                             {member?.health && <PoolHealthLine health={member.health} t={t} />}
                             {probeRes && (
                               <div
@@ -13398,7 +13521,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             params.connectionMode
           );
           const created = next.length > 0 ? next[next.length - 1] : undefined;
-          if (created && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) {
+          if (created && !isPrivateRelayPool(selectedSelfHostedId)) {
             setSelectedSelfHostedId(created.id);
           }
           onRefreshAgentStatus();

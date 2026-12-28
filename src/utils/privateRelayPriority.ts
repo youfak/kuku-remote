@@ -1,17 +1,60 @@
 import {
   OFFICIAL_RELAY_OVERRIDE_ID,
-  PRIVATE_RELAY_POOL_ID,
+  isPrivateRelayPool,
+  type PoolNodeKind,
+  type PoolRoutePolicy,
   type SelfHostedRelayNode,
   type TransportPathKind,
 } from "../types/remote.ts";
 import { isSwitchableConnectError } from "./deviceEndpoints.ts";
+
+export const POOL_ROUTE_LABELS = {
+  balanced: "hosts.poolBalanced",
+  latency: "hosts.poolLatency",
+  quality: "hosts.poolQuality",
+  economy: "hosts.poolEconomy",
+  stability: "hosts.poolStability",
+  vps_only: "hosts.poolVpsOnly",
+  cloudflare_only: "hosts.poolCloudflareOnly",
+} satisfies Record<PoolRoutePolicy, string>;
+
+export function poolRoutePolicy(value: string | undefined): PoolRoutePolicy {
+  return value && Object.hasOwn(POOL_ROUTE_LABELS, value) ? value as PoolRoutePolicy : "balanced";
+}
+
+// 各节点按本机存储的显式标记分类，不根据协议、域名或名称推断。
+export function poolNodeKind(kinds: Record<string, string> | undefined, id: string): PoolNodeKind {
+  const kind = kinds?.[id];
+  return kind === "cloudflare" || kind === "vps" ? kind : "unknown";
+}
+
+export function poolBindingKey(value: string | null | undefined, web: boolean): string | null {
+  return !web && value && /^[a-f0-9]{64}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+// 授权只适用于本机已保存的明文地址。弹窗只展示主机和端口，不拼接路径或凭据。
+export function poolWsApproval(
+  node: Pick<SelfHostedRelayNode, "id" | "ws_url">,
+  approvedIds: readonly string[] | undefined,
+  web: boolean
+): { host: string; approved: boolean } | null {
+  if (web || !node.id || node.id.startsWith("__") ||
+      !/^ws:\/\/[^/]/i.test(node.ws_url) || /[\s\\@?#\p{Cc}]/u.test(node.ws_url)) return null;
+  try {
+    const url = new URL(node.ws_url);
+    if (!url.hostname || url.port === "0" || url.username || url.password) return null;
+    return { host: url.host, approved: approvedIds?.includes(node.id) ?? false };
+  } catch {
+    return null;
+  }
+}
 
 // 策略标识不是节点 ID。启动时列表尚未读入、节点被移除时都要保留显式选择。
 export function resolveSelfHostedPriority(
   selectedId: string,
   nodes: ReadonlyArray<Pick<SelfHostedRelayNode, "id" | "access_token">>
 ): string | null {
-  if (selectedId === PRIVATE_RELAY_POOL_ID || selectedId === OFFICIAL_RELAY_OVERRIDE_ID) {
+  if (isPrivateRelayPool(selectedId) || selectedId === OFFICIAL_RELAY_OVERRIDE_ID) {
     return selectedId;
   }
   if (selectedId && nodes.some((n) => n.id === selectedId)) return selectedId;
@@ -24,7 +67,7 @@ export function shouldReconnectViaPrivatePool(
   lanOnly: boolean,
   pinnedEndpoint: boolean
 ): boolean {
-  return selectedId === PRIVATE_RELAY_POOL_ID && previous === "self_hosted_relay" &&
+  return isPrivateRelayPool(selectedId) && previous === "self_hosted_relay" &&
     !lanOnly && !pinnedEndpoint;
 }
 

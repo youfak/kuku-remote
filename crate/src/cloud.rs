@@ -59,6 +59,7 @@ use crate::ws::{WsFrame, client_ws_connect, write_ws_frame};
 
 mod private_pool;
 pub use private_pool::{PrivatePoolHit, connect_private_pool_hit, probe_private_pool_peer};
+pub(crate) use private_pool::probe_configured_pool_peer;
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -1216,11 +1217,13 @@ pub async fn probe_self_hosted_node(
     }
 
     let check_url = format!("{http_base}/v1/self-hosted/peers");
+    let proof = crate::session_pop::RelayProof::prepare("GET", &check_url, &clean_key)?;
     let resp = send_private_node_resilient(|client| {
-        client
-            .get(&check_url)
-            .timeout(Duration::from_secs(8))
-            .header("x-kuku-relay-key", &clean_key)
+        crate::session_pop::attach_relay_key(
+            client.get(&check_url).timeout(Duration::from_secs(8)),
+            &clean_key,
+            proof.as_ref(),
+        )
     })
     .await
     .map_err(|e| format!("无法连接自建中继节点 ({clean_ws}): {}", format_reqwest_error(&e)))?;
@@ -2590,6 +2593,18 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         ext: private_pool::rtt_ext(&tel_ann),
                     };
                     let announce_url = format!("{http_base}/v1/self-hosted/announce");
+                    let proof = match crate::session_pop::RelayProof::prepare(
+                        "POST", &announce_url, clean_key.as_deref().unwrap_or_default(),
+                    ) {
+                        Ok(proof) => proof,
+                        Err(err) => {
+                            if let Ok(mut t) = tel_ann.write() {
+                                t.announce_ok = false;
+                                t.last_error = Some(err.to_owned());
+                            }
+                            break;
+                        }
+                    };
                     let started = Instant::now();
                     let announce_err = match send_private_node_resilient(|client| {
                         let mut req = client
@@ -2597,7 +2612,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             .timeout(Duration::from_secs(6))
                             .json(&body);
                         if let Some(ref k) = clean_key {
-                            req = req.header("x-kuku-relay-key", k);
+                            req = crate::session_pop::attach_relay_key(req, k, proof.as_ref());
                         }
                         req
                     })
@@ -2780,12 +2795,13 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
     } else {
         Duration::from_millis(820)
     };
+    let proof = crate::session_pop::RelayProof::prepare("POST", &url, &clean_key)?;
     let resp = send_private_node_resilient(|client| {
-        client
-            .post(&url)
-            .timeout(timeout_dur)
-            .header("x-kuku-relay-key", &clean_key)
-            .json(&req_body)
+        crate::session_pop::attach_relay_key(
+            client.post(&url).timeout(timeout_dur).json(&req_body),
+            &clean_key,
+            proof.as_ref(),
+        )
     })
     .await
     .map_err(|e| format!("self-hosted punch failed: {e}"))?;

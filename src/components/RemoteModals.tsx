@@ -26,7 +26,7 @@ import {
   isEncryptedRelayBundleCode,
 } from "../utils/relayNodeCode";
 import {
-  PRIVATE_RELAY_POOL_ID,
+  isPrivateRelayPool,
   type AccountSessionView,
   type ConnectedHostView,
   type DeviceEnrollTokenView,
@@ -1160,7 +1160,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     {t("hosts.addSelfHostedBtn")}
                   </Button>
                 </div>
-                {((selectedSelfHostedId && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) || shUrlInput.trim()) && (
+                {((selectedSelfHostedId && !isPrivateRelayPool(selectedSelfHostedId)) || shUrlInput.trim()) && (
                   <div style={{ display: "flex", gap: 6 }}>
                     <Input
                       value={shRoomInput}

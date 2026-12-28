@@ -1694,14 +1694,9 @@ pub async fn connect_by_peer_id(
         }
     }
 
+    // 策略可能因未授权或仅 LAN 返回空，不再从原始列表绕过筛选。
     if let Some(relay) =
-        kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None).or_else(
-            || {
-                kuku_remote_backend::ops::list_self_hosted_relays(&backend)
-                    .into_iter()
-                    .next()
-            },
-        )
+        kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None)
     {
         return connect_self_hosted_peer(relay, relay_lookup_code, pin, backend, ui_port, tx).await;
     }

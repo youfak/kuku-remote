@@ -2572,6 +2572,32 @@ async fn client_ws_handshake_on_stream(
 
     let ua_ver = kuku_proto::app_display_version();
     let session_hdrs = crate::session_pop::ws_upgrade_session_headers(path);
+    // 只为绑定设备的自建 WSS 握手移除 token 参数；原 URL 仍供掩码计量与隧道回退使用。
+    let mut bound_headers = None;
+    let mut bound_path = String::new();
+    if let Some(target) = meter_target_url
+        && let Some((base, query)) = path.split_once('?')
+        && let Ok(url) = reqwest::Url::parse(target)
+        && let Some((_, token)) = url.query_pairs().find(|(key, _)| key == "token")
+        && crate::session_pop::is_bound_relay_key(&token)
+    {
+        if url.scheme() != "wss"
+            || url.query_pairs().filter(|(key, _)| key == "token").count() != 1
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bound relay requires WSS"));
+        }
+        let proof = crate::session_pop::RelayProof::prepare("GET", target, &token)
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?
+            .ok_or_else(|| io::Error::other("missing device proof"))?;
+        bound_headers = Some((token.into_owned(), proof.value()));
+        bound_path.push_str(base);
+        let filtered = crate::session_pop::without_relay_token(query);
+        if !filtered.is_empty() {
+            bound_path.push('?');
+            bound_path.push_str(&filtered);
+        }
+    }
+    let path = if bound_headers.is_some() { &bound_path } else { path };
     let mut req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host_hdr}\r\n\
@@ -2581,6 +2607,13 @@ async fn client_ws_handshake_on_stream(
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: {key}\r\n"
     );
+    if let Some((token, proof)) = bound_headers {
+        req.push_str("X-Kuku-Relay-Key: ");
+        req.push_str(&token);
+        req.push_str("\r\nX-Kuku-Device-Proof: ");
+        req.push_str(&proof);
+        req.push_str("\r\n");
+    }
     for (hk, hv) in session_hdrs {
         if !hv.bytes().any(|b| b == b'\r' || b == b'\n') {
             req.push_str(hk);

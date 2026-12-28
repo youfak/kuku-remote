@@ -514,6 +514,14 @@ async fn handle_ws_client(
         }
 
         if active_frames.has_h264_frames() {
+            // 只发恢复请求，不直接跳过依赖帧；收到新 IDR 后由环形缓冲自动清理旧 GOP。
+            if last_kf_req.elapsed() >= Duration::from_secs(2)
+                && active_frames.needs_catch_up_keyframe(last_seq)
+                && client.is_slot_subscribed(slot)
+            {
+                let _ = client.request_keyframe();
+                last_kf_req = std::time::Instant::now();
+            }
             let mut write_failed = false;
             let mut burst_bytes = 0usize;
             for _ in 0..MAX_DOWNSTREAM_BURST_FRAMES {

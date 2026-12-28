@@ -33,7 +33,10 @@ export function PoolHealthLine({ health, t }: { health: PrivatePoolHealth; t: Tr
       <span>{t("hosts.poolLocal")} {measured(health.rtt_ms)}</span>
       <span>{t("hosts.poolHost")} {measured(health.host_rtt_ms)}</span>
       <span>{t("hosts.poolJitter")} {measured(health.rtt_ms == null ? null : health.jitter_ms)}</span>
-      <span>{t("hosts.poolLoad")} {measured(health.load_percent, "%")}</span>
+      <span>{health.load_kind === "signal_slots"
+        ? t("hosts.poolSignalSlots")
+        : health.load_kind === "session_slots" ? t("hosts.poolSessionSlots") : t("hosts.poolLoad")
+      } {measured(health.load_percent, "%")}</span>
       <span>{t("hosts.poolFailures")} {health.failures}</span>
       <span>{t("hosts.poolCost")} {measured(health.score, "")}</span>
     </div>

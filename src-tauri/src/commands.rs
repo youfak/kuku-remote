@@ -695,6 +695,31 @@ pub fn get_private_cloud_config(state: State<'_, RemoteAppState>) -> PrivateClou
 }
 
 #[tauri::command]
+pub fn set_pool_route_policy(policy: String, state: State<'_, RemoteAppState>) -> Result<(), String> {
+    kuku_remote_backend::ops::set_pool_route_policy(&state, &policy)
+}
+
+#[tauri::command]
+pub fn set_pool_node_kind(
+    node_id: String,
+    ws_url: String,
+    kind: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ops::set_pool_node_kind(&state, &node_id, &ws_url, &kind)
+}
+
+#[tauri::command]
+pub fn set_pool_ws_approval(
+    node_id: String,
+    ws_url: String,
+    approved: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ops::set_pool_ws_approval(&state, &node_id, &ws_url, approved)
+}
+
+#[tauri::command]
 pub async fn set_private_cloud_config(
     node_addr: String,
     access_key: Option<String>,
@@ -2146,6 +2171,9 @@ async fn reset_remote_network_stack_inner(
                 false
             }
         });
+    }
+    if only_if_changed && prev_hash != 0 && cur_hash != prev_hash {
+        private_pool::refresh_on_network_change(&state);
     }
     state.cloud.reconnect_now();
     Ok(true)
@@ -4617,7 +4645,9 @@ async fn reconnect_host_via_relay_inner(
             ));
         }
         for node in &saved_sh_nodes {
-            if !sh_candidates.iter().any(|(_, u, _)| u == &node.ws_url) {
+            // 显式手选的 WS 已在上方加入。自动故障转移不允许由 WSS 降级到 WS。
+            if node.ws_url.starts_with("wss://")
+                && !sh_candidates.iter().any(|(_, u, _)| u == &node.ws_url) {
                 sh_candidates.push((
                     node.name.clone(),
                     node.ws_url.clone(),
@@ -16256,6 +16286,7 @@ mod tests {
             standby_sh_shutdown: Mutex::new(None),
             standby_pool_telemetry: RwLock::new(Vec::new()),
             pool_journal: Mutex::default(),
+            pool_settings: Mutex::default(),
             standby_sh_telemetry: Arc::new(RwLock::new(
                 kuku_remote::SelfHostedStandbyLiveState::default(),
             )),

@@ -520,7 +520,7 @@ import {
   isMeteredRelayTransportKind,
   isRelayTransportKind,
   OFFICIAL_RELAY_OVERRIDE_ID,
-  PRIVATE_RELAY_POOL_ID,
+  isPrivateRelayPool,
   resolveStreamQualityWire,
   supportsCaptureExcludedPrivacyBlackout,
 } from "./types/remote";
@@ -1417,14 +1417,6 @@ export default function App() {
   const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedRelayNode[]>([]);
   selfHostedNodesLatestRef.current = selfHostedNodes;
   const [selectedSelfHostedId, setSelectedSelfHostedId] = useState<string>("");
-
-  const handleChangeSelectedSelfHostedId = useCallback((nextId: string) => {
-    setSelectedSelfHostedId(nextId);
-    void remoteApi
-      .syncUiPreferences({ preferredSelfHostedRelayId: nextId || "" })
-      .then(() => remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {}))
-      .catch(() => {});
-  }, []);
 
   const effectiveSelfHostedRelayId = useMemo(
     () => resolveSelfHostedPriority(selectedSelfHostedId, selfHostedNodes),
@@ -3686,6 +3678,18 @@ export default function App() {
       setToast((cur) => (cur === msg ? null : cur));
     }, 4000);
   }, []);
+
+  // 等待本机确认保存后再让连接使用新策略。快速连续切换按提交顺序写入。
+  const relayPreferenceSave = useRef(Promise.resolve());
+  const handleChangeSelectedSelfHostedId = useCallback((nextId: string) => {
+    relayPreferenceSave.current = relayPreferenceSave.current.then(async () => {
+      const prefs = await remoteApi.syncUiPreferences({ preferredSelfHostedRelayId: nextId });
+      const saved = prefs.preferred_self_hosted_relay_id ?? "";
+      setSelectedSelfHostedId(saved);
+      if (saved !== nextId) showToast(t("hosts.relayPreferenceFailed"));
+      void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+    }).catch(() => showToast(t("hosts.relayPreferenceFailed")));
+  }, [showToast, t]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -25514,7 +25518,7 @@ export default function App() {
         );
         setSelfHostedNodes(next);
         const created = next.length > 0 ? next[next.length - 1] : undefined;
-        if (created && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) {
+        if (created && !isPrivateRelayPool(selectedSelfHostedId)) {
           handleChangeSelectedSelfHostedId(created.id);
         }
         if (relaySyncEnabledRef.current) {
@@ -25762,7 +25766,7 @@ export default function App() {
             )
             .then((next) => {
               setSelfHostedNodes(next);
-              if (next.length > 0 && selectedSelfHostedId !== PRIVATE_RELAY_POOL_ID) {
+              if (next.length > 0 && !isPrivateRelayPool(selectedSelfHostedId)) {
                 handleChangeSelectedSelfHostedId(next[next.length - 1].id);
               }
               if (relaySyncEnabledRef.current) {

@@ -770,6 +770,7 @@ pub struct RemoteAppState {
     pub standby_sh_telemetry: Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>,
     pub standby_pool_telemetry: RwLock<StandbyPoolTelemetry>,
     pub pool_journal: Mutex<ops::PoolJournal>,
+    pub pool_settings: Mutex<ops::LocalPoolSettings>,
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
@@ -2300,8 +2301,18 @@ impl RemoteAppState {
             }
             kuku_remote::clear_standby_self_hosted(&data_dir);
         }
+        let pool_settings = if portable_mode || piv_locked_boot {
+            ops::LocalPoolSettings::default()
+        } else {
+            ops::LocalPoolSettings::load(&data_dir)
+        };
         let standby_sh_config = if portable_mode || piv_locked_boot {
             None
+        } else if ui_prefs_boot.preferred_self_hosted_relay_id.as_deref().is_some_and(ops::is_private_pool_id)
+        {
+            let mixed=ui_prefs_boot.preferred_self_hosted_relay_id.as_deref()==Some(ops::MIXED_RELAY_POOL_ID);
+            pool_settings.select(&self_hosted_relays,mixed).first()
+                .and_then(|n| ops::relay_node_to_standby_cfg(n, &device_id))
         } else {
             crate::ops::resolve_preferred_self_hosted_relay_from_parts(
                 &self_hosted_relays,
@@ -2385,6 +2396,7 @@ impl RemoteAppState {
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
             standby_pool_telemetry: RwLock::new(Vec::new()),
             pool_journal: Mutex::default(),
+            pool_settings: Mutex::new(pool_settings),
             standby_sh_telemetry: Arc::new(RwLock::new(
                 kuku_remote::SelfHostedStandbyLiveState::default(),
             )),

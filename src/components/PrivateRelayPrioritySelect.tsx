@@ -2,6 +2,8 @@ import { isWebControllerRuntime } from "../api/remote";
 import {
   OFFICIAL_RELAY_OVERRIDE_ID,
   PRIVATE_RELAY_POOL_ID,
+  MIXED_RELAY_POOL_ID,
+  isPrivateRelayPool,
   type SelfHostedRelayNode,
 } from "../types/remote";
 import { resolveSelfHostedPriority } from "../utils/privateRelayPriority";
@@ -17,7 +19,8 @@ export function PrivateRelayPrioritySelect({
   showAddress?: boolean;
 }) {
   const active = resolveSelfHostedPriority(selectedId, nodes);
-  const poolSelected = active === PRIVATE_RELAY_POOL_ID;
+  const poolSelected = isPrivateRelayPool(active);
+  const mixed = active === MIXED_RELAY_POOL_ID;
   const poolAvailable = !isWebControllerRuntime() && (nodes.length > 0 || poolSelected);
   const options = nodes.map((node) => {
     const url = node.link_mode && node.link_mode !== "auto" && node.https_url
@@ -25,7 +28,8 @@ export function PrivateRelayPrioritySelect({
     return { value: node.id, label: showAddress ? `${node.name} (${url})` : node.name };
   });
   if (poolAvailable) {
-    options.push({ value: PRIVATE_RELAY_POOL_ID, label: t("hosts.privateRelayPool") });
+    options.push({ value: PRIVATE_RELAY_POOL_ID, label: t("hosts.privateRelayPool") + " · WSS" });
+    options.push({ value: MIXED_RELAY_POOL_ID, label: t("hosts.privateRelayPool") + " · WS + WSS" });
   }
   options.push(options.length
     ? { value: OFFICIAL_RELAY_OVERRIDE_ID, label: t("hosts.selfHostedOfficialOverrideOpt") }
@@ -36,12 +40,16 @@ export function PrivateRelayPrioritySelect({
         className="kr-input"
         ariaLabel={t("hosts.selfHostedSelectLabel")}
         value={nodes.length || poolSelected ? active ?? "" : ""}
-        onChange={onChange}
+        onChange={(id) => {
+          if (id === MIXED_RELAY_POOL_ID && !mixed &&
+              !window.confirm(t("hosts.privateRelayMixedConfirm"))) return;
+          onChange(id);
+        }}
         options={options}
       />
       {poolAvailable && (
         <small style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          {t("hosts.privateRelayPoolHint")}
+          {mixed ? t("hosts.privateRelayMixedHint") : t("hosts.privateRelayPoolHint")}
         </small>
       )}
     </>

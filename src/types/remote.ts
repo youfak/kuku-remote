@@ -234,6 +234,10 @@ export type RelayConnectionMode = "auto" | "relay_only";
 
 export const OFFICIAL_RELAY_OVERRIDE_ID = "__official__";
 export const PRIVATE_RELAY_POOL_ID = "__pool__";
+export const MIXED_RELAY_POOL_ID = "__pool_mixed__";
+export function isPrivateRelayPool(id: string | null | undefined): boolean {
+  return id === PRIVATE_RELAY_POOL_ID || id === MIXED_RELAY_POOL_ID;
+}
 
 export const SELF_HOSTED_FALLBACK_CONSENT_PREFIX =
   "SELF_HOSTED_RELAY_FALLBACK_CONSENT_REQUIRED";
@@ -368,6 +372,7 @@ export interface PrivatePoolHealth {
   host_rtt_ms: number | null;
   jitter_ms: number;
   load_percent: number | null;
+  load_kind?: "signal_slots" | "session_slots" | null;
   failures: number;
   retry_ms: number;
   score: number | null;
@@ -380,7 +385,14 @@ export interface PrivatePoolEvent {
   reason: "selected" | "disconnected" | "failover" | "p2p" | "failed";
 }
 
+export type PoolRoutePolicy = "balanced" | "latency" | "quality" | "economy" | "stability" | "vps_only" | "cloudflare_only";
+export type PoolNodeKind = "unknown" | "vps" | "cloudflare";
+
 export interface PrivateCloudStatusView {
+  device_binding_key?: string | null;
+  approved_ws_ids?: string[];
+  route_policy?: PoolRoutePolicy;
+  node_kinds?: Record<string, string>;
   pool_nodes?: {
     id: string;
     connection_state: string;
