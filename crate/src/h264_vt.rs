@@ -4632,6 +4632,8 @@ mod win_mf {
         std::sync::OnceLock::new();
 
     thread_local! {
+        // Windows Clippy 1.98 仍对已使用 const 初始化的展开代码报告此 lint。
+        #[allow(clippy::missing_const_for_thread_local, reason = "already const-initialized")]
         static WIN_SW_AUTO_BPS_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
@@ -4639,20 +4641,16 @@ mod win_mf {
         struct Guard(bool);
         impl Drop for Guard {
             fn drop(&mut self) {
-                WIN_SW_AUTO_BPS_FLOOR.with(|c| c.set(self.0));
+                WIN_SW_AUTO_BPS_FLOOR.set(self.0);
             }
         }
-        let prev = WIN_SW_AUTO_BPS_FLOOR.with(|c| {
-            let old = c.get();
-            c.set(enabled);
-            old
-        });
+        let prev = WIN_SW_AUTO_BPS_FLOOR.replace(enabled);
         let _guard = Guard(prev);
         f()
     }
 
     fn current_win_sw_auto_bps_floor() -> bool {
-        WIN_SW_AUTO_BPS_FLOOR.with(|c| c.get())
+        WIN_SW_AUTO_BPS_FLOOR.get()
     }
 
     fn win_async_mft_now_ms() -> u64 {

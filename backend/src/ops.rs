@@ -35,6 +35,8 @@ use crate::active_apk_flavor;
 use crate::{AccountSessionView, AgentHostStatusView, RemoteAppState, current_os_label, save_account};
 
 mod private_pool;
+mod pool_journal;
+pub use pool_journal::{PoolEvent, PoolJournal};
 pub use private_pool::{PRIVATE_RELAY_POOL_ID, PrivatePoolStatus, private_pool_nodes};
 
 #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
@@ -3267,6 +3269,8 @@ pub fn remove_self_hosted_relay(
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PrivateCloudStatusView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_events: Vec<PoolEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_nodes: Vec<PrivatePoolStatus>,
     pub enabled: bool,
     pub ws_url: String,
@@ -3370,6 +3374,7 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
     });
 
     PrivateCloudStatusView {
+        pool_events: state.pool_journal.lock().map(|j| j.recent(&pool_nodes)).unwrap_or_default(),
         pool_nodes,
         enabled,
         ws_url: active_node
@@ -3406,6 +3411,9 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
         *t = kuku_remote::SelfHostedStandbyLiveState::default();
     }
     let pool_enabled = private_pool::selected(state);
+    if !pool_enabled && let Ok(mut journal) = state.pool_journal.lock() {
+        *journal = PoolJournal::default();
+    }
     let nodes = if pool_enabled {
         private_pool::configured(state)
     } else {

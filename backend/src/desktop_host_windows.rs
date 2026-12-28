@@ -1427,6 +1427,7 @@ unsafe fn read_d3d11_mapped_to_rgba(
         scrgb_lut_white_milli: u32,
     }
     thread_local! {
+        #[allow(clippy::missing_const_for_thread_local, reason = "Clippy 1.98: initializer already uses const")]
         static TLS_READBACK_SCRATCH: std::cell::RefCell<ReadbackScratch> = const {
             std::cell::RefCell::new(ReadbackScratch {
                 row_copy_buf: Vec::new(),
@@ -1940,6 +1941,7 @@ fn draw_cursor_onto_rgba(
             return;
         }
         thread_local! {
+            #[allow(clippy::missing_const_for_thread_local, reason = "Clippy 1.98: initializer already uses const")]
             static TLS_CURSOR_HOT_DIMS: std::cell::Cell<(usize, (i32, i32, i32, i32))> =
                 const { std::cell::Cell::new((0, (0, 0, 32, 32))) };
         }
@@ -11790,6 +11792,7 @@ impl UacBoundCaptureState {
 }
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local, reason = "Clippy 1.98: initializer already uses const")]
     static IN_BOUND_DESKTOP_INPUT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -13322,6 +13325,7 @@ impl WinThreadLocalCaptureEngine {
         // Dedicated VBlank thread owns zero HWNDs -> `SetThreadDesktop` never hits ERROR_BUSY!
         // Throttle redundant `OpenInputDesktop` kernel handle churn when a live frame is already active.
         thread_local! {
+            #[allow(clippy::missing_const_for_thread_local, reason = "Clippy 1.98: initializer already uses const")]
             static TLS_LAST_DESK_SYNC_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         }
         let now_desk_ms = win_monotonic_ms();

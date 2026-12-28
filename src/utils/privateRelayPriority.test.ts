@@ -1,6 +1,8 @@
 import { OFFICIAL_RELAY_OVERRIDE_ID, PRIVATE_RELAY_POOL_ID } from "../types/remote.ts";
 import {
   canRetryPrivatePool,
+  poolEventRoute,
+  poolRetryDelay,
   resolveSelfHostedPriority,
   shouldReconnectViaPrivatePool,
 } from "./privateRelayPriority.ts";
@@ -42,4 +44,22 @@ test("permit network retries but stop on identity, authorization and cancellatio
   assert.equal(canRetryPrivatePool("connection timed out"), true);
   assert.equal(canRetryPrivatePool("WebSocket upgrade rejected: HTTP/1.1 503"), true);
   assert.equal(canRetryPrivatePool("target_offline_signaling"), true);
+  assert.equal(canRetryPrivatePool("PRIVATE_POOL_UNAUTHORIZED"), false);
+  assert.equal(canRetryPrivatePool("PRIVATE_POOL_UNAVAILABLE"), true);
+});
+
+test("pool retries spread out with jitter and stay bounded", () => {
+  assert.equal(poolRetryDelay(1, 0), 80);
+  assert.equal(poolRetryDelay(2, 0), 1000);
+  assert.equal(poolRetryDelay(3, 0), 2000);
+  assert.equal(poolRetryDelay(4, 0), 4000);
+  assert.ok(poolRetryDelay(5, .9) > poolRetryDelay(5, .1));
+  assert.ok(poolRetryDelay(24, .99) <= 12000);
+});
+
+test("history references the current list by ordinal, never by ID, token or URL", () => {
+  assert.equal(poolEventRoute(nodes, "two", "one"), "#1 → #2");
+  assert.equal(poolEventRoute(nodes, "two", "two"), "#2");
+  assert.equal(poolEventRoute(nodes, "two", "unknown"), "— → #2");
+  assert.equal(poolEventRoute(nodes, "wss://example.invalid?token=hidden"), "—");
 });

@@ -72,6 +72,7 @@ import {
 import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
 import { PrivateRelayPrioritySelect } from "./PrivateRelayPrioritySelect";
+import { PoolHealthLine, PoolHistory } from "./PrivateRelayMonitor";
 import { resolveSelfHostedPriority } from "../utils/privateRelayPriority";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
@@ -5312,7 +5313,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       </div>
 
-                      {selfHostedNodes.map((sh) => {
+                      {effectiveSelfHostedSelectVal === PRIVATE_RELAY_POOL_ID && privateCloud?.pool_events && (
+                        <PoolHistory events={privateCloud.pool_events} nodes={selfHostedNodes} t={t} />
+                      )}
+                      {selfHostedNodes.map((sh, index) => {
                         const httpsAddr =
                           sh.https_url ??
                           sh.ws_url
@@ -5373,7 +5377,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     textOverflow: "ellipsis",
                                   }}
                                 >
-                                  {sh.name}
+                                  {member && `#${index + 1} · `}{sh.name}
                                 </span>
                                 {member && (
                                   <span style={{ fontSize: 11, color: member.connection_state === "online"
@@ -5449,6 +5453,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {modeVal === "auto" ? sh.ws_url : `${httpsAddr} (${sh.ws_url})`}
                             </div>
 
+                            {member?.health && <PoolHealthLine health={member.health} t={t} />}
                             {probeRes && (
                               <div
                                 style={{

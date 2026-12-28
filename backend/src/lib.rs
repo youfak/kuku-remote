@@ -735,6 +735,8 @@ pub use kuku_remote::mobile_antifraud::{
     MobileHostAntiFraudChallengeState, MobileHostAntiFraudChallengeView,
 };
 
+pub type StandbyPoolTelemetry = Vec<(String, Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>)>;
+
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
     pub device_id: String,
@@ -766,7 +768,8 @@ pub struct RemoteAppState {
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pub standby_sh_telemetry: Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>,
-    pub standby_pool_telemetry: RwLock<Vec<(String, Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>)>>,
+    pub standby_pool_telemetry: RwLock<StandbyPoolTelemetry>,
+    pub pool_journal: Mutex<ops::PoolJournal>,
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
@@ -2381,6 +2384,7 @@ impl RemoteAppState {
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
             standby_pool_telemetry: RwLock::new(Vec::new()),
+            pool_journal: Mutex::default(),
             standby_sh_telemetry: Arc::new(RwLock::new(
                 kuku_remote::SelfHostedStandbyLiveState::default(),
             )),
@@ -2866,6 +2870,7 @@ static UI_PREF_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 #[cfg(test)]
 std::thread_local! {
+    #[allow(clippy::missing_const_for_thread_local, reason = "Clippy 1.98: initializer already uses const")]
     static HOLDING_UI_PREF_RUNTIME_TEST_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

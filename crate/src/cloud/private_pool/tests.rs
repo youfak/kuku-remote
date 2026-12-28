@@ -64,6 +64,105 @@ fn registration_and_heartbeat_expose_only_the_measured_latency() {
     assert!(serde_json::from_str::<SelfHostedSignalEnvelope>(&wire).is_ok());
 }
 
+#[test]
+fn late_acks_do_not_turn_a_slow_link_into_a_fast_one() {
+    let base = Instant::now();
+    let mut clock = AckClock::default();
+    clock.sent(base);
+    clock.sent(base + Duration::from_secs(17));
+    assert_eq!(clock.ack(base + Duration::from_millis(17_001)), None);
+    assert_eq!(clock.ack(base + Duration::from_millis(17_020)), None);
+    assert_eq!(clock.ack(base + Duration::from_millis(17_030)), None);
+    clock.sent(base + Duration::from_secs(34));
+    assert_eq!(clock.ack(base + Duration::from_millis(34_035)), Some(35));
+    clock.sent(base + Duration::from_secs(51));
+    assert_eq!(clock.ack(base + Duration::from_secs(83)), Some(30_000));
+}
+
+#[test]
+fn legacy_high_rtt_is_not_replaced_with_the_unknown_default() {
+    for (reported, expected) in [(0, None), (30_000, Some(30_000)), (60_000, Some(30_000))] {
+        let hit = parse_hit(
+            SelfHostedRelayNode::default(),
+            HOST,
+            serde_json::from_value(json!({"ok": true, "peer": peer(), "host_rtt_ms":reported}))
+                .unwrap(),
+            10,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.host_rtt_ms, expected);
+    }
+}
+
+#[test]
+fn staggered_heartbeat_has_margin_for_one_missed_renewal() {
+    let phases: HashSet<_> = (0..5)
+        .map(|n| phase(HOST, &format!("wss://example-{n}.invalid")))
+        .collect();
+    assert!(phases.len() > 1);
+    assert!(phases.iter().all(|p| *p < Duration::from_millis(1500)));
+    assert!(IDLE_HEARTBEAT * 2 < Duration::from_secs(40));
+}
+
+#[tokio::test]
+async fn replacing_a_dialing_generation_only_allows_the_latest_registration() {
+    struct Dial(oneshot::Sender<()>);
+    let node = "wss://generation.invalid";
+    let old = Registration::replace(HOST, node);
+    let (_stop, rx) = watch::channel(false);
+    let (started, ready) = oneshot::channel();
+    let (released, waiting) = oneshot::channel();
+    let old_task = tokio::spawn(old.run(rx, async move {
+        let dial = Dial(released);
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+        dial.0.send(()).unwrap();
+    }));
+    ready.await.unwrap();
+    let skipped = Registration::replace(HOST, node);
+    let current = Registration::replace(HOST, node);
+    let (_stop_b, rx_b) = watch::channel(false);
+    let (_stop_c, rx_c) = watch::channel(false);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        skipped
+            .run(rx_b, async { panic!("superseded worker registered") })
+            .await;
+        current
+            .run(rx_c, async move {
+                // 新任务开始时，旧拨号必须已经销毁，不能在稍后继续登记。
+                let mut waiting = waiting;
+                assert_eq!(
+                    waiting.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                );
+            })
+            .await;
+        old_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_inflight_registration_when_sender_drops() {
+    let owner = Registration::replace(HOST, "wss://stop-dial.invalid");
+    let mut slot = owner.subscribe();
+    let (stop, rx) = watch::channel(false);
+    let (started, ready) = oneshot::channel();
+    let task = tokio::spawn(owner.run(rx, async move {
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    ready.await.unwrap();
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(*slot.borrow_and_update());
+}
+
 async fn fixture() -> (TcpListener, SelfHostedRelayNode) {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node = SelfHostedRelayNode {

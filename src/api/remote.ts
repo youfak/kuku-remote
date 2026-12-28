@@ -1970,12 +1970,14 @@ export const remoteApi = {
   reconnectHostViaRelay(
     hostId: string,
     securityPin?: string | null,
-    allowOfficialRelayFallback?: boolean
+    allowOfficialRelayFallback?: boolean,
+    autoRecoverPool = false
   ): Promise<ConnectedHostView> {
     return invoke<ConnectedHostView>("reconnect_host_via_relay", {
       hostId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
       allowOfficialRelayFallback: allowOfficialRelayFallback ?? false,
+      autoRecoverPool,
     });
   },
 

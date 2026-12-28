@@ -362,8 +362,32 @@ export interface SelfHostedRelayProbeResult {
   observed_ip?: string | null;
 }
 
+export interface PrivatePoolHealth {
+  state: "unknown" | "healthy" | "degraded" | "open" | "half_open";
+  rtt_ms: number | null;
+  host_rtt_ms: number | null;
+  jitter_ms: number;
+  load_percent: number | null;
+  failures: number;
+  retry_ms: number;
+  score: number | null;
+}
+
+export interface PrivatePoolEvent {
+  at_ms: number;
+  node_id: string;
+  previous_id?: string | null;
+  reason: "selected" | "disconnected" | "failover" | "p2p" | "failed";
+}
+
 export interface PrivateCloudStatusView {
-  pool_nodes?: { id: string; connection_state: string; rtt_ms?: number | null }[];
+  pool_nodes?: {
+    id: string;
+    connection_state: string;
+    rtt_ms?: number | null;
+    health?: PrivatePoolHealth | null;
+  }[];
+  pool_events?: PrivatePoolEvent[];
   enabled: boolean;
   ws_url: string;
   has_key: boolean;

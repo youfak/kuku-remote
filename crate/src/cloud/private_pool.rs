@@ -2,6 +2,115 @@
 use super::*;
 use tokio::sync::oneshot;
 
+const MAX_RTT_MS: u64 = 30_000;
+const IDLE_HEARTBEAT: Duration = Duration::from_secs(17);
+
+// 不同节点避免同一时刻向边缘发起请求。两次心跳间隔仍短于 40s 目录 TTL。
+pub(super) fn phase(host: &str, node: &str) -> Duration {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (host, node).hash(&mut hash);
+    Duration::from_millis(hash.finish() % 1500)
+}
+
+pub(super) fn interval(delay: Duration, period: Duration) -> tokio::time::Interval {
+    let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + delay, period);
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    iv
+}
+
+pub(super) fn heartbeat(phase: Duration) -> tokio::time::Interval {
+    interval(Duration::from_secs(15) + phase, IDLE_HEARTBEAT)
+}
+
+// 旧信令协议的 ACK 没有请求序号。只在恰有一个请求在途时采样；
+// 发生重叠后先等旧 ACK 排空，避免将迟到包误算为极短 RTT。
+#[derive(Default)]
+pub(super) struct AckClock {
+    outstanding: u32,
+    sent_at: Option<Instant>,
+}
+
+impl AckClock {
+    pub(super) fn sent(&mut self, now: Instant) {
+        self.sent_at = (self.outstanding == 0).then_some(now);
+        self.outstanding = self.outstanding.saturating_add(1);
+    }
+
+    pub(super) fn ack(&mut self, now: Instant) -> Option<u32> {
+        self.outstanding = self.outstanding.saturating_sub(1);
+        self.sent_at.take().map(|at| {
+            now.saturating_duration_since(at)
+                .as_millis()
+                .clamp(1, MAX_RTT_MS as u128) as u32
+        })
+    }
+}
+
+type Gate = tokio::sync::Mutex<()>;
+type Previous = (std::sync::Weak<Gate>, std::sync::Weak<watch::Sender<bool>>);
+type Registrations = std::sync::Mutex<HashMap<(String, String), Previous>>;
+
+// 同设备同节点跨代互斥，不同节点并行。弱引用避免旧任务退出后保活。
+pub(super) struct Registration {
+    gate: Arc<Gate>,
+    stop: Arc<watch::Sender<bool>>,
+}
+
+impl Registration {
+    pub(super) fn replace(host: &str, node: &str) -> Self {
+        static ACTIVE: OnceLock<Registrations> = OnceLock::new();
+        let mut active = ACTIVE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.retain(|_, (gate, _)| gate.strong_count() != 0);
+        let key = (host.to_owned(), node.to_owned());
+        let gate = active
+            .get(&key)
+            .and_then(|(gate, old)| {
+                if let Some(stop) = old.upgrade() {
+                    stop.send_replace(true);
+                }
+                gate.upgrade()
+            })
+            .unwrap_or_default();
+        let stop = Arc::new(watch::channel(false).0);
+        active.insert(key, (Arc::downgrade(&gate), Arc::downgrade(&stop)));
+        Self { gate, stop }
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    pub(super) async fn run(
+        self,
+        mut shutdown: watch::Receiver<bool>,
+        work: impl std::future::Future<Output = ()>,
+    ) {
+        let mut retired = self.subscribe();
+        let stop = async {
+            tokio::select! {
+                _ = shutdown.wait_for(|v| *v) => (),
+                _ = retired.wait_for(|v| *v) => (),
+            }
+        };
+        tokio::pin!(stop);
+        let _guard = tokio::select! {
+            biased;
+            _ = &mut stop => return,
+            guard = self.gate.lock() => guard,
+        };
+        // 先释放信令连接、HTTP 请求，再交还登记权；已配对槽在独立任务中保留。
+        tokio::select! {
+            biased;
+            _ = &mut stop => self.stop.send_replace(true),
+            _ = work => false,
+        };
+    }
+}
+
 type PrivateClients = (reqwest::Client, reqwest::Client);
 static CLIENTS: RwLock<Option<PrivateClients>> = RwLock::new(None);
 type PinCache = HashMap<String, (String, Instant)>;
@@ -35,14 +144,15 @@ pub(super) fn reset() {
 }
 
 pub(super) fn elapsed_ms(at: Instant) -> u32 {
-    at.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32
+    at.elapsed().as_millis().clamp(1, MAX_RTT_MS as u128) as u32
 }
 
 fn latest_rtt(tel: &RwLock<SelfHostedStandbyLiveState>) -> Option<u32> {
     tel.read()
         .ok()?
         .rtt_ms
-        .filter(|ms| (1..=30_000).contains(ms))
+        .filter(|ms| *ms > 0)
+        .map(|ms| ms.min(MAX_RTT_MS as u32))
 }
 
 pub(super) fn rtt_ext(tel: &RwLock<SelfHostedStandbyLiveState>) -> kuku_proto::KrpExtBag {
@@ -227,7 +337,9 @@ fn parse_hit(
         load_percent: number("relay_load_percent")
             .filter(|v| *v <= 100)
             .map(|v| v as u8),
-        host_rtt_ms: number("host_rtt_ms").filter(|v| (1..=30_000).contains(v)),
+        host_rtt_ms: number("host_rtt_ms")
+            .filter(|v| *v > 0)
+            .map(|v| v.min(MAX_RTT_MS)),
         node,
         peer: Box::new(peer),
     }))

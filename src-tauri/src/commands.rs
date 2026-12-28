@@ -1264,10 +1264,25 @@ async fn connect_private_cloud_peer_id_attempt(
     if private_pool::enabled(state, None) {
         // 选池时不把自建识别码发给官方目录；即使账号已登录也只查询指定节点。
         let route = is_host_id.then(|| state.device_route_override(raw_trimmed)).flatten();
-        let (client, kind) = Box::pin(private_pool::connect(
+        let pool_result = Box::pin(private_pool::connect(
             state, clean_code, is_host_id.then_some(raw_trimmed), &local_client_name,
             pin_opt.as_deref(), route, None,
-        )).await?;
+        )).await;
+        let (client, kind) = match pool_result {
+            Ok(pair) => pair,
+            Err(err) if !private_pool::stop_on_error(&err) && private_pool::allow_direct(state, route) => {
+                // 所有目录都不可达也不等于局域网设备离线。只试局域网，不回退到官方。
+                return match Box::pin(try_direct_lan_peer_connect_by_code(
+                    raw_trimmed, clean_code, effective_code_hint, &local_client_name, true,
+                    allow_overlay, 450, pin_opt, state, app,
+                )).await {
+                    DirectLanPeerLookupOutcome::Connected(view) => Ok(*view),
+                    DirectLanPeerLookupOutcome::AuthOrFatal(fatal) => Err(fatal),
+                    DirectLanPeerLookupOutcome::Unreachable => Err(err),
+                };
+            }
+            Err(err) => return Err(err),
+        };
         let addr = (kind == TransportPathKind::DirectP2p).then(|| client.active_addr());
         return finalize_peer_id_connect(
             state, app, client, kind, (addr, None), effective_code_hint, pin_opt,
@@ -1865,8 +1880,8 @@ async fn smart_connect_mesh_node_inner(
         let code = kuku_proto::derive_peer_code(&effective_node.device_id);
         let attempt = kuku_remote::with_explicit_custom_direct_addrs(
             explicit_custom_addrs.clone(),
-            kuku_remote::with_auto_reconnect_connect(is_auto, private_pool::connect(
-                &state, &code, Some(&effective_node.device_id), &local_client_name,
+            kuku_remote::with_auto_reconnect_connect(is_auto, private_pool::connect_mesh(
+                &state, &code, &effective_node, &local_client_name,
                 clean_pin.as_deref(), route_ov, relay_transport_ov,
             )),
         );
@@ -3577,6 +3592,9 @@ pub async fn disconnect_remote_host(
         );
     }
     state.record_recently_kicked_host(&host_id, "本地用户已主动断开本次远程连接");
+    if let Ok(mut journal) = state.pool_journal.lock() {
+        journal.forget(&host_id);
+    }
     signal_cancel_pending_direct_connect(Some(&host_id), None);
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
@@ -3758,7 +3776,14 @@ pub fn list_connected_hosts(
     };
     // Evict dropped/crashed peers automatically so all clients clear stale cards and can auto-reconnect
     // without requiring a manual "Disconnect" click.
-    map.retain(|_, c| c.is_connected());
+    let mut dropped = Vec::new();
+    map.retain(|host, c| {
+        let connected = c.is_connected();
+        if !connected && c.active_transport_kind() == TransportPathKind::SelfHostedRelay {
+            dropped.push(host.clone());
+        }
+        connected
+    });
     if let Ok(mut backoff) = state.silent_upgrade_backoff.lock()
         && !backoff.is_empty()
     {
@@ -3776,6 +3801,12 @@ pub fn list_connected_hosts(
             )
         })
         .collect();
+    drop(map);
+    for host in dropped {
+        if state.active_kicked_host_reason(&host).is_none() {
+            private_pool::penalize_disconnected(&state, &host);
+        }
+    }
     views.sort_by(|a, b| a.host_name.cmp(&b.host_name));
     views
 }
@@ -3947,6 +3978,7 @@ pub async fn reconnect_host_via_relay(
     host_id: String,
     security_pin: Option<String>,
     allow_official_relay_fallback: Option<bool>,
+    auto_recover_pool: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -3962,6 +3994,7 @@ pub async fn reconnect_host_via_relay(
         host_id,
         security_pin,
         allow_official_relay_fallback,
+        auto_recover_pool.unwrap_or(false),
         state,
         app,
     ))
@@ -4395,6 +4428,7 @@ async fn reconnect_host_via_relay_inner(
     host_id: String,
     security_pin: Option<String>,
     allow_official_relay_fallback: Option<bool>,
+    auto_recover_pool: bool,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -4490,25 +4524,75 @@ async fn reconnect_host_via_relay_inner(
     let mut last_sh_err: Option<String> = None;
 
     let pool = private_pool::enabled(&state, None);
+    if auto_recover_pool && (!pool || state.active_kicked_host_reason(&clean_hid).is_some()) {
+        return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+    }
+    let mut connected_kind = TransportPathKind::SelfHostedRelay;
     let mut connected = None;
     if pool {
-        // 复用原有断线恢复流程。只在原节点确实断线时降低其优先级。
-        private_pool::penalize_disconnected(&state, &clean_hid);
+        if auto_recover_pool {
+            // 并发恢复共享已有的 host 锁，排在后面的请求直接复用刚恢复的连接。
+            if let Ok(clients) = state.clients.lock()
+                && let Some(live) = clients.get(&clean_hid).filter(|c| c.is_connected())
+            {
+                return Ok(build_connected_host_view(live, live.active_addr(), true,
+                    live.active_transport_kind(), live.cached_policy()));
+            }
+            private_pool::penalize_disconnected(&state, &clean_hid);
+        }
+        let route = if auto_recover_pool && !is_direct_p2p_media_blackholed_for_smart_connect(&clean_hid) {
+            state.device_route_override(&clean_hid)
+        } else {
+            Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
+        };
         let (_pending, mut cancelled) = register_pending_direct_connect(
             &clean_hid, &clean_hid, Some(&clean_hid), false,
         );
-        let attempt = private_pool::connect(
-            &state, &peer_code, Some(&clean_hid), &local_client_name,
-            pin_opt.as_deref(), Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay), None,
-        );
+        let attempt = kuku_remote::with_auto_reconnect_connect(auto_recover_pool, async {
+            if let Some(mesh) = lease_opt.as_ref().and_then(|lease| lease.mesh_node.as_ref())
+                && mesh.device_id == clean_hid
+            {
+                return Box::pin(private_pool::connect_mesh(&state, &peer_code, mesh,
+                    &local_client_name, pin_opt.as_deref(), route, None)).await;
+            }
+            Box::pin(private_pool::connect(&state, &peer_code, Some(&clean_hid),
+                &local_client_name, pin_opt.as_deref(), route, None)).await
+        });
         let result = tokio::select! {
             biased;
             _ = wait_direct_connect_cancelled(&mut cancelled) => Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned()),
             out = Box::pin(attempt) => out,
         };
         match result {
-            Ok((client, _)) => connected = Some(client),
+            Ok((client, kind)) => {
+                connected_kind = kind;
+                connected = Some(client);
+            }
             Err(err) => {
+                // 从 9 位码建立的会话可能没有 mesh 快照，目录暂时不可达时仍允许 LAN 恢复。
+                if auto_recover_pool
+                    && !private_pool::stop_on_error(&err)
+                    && private_pool::allow_direct(&state, route)
+                    && state.active_kicked_host_reason(&clean_hid).is_none()
+                {
+                    let lan = tokio::select! {
+                        biased;
+                        _ = wait_direct_connect_cancelled(&mut cancelled) =>
+                            DirectLanPeerLookupOutcome::AuthOrFatal(DIRECT_CONNECT_CANCELLED_ERR.to_owned()),
+                        found = Box::pin(kuku_remote::with_auto_reconnect_connect(
+                            true, try_direct_lan_peer_connect_by_code(
+                                &clean_hid, &peer_code, &peer_code, &local_client_name,
+                                true, state.is_lan_allow_overlay_mesh(), 300,
+                                &mut pin_opt, &state, &app,
+                            ),
+                        )) => found,
+                    };
+                    match lan {
+                        DirectLanPeerLookupOutcome::Connected(view) => return Ok(*view),
+                        DirectLanPeerLookupOutcome::AuthOrFatal(error) => return Err(error),
+                        DirectLanPeerLookupOutcome::Unreachable => {}
+                    }
+                }
                 if let Some(pin) = pin_opt.as_mut() {
                     kuku_remote::zeroize_string(pin);
                 }
@@ -4572,6 +4656,11 @@ async fn reconnect_host_via_relay_inner(
         }
     }
     if let Some(client) = connected {
+        if auto_recover_pool && (!private_pool::enabled(&state, None)
+            || state.active_kicked_host_reason(&clean_hid).is_some()) {
+            client.disconnect();
+            return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+        }
         if let Err(err) = kuku_remote_backend::ops::ensure_not_circular_control_target(
             &state,
             &client.host_id,
@@ -4606,12 +4695,12 @@ async fn reconnect_host_via_relay_inner(
             &client,
             client.active_addr(),
             client.is_connected(),
-            TransportPathKind::SelfHostedRelay,
+            connected_kind,
             client.cached_policy(),
         );
         state.record_authorized_session_lease(
             &client,
-            None,
+            (connected_kind == TransportPathKind::DirectP2p).then(|| client.active_addr()),
             lease_opt.as_ref().and_then(|l| l.mesh_node.clone()),
             Some(peer_code),
             pin_opt.as_deref(),
@@ -4619,7 +4708,12 @@ async fn reconnect_host_via_relay_inner(
         if let Some(ref mut p) = pin_opt {
             kuku_remote::zeroize_string(p);
         }
-        record_silent_upgrade_failure(&state, &client.host_id);
+        if connected_kind == TransportPathKind::DirectP2p {
+            state.clear_silent_upgrade_backoff(&client.host_id);
+            clear_direct_p2p_media_blackholed(&client.host_id);
+        } else {
+            record_silent_upgrade_failure(&state, &client.host_id);
+        }
         if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
             &state,
             &app,
@@ -5420,6 +5514,23 @@ async fn try_silent_upgrade_connection_inner(
         return Ok(None);
     }
 
+    // 在带内迁移前就检查原节点策略；待命 RTT 最低的节点未必是当前会话的节点。
+    let pool_route = current_kind == TransportPathKind::SelfHostedRelay
+        && private_pool::enabled(&state, None);
+    let pool_node = if pool_route {
+        let nodes = kuku_remote_backend::ops::private_pool_nodes(&state);
+        let id = state.pool_journal.lock().ok().and_then(|j| j.active(clean_hid).map(str::to_owned))
+            .or_else(|| kuku_remote::cloud::match_self_hosted_relay_id_by_addr(&nodes, None, &current_addr));
+        let Some(node) = nodes.into_iter().find(|n| Some(&n.id) == id.as_ref()) else {
+            return Ok(None);
+        };
+        if node.connection_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("relay_only")) {
+            return Ok(None);
+        }
+        Some(node)
+    } else {
+        None
+    };
     // Case B: Currently on Official Cloud Relay or Self-Hosted Relay -> silently probe LAN + WAN P2P
     // under strict per-host exponential backoff (`8s -> 20s -> 45s -> 120s -> 300s` cap) so blocked
     // NAT/firewall environments never experience 5-second HTTPS/UDP/smart_connect storms!
@@ -5489,6 +5600,9 @@ async fn try_silent_upgrade_connection_inner(
             );
             state.clear_silent_upgrade_backoff(clean_hid);
             clear_direct_p2p_media_blackholed(clean_hid);
+            if pool_route && let Ok(mut journal) = state.pool_journal.lock() {
+                journal.upgraded(clean_hid);
+            }
             emit_hosts_transport_updated(&app, &existing, Some(current_kind));
             let view = build_connected_host_view(
                 &existing,
@@ -5533,8 +5647,12 @@ async fn try_silent_upgrade_connection_inner(
             )
         })
         .unwrap_or((None, None, None));
-    let active_sh = resolve_preferred_self_hosted_relay(&state, None);
-    let effective_uid = self_uid_opt;
+    let active_sh = pool_node.or_else(|| resolve_preferred_self_hosted_relay(&state, None));
+    let (url_opt, token_opt, effective_uid) = if pool_route {
+        (None, None, active_sh.as_ref().map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref())))
+    } else {
+        (url_opt, token_opt, self_uid_opt)
+    };
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     #[cfg(feature = "cloud")]
     let cloud_client = url_opt.as_deref().map(CloudClient::new);
@@ -5554,7 +5672,7 @@ async fn try_silent_upgrade_connection_inner(
     #[cfg(not(feature = "cloud"))]
     let _ = (&url_opt, &token_opt);
 
-    if fresh_node_opt.is_none() {
+    if fresh_node_opt.is_none() && !pool_route {
         fresh_node_opt = kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&state)
             .and_then(|nodes| nodes.into_iter().find(|n| n.device_id == clean_hid));
     }
@@ -5670,6 +5788,9 @@ async fn try_silent_upgrade_connection_inner(
     };
 
     if direct_client.host_id != clean_hid
+        || existing.host_identity_pubkey_hex.as_deref().is_some_and(|expected|
+            !expected.is_empty() && direct_client.host_identity_pubkey_hex.as_deref()
+                .is_none_or(|actual| !actual.eq_ignore_ascii_case(expected)))
         || kuku_remote_backend::ops::ensure_not_circular_control_target(
             &state,
             &direct_client.host_id,
@@ -5789,6 +5910,9 @@ async fn try_silent_upgrade_connection_inner(
         );
         state.clear_silent_upgrade_backoff(clean_hid);
         clear_direct_p2p_media_blackholed(clean_hid);
+        if pool_route && let Ok(mut journal) = state.pool_journal.lock() {
+            journal.upgraded(clean_hid);
+        }
         let prev_kind = existing.active_transport_kind();
         existing.disconnect();
         spawn_port_mapping_reconcile_and_disconnect_watch(&app, &direct_client);
@@ -15469,7 +15593,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "reconnect_host_via_relay",
-                ret_sz_5::<_, _, _, St, AppHandle, _>(reconnect_host_via_relay),
+                ret_sz_6::<_, _, _, _, St, AppHandle, _>(reconnect_host_via_relay),
             ),
             (
                 "handoff_reconnect_host",
@@ -16131,6 +16255,7 @@ mod tests {
             standby_sh_config: RwLock::new(None),
             standby_sh_shutdown: Mutex::new(None),
             standby_pool_telemetry: RwLock::new(Vec::new()),
+            pool_journal: Mutex::default(),
             standby_sh_telemetry: Arc::new(RwLock::new(
                 kuku_remote::SelfHostedStandbyLiveState::default(),
             )),

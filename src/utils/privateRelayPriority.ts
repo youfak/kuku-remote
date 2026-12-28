@@ -31,6 +31,26 @@ export function shouldReconnectViaPrivatePool(
 export function canRetryPrivatePool(error: unknown): boolean {
   if (!isSwitchableConnectError(error)) return false;
   const message = String(error);
-  return !/\b(?:401|403|429)\b|forbidden|host_key_changed|identity_mismatch|invalid_controller_signature/i.test(message) &&
+  return !/\b(?:401|403|429)\b|unauthorized|forbidden|host_key_changed|identity_mismatch|invalid_controller_signature/i.test(message) &&
     !/auth_cooldown|brute_force|token_expired|cancel|password|auth_rejected|shield_paused|pubkey_mismatch/i.test(message);
+}
+
+// 多个会话同时掉线时错峰重试，不重置节点池的熔断状态。
+export function poolRetryDelay(attempt: number, random = Math.random()): number {
+  if (attempt <= 1) return 80;
+  const delay = Math.min(10000, 1000 * 2 ** Math.min(4, attempt - 2));
+  return delay + Math.floor(delay * random * .2);
+}
+
+// 只按当前列表序号展示，已删除节点用占位符，绝不直接回显服务地址或未知 ID。
+export function poolEventRoute(
+  nodes: ReadonlyArray<Pick<SelfHostedRelayNode, "id">>,
+  nodeId: string,
+  previous?: string | null
+): string {
+  const label = (id: string) => {
+    const index = nodes.findIndex(n => n.id === id);
+    return index < 0 ? "—" : "#" + (index + 1);
+  };
+  return previous && previous !== nodeId ? label(previous) + " → " + label(nodeId) : label(nodeId);
 }

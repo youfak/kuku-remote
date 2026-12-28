@@ -235,7 +235,9 @@ Relays are shared with **encrypted share codes** (`kuku-relay://enc1/…`) and c
 
 The client ranks candidates using both reported and measured RTT, jitter, load and recent failures. Missing metrics use neutral estimates. Direct P2P remains preferred unless overridden. Network failures can move a connection to another eligible relay, using the existing bounded reconnect loop for disconnected sessions. This is not lossless migration. Identity or authorization failures stop connection attempts. The standalone Web controller does not use the pool.
 
-Healthy signals send a heartbeat about every 15 seconds per node instead of also announcing via HTTP. Metadata refreshes every five minutes. Discovery runs on demand with 4–32 s failure backoff. Each additional standby consumes quota.
+First contact waits for the full discovery round to check identities. With a known host ID and pinned identity key, the client collects candidates for about 120 ms after the first match, then retries remaining nodes once if necessary. This window is not a connection deadline. Matching concurrent probes share one request. Repeated failures open a circuit for 5, 15, 30, 60 or 180 seconds; the next connection can then try one recovery probe. Offline targets do not count as relay outages. Lower routing scores are better. The last 64 route events stay in local memory, without access keys, PINs or device addresses.
+
+Automatic reconnect can recover direct P2P unless relay-only policy or a direct-path cooldown applies. LAN remains an option if the directory is unreachable. Heartbeats are staggered at about 17 seconds per node; overlapping ACKs are not used for RTT. Healthy signals suppress redundant HTTP announcements. Metadata refreshes every ten minutes. Each additional standby consumes quota.
 
 **Single relay setup:**
 

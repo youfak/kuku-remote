@@ -526,6 +526,7 @@ import {
 } from "./types/remote";
 import {
   canRetryPrivatePool,
+  poolRetryDelay,
   resolveSelfHostedPriority,
   shouldReconnectViaPrivatePool,
 } from "./utils/privateRelayPriority";
@@ -5650,7 +5651,7 @@ export default function App() {
           entry.lastTryAt = now;
           autoConnectingIdsRef.current.add(hostId);
           const reconnectPromise = usePool
-            ? remoteApi.reconnectHostViaRelay(hostId, entry.pin ?? null, false)
+            ? remoteApi.reconnectHostViaRelay(hostId, entry.pin ?? null, false, true)
             : !forceRelayForHost && discoveredMatch && (!meshMatch || entry.attempts <= 1)
               ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
               : meshMatch
@@ -6839,7 +6840,12 @@ export default function App() {
           if (yieldToActiveRelayFailover()) return;
           autoConnectingIdsRef.current.add(hostId);
           ownsAutoConnectToken = true;
-          if (attempt >= 2) {
+          const poolEligible = () => shouldReconnectViaPrivatePool(
+            selectedSelfHostedLatestRef.current, targetHost.transport_kind,
+            Boolean(agentHostStatusRef.current?.lan_only_mode), Boolean(getDevicePreferredEndpoint(hostId))
+          );
+          const usePool = poolEligible();
+          if (attempt >= 2 && !usePool) {
             await remoteApi.resetNetworkStack(hostId, false).catch(() => {});
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
             if (yieldToActiveRelayFailover()) return;
@@ -6848,7 +6854,7 @@ export default function App() {
           await new Promise((r) =>
             window.setTimeout(
               r,
-              attempt === 1
+              usePool ? poolRetryDelay(attempt) : attempt === 1
                 ? 80
                 : attempt === 2
                 ? 150
@@ -6936,16 +6942,13 @@ export default function App() {
               }
             }
           };
-          // 已断开的自建中继会话只在选定的池内重连；禁止顺带请求官方中继。
-          const usePool = shouldReconnectViaPrivatePool(
-            selectedSelfHostedLatestRef.current, targetHost.transport_kind,
-            lanOnlyMode, Boolean(getDevicePreferredEndpoint(hostId))
-          );
+          // 等待期间路由策略可能已变，不能继续用旧节点或顺带请求官方中继。
+          if (poolEligible() !== usePool) continue;
           const useDirectMeshAttempt1 =
             attempt === 1 && !lanOnlyMode && Boolean(cachedMeshNode);
           if (usePool) {
             reconnectedView = await remoteApi
-              .reconnectHostViaRelay(hostId, savedPin, false)
+              .reconnectHostViaRelay(hostId, savedPin, false, true)
               .catch((err) => {
                 if (!canRetryPrivatePool(err)) kickedOrPausedByHost = err;
                 return checkHostRejected(err);
@@ -7193,6 +7196,14 @@ export default function App() {
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
             await refreshHosts();
+            if (usePool && !cancelled && activeHostIdRef.current === hostId &&
+                !manualDisconnectIdsRef.current.has(hostId)) {
+              liveTransportKindRef.current = reconnectedView.transport_kind;
+              // 复用既有静默升级和黑洞冷却，避免额外的探测定时器。
+              if (reconnectedView.transport_kind === "self_hosted_relay" && !forceRelayForHost) {
+                setSilentUpgradeEpoch((epoch) => epoch + 1);
+              }
+            }
             const stillInStageForHost =
               !manualDisconnectIdsRef.current.has(hostId) &&
               stageContextActiveRef.current &&
@@ -17214,6 +17225,9 @@ export default function App() {
           effectiveResumeProbe
         )
         .then((upgraded) => {
+          if (activeHostIdRef.current !== activeHostId || manualDisconnectIdsRef.current.has(activeHostId)) {
+            return false;
+          }
           if (upgraded && upgraded.connected) {
             const prevKind = liveTransportKindRef.current;
             if (upgraded.transport_kind) {

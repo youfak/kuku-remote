@@ -1737,7 +1737,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
     backend: Arc<dyn RemoteHostBackend>,
     telemetry: Arc<RwLock<SelfHostedStandbyLiveState>>,
 ) -> watch::Sender<bool> {
-    let (shut_tx, mut shut_rx) = watch::channel(false);
+    let (shut_tx, shutdown) = watch::channel(false);
     let clean_ws = match kuku_proto::normalize_private_node_ws_url(&cfg.ws_url) {
         Ok(u) => u,
         Err(err) => {
@@ -1788,17 +1788,19 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
         updated_at_ms: 0,
     });
 
+    let owner = private_pool::Registration::replace(&host_id, &clean_ws);
+    let mut shut_rx = owner.subscribe();
+    let phase = private_pool::phase(&host_id, &clean_ws);
     // 0. Lightweight /healthz + RTT metadata refresh for live settings UI telemetry.
-    {
+    let metadata = {
         let http_base_meta = http_base.clone();
         let ws_meta = clean_ws.clone();
         let expected_pk = cfg.server_pubkey_hex.clone();
         let tel_meta = Arc::clone(&telemetry);
         let mut shut_rx_meta = shut_rx.clone();
-        crate::spawn_detached("kuku-self-hosted-meta", async move {
-            // 常态延迟从信令 ACK 计算。版本与能力只在启动及每五分钟刷新。
-            let mut iv = tokio::time::interval(Duration::from_secs(300));
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        async move {
+            // 常态延迟来自 ACK；元数据错峰查询，每十分钟一次，不补发休眠期间的请求。
+            let mut iv = private_pool::interval(phase, Duration::from_secs(600));
             loop {
                 tokio::select! {
                     _ = shut_rx_meta.changed() => {
@@ -1850,8 +1852,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                     }
                 }
             }
-        });
-    }
+        }
+    };
 
     // 1. Standby WebSocket relay listener on `{clean_room}` with warm standby replenishment:
     //    the instant a standby socket pairs with an incoming controller, immediately spawn the next
@@ -1864,7 +1866,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
     let tel_ws = Arc::clone(&telemetry);
     let pin_ws = pin_node_for_verify.clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(24));
-    crate::spawn_detached("kuku-self-hosted-standby", async move {
+    let standby = async move {
         let host_url = format!(
             "{clean_ws_for_relay}/v1/relay/{clean_room_for_relay}?role=host&token={ws_token_encoded}"
         );
@@ -1983,12 +1985,12 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
         if let Ok(mut t) = tel_ws.write() {
             t.relay_slot_ready = false;
         }
-    });
+    };
 
     // 2. Real-time zero-login P2P signaling WebSocket (`/v1/self-hosted/signal`) for instant
     //    `PunchHoleOffer` -> `HostUdpMux` outbound NAT hole-punch -> `PunchHoleReady`.
     let signal_online = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
+    let signaling = {
         let signal_online_ws = Arc::clone(&signal_online);
         let backend_sig = Arc::clone(&backend);
         let meta_sig = meta.clone();
@@ -1998,7 +2000,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
         let mut shut_rx_sig = shut_rx.clone();
         let tel_sig = Arc::clone(&telemetry);
         let pin_sig = pin_node_for_verify.clone();
-        crate::spawn_detached("kuku-self-hosted-signal", async move {
+        async move {
             let mut net_wake_rx = global_network_wake_sender().subscribe();
             let mut power_suspend_rx = global_host_power_suspended_sender().subscribe();
             let sig_full_url = format!("{clean_ws_sig}/v1/self-hosted/signal?token={tok_enc_sig}");
@@ -2051,7 +2053,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         backoff_ms = compute_self_hosted_worker_backoff_ms(&err_s, backoff_ms);
                     }
                     Ok((stream, mut rx_buf)) => {
-                        if *power_suspend_rx.borrow() {
+                        if *shut_rx_sig.borrow() || *power_suspend_rx.borrow() {
                             signal_online_ws.store(false, std::sync::atomic::Ordering::SeqCst);
                             drop(stream);
                             continue;
@@ -2068,6 +2070,9 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             .map(|kp| kp.pubkey_hex());
                         let (mut cur_lan, mut cur_wan) =
                             collect_self_hosted_host_addrs(&clean_ws_sig, meta_sig.krp_port).await;
+                        if *shut_rx_sig.borrow() || *power_suspend_rx.borrow() {
+                            continue;
+                        }
                         let mut active_nic_fp =
                             crate::discovery::compute_local_nic_fingerprint(&cur_lan);
                         let reg_env = SelfHostedSignalEnvelope::RegisterHost {
@@ -2091,7 +2096,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         const SELF_HOSTED_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
                         const SELF_HOSTED_SIGNAL_ACK_TIMEOUT: Duration = Duration::from_secs(35);
 
-                        let mut sent_at = Some(Instant::now());
+                        let mut ack_clock = private_pool::AckClock::default();
+                        ack_clock.sent(Instant::now());
                         if let Ok(json) = serde_json::to_string(&reg_env)
                             && matches!(
                                 tokio::time::timeout(
@@ -2104,9 +2110,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         {
                             let mut rx_frag: Option<(u8, Vec<u8>)> = None;
                             let mut chunk = [0u8; 4096];
-                            let mut hb_iv = tokio::time::interval(Duration::from_secs(15));
-                            hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                            hb_iv.tick().await;
+                            let mut hb_iv = private_pool::heartbeat(phase);
                             let mut hb_ticks: u32 = 0;
                             let mut last_ack_at = Instant::now();
                             let sh_punch_gate = Arc::new(std::sync::Mutex::new(
@@ -2155,9 +2159,10 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                         true,
                                                         std::sync::atomic::Ordering::SeqCst,
                                                     );
+                                                    let sample = ack_clock.ack(last_ack_at);
                                                     if let Ok(mut t) = tel_sig.write() {
-                                                        if let Some(at) = sent_at.take() {
-                                                            t.rtt_ms = Some(private_pool::elapsed_ms(at));
+                                                        if let Some(ms) = sample {
+                                                            t.rtt_ms = Some(ms);
                                                         }
                                                         t.signal_online = true;
                                                         t.last_connected_at_ms = now_epoch_ms();
@@ -2429,7 +2434,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                         let Ok(hjson) = private_pool::heartbeat_json(&hb, &tel_sig) else {
                                             continue;
                                         };
-                                        sent_at = Some(Instant::now());
+                                        ack_clock.sent(Instant::now());
                                         if !matches!(
                                             tokio::time::timeout(
                                                 SELF_HOSTED_WS_WRITE_TIMEOUT,
@@ -2518,16 +2523,16 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
             }
-        });
-    }
+        }
+    };
 
     // 3. Fallback zero-account HTTP presence announce to `/v1/self-hosted/announce` (active only
     //    while `/v1/self-hosted/signal` WS is connecting or against older `kuku-relay` servers).
     let tel_ann = Arc::clone(&telemetry);
     let pin_ann = pin_node_for_verify;
-    crate::spawn_detached("kuku-self-hosted-announce", async move {
-        let mut iv = tokio::time::interval(Duration::from_secs(15));
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let announce = async move {
+        // 给首次 WS 注册留出时间，避免每个节点启动时都重复发起 HTTP 登记。
+        let mut iv = private_pool::interval(Duration::from_millis(800) + phase, Duration::from_secs(17));
         let mut fail_backoff_ms = 0u64;
         let mut retry_after: Option<Instant> = None;
         loop {
@@ -2560,6 +2565,11 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                     let (device_id, display_name, os_platform) = backend.host_identity();
                     let (lan_addrs, wan_addrs) =
                         collect_self_hosted_host_addrs(&clean_ws, meta.krp_port).await;
+                    if *shut_rx.borrow() || is_host_power_suspended()
+                        || signal_online.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        continue;
+                    }
                     let pubkey_hex = backend
                         .host_identity_keypair()
                         .map(|kp| kp.pubkey_hex());
@@ -2631,8 +2641,13 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                 }
             }
         }
-    });
-
+    };
+    // 同一代四个待命任务一起停止；配对后的转发任务不持有登记锁。
+    crate::spawn_detached("kuku-self-hosted-group", owner.run(shutdown, async move {
+        tokio::join!(
+            Box::pin(metadata), Box::pin(standby), Box::pin(signaling), Box::pin(announce)
+        );
+    }));
     shut_tx
 }
 
@@ -4738,6 +4753,7 @@ pub fn reset_network_transports() {
 #[cfg_attr(not(feature = "cloud"), allow(unused_variables))]
 fn reset_network_transports_inner(reset_ota_clients: bool) {
     private_pool::reset();
+    crate::relay_pool::reset();
     crate::discovery::invalidate_local_lan_ip_cache();
     crate::system_proxy::invalidate_cache();
     crate::ws::flush_dns_cache();

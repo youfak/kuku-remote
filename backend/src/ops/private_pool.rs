@@ -69,6 +69,7 @@ pub(super) fn candidates(saved: &[SelfHostedRelayNode]) -> Vec<SelfHostedRelayNo
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PrivatePoolStatus {
     pub id: String,
+    pub health: kuku_remote::relay_pool::PoolHealth,
     pub connection_state: &'static str,
     pub rtt_ms: Option<u32>,
 }
@@ -103,6 +104,7 @@ pub(super) fn status(
         };
         statuses.push(PrivatePoolStatus {
             id: node.id.clone(),
+            health: kuku_remote::relay_pool::snapshot(&node),
             connection_state: paused.unwrap_or(connection_state),
             rtt_ms: live.rtt_ms,
         });
