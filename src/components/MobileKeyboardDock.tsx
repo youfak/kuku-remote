@@ -24,6 +24,8 @@ interface MobileKeyboardDockProps {
   cssRotated90?: boolean | 0 | 90 | -90;
   imeShortcutBarMode?: MobileImeShortcutBarMode;
   imeShortcutBarStyle?: MobileImeShortcutBarStyle;
+  showImeHint?: boolean;
+  showImeShortcutBar?: boolean;
   pcKeyboardLayout?: MobilePcKeyboardLayout;
   onChangeImeShortcutBar?: (
     mode: MobileImeShortcutBarMode,
@@ -408,6 +410,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     cssRotated90 = false,
     imeShortcutBarMode = "landscape_auto",
     imeShortcutBarStyle = "standard",
+    showImeHint = true,
+    showImeShortcutBar = true,
     pcKeyboardLayout = "classic_2page",
     onChangeImeShortcutBar,
     onChangePcKeyboardLayout,
@@ -462,8 +466,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
 
   const effectiveLandscape = Boolean(isLandscape || isCompactLandscapeDeck);
   const showInlineImeShortcuts =
-    imeShortcutBarMode === "always" ||
-    (imeShortcutBarMode !== "never" && !effectiveLandscape);
+    showImeShortcutBar &&
+    (imeShortcutBarMode === "always" ||
+      (imeShortcutBarMode !== "never" && !effectiveLandscape));
 
   const dockRootRef = useRef<HTMLDivElement | null>(null);
   const imeRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1811,7 +1816,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             </>
           )}
 
-          {!imeActive && (
+          {showImeHint && !imeActive && (
             <Button
               variant="ghost"
               size="sm"

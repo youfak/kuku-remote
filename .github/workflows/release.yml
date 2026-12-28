@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag / 4-segment version (e.g. v0.1.8.0064)"
+        description: "Release tag: 3-segment Stable (e.g. v0.1.9) or 4-segment Dev (e.g. v0.1.9.040)"
         required: true
       platforms:
-        description: "Comma-separated targets (all, ui, web-remote, core, lite, windows, windows-lite, macos, macos-lite, ios, linux, linux-lite, android, android-full)"
+        description: "Comma-separated targets (all, ui, web-remote, core, lite, windows, windows-lite, macos, macos-lite, ios, linux, linux-lite, android, android-full, store, store-macos, store-windows, store-ios, store-android)"
         required: false
         default: "all"
+      store_seq:
+        description: "Store build sequence 0..999 for 3-segment Stable releases (0 -> versionCode ...9000)"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -30,7 +34,15 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      release_channel: ${{ steps.meta.outputs.release_channel }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      store_seq: ${{ steps.meta.outputs.store_seq }}
       is_partial: ${{ steps.meta.outputs.is_partial }}
+      want_store: ${{ steps.meta.outputs.want_store }}
+      want_store_macos: ${{ steps.meta.outputs.want_store_macos }}
+      want_store_windows: ${{ steps.meta.outputs.want_store_windows }}
+      want_store_ios: ${{ steps.meta.outputs.want_store_ios }}
+      want_store_android: ${{ steps.meta.outputs.want_store_android }}
       want_ui: ${{ steps.meta.outputs.want_ui }}
       want_web_remote: ${{ steps.meta.outputs.want_web_remote }}
       want_macos: ${{ steps.meta.outputs.want_macos }}
@@ -66,13 +78,15 @@ jobs:
             git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
           fi
 
-      - name: Resolve 4-segment version & targeted platform flags
+      - name: Resolve Stable (X.Y.Z) vs Dev (X.Y.Z.BBB) version & targeted platform flags
         id: meta
         run: |
           set -euo pipefail
+          STORE_SEQ_RAW="0"
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             RAW_TAG="${{ inputs.release_tag }}"
             RAW_PLATS="$(printf '%s' "${{ inputs.platforms }}" | tr '[:upper:]' '[:lower:]')"
+            STORE_SEQ_RAW="${{ inputs.store_seq }}"
           else
             RAW_TAG="${GITHUB_REF_NAME}"
             git fetch --force --no-tags --depth=1 origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" 2>/dev/null || true
@@ -93,19 +107,42 @@ jobs:
           fi
           CLEAN_TAG="v${CLEAN_VER}"
 
-          python3 - "$CLEAN_TAG" "$CLEAN_VER" "${RAW_PLATS:-all}" >> "$GITHUB_OUTPUT" <<'PY'
-          import sys
-          tag, ver, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+          python3 - "$CLEAN_TAG" "$CLEAN_VER" "${RAW_PLATS:-all}" "${STORE_SEQ_RAW:-0}" >> "$GITHUB_OUTPUT" <<'PY'
+          import re, sys
+          tag, ver, raw, raw_seq = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].strip()
           t = {x.strip().lower() for x in raw.split(",") if x.strip()}
           if not t or "all" in t:
               t = {"all"}
+          is_stable = bool(re.fullmatch(r"\d+\.\d+\.\d+", ver))
+          store_seq = int(raw_seq) if raw_seq.isdigit() else 0
+          store_seq = max(0, min(999, store_seq))
+          explicit_store = any(x in t for x in ("store", "store-macos", "store-windows", "store-ios", "store-android"))
+          if explicit_store and not is_stable:
+              raise SystemExit(f"ERROR: Store builds require strict 3-segment Stable SemVer X.Y.Z (got '{ver}')")
           def has(*names):
               return "true" if ("all" in t or any(n in t for n in names)) else "false"
+          def has_store(*names):
+              if not is_stable:
+                  return "false"
+              if "all" in t or "store" in t:
+                  return "true"
+              return "true" if any(n in t for n in names) else "false"
+          store_only = explicit_store and not any(
+              x in t for x in ("all", "ui", "web-remote", "core", "lite", "macos", "macos-arm64", "macos-x64", "ios", "windows", "windows-lite", "linux", "linux-lite", "linux-arm64", "linux-arm64-lite", "android", "android-full")
+          )
           all_native = ("all" in t) or ({"macos", "ios", "windows", "linux", "android"} <= t)
           print(f"tag={tag}")
           print(f"version={ver}")
+          print(f"release_channel={'stable' if is_stable else 'dev'}")
+          print(f"is_prerelease={'false' if is_stable else 'true'}")
+          print(f"store_seq={store_seq}")
           print(f"is_partial={'false' if all_native else 'true'}")
-          print(f"want_ui={has('ui', 'macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64', 'windows', 'core-windows', 'linux', 'core-linux', 'linux-arm64', 'core-linux-arm64', 'android', 'android-full')}")
+          print(f"want_store={'true' if (is_stable and ('all' in t or explicit_store)) else 'false'}")
+          print(f"want_store_macos={has_store('store-macos')}")
+          print(f"want_store_windows={has_store('store-windows')}")
+          print(f"want_store_ios={has_store('store-ios')}")
+          print(f"want_store_android={has_store('store-android')}")
+          print(f"want_ui={'false' if store_only else has('ui', 'macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64', 'windows', 'core-windows', 'linux', 'core-linux', 'linux-arm64', 'core-linux-arm64', 'android', 'android-full')}")
           print(f"want_web_remote={has('web-remote')}")
           print(f"want_macos={has('macos')}")
           print(f"want_core_macos={has('macos', 'core', 'core-macos')}")
@@ -154,13 +191,25 @@ jobs:
           bash scripts/build-web-wasm.sh
           pnpm install --frozen-lockfile
           pnpm run i18n:check
-          pnpm run build
+          if [[ "${{ steps.meta.outputs.want_store }}" == "true" ]]; then
+            node scripts/fetch-official-plugins.mjs --profile store --strict
+            mkdir -p dist-store
+            KUKU_BUNDLE_PROFILE=store pnpm run build
+            cp -a dist/. dist-store/
+            python3 scripts/check-store-compliance.py --dist dist-store
+            test "$(ls -1 dist-store/bundled-plugins | wc -l | tr -d ' ')" = "5"
+            rm -rf dist .kuku-plugins-cache/staged public/bundled-plugins src/plugins/.generated-bundled-plugins.json
+          fi
+          node scripts/fetch-official-plugins.mjs --profile offline-full --strict
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build
+          test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" -ge 8
           mkdir -p out
           if [[ "${{ steps.meta.outputs.want_ui }}" == "true" ]]; then
             COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
           fi
           if [[ "${{ steps.meta.outputs.want_web_remote }}" == "true" ]]; then
-            pnpm run build:web
+            KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
+            test "$(ls -1 dist-web/bundled-plugins | wc -l | tr -d ' ')" -ge 8
             COPYFILE_DISABLE=1 tar -cf - -C dist-web . | gzip -n -6 > "out/web-remote-dist-${{ steps.meta.outputs.version }}.tar.gz"
           fi
 
@@ -168,6 +217,12 @@ jobs:
         with:
           name: shared-frontend-dist
           path: dist
+
+      - if: steps.meta.outputs.want_store == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-store-frontend-dist
+          path: dist-store
 
       - if: steps.meta.outputs.want_ui == 'true' || steps.meta.outputs.want_web_remote == 'true'
         uses: actions/upload-artifact@v4
@@ -1141,6 +1196,311 @@ jobs:
           name: release-android-${{ matrix.flavor }}
           path: out/*.apk
 
+  build-store-macos-arm64:
+    name: Store macOS Apple Silicon (compliance-gated .dmg)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_store_macos == 'true'
+    runs-on: macos-latest
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: store-macos-arm64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-store-frontend-dist
+          path: dist
+
+      - name: Import & verify pinned macOS Code Signing certificate
+        env:
+          KUKU_MACOS_CODESIGN_P12_B64: ${{ secrets.KUKU_MACOS_CODESIGN_P12_B64 }}
+          KUKU_MACOS_CODESIGN_PASS: ${{ secrets.KUKU_MACOS_CODESIGN_PASS }}
+        run: |
+          bash scripts/import-macos-ci-cert.sh
+
+      - name: Build, audit compliance & sign Store macOS ARM64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+          COPYFILE_DISABLE: "1"
+          KUKU_BUNDLE_PROFILE: "store"
+          KUKU_STORE_CHANNEL: "1"
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+          ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin --features "cloud,flavor-controller,store-channel" -c src-tauri/tauri.store.conf.json -- --no-default-features
+          APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
+          python3 scripts/check-store-compliance.py --dist dist --binary "$APP_BUNDLE/Contents/MacOS/kuku-remote-app"
+          find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+          tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-Store-macos-arm64-${VER}.app.tar.gz"
+          KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
+            "$APP_BUNDLE" \
+            "out/KuKu-Remote-Store-${VER}-arm64.dmg"
+
+      - name: Destroy ephemeral signing keychain
+        if: always()
+        run: |
+          if [[ -n "${KUKU_CI_TEMP_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$KUKU_CI_TEMP_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          if [[ -n "${KUKU_CI_TEMP_SIGN_DIR:-}" ]]; then
+            rm -rf "$KUKU_CI_TEMP_SIGN_DIR" || true
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-store-macos-arm64
+          path: out/*
+
+  build-store-windows-x64:
+    name: Store Windows x64 (compliance-gated .exe + .msi)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_store_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        shell: bash
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: store-windows-x64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-store-frontend-dist
+          path: dist
+
+      - name: Build & audit compliance for Store Windows x64
+        shell: bash
+        env:
+          KUKU_BUNDLE_PROFILE: "store"
+          KUKU_STORE_CHANNEL: "1"
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+          ./node_modules/.bin/tauri build --bundles nsis,msi --features "cloud,flavor-controller,store-channel" -c src-tauri/tauri.store.conf.json -- --no-default-features
+          python3 scripts/check-store-compliance.py --dist dist --binary target/release/kuku-remote-app.exe
+          cp target/release/bundle/nsis/*.exe out/KuKu-Remote-Store-windows-x64-setup.exe
+          cp target/release/bundle/msi/*.msi out/KuKu-Remote-Store-windows-x64.msi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-store-windows-x64
+          path: out/*
+
+  build-store-ios-arm64:
+    name: Store iOS / iPadOS ARM64 (compliance-gated .ipa)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_store_ios == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: store-ios-arm64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-store-frontend-dist
+          path: dist
+
+      - name: Build & audit compliance for Store iOS ARM64
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+          KUKU_BUNDLE_PROFILE: "store"
+          KUKU_STORE_CHANNEL: "1"
+          KUKU_STORE_SEQ: ${{ needs.gate-and-ui.outputs.store_seq }}
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          TAURI_CONFIG="$(cat src-tauri/tauri.store.conf.json)" cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --no-default-features --features "tauri/custom-protocol,cloud,flavor-controller,store-channel"
+          KUKU_STORE_SEQ="${{ needs.gate-and-ui.outputs.store_seq }}" bash scripts/package-ios-ipa.sh out/KuKu-Remote-Store-ios-arm64-unsigned.ipa
+          python3 scripts/check-store-compliance.py --dist dist --binary target/aarch64-apple-ios/release/libkuku_remote_app_lib.a
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-store-ios-arm64
+          path: out/*.ipa
+
+  build-store-android:
+    name: Store Android Controller (compliance-gated .apk)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_store_android == 'true'
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Resolve Android SDK & NDK 27.0.12077973
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDK_MANAGER="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          MISSING_PKGS=()
+          [[ -d "$SDK_ROOT/platform-tools" ]] || MISSING_PKGS+=("platform-tools")
+          [[ -d "$SDK_ROOT/platforms/android-36" ]] || MISSING_PKGS+=("platforms;android-36")
+          [[ -d "$SDK_ROOT/platforms/android-35" ]] || MISSING_PKGS+=("platforms;android-35")
+          [[ -d "$SDK_ROOT/build-tools/36.0.0" ]] || MISSING_PKGS+=("build-tools;36.0.0")
+          [[ -d "$SDK_ROOT/build-tools/35.0.0" ]] || MISSING_PKGS+=("build-tools;35.0.0")
+          [[ -d "$SDK_ROOT/ndk/27.0.12077973" ]] || MISSING_PKGS+=("ndk;27.0.12077973")
+          if [[ "${#MISSING_PKGS[@]}" -gt 0 ]]; then
+            (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" "${MISSING_PKGS[@]}" >/dev/null
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: store-android-controller
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-store-frontend-dist
+          path: dist
+
+      - name: Initialize, build, audit permissions & sign Store Android APK
+        env:
+          KUKU_ANDROID_FLAVOR: "controller"
+          KUKU_BUNDLE_PROFILE: "store"
+          KUKU_STORE_CHANNEL: "1"
+          KUKU_STORE_SEQ: ${{ needs.gate-and-ui.outputs.store_seq }}
+          KUKU_ANDROID_KEYSTORE_B64: ${{ secrets.KUKU_ANDROID_KEYSTORE_B64 }}
+          KUKU_ANDROID_KEYSTORE_PASS: ${{ secrets.KUKU_ANDROID_KEYSTORE_PASS }}
+          KUKU_ANDROID_KEY_ALIAS: ${{ secrets.KUKU_ANDROID_KEY_ALIAS }}
+          KUKU_ANDROID_KEY_PASS: ${{ secrets.KUKU_ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          echo "${{ needs.gate-and-ui.outputs.version }}" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+          ./node_modules/.bin/tauri android init --ci
+          ./node_modules/.bin/tauri icon src-tauri/icons/brand-fullbleed.svg
+          python3 scripts/ci_setup_android_flavors.py controller
+          KUKU_ANDROID_FLAVOR=controller ./node_modules/.bin/tauri android build --apk --split-per-abi --target aarch64 -c src-tauri/tauri.store.conf.json
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*arm64*release*.apk" | head -n 1)"
+          [[ -n "$RAW_APK" ]] || RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)"
+          PERMS="$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$RAW_APK" || true)"
+          for forbidden in BIND_ACCESSIBILITY_SERVICE SYSTEM_ALERT_WINDOW REQUEST_INSTALL_PACKAGES FOREGROUND_SERVICE_MEDIA_PROJECTION QUERY_ALL_PACKAGES FOREGROUND_SERVICE_CONNECTED_DEVICE REQUEST_IGNORE_BATTERY_OPTIMIZATIONS RECORD_AUDIO; do
+            if echo "$PERMS" | grep -q "$forbidden"; then
+              echo "ERROR: Store controller APK leaked forbidden permission: $forbidden" >&2
+              exit 1
+            fi
+          done
+          KEYSTORE="$(mktemp "${RUNNER_TEMP:-/tmp}/kuku-ks.XXXXXX")"
+          ALIGNED="$(mktemp "${RUNNER_TEMP:-/tmp}/kuku-aligned.XXXXXX.apk")"
+          trap 'rm -f "$KEYSTORE" "$ALIGNED"' EXIT
+          printf "%s" "$KUKU_ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE"
+          KS_PASS="${KUKU_ANDROID_KEYSTORE_PASS:?KUKU_ANDROID_KEYSTORE_PASS is required}"
+          KEY_ALIAS="${KUKU_ANDROID_KEY_ALIAS:-kukulocal}"
+          KEY_PASS="${KUKU_ANDROID_KEY_PASS:-$KS_PASS}"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+          OUT_APK="out/kuku-remote-store-controller-android-arm64.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks "$KEYSTORE" --ks-pass "pass:${KS_PASS}" --ks-key-alias "$KEY_ALIAS" --key-pass "pass:${KEY_PASS}" \
+            --out "$OUT_APK" "$ALIGNED"
+          CERT_INFO="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$OUT_APK")"
+          EXPECTED_DIGEST="3882b74929a47b1fd5abe214fcef97c9831650576b0966acc5165e1f1eba204c"
+          echo "$CERT_INFO" | grep -qi "$EXPECTED_DIGEST" || { echo "ERROR: APK signing cert mismatch!" >&2; exit 1; }
+          python3 scripts/check-store-compliance.py --dist dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-store-android
+          path: out/*.apk
+
   publish-release:
     name: Attest Provenance & Publish GitHub Release
     needs:
@@ -1155,6 +1515,10 @@ jobs:
       - build-linux-lite
       - build-linux-arm64-agent
       - build-android-flavors
+      - build-store-macos-arm64
+      - build-store-windows-x64
+      - build-store-ios-arm64
+      - build-store-android
     if: >-
       always() &&
       needs.gate-and-ui.result == 'success' && (
@@ -1168,6 +1532,10 @@ jobs:
         needs.build-linux-lite.result == 'success' ||
         needs.build-linux-arm64-agent.result == 'success' ||
         needs.build-android-flavors.result == 'success' ||
+        needs.build-store-macos-arm64.result == 'success' ||
+        needs.build-store-windows-x64.result == 'success' ||
+        needs.build-store-ios-arm64.result == 'success' ||
+        needs.build-store-android.result == 'success' ||
         (
           (needs.gate-and-ui.outputs.want_ui == 'true' || needs.gate-and-ui.outputs.want_web_remote == 'true') &&
           needs.build-macos-arm64.result == 'skipped' &&
@@ -1179,7 +1547,11 @@ jobs:
           needs.build-linux-arm64.result == 'skipped' &&
           needs.build-linux-lite.result == 'skipped' &&
           needs.build-linux-arm64-agent.result == 'skipped' &&
-          needs.build-android-flavors.result == 'skipped'
+          needs.build-android-flavors.result == 'skipped' &&
+          needs.build-store-macos-arm64.result == 'skipped' &&
+          needs.build-store-windows-x64.result == 'skipped' &&
+          needs.build-store-ios-arm64.result == 'skipped' &&
+          needs.build-store-android.result == 'skipped'
         )
       )
     runs-on: ubuntu-24.04
@@ -1272,28 +1644,37 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.KUKU_RELEASE_PAT || github.token }}
           TAG: ${{ needs.gate-and-ui.outputs.tag }}
-          REL_TITLE: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
+          RELEASE_CHANNEL: ${{ needs.gate-and-ui.outputs.release_channel }}
+          IS_PRERELEASE: ${{ needs.gate-and-ui.outputs.is_prerelease }}
           IS_PARTIAL: ${{ needs.gate-and-ui.outputs.is_partial }}
         run: |
           set -euo pipefail
-          LATEST_FLAG=()
-          EXISTING_IS_LATEST="false"
-          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)" == "$TAG" ]]; then
-            EXISTING_IS_LATEST="true"
-          fi
-          if [[ "${IS_PARTIAL:-false}" == "true" && "$EXISTING_IS_LATEST" != "true" ]]; then
-            LATEST_FLAG+=(--latest=false)
+          if [[ "${IS_PRERELEASE:-false}" == "true" ]]; then
+            REL_TITLE="KuKu Remote ${TAG} (Dev)"
+            PRERELEASE_FLAG="--prerelease=true"
+            LATEST_FLAG=(--latest=false)
           else
-            LATEST_FLAG+=(--latest)
+            REL_TITLE="KuKu Remote ${TAG}"
+            PRERELEASE_FLAG="--prerelease=false"
+            LATEST_FLAG=()
+            EXISTING_IS_LATEST="false"
+            if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)" == "$TAG" ]]; then
+              EXISTING_IS_LATEST="true"
+            fi
+            if [[ "${IS_PARTIAL:-false}" == "true" && "$EXISTING_IS_LATEST" != "true" ]]; then
+              LATEST_FLAG+=(--latest=false)
+            else
+              LATEST_FLAG+=(--latest)
+            fi
           fi
           for attempt in 1 2 3; do
             if gh release view "$TAG" >/dev/null 2>&1; then
-              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md --prerelease=false "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}" && \
+              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md "$PRERELEASE_FLAG" "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}" && \
                  gh release upload "$TAG" release-files/* --clobber; then
                 exit 0
               fi
             else
-              if gh release create "$TAG" release-files/* --title "$REL_TITLE" --notes-file release-body.md --generate-notes "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}"; then
+              if gh release create "$TAG" release-files/* --title "$REL_TITLE" --notes-file release-body.md --generate-notes "$PRERELEASE_FLAG" "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}"; then
                 exit 0
               fi
             fi

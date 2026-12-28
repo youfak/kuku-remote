@@ -22,6 +22,8 @@ pub const E2EE_HANDSHAKE_CLIENT_INIT: u8 = 0x01;
 pub const E2EE_HANDSHAKE_HOST_ACCEPT: u8 = 0x02;
 pub const E2EE_MEDIA_CLIENT_BIND: u8 = 0x11;
 pub const E2EE_MEDIA_HOST_BIND: u8 = 0x12;
+pub const E2EE_MIGRATE_CLIENT_BIND: u8 = 0x21;
+pub const E2EE_MIGRATE_HOST_BIND: u8 = 0x22;
 pub const E2EE_HANDSHAKE_LEN: usize = 34;
 
 pub const E2EE_SEALED_FRAME_MAGIC: u8 = 0x7F;
@@ -276,6 +278,26 @@ impl KrpE2eeHalfCipher {
         out.extend_from_slice(head);
         out.extend_from_slice(tail);
         Ok(out)
+    }
+
+    /// Zero-copy in-place opener strictly requiring full AEAD (`0x7F` magic).
+    /// Rejects `0x7D` (`Weak`), `0x7C` (`None`), and malformed frames with zero heap allocations
+    /// and without mutating `frame` or advancing `self.seq`.
+    pub fn open_full_in_place<'a>(
+        &mut self,
+        frame: &'a mut [u8],
+    ) -> Result<(u8, &'a [u8]), String> {
+        let Some(&magic) = frame.first() else {
+            return Err("empty KRP frame".into());
+        };
+        if magic != E2EE_SEALED_FRAME_MAGIC {
+            return Err("SECURITY_VIOLATION: expected 0x7F full AEAD frame".into());
+        }
+        let (inner_opcode, plain, is_full_aead) = self.open_in_place_with_auth_tier(frame)?;
+        if !is_full_aead {
+            return Err("SECURITY_VIOLATION: expected 0x7F full AEAD frame".into());
+        }
+        Ok((inner_opcode, plain))
     }
 
     /// Zero-copy in-place frame opener: verifies sequence monotonicity, inner opcode allowlist,
@@ -1013,6 +1035,96 @@ pub fn derive_media_lane_ciphers(
     host_tx.lock_relay_full_only();
     client_rx.lock_relay_full_only();
     Ok((client_bind, host_bind, host_tx, client_rx))
+}
+
+/// Returns `true` iff `frame` is a 34-byte `[0x7E, 0x21, cbind_mac(32B)]` in-session transport leg
+/// migration bind frame.
+#[inline]
+pub fn is_client_migration_bind_frame(frame: &[u8]) -> bool {
+    frame.len() == E2EE_HANDSHAKE_LEN
+        && frame[0] == E2EE_HANDSHAKE_MAGIC
+        && frame[1] == E2EE_MIGRATE_CLIENT_BIND
+}
+
+/// Derives fresh per-leg directional `ChaCha20-Poly1305` ciphers (`seq = 0`) and mutual `34`-byte
+/// bind tokens (`[0x7E, 0x21, cbind]`, `[0x7E, 0x22, hbind]`) from `(transcript_id, leg_id)`.
+///
+/// Security invariants:
+/// - Distinct keys per `leg_id` guarantee zero `(key, nonce)` reuse across hot-swapped legs.
+/// - When `is_relay_or_proxied` is `true`, all four returned cipher halves are irreversibly locked
+///   to [`kuku_proto::DirectCipherMode::Full`] (`0x7F` only) before any wire I/O can occur.
+#[allow(clippy::type_complexity)]
+pub fn derive_migration_leg_ciphers(
+    transcript_id: &[u8; 32],
+    leg_id: u64,
+    is_relay_or_proxied: bool,
+    negotiated_direct_cipher: kuku_proto::DirectCipherMode,
+) -> Result<
+    (
+        [u8; E2EE_HANDSHAKE_LEN],
+        [u8; E2EE_HANDSHAKE_LEN],
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+    ),
+    String,
+> {
+    if leg_id == 0 {
+        return Err("refusing to derive migration leg keys for leg_id 0".to_owned());
+    }
+    if is_all_zero_32(transcript_id) {
+        return Err("refusing to derive migration leg keys from all-zero transcript_id".to_owned());
+    }
+    let prk = Salt::new(HKDF_SHA256, b"kuku-krp-e2ee-v2-path-mig-salt").extract(transcript_id);
+    let expand_32 = |label: &[u8]| -> Result<[u8; 32], String> {
+        let info = [label];
+        let okm = prk
+            .expand(&info, HkdfLen32)
+            .map_err(|_| "HKDF migration leg expand failed".to_owned())?;
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .map_err(|_| "HKDF migration leg fill failed".to_owned())?;
+        Ok(out)
+    };
+    let c2h_key = expand_32(format!("kuku-krp-e2ee-v2-mig-c2h-{leg_id}").as_bytes())?;
+    let h2c_key = expand_32(format!("kuku-krp-e2ee-v2-mig-h2c-{leg_id}").as_bytes())?;
+    let c_mac = expand_32(format!("kuku-krp-e2ee-v2-mig-cbind-{leg_id}").as_bytes())?;
+    let h_mac = expand_32(format!("kuku-krp-e2ee-v2-mig-hbind-{leg_id}").as_bytes())?;
+
+    let mut client_bind = [0u8; E2EE_HANDSHAKE_LEN];
+    client_bind[0] = E2EE_HANDSHAKE_MAGIC;
+    client_bind[1] = E2EE_MIGRATE_CLIENT_BIND;
+    client_bind[2..34].copy_from_slice(&c_mac);
+
+    let mut host_bind = [0u8; E2EE_HANDSHAKE_LEN];
+    host_bind[0] = E2EE_HANDSHAKE_MAGIC;
+    host_bind[1] = E2EE_MIGRATE_HOST_BIND;
+    host_bind[2..34].copy_from_slice(&h_mac);
+
+    let mut client_tx = KrpE2eeHalfCipher::from_raw_key(&c2h_key)?;
+    let mut client_rx = KrpE2eeHalfCipher::from_raw_key(&h2c_key)?;
+    let mut host_tx = KrpE2eeHalfCipher::from_raw_key(&h2c_key)?;
+    let mut host_rx = KrpE2eeHalfCipher::from_raw_key(&c2h_key)?;
+    if is_relay_or_proxied {
+        client_tx.lock_relay_full_only();
+        client_rx.lock_relay_full_only();
+        host_tx.lock_relay_full_only();
+        host_rx.lock_relay_full_only();
+    } else {
+        client_tx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+        client_rx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+        host_tx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+        host_rx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+    }
+    Ok((
+        client_bind,
+        host_bind,
+        client_tx,
+        client_rx,
+        host_tx,
+        host_rx,
+    ))
 }
 
 /// Compiler-fence protected memory zeroization (`docs/11` §9.2).
@@ -2436,5 +2548,35 @@ mod tests {
         assert_eq!(op, E2EE_INNER_BINARY);
         assert!(is_full);
         assert_eq!(plain, mic_frame);
+    }
+
+    #[test]
+    fn open_full_in_place_accepts_0x7f_and_rejects_weak_or_clear() {
+        let (c_hs, c_init) = E2eeClientHandshake::start().unwrap();
+        let (h_reply, mut h_rx, _, _) = accept_client_e2ee_init(&c_init).unwrap();
+        let (mut c_tx, _, _) = c_hs.finish(&h_reply).unwrap();
+
+        let mut payload = vec![kuku_proto::OP_VIDEO_FRAME; 512];
+        payload[1..5].copy_from_slice(&[1, 2, 3, 4]);
+
+        // Weak (0x7D) and Clear (0x7C) must be rejected without advancing seq.
+        c_tx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        h_rx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        let mut weak_wire = c_tx.seal_bulk(E2EE_INNER_BINARY, &payload).unwrap();
+        assert_eq!(weak_wire[0], KRP_WEAK_FRAME_MAGIC);
+        let seq_before = h_rx.seq;
+        assert!(h_rx.open_full_in_place(&mut weak_wire).is_err());
+        assert_eq!(h_rx.seq, seq_before);
+
+        // Fresh pair for 0x7F in-place verification.
+        let (c_hs2, c_init2) = E2eeClientHandshake::start().unwrap();
+        let (h_reply2, mut h_rx2, _, _) = accept_client_e2ee_init(&c_init2).unwrap();
+        let (mut c_tx2, _, _) = c_hs2.finish(&h_reply2).unwrap();
+        let mut full_wire = c_tx2.seal(E2EE_INNER_BINARY, &payload).unwrap();
+        let (op, plain) = h_rx2.open_full_in_place(&mut full_wire).unwrap();
+        assert_eq!(op, E2EE_INNER_BINARY);
+        assert_eq!(plain, payload.as_slice());
     }
 }

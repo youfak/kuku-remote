@@ -31,6 +31,7 @@ import {
   Network,
   Palette,
   Power,
+  Puzzle,
   RefreshCw,
   Route,
   Search,
@@ -44,7 +45,7 @@ import {
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
-import { ArrowLeft, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ChevronRight, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -75,6 +76,11 @@ import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
 import { HostConnectionTotpPanel } from "./HostConnectionTotpPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
+import {
+  PluginIframeSandbox,
+  type PluginIframeSandboxHostContext,
+} from "../plugins/PluginIframeSandbox";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
 import { normalizeLocaleCode } from "../i18n/localeUtils";
@@ -95,6 +101,9 @@ import {
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type HostTotpStatusView,
+  type HostVideoAdapterInfo,
+  type HostVideoEncoderBackendPref,
+  type HostVideoEncoderPreference,
   type KeepAwakeStatus,
   type LinuxPreloginStatus,
   type LocalNetworkProfileOverride,
@@ -149,11 +158,14 @@ import {
   savePreferredCodec,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  loadVideoDecoderMode,
+  saveVideoDecoderMode,
   STAGE_DISPLAY_PREFS_STORAGE_KEY,
   STAGE_DISPLAY_PREFS_SYNC_EVENT,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   WIN_TO_MAC_MODIFIER_PRESETS,
+  type DesktopMultiDisplayOpenMode,
   type DesktopStageWindowMode,
   type FitWindowDisplayTarget,
   type MacModifierTarget,
@@ -163,18 +175,28 @@ import {
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
   buildDesktopSettingsOutline,
   getPrivateNetDisclosureIds,
+  normalizeCleanSettingsMenu,
   resolveActiveOutlineSection,
   searchSettingsCatalog,
+  type CleanSettingsMenuSection,
   type SettingsOutlineFlags,
   type SettingsOutlineIcon,
   type SettingsOutlineItem,
   type SettingsSearchResult,
 } from "../utils/settingsOutline";
+import {
+  isStorePluginChannel,
+  useEnabledPlugins,
+  usePluginsSnapshot,
+} from "../plugins/pluginRegistry";
+import { PluginSettingsSchemaForm } from "../plugins/PluginSettingsSchemaForm";
+import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
 import {
   captureCustomShortcutFromEvent,
   CUSTOM_STAGE_SHORTCUT_ACTIONS,
@@ -192,15 +214,17 @@ import {
   writeHideGuardPauseHostBtn,
   type HostGuardPreferencesPayload,
 } from "../utils/hostGuardPreferences";
+import {
+  loadCorePeripheralPreferences,
+  saveCorePeripheralPreferences,
+  type CorePeripheralPreferences,
+} from "../utils/corePeripheralPreferences";
 
 export type SettingsMenuSection =
-  | "account"
+  | CleanSettingsMenuSection
   | "private_net"
-  | "security"
   | "permissions"
   | "shortcuts"
-  | "display"
-  | "general"
   | "about";
 
 interface SettingsCenterViewProps {
@@ -211,6 +235,8 @@ interface SettingsCenterViewProps {
   initialMenuSection?: SettingsMenuSection;
   initialMenuSeq?: number;
   onCloseSettings?: () => void;
+  onOpenPlugins?: () => void;
+  sandboxHostContext?: PluginIframeSandboxHostContext;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -270,7 +296,8 @@ interface SettingsCenterViewProps {
     mobileGuardOverlayMode?: string;
   }) => void;
   onOpenMobileAutostartWizard?: () => void;
-  onRequestCapturePerm: () => void;
+  onRequestCapturePerm: (kind?: "screen" | "all") => void;
+  requestingCapturePerm?: boolean;
   onOpenA11yWizard: () => void;
   onOpenRestrictedSettings: () => void;
   onOpenHarmonyPureMode?: () => void;
@@ -366,9 +393,21 @@ interface SettingsCenterViewProps {
   }) => Promise<boolean>;
   onUnlockSessionPrefsSync?: (passphrase: string) => Promise<boolean>;
   onDisableSessionPrefsSync?: (opts?: { wipeCloudCopy?: boolean }) => Promise<void>;
+  powerWebhookSyncEnabled?: boolean;
+  powerWebhookSyncNeedsUnlock?: boolean;
+  hasCloudPowerWebhookEnvelope?: boolean;
+  onUpdatePowerWebhookCloudSync?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+  }) => Promise<boolean>;
+  onUnlockPowerWebhookCloudSync?: (passphrase: string) => Promise<boolean>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
-  onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
+  onOpenAboutFeedback?: (
+    tab: "about" | "feedback" | "history",
+    options?: { focusChangelog?: boolean }
+  ) => void;
   settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
   settingsResetRootRef?: React.MutableRefObject<(() => void) | null>;
   localAvatar?: string;
@@ -622,6 +661,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     flavorInfo,
     privateCloud,
     onCopyPeerId,
+    onClearPrivateCloud,
     onOpenAddPeerModal,
     agentHostStatus,
     desktopPermissions,
@@ -659,6 +699,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onUpdateHostPreferences,
     onOpenMobileAutostartWizard,
     onRequestCapturePerm,
+    requestingCapturePerm = false,
     onOpenA11yWizard,
     onOpenRestrictedSettings,
     onOpenHarmonyPureMode,
@@ -695,6 +736,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onUpdateSessionPrefsSyncWithPassphrase,
     onUnlockSessionPrefsSync,
     onDisableSessionPrefsSync,
+    powerWebhookSyncEnabled = false,
+    powerWebhookSyncNeedsUnlock = false,
+    hasCloudPowerWebhookEnvelope = false,
+    onUpdatePowerWebhookCloudSync,
+    onUnlockPowerWebhookCloudSync,
     onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
@@ -712,13 +758,39 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
   const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
-  const safeInitialMenu =
-    initialMenuSection === "account" && !cloudEnabled
-      ? "private_net"
-      : initialMenuSection === "shortcuts" && isNativeMobilePlatform
-      ? "general"
-      : initialMenuSection;
+  const isStoreChannel = isStorePluginChannel();
+  const pluginSnapshot = usePluginsSnapshot();
+  const enabledPlugins = useEnabledPlugins({
+    isWebRuntime: isWebControllerRuntime(),
+    isNativeMobilePlatform,
+    isStoreChannel,
+  });
+  const customSettingsPluginCount = useMemo(() => {
+    if (isStoreChannel || !pluginSnapshot.customManifests) return 0;
+    let count = 0;
+    for (const [pid, st] of Object.entries(pluginSnapshot.plugins)) {
+      if (!st.installed || !st.enabled || st.quarantined) continue;
+      if (pluginSnapshot.customManifests[pid]?.slots.some((s) => s.id === "settings.section")) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isStoreChannel, pluginSnapshot]);
+  const hasEnabledPlugins = enabledPlugins.length > 0 || customSettingsPluginCount > 0;
+  const safeInitialMenu: SettingsMenuSection =
+    isMobile && initialMenuSection === "about"
+      ? "about"
+      : normalizeCleanSettingsMenu(
+          initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+          hasEnabledPlugins
+        );
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(safeInitialMenu);
+  const [corePeripheralPrefs, setCorePeripheralPrefs] = useState<CorePeripheralPreferences>(() =>
+    loadCorePeripheralPreferences()
+  );
+  const updateCorePeripheralPrefs = useCallback((patch: Partial<CorePeripheralPreferences>) => {
+    setCorePeripheralPrefs(saveCorePeripheralPreferences(patch));
+  }, []);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
   const [exportRelayModalOpen, setExportRelayModalOpen] = useState(false);
@@ -744,11 +816,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [agentOnlyUnlockError, setAgentOnlyUnlockError] = useState<string | null>(null);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection
-      ? props.initialMenuSection === "account" && !cloudEnabled
-        ? "private_net"
-        : props.initialMenuSection === "shortcuts" && isNativeMobilePlatform
-        ? "general"
-        : props.initialMenuSection
+      ? props.initialMenuSection === "about"
+        ? "about"
+        : normalizeCleanSettingsMenu(
+            props.initialMenuSection === "account" && !cloudEnabled
+              ? "display"
+              : props.initialMenuSection,
+            hasEnabledPlugins
+          )
       : null
   );
   const discoveredById = useMemo(() => {
@@ -832,15 +907,37 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   useEffect(() => {
-    setActiveMenu(initialMenuSection === "account" && !cloudEnabled ? "private_net" : initialMenuSection);
+    const resolved: SettingsMenuSection =
+      isMobile && initialMenuSection === "about"
+        ? "about"
+        : normalizeCleanSettingsMenu(
+            initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+            hasEnabledPlugins
+          );
+    setActiveMenu(resolved);
+    if (!isMobile && initialMenuSection === "shortcuts") {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          document.getElementById("sec-shortcuts-custom")?.scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        });
+      });
+    }
     setMobileSubpage(
-      isMobile
-        ? props.initialMenuSection === "account" && !cloudEnabled
-          ? "private_net"
-          : (props.initialMenuSection ?? null)
+      isMobile && props.initialMenuSection
+        ? props.initialMenuSection === "about"
+          ? "about"
+          : normalizeCleanSettingsMenu(
+              props.initialMenuSection === "account" && !cloudEnabled
+                ? "display"
+                : props.initialMenuSection,
+              hasEnabledPlugins
+            )
         : null
     );
-  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled]);
+  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled, hasEnabledPlugins]);
 
   useEffect(() => {
     if (isMobile || !onCloseSettings) return;
@@ -893,9 +990,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       lastMobilePage.current = mobileSubpage;
       mobileBackRef.current?.focus({ preventScroll: true });
     } else if (lastMobilePage.current) {
-      mobileHubRef.current?.querySelector<HTMLButtonElement>(
-        '[data-mobile-setting="' + lastMobilePage.current + '"]'
-      )?.focus();
+      const targetBtn =
+        mobileHubRef.current?.querySelector<HTMLButtonElement>(
+          '[data-mobile-setting="' + lastMobilePage.current + '"]'
+        ) ??
+        (lastMobilePage.current === "account"
+          ? mobileHubRef.current?.querySelector<HTMLButtonElement>("[data-mobile-profile]")
+          : null);
+      targetBtn?.focus();
       lastMobilePage.current = null;
     }
   }, [isMobile, mobileSubpage]);
@@ -1183,7 +1285,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [applyUiPrefsToState, refreshBossKeyStatus]);
 
   useEffect(() => {
-    if (activeMenu === "shortcuts") {
+    if (activeMenu === "general") {
       refreshBossKeyStatus();
     } else {
       if (bossKeyRecordingRef.current) {
@@ -1656,6 +1758,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isNativeMobilePlatform && (flavorInfo?.os_platform === "ios" || isIosClient());
 
+  const [winEncoderPref, setWinEncoderPref] = useState<HostVideoEncoderPreference>({
+    backend: "auto",
+    adapter_key: null,
+    fallback_on_failure: true,
+  });
+  const [winVideoAdapters, setWinVideoAdapters] = useState<HostVideoAdapterInfo[]>([]);
+  const [winAdaptersLoading, setWinAdaptersLoading] = useState(false);
+  const [winEncoderSaving, setWinEncoderSaving] = useState(false);
+
+  const refreshWinVideoAdapters = useCallback(async () => {
+    if (!isWinDesktop || !agentHostStatus?.supported) return;
+    setWinAdaptersLoading(true);
+    try {
+      const [pref, adapters] = await Promise.all([
+        remoteApi.getHostVideoEncoderPreference(),
+        remoteApi.listHostVideoAdapters(),
+      ]);
+      if (pref) setWinEncoderPref(pref);
+      if (Array.isArray(adapters)) setWinVideoAdapters(adapters);
+    } catch {
+      // Ignore transient IPC errors on non-Windows or unsupported runtimes.
+    } finally {
+      setWinAdaptersLoading(false);
+    }
+  }, [agentHostStatus?.supported, isWinDesktop]);
+
+  useEffect(() => {
+    if (!isWinDesktop || !agentHostStatus?.supported) return;
+    void refreshWinVideoAdapters();
+  }, [agentHostStatus?.supported, isWinDesktop, refreshWinVideoAdapters]);
+
+  const updateWinEncoderPref = useCallback(
+    async (patch: Partial<HostVideoEncoderPreference>) => {
+      const next: HostVideoEncoderPreference = {
+        ...winEncoderPref,
+        ...patch,
+      };
+      setWinEncoderPref(next);
+      setWinEncoderSaving(true);
+      try {
+        const saved = await remoteApi.setHostVideoEncoderPreference(next);
+        setWinEncoderPref(saved);
+        props.onShowToast?.(t("stage.winEncoderSavedToast"));
+      } catch (err) {
+        props.onShowToast?.(localizeRemoteError(err, t));
+      } finally {
+        setWinEncoderSaving(false);
+      }
+    },
+    [props, t, winEncoderPref]
+  );
+
   const renderFilesystemScopePicker = () => {
     if (!agentHostStatus || !props.onUpdateTerminalAndMcpOptions) return null;
     const isDesktopHostPerms = Boolean(desktopPermissions?.supported);
@@ -1779,7 +1933,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setMacPrelogin(st))
         .catch(() => {});
     }
-    if (isWinDesktop && (activeMenu === "general" || !winPrelogin)) {
+    if (
+      isWinDesktop &&
+      (activeMenu === "general" ||
+        activeMenu === "security" ||
+        !winPrelogin)
+    ) {
       void remoteApi
         .getWindowsPreloginStatus()
         .then((st) => setWinPrelogin(st))
@@ -1920,7 +2079,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   ]);
 
   const menuItems: Array<{
-    key: SettingsMenuSection;
+    key: CleanSettingsMenuSection;
     label: string;
     badge?: boolean;
   }> = [
@@ -1930,55 +2089,40 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     },
     {
       key: "display",
-      label: t("mobile.settingsMenuDisplay"),
-      badge: Boolean(vddStatus && vddStatus.virtual_display_count > 0),
-    },
-    ...(!isNativeMobilePlatform
-      ? [
-          {
-            key: "shortcuts" as const,
-            label: t("mobile.settingsMenuShortcuts"),
-          },
-        ]
-      : []),
-    {
-      key: "private_net",
-      label: t("mobile.settingsMenuPrivateNet"),
+      label: t("plugins.coreTabDisplayNet"),
       badge: Boolean(privateCloud?.enabled),
     },
     {
       key: "security",
-      label: t("mobile.settingsMenuSecurity"),
+      label: t("plugins.coreTabSecurityPerm"),
       badge: Boolean(agentHostStatus?.listening),
     },
     {
-      key: "permissions",
-      label: t("mobile.settingsMenuPermissions"),
+      key: "account",
+      label: t("plugins.coreTabAccountAbout"),
+      badge: Boolean(cloudEnabled && account?.signed_in && account?.cloud_online),
     },
-    {
-      key: "about",
-      label: t("mobile.settingsMenuAbout"),
-    },
-    ...(cloudEnabled
+    ...(hasEnabledPlugins
       ? [
           {
-            key: "account" as const,
-            label: t("mobile.settingsMenuAccount"),
-            badge: Boolean(account?.signed_in && account?.cloud_online),
+            key: "extensions" as const,
+            label: t("plugins.coreTabExtensions"),
+            badge: true,
           },
         ]
       : []),
   ];
 
   const navLabels: Record<SettingsMenuSection, string> = {
-    account: t("desk.acct"),
-    private_net: t("desk.net"),
-    security: t("desk.sec"),
-    permissions: t("desk.perm"),
-    shortcuts: t("desk.shortcuts"),
-    display: t("desk.displayInfo"),
+    account: t("plugins.coreTabAccountAbout"),
+    private_net: t("plugins.coreTabDisplayNet"),
+    security: t("plugins.coreTabSecurityPerm"),
+    permissions: t("plugins.coreTabSecurityPerm"),
+    shortcuts: t("plugins.coreTabExtensions"),
+    display: t("plugins.coreTabDisplayNet"),
     general: t("desk.gen"),
-    about: t("desk.about"),
+    about: t("plugins.coreTabAccountAbout"),
+    extensions: t("plugins.coreTabExtensions"),
   };
 
   const handleCopyLocalPeer = (code: string) => {
@@ -2010,6 +2154,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [globalPreferredCodec, setGlobalPreferredCodec] = useState<PreferredVideoCodec>(
     () => loadPreferredCodec(null)
   );
+  const [globalDecoderMode, setGlobalDecoderMode] = useState<VideoDecoderMode>(
+    () => loadVideoDecoderMode(null)
+  );
   const isZhLocale = language.toLowerCase().startsWith("zh");
 
   useEffect(() => {
@@ -2017,6 +2164,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     const syncDisplayPrefs = () => {
       setGlobalDataSaver(loadStageDisplayPreferencesStore().globalDefault.dataSaver);
       setGlobalPreferredCodec(loadPreferredCodec(null));
+      setGlobalDecoderMode(loadVideoDecoderMode(null));
     };
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
@@ -2247,6 +2395,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       hostTotpEnabled: Boolean(hostTotpStatus?.enabled || agentHostStatus?.host_totp_enabled),
       agentOnlyEnabled: Boolean(agentHostStatus?.agent_only_mode_enabled),
       dataSaverEnabled: Boolean(globalDataSaver),
+      isStoreChannel,
+      enabledPlugins,
     }),
     [
       isNativeMobilePlatform,
@@ -2270,6 +2420,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       appLockConfig.enabled,
       hostTotpStatus?.enabled,
       globalDataSaver,
+      isStoreChannel,
+      enabledPlugins,
     ]
   );
 
@@ -2502,14 +2654,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         flashTimerRef.current = null;
       }, 1400);
 
-      pendingSearchJumpRef.current = { id, menu, disclosureId };
+      const targetMenu: SettingsMenuSection =
+        isMobile && (id === "sec-about-app" || id === "sec-about-update" || id === "sec-about-changelog")
+          ? "about"
+          : menu;
+      pendingSearchJumpRef.current = { id, menu: targetMenu, disclosureId };
 
       if (isMobile) {
         triggerHapticSafe("light");
-        setActiveMenu(menu);
-        setMobileSubpage(menu);
+        setActiveMenu(targetMenu);
+        setMobileSubpage(targetMenu);
       } else {
-        setActiveMenu(menu);
+        setActiveMenu(targetMenu);
       }
     },
     [isMobile, setDisclosureOpen]
@@ -2891,34 +3047,67 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       onOpenQrScanner();
     };
     const entries: Array<{
-      key: SettingsMenuSection | "feedback";
+      key: CleanSettingsMenuSection | "about" | "plugins" | "feedback";
       icon: LucideIcon;
       title: string;
       detail: ReactNode;
     }> = [
-      { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
-        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
-      { key: "display", icon: Monitor, title: t("mobile.settingsMenuDisplay"),
-        detail: <>{globalPreferredCodec.toUpperCase()}{globalDataSaver ? ` · ${t("stage.dataSaverIdleZeroBadge")}` : ""}</> },
-      { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
-        detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
-          ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
-      { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
-        detail: appLockConfig.enabled ? t("me.appLockEnabled") :
-          agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
-      { key: "permissions", icon: FolderOpen, title: t("mobile.settingsMenuPermissions"),
-        detail: clipboardFileSyncEnabled ? t("permCenter.clipFilesOnShort") : t("permCenter.clipFilesOffShort") },
-      { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
-        detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
+      ...(props.onOpenPlugins
+        ? [
+            {
+              key: "plugins" as const,
+              icon: Puzzle,
+              title: isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle"),
+              detail: <>{t("plugins.mobileEnabledBadge", { count: enabledPlugins.length })}</>,
+            },
+          ]
+        : []),
+      {
+        key: "general",
+        icon: SlidersHorizontal,
+        title: t("mobile.settingsMenuGeneral"),
+        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</>,
+      },
+      {
+        key: "display",
+        icon: Monitor,
+        title: t("plugins.coreTabDisplayNet"),
+        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : privateCloud?.enabled ? t("me.privateNetOn") : t("me.officialNet")}</>,
+      },
+      {
+        key: "security",
+        icon: ShieldCheck,
+        title: t("plugins.coreTabSecurityPerm"),
+        detail: appLockConfig.enabled
+          ? t("me.appLockEnabled")
+          : agentHostStatus?.listening
+            ? t("me.hostingOn")
+            : t("me.tapToConfigure"),
+      },
+      {
+        key: "about",
+        icon: Info,
+        title: isStoreChannel ? t("desk.secAboutApp") : t("mobile.settingsMenuAboutUpdates"),
+        detail: <>v{flavorInfo?.app_version ?? "0.1.9"}</>,
+      },
+      ...(hasEnabledPlugins
+        ? [
+            {
+              key: "extensions" as const,
+              icon: Puzzle,
+              title: t("plugins.coreTabExtensions"),
+              detail: <>{enabledPlugins.length}</>,
+            },
+          ]
+        : []),
       ...(cloudEnabled
         ? [
-            { key: "account" as const, icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
-              <>
-                {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
-                {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
-              </>
-            ) },
-            { key: "feedback" as const, icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
+            {
+              key: "feedback" as const,
+              icon: MessageSquare,
+              title: t("me.menuFeedback"),
+              detail: t("me.feedbackSub"),
+            },
           ]
         : []),
     ];
@@ -3062,6 +3251,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <Button type="button" variant="ghost" key={key} data-mobile-setting={key}
               className="h-auto min-h-[54px] min-w-0 justify-start gap-3 rounded-none px-1 py-2 text-left"
               onClick={() => {
+                if (key === "plugins") {
+                  triggerHapticSafe("light");
+                  props.onOpenPlugins?.();
+                  return;
+                }
                 if (key !== "feedback") return openMobileSubpage(key);
                 triggerHapticSafe("light");
                 onOpenAboutFeedback?.("feedback");
@@ -3077,9 +3271,126 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     );
   }
 
+  const currentMobileSection = mobileSubpage ?? activeMenu;
   const activeMobileTitle =
-    menuItems.find((m) => m.key === (mobileSubpage ?? activeMenu))?.label ??
-    t("mobile.tabMe");
+    currentMobileSection === "account"
+      ? t("mobile.meAccountSection")
+      : currentMobileSection === "about"
+        ? isStoreChannel
+          ? t("desk.secAboutApp")
+          : t("mobile.settingsMenuAboutUpdates")
+        : menuItems.find((m) => m.key === currentMobileSection)?.label ??
+          t("mobile.tabMe");
+
+  const renderWindowsServiceBridgeRow = (withDivider = false) => {
+    if (!isWinDesktop || !winPrelogin?.supported) return null;
+    const installed = Boolean(winPrelogin.service_installed);
+    const running = Boolean(winPrelogin.service_running);
+    const statusLabel = installed
+      ? running
+        ? t("kuku.winServiceBridgeRunning")
+        : t("kuku.winServiceBridgeStopped")
+      : t("kuku.winServiceBridgeNotInstalled");
+    return (
+      <div
+        data-win-service-bridge-row=""
+        style={{
+          ...(withDivider
+            ? {
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 8,
+              }
+            : {
+                padding: "10px 12px",
+                borderRadius: 9,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+              }),
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {t("kuku.winServiceBridgeTitle")}
+              </span>
+              <span
+                className={`kr-status-pill ${installed && running ? "online" : ""}`}
+                style={{ fontSize: 10.5 }}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            <div
+              style={{
+                fontSize: withDivider ? 11.5 : 11,
+                color: "var(--text-muted)",
+                marginTop: withDivider ? 0 : 2,
+                lineHeight: withDivider ? 1.4 : 1.45,
+              }}
+            >
+              {t("kuku.winServiceBridgeDesc")}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant={installed && running ? "outline" : "default"}
+            size="sm"
+            disabled={winPreloginBusy}
+            style={{ flexShrink: 0 }}
+            onClick={() => {
+              setWinPreloginBusy(true);
+              setWinPreloginMsg(null);
+              void remoteApi
+                .installWindowsPreloginService()
+                .then((st) => {
+                  setWinPrelogin(st);
+                  setWinPreloginMsg(t("kuku.winPreLoginSuccessToast"));
+                  onRefreshAgentStatus();
+                })
+                .catch((err: unknown) => {
+                  setWinPreloginMsg(String(err));
+                })
+                .finally(() => setWinPreloginBusy(false));
+            }}
+          >
+            {installed
+              ? t("kuku.winServiceBridgeRepairBtn")
+              : t("kuku.winServiceBridgeInstallBtn")}
+          </Button>
+        </div>
+        {winPreloginMsg && (
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "var(--accent-primary, #6366f1)",
+              fontWeight: 500,
+            }}
+          >
+            {winPreloginMsg}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const desktopToggleGridStyle: CSSProperties = {
     display: "grid",
@@ -3572,6 +3883,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               )}
             </div>
+            {props.onOpenPlugins && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                title={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                aria-label={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                onClick={props.onOpenPlugins}
+              >
+                <Puzzle />
+              </Button>
+            )}
             {cloudEnabled && !onCloseSettings && props.announcementsButton}
             {cloudEnabled && (
               <Button type="button" variant="ghost" size="icon-sm"
@@ -3641,9 +3964,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               : undefined
           }
         >
-          {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
-          {cloudEnabled && activeMenu === "account" && (
+          {/* ================= 1. ACCOUNT & ABOUT (Clean Core) ================= */}
+          {activeMenu === "account" && (
             <>
+            {cloudEnabled && (
+              <>
               <Card
                 id="sec-account-profile"
                 data-settings-anchor="sec-account-profile"
@@ -3818,7 +4143,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     {cloudEnabled && account.cloud_url && (
                       <div
                         id="sec-account-totp"
-                        data-settings-anchor="sec-account-totp"
                         data-flash={flashingAnchor === "sec-account-totp" ? "true" : undefined}
                         style={{ marginTop: 12 }}
                       >
@@ -3852,7 +4176,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onDisableSessionPrefsSync && (
                         <div
                           id="sec-account-cloud-sync"
-                          data-settings-anchor="sec-account-cloud-sync"
                           data-flash={flashingAnchor === "sec-account-cloud-sync" ? "true" : undefined}
                         >
                         <SessionPrefsCloudSyncCard
@@ -3918,7 +4241,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                 <div
                   id="sec-account-oauth"
-                  data-settings-anchor="sec-account-oauth"
                   data-flash={flashingAnchor === "sec-account-oauth" ? "true" : undefined}
                   style={{
                     marginTop: 4,
@@ -4216,7 +4538,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   return (
                     <Card
                       id="sec-account-devices"
-                      data-settings-anchor="sec-account-devices"
                       data-flash={flashingAnchor === "sec-account-devices" ? "true" : undefined}
                       className="ku-signed-devices overflow-visible p-5 shadow-none"
                       style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -4390,11 +4711,77 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {isWebControllerRuntime() && (
                 <div
                   id="sec-account-web-state"
-                  data-settings-anchor="sec-account-web-state"
                   data-flash={flashingAnchor === "sec-account-web-state" ? "true" : undefined}
                 >
                   <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
                 </div>
+              )}
+              </>
+            )}
+
+              {!isMobile && (
+              <Card
+                id="sec-about-app"
+                data-settings-anchor="sec-about-app"
+                data-flash={flashingAnchor === "sec-about-app" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
+                      {t("app.aboutCurrentVersion", {
+                        version: flavorInfo?.app_version ?? "0.1.9",
+                      })}{" "}
+                      · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {cloudEnabled && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onOpenAboutFeedback?.("feedback")}
+                      >
+                        {t("app.aboutFeedbackEntryBtn")}
+                      </Button>
+                    )}
+                    {!isStoreChannel && cloudEnabled && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onOpenAboutFeedback?.("about", { focusChangelog: true })}
+                      >
+                        {t("app.aboutChangelogHeading")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {!isStoreChannel && cloudEnabled && (
+                  <div
+                    id="sec-about-update"
+                    className="border-t border-border/60 pt-3"
+                  >
+                    <AppUpdateCard
+                      currentVersion={flavorInfo?.app_version ?? "0.1.9"}
+                      language={language}
+                      t={t}
+                      onShowToast={onShowToast}
+                      hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
+                    />
+                  </div>
+                )}
+              </Card>
               )}
             </>
           )}
@@ -4575,6 +4962,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               onClick={onOpenAddPeerModal}
                             >
                               {t("hosts.openAddPeerBtn")}
+                            </Button>
+                          )}
+                          {privateCloud?.enabled && onClearPrivateCloud && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="text-destructive hover:text-destructive"
+                              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                              onClick={onClearPrivateCloud}
+                            >
+                              {t("hosts.selfHostedDisconnectOfficialBtn")}
                             </Button>
                           )}
                         </div>
@@ -6277,9 +6676,94 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
 
-          {/* ================= 3. HOST & SECURITY PROTECTION ================= */}
+          {/* ================= 3. SECURITY & PERMISSIONS (Clean Core) ================= */}
           {activeMenu === "security" && (
             <>
+              <Card
+                id="sec-perm-system"
+                data-settings-anchor="sec-perm-system"
+                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("permCenter.systemTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {t("permCenter.systemDesc")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={requestingCapturePerm}
+                      onClick={() => onRequestCapturePerm("screen")}
+                    >
+                      {t("agentShield.capturePermBtn")}
+                    </Button>
+                    <Button type="button" variant="outline" size="sm" onClick={onOpenA11yWizard}>
+                      {t("agentShield.a11yPermBtn")}
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+
+              <Card
+                id="sec-sec-host-access"
+                data-settings-anchor="sec-sec-host-access"
+                data-flash={flashingAnchor === "sec-sec-host-access" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("plugins.coreHostAccessCardTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {t("plugins.coreHostAccessCardDesc")}
+                    </div>
+                  </div>
+                  {agentHostStatus?.supported && (
+                    <Switch
+                      checked={Boolean(agentHostStatus.listening)}
+                      onCheckedChange={(checked) => {
+                        if (checked) onResumeAgentHost();
+                        else onEmergencyStopAgent();
+                      }}
+                    />
+                  )}
+                </div>
+                {agentHostStatus?.supported && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <Input
+                        type="password"
+                        value={agentPinDraft}
+                        onChange={(ev) => setAgentPinDraft(ev.target.value)}
+                        placeholder={t("agentShield.pinSetPlaceholderActive")}
+                        className="h-8 max-w-xs text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onSaveAgentPin(agentPinDraft.trim() || null)}
+                      >
+                        {t("agentShield.pinSetBtn")}
+                      </Button>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={onRotateDynamicToken}
+                    >
+                      {t("kuku.secDynamicTokenRotate")}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+
               <Card
                 id="sec-sec-app-lock"
                 data-settings-anchor="sec-sec-app-lock"
@@ -6363,13 +6847,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
 
-              {!isWebControllerRuntime() && !agentHostStatus && (
-                <Card
-                  id="sec-sec-host-shield"
-                  data-settings-anchor="sec-sec-host-shield"
-                  data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              {/* Core Host Shield & Auth Policy (always visible in Security) */}
+                <>
+                  {!isWebControllerRuntime() && !agentHostStatus && (
+                    <Card
+                      id="sec-sec-host-shield"
+                      data-settings-anchor="sec-sec-host-shield"
+                      data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
+                      className="overflow-visible p-5 shadow-none"
+                      style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meShieldSection")}</span>
@@ -6637,16 +7123,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       <div className="ku-permission-actions">
                         <Button
                           variant="outline" size="sm"
-                          disabled={screenGranted}
+                          disabled={screenGranted || requestingCapturePerm}
                           style={{
                             flex: 1,
                             borderColor: screenGranted ? "var(--online-border)" : undefined,
                             color: screenGranted ? "var(--online-text)" : undefined,
                             opacity: screenGranted ? 0.92 : undefined,
-                            cursor: screenGranted ? "default" : "pointer",
+                            cursor: screenGranted || requestingCapturePerm ? "default" : "pointer",
                           }}
                           onClick={() => {
-                            if (!screenGranted) onRequestCapturePerm();
+                            if (!screenGranted && !requestingCapturePerm) {
+                              onRequestCapturePerm("screen");
+                            }
                           }}
                         >
                           {`${screenPermLabel} · ${t(
@@ -6864,7 +7352,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     type="button"
                                     variant="outline"
                                     size="sm"
-                                    onClick={onRequestCapturePerm}
+                                    disabled={requestingCapturePerm}
+                                    onClick={() => onRequestCapturePerm("all")}
                                   >
                                     {t("agentShield.linuxWaylandPortalReauthBtn")}
                                   </Button>
@@ -6983,6 +7472,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   : t("kuku.winAdminBtn")}
                             </Button>
                           </div>
+
+                          {renderWindowsServiceBridgeRow(true)}
                         </div>
                       )}
 
@@ -7373,7 +7864,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           }
                           onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
                           onCopySecret={async (secret) => {
-                            await copyTextSafe(secret);
+                            const ok = await copyTextSafe(secret);
+                            if (!ok) {
+                              throw new Error("clipboard_copy_failed");
+                            }
                           }}
                         />
                         </div>
@@ -8496,6 +8990,114 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </>
                   );
                 })()}
+                </>
+
+              {agentHostStatus?.supported && (
+                <Card
+                  id="sec-sec-file-scope"
+                  data-settings-anchor="sec-sec-file-scope"
+                  data-flash={flashingAnchor === "sec-sec-file-scope" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                      <h3 className="text-sm font-semibold">{t("permCenter.fileScopeTitle")}</h3>
+                      <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
+                        {t("permCenter.fileScopeDesc")}
+                      </p>
+                    </div>
+                  </div>
+                  {renderFilesystemScopePicker()}
+                  {props.onUpdateTerminalAndMcpOptions && (
+                    <>
+                      {!agentHostStatus.mcp_allowed && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            flexWrap: "wrap",
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(245, 158, 11, 0.1)",
+                            border: "1px solid rgba(245, 158, 11, 0.35)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              flex: "1 1 200px",
+                              minWidth: 0,
+                              fontSize: 11.5,
+                              color: "var(--status-warning, #f59e0b)",
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("permCenter.mcpDisabledHint")}
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              props.onUpdateTerminalAndMcpOptions?.({
+                                mcpAllowed: true,
+                              });
+                            }}
+                          >
+                            {t("permCenter.enableMcpBtn")}
+                          </Button>
+                        </div>
+                      )}
+                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("mcpHost.scopeFileRead")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("permCenter.mcpFileReadDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={agentHostStatus.mcp_allow_file_read !== false}
+                            disabled={!agentHostStatus.mcp_allowed}
+                            onCheckedChange={(checked) => {
+                              triggerHapticSafe("light");
+                              props.onUpdateTerminalAndMcpOptions?.({
+                                mcpAllowFileRead: checked,
+                              });
+                            }}
+                          />
+                        </label>
+
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("mcpHost.scopeFileWrite")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("permCenter.mcpFileWriteDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={Boolean(agentHostStatus.mcp_allow_file_write)}
+                            disabled={!agentHostStatus.mcp_allowed}
+                            onCheckedChange={(checked) => {
+                              triggerHapticSafe("light");
+                              props.onUpdateTerminalAndMcpOptions?.({
+                                mcpAllowFileWrite: checked,
+                              });
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </>
+                  )}
+                </Card>
+              )}
 
               {!isWebControllerRuntime() && (
                 <Card
@@ -8520,18 +9122,43 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       standalone
                     />
                   )}
-                  <RemotePowerWebhookSettings
-                    t={t}
-                    cloudNodes={cloudNodes}
-                    hosts={hosts}
-                    selfDeviceId={selfDeviceId}
-                    onShowToast={onShowToast}
-                    hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
-                  />
+                  <Collapsible defaultOpen={activePowerWebhookCount > 0}>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="group w-full justify-between px-2"
+                      >
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("powerWebhook.entryBtn")}
+                        </span>
+                        <ChevronDown className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="pt-2">
+                      <RemotePowerWebhookSettings
+                        t={t}
+                        cloudNodes={cloudNodes}
+                        hosts={hosts}
+                        selfDeviceId={selfDeviceId}
+                        onShowToast={onShowToast}
+                        hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
+                        accountSignedIn={Boolean(account?.signed_in)}
+                        isTemporaryAccount={account?.trust_mode === "temporary"}
+                        powerWebhookSyncEnabled={powerWebhookSyncEnabled}
+                        powerWebhookSyncNeedsUnlock={powerWebhookSyncNeedsUnlock}
+                        hasCloudPowerWebhookEnvelope={hasCloudPowerWebhookEnvelope}
+                        hasSyncPassphrase={hasSessionPrefsSyncPassphrase}
+                        onUpdatePowerWebhookCloudSync={onUpdatePowerWebhookCloudSync}
+                        onUnlockPowerWebhookCloudSync={onUnlockPowerWebhookCloudSync}
+                      />
+                    </CollapsibleContent>
+                  </Collapsible>
                 </Card>
               )}
 
-              {!isNativeMobilePlatform && mcpGateway && (
+              {Boolean(pluginSnapshot.plugins["kuku.mcp-gateway"]?.enabled) && !isNativeMobilePlatform && mcpGateway && (
                 <Card
                   id="sec-sec-mcp-gateway"
                   data-settings-anchor="sec-sec-mcp-gateway"
@@ -8761,426 +9388,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     )}
                   </div>
-                </Card>
-              )}
-            </>
-          )}
-
-          {/* ================= 3b. PERMISSIONS MANAGEMENT ================= */}
-          {activeMenu === "permissions" && (
-            <>
-              <Alert>
-                <ShieldCheck />
-                <AlertTitle>{t("permCenter.leastPrivTitle")}</AlertTitle>
-                <AlertDescription>{t("permCenter.leastPrivDesc")}</AlertDescription>
-              </Alert>
-
-              <Card
-                id="sec-perm-system"
-                data-settings-anchor="sec-perm-system"
-                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div>
-                  <h3 className="text-sm font-semibold">{t("permCenter.systemTitle")}</h3>
-                  <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
-                    {t("permCenter.systemDesc")}
-                  </p>
-                </div>
-
-                {agentHostStatus?.supported && (() => {
-                  const isDesktopPerms = Boolean(desktopPermissions?.supported);
-                  const screenGranted = isDesktopPerms
-                    ? Boolean(
-                        desktopPermissions?.screen_capture_granted ||
-                          agentHostStatus.screen_capture_granted
-                      )
-                    : Boolean(agentHostStatus.screen_capture_granted);
-                  const inputGranted = isDesktopPerms
-                    ? Boolean(
-                        desktopPermissions?.input_control_granted ||
-                          agentHostStatus.input_control_granted
-                      )
-                    : Boolean(agentHostStatus.input_control_granted);
-                  const screenPermLabel = isDesktopPerms
-                    ? t("agentShield.desktopScreenPermBtn")
-                    : t("agentShield.capturePermBtn");
-                  const inputPermLabel = isDesktopPerms
-                    ? t("agentShield.desktopInputPermBtn")
-                    : t("agentShield.a11yPermBtn");
-                  return (
-                    <>
-                    <div className="ku-permission-actions">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={screenGranted}
-                        style={{
-                          flex: 1,
-                          borderColor: screenGranted ? "var(--online-border)" : undefined,
-                          color: screenGranted ? "var(--online-text)" : undefined,
-                          opacity: screenGranted ? 0.92 : undefined,
-                          cursor: screenGranted ? "default" : "pointer",
-                        }}
-                        onClick={() => {
-                          if (!screenGranted) onRequestCapturePerm();
-                        }}
-                      >
-                        {`${screenPermLabel} · ${t(
-                          screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                        )}`}
-                      </Button>
-                      {!isIosMobile && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={inputGranted}
-                          style={{
-                            flex: 1,
-                            borderColor: inputGranted ? "var(--online-border)" : undefined,
-                            color: inputGranted ? "var(--online-text)" : undefined,
-                            opacity: inputGranted ? 0.92 : undefined,
-                            cursor: inputGranted ? "default" : "pointer",
-                          }}
-                          onClick={() => {
-                            if (!inputGranted) onOpenA11yWizard();
-                          }}
-                        >
-                          {`${inputPermLabel} · ${t(
-                            inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                          )}`}
-                        </Button>
-                      )}
-                    </div>
-                    {renderMacosTccRecoveryBlock(screenGranted, inputGranted)}
-                    </>
-                  );
-                })()}
-
-                {!isNativeMobilePlatform &&
-                  (isMacDesktop ||
-                    (typeof navigator !== "undefined" &&
-                      /mac/i.test(navigator.platform || navigator.userAgent))) && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("permCenter.macosFilesTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("permCenter.macosFilesGuide")}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      style={{ flexShrink: 0 }}
-                      onClick={() => {
-                        void remoteApi.openMacosFilesPrivacySettings().then((opened) => {
-                          onShowToast?.(
-                            t(
-                              opened
-                                ? "permCenter.macosFilesOpenedToast"
-                                : "permCenter.macosFilesUnavailableToast"
-                            )
-                          );
-                        });
-                      }}
-                    >
-                      <FolderOpen className="size-3.5" aria-hidden="true" />
-                      {t("permCenter.macosFilesOpenBtn")}
-                    </Button>
-                  </div>
-                )}
-
-                {desktopPermissions?.platform === "windows" && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background:
-                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                          ? "var(--bg-elevated)"
-                          : "rgba(245, 158, 11, 0.11)",
-                      border:
-                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                          ? "1px solid var(--border-subtle)"
-                          : "1px solid rgba(245, 158, 11, 0.38)",
-                    }}
-                  >
-                    <div style={{ flex: "1 1 220px", minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("kuku.winAdminTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
-                          ? t("kuku.winAdminServiceElevateDesc")
-                          : t("kuku.winAdminDesc")}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant={
-                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
-                          ? "outline"
-                          : "default"
-                      }
-                      size="sm"
-                      disabled={Boolean(desktopPermissions.is_elevated)}
-                      style={{
-                        flexShrink: 0,
-                        borderColor: desktopPermissions.is_elevated
-                          ? "var(--online-border)"
-                          : undefined,
-                        color: desktopPermissions.is_elevated
-                          ? "var(--online-text)"
-                          : undefined,
-                        cursor: desktopPermissions.is_elevated ? "default" : "pointer",
-                      }}
-                      onClick={() => {
-                        if (!desktopPermissions.is_elevated) {
-                          onRequestWindowsAdmin?.();
-                        }
-                      }}
-                    >
-                      {desktopPermissions.is_elevated
-                        ? t("kuku.winAdminReady")
-                        : desktopPermissions.service_bridge_ready
-                          ? t("kuku.winAdminServiceReadyElevate")
-                          : t("kuku.winAdminBtn")}
-                    </Button>
-                  </div>
-                )}
-
-                {agentHostStatus?.supported && !Boolean(desktopPermissions?.supported) && !isIosMobile && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("permCenter.androidAllFilesTitle")}
-                        </span>
-                        <span
-                          className={`kr-status-pill ${
-                            agentHostStatus.all_files_access_granted ? "online" : ""
-                          }`}
-                        >
-                          {t(
-                            agentHostStatus.all_files_access_granted
-                              ? "agentShield.permGrantedTag"
-                              : "agentShield.permMissingTag"
-                          )}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("permCenter.androidAllFilesDesc")}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant={agentHostStatus.all_files_access_granted ? "outline" : "default"}
-                      size="sm"
-                      style={{ flexShrink: 0 }}
-                      onClick={() => {
-                        void remoteApi
-                          .openAndroidPermissionWizard("all_files")
-                          .then(() => onRefreshAgentStatus())
-                          .catch((e) => onShowToast?.(localizeRemoteError(e, t)));
-                      }}
-                    >
-                      <FolderOpen className="size-3.5" aria-hidden="true" />
-                      {t("permCenter.androidAllFilesBtn")}
-                    </Button>
-                  </div>
-                )}
-              </Card>
-
-              <Card
-                id="sec-perm-clipboard-files"
-                data-settings-anchor="sec-perm-clipboard-files"
-                data-flash={flashingAnchor === "sec-perm-clipboard-files" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <h3 className="text-sm font-semibold">{t("permCenter.clipFilesSectionTitle")}</h3>
-                  <span className={`kr-status-pill ${clipboardFileSyncEnabled ? "online" : ""}`}>
-                    {t(clipboardFileSyncEnabled ? "permCenter.clipFilesOnShort" : "permCenter.clipFilesOffShort")}
-                  </span>
-                </div>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("permCenter.clipFilesTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("permCenter.clipFilesDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={Boolean(clipboardFileSyncEnabled)}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      onChangeClipboardFileSyncEnabled?.(checked);
-                    }}
-                  />
-                </label>
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  {t("permCenter.clipFilesPrivacyNote")}
-                </div>
-              </Card>
-
-              {agentHostStatus?.supported && (
-                <Card
-                  id="sec-perm-file-scope"
-                  data-settings-anchor="sec-perm-file-scope"
-                  data-flash={flashingAnchor === "sec-perm-file-scope" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                      <h3 className="text-sm font-semibold">{t("permCenter.fileScopeTitle")}</h3>
-                      <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
-                        {t("permCenter.fileScopeDesc")}
-                      </p>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => jumpToSection("security", "sec-sec-terminal-mcp")}
-                    >
-                      {t("permCenter.openSecurityBtn")}
-                    </Button>
-                  </div>
-                  {renderFilesystemScopePicker()}
-                  {props.onUpdateTerminalAndMcpOptions && (
-                    <>
-                      {!agentHostStatus.mcp_allowed && (
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            flexWrap: "wrap",
-                            padding: "8px 10px",
-                            borderRadius: 8,
-                            background: "rgba(245, 158, 11, 0.1)",
-                            border: "1px solid rgba(245, 158, 11, 0.35)",
-                          }}
-                        >
-                          <div
-                            style={{
-                              flex: "1 1 200px",
-                              minWidth: 0,
-                              fontSize: 11.5,
-                              color: "var(--status-warning, #f59e0b)",
-                              lineHeight: 1.45,
-                            }}
-                          >
-                            {t("permCenter.mcpDisabledHint")}
-                          </div>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              triggerHapticSafe("light");
-                              props.onUpdateTerminalAndMcpOptions?.({
-                                mcpAllowed: true,
-                              });
-                            }}
-                          >
-                            {t("permCenter.enableMcpBtn")}
-                          </Button>
-                        </div>
-                      )}
-                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                      <label style={desktopToggleTileStyle}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("mcpHost.scopeFileRead")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("permCenter.mcpFileReadDesc")}
-                          </div>
-                        </div>
-                        <Switch
-                          checked={agentHostStatus.mcp_allow_file_read !== false}
-                          disabled={!agentHostStatus.mcp_allowed}
-                          onCheckedChange={(checked) => {
-                            triggerHapticSafe("light");
-                            props.onUpdateTerminalAndMcpOptions?.({
-                              mcpAllowFileRead: checked,
-                            });
-                          }}
-                        />
-                      </label>
-
-                      <label style={desktopToggleTileStyle}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("mcpHost.scopeFileWrite")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("permCenter.mcpFileWriteDesc")}
-                          </div>
-                        </div>
-                        <Switch
-                          checked={Boolean(agentHostStatus.mcp_allow_file_write)}
-                          disabled={!agentHostStatus.mcp_allowed}
-                          onCheckedChange={(checked) => {
-                            triggerHapticSafe("light");
-                            props.onUpdateTerminalAndMcpOptions?.({
-                              mcpAllowFileWrite: checked,
-                            });
-                          }}
-                        />
-                      </label>
-                    </div>
-                    </>
-                  )}
                 </Card>
               )}
             </>
@@ -10003,10 +10210,818 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
                 </div>
               )}
+
+              {!isNativeMobilePlatform && (
+                <>
+                  <Card
+                    id="sec-shortcuts-custom"
+                    data-settings-anchor="sec-shortcuts-custom"
+                    data-flash={flashingAnchor === "sec-shortcuts-custom" ? "true" : undefined}
+                    className="overflow-visible p-5 shadow-none"
+                    style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
+                        <Keyboard size={16} style={{ color: "var(--accent-text)", flexShrink: 0, marginTop: 2 }} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                            {t("shortcutsPage.customCardTitle")}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                            {t("shortcutsPage.customCardDesc")}
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasCustomStageShortcutChanges(stagePrefs.customShortcuts)}
+                        onClick={() => {
+                          triggerHapticSafe("light");
+                          handleStopCustomShortcutRecording();
+                          setCustomShortcutFeedback(null);
+                          updateStagePrefs({ customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS } });
+                          onShowToast?.(t("shortcutsPage.resetDefaultsToast"));
+                        }}
+                      >
+                        {t("shortcutsPage.resetDefaultsBtn")}
+                      </Button>
+                    </div>
+
+                    {(() => {
+                      const isMacDisplay =
+                        isMacDesktop ||
+                        isIosMobile ||
+                        (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
+                      const actionMeta: Record<
+                        CustomStageShortcutAction,
+                        { title: string; desc: string }
+                      > = {
+                        toggleFullscreen: {
+                          title: t("shortcutsPage.actionToggleFullscreenTitle"),
+                          desc: t("shortcutsPage.actionToggleFullscreenDesc"),
+                        },
+                        toggleTopBarLock: {
+                          title: t("shortcutsPage.actionToggleTopBarLockTitle"),
+                          desc: t("shortcutsPage.actionToggleTopBarLockDesc"),
+                        },
+                        cycleMonitor: {
+                          title: t("shortcutsPage.actionCycleMonitorTitle"),
+                          desc: t("shortcutsPage.actionCycleMonitorDesc"),
+                        },
+                        toggleMouseLock: {
+                          title: t("shortcutsPage.actionToggleMouseLockTitle"),
+                          desc: t("shortcutsPage.actionToggleMouseLockDesc"),
+                        },
+                        exitStage: {
+                          title: t("shortcutsPage.actionExitStageTitle"),
+                          desc: t("shortcutsPage.actionExitStageDesc"),
+                        },
+                      };
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {CUSTOM_STAGE_SHORTCUT_ACTIONS.map((action) => {
+                            const isRecording = recordingCustomAction === action;
+                            const binding = stagePrefs.customShortcuts[action];
+                            const formatted = binding
+                              ? formatCustomShortcutForDisplay(binding, isMacDisplay)
+                              : "";
+                            return (
+                              <div
+                                key={action}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  flexWrap: "wrap",
+                                  padding: "9px 11px",
+                                  borderRadius: 9,
+                                  background: "var(--bg-elevated)",
+                                  border: isRecording
+                                    ? "1px solid var(--accent-border, var(--border-subtle))"
+                                    : "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-strong)" }}>
+                                    {actionMeta[action].title}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4, marginTop: 1 }}>
+                                    {actionMeta[action].desc}
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <Button
+                                    type="button"
+                                    variant={isRecording ? "default" : "outline"}
+                                    size="sm"
+                                    style={{
+                                      minWidth: 148,
+                                      fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                    }}
+                                    onClick={(e) => {
+                                      if (isRecording) {
+                                        handleStopCustomShortcutRecording();
+                                      } else {
+                                        e.currentTarget.focus();
+                                        handleStartCustomShortcutRecording(action);
+                                      }
+                                    }}
+                                    onBlur={() => handleStopCustomShortcutRecording()}
+                                  >
+                                    {isRecording
+                                      ? t("shortcutsPage.listening")
+                                      : formatted || t("shortcutsPage.unbound")}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    disabled={!binding || isRecording}
+                                    aria-label={t("shortcutsPage.clearBtn")}
+                                    title={t("shortcutsPage.clearBtn")}
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      setCustomShortcutFeedback(null);
+                                      updateStagePrefs({
+                                        customShortcuts: {
+                                          ...stagePrefs.customShortcuts,
+                                          [action]: "",
+                                        },
+                                      });
+                                      onShowToast?.(t("shortcutsPage.clearedToast"));
+                                    }}
+                                  >
+                                    <X className="size-3.5" />
+                                  </Button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+
+                    {customShortcutFeedback && (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
+                      >
+                        {customShortcutFeedback}
+                      </div>
+                    )}
+
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                      {t("shortcutsPage.recorderTip")}
+                    </div>
+                  </Card>
+
+                  <Card
+                    id="sec-general-shortcuts"
+                    data-settings-anchor="sec-general-shortcuts"
+                    data-flash={flashingAnchor === "sec-general-shortcuts" ? "true" : undefined}
+                    className="overflow-visible p-5 shadow-none"
+                    style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                  >
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.shortcutPrefsTitle")}
+                    </div>
+
+                    {(() => {
+                      const isMacLocalClient =
+                        isMacDesktop ||
+                        isIosMobile ||
+                        (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
+                      if (isMacLocalClient) {
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 7,
+                              padding: "9px 10px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("stage.prefMacWinKeymapTitle")}
+                            </div>
+                            <div
+                              style={{
+                                display: "flex",
+                                gap: 4,
+                                padding: 3,
+                                borderRadius: 8,
+                                background: "var(--bg-muted, rgba(128,128,128,0.12))",
+                              }}
+                            >
+                              {(
+                                [
+                                  {
+                                    mode: "smart_hybrid" as MacWinKeymapMode,
+                                    label: t("stage.prefMacWinKeymapHybrid"),
+                                  },
+                                  {
+                                    mode: "direct" as MacWinKeymapMode,
+                                    label: t("stage.prefMacWinKeymapDirect"),
+                                  },
+                                  {
+                                    mode: "swap_cmd_ctrl" as MacWinKeymapMode,
+                                    label: t("stage.prefMacWinKeymapSwap"),
+                                  },
+                                ] as const
+                              ).map((opt) => {
+                                const active = stagePrefs.macWinKeymapMode === opt.mode;
+                                return (
+                                  <Button
+                                    key={opt.mode}
+                                    type="button"
+                                    aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      updateStagePrefs({ macWinKeymapMode: opt.mode });
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                              {t(
+                                stagePrefs.macWinKeymapMode === "smart_hybrid"
+                                  ? "stage.prefMacWinKeymapHybridHint"
+                                  : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
+                                  ? "stage.prefMacWinKeymapSwapHint"
+                                  : "stage.prefMacWinKeymapDirectHint"
+                              )}
+                            </div>
+                          </div>
+                        );
+                      }
+                      const curWinToMacMap: WinToMacModifierMap = stagePrefs.winToMacModifierMap;
+                      const activePreset = detectWinToMacModifierPreset(curWinToMacMap);
+                      const hasDuplicates = hasDuplicateWinToMacModifierTargets(curWinToMacMap);
+                      const presetBadgeKey =
+                        activePreset === "default"
+                          ? "stage.prefWinToMacBadgeDefault"
+                          : activePreset === "physical_mac"
+                          ? "stage.prefWinToMacBadgePhysical"
+                          : activePreset === "direct"
+                          ? "stage.prefWinToMacBadgeDirect"
+                          : "stage.prefWinToMacBadgeCustom";
+                      const activeHintKey =
+                        activePreset === "default"
+                          ? "stage.prefWinToMacHintDefault"
+                          : activePreset === "physical_mac"
+                          ? "stage.prefWinToMacHintPhysical"
+                          : activePreset === "direct"
+                          ? "stage.prefWinToMacHintDirect"
+                          : "stage.prefWinToMacHintCustom";
+                      const macTargetOptions: ReadonlyArray<{
+                        target: MacModifierTarget;
+                        label: string;
+                      }> = [
+                        { target: "control", label: t("stage.prefWinToMacTargetControl") },
+                        { target: "option", label: t("stage.prefWinToMacTargetOption") },
+                        { target: "command", label: t("stage.prefWinToMacTargetCommand") },
+                      ];
+                      const physicalRows: ReadonlyArray<{
+                        key: keyof WinToMacModifierMap;
+                        keyLabel: string;
+                        posHint: string;
+                      }> = [
+                        {
+                          key: "ctrl",
+                          keyLabel: "Ctrl",
+                          posHint: t("stage.prefWinToMacPosLeft"),
+                        },
+                        {
+                          key: "meta",
+                          keyLabel: "Win",
+                          posHint: t("stage.prefWinToMacPosMiddle"),
+                        },
+                        {
+                          key: "alt",
+                          keyLabel: "Alt",
+                          posHint: t("stage.prefWinToMacPosSpace"),
+                        },
+                      ];
+                      return (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            padding: "9px 10px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("stage.prefWinToMacKeymapTitle")}
+                              </span>
+                              <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.25 }}>
+                                {t(presetBadgeKey)}
+                              </Badge>
+                            </div>
+                            {activePreset !== "default" && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+                                  });
+                                }}
+                              >
+                                {t("stage.prefWinToMacResetBtn")}
+                              </Button>
+                            )}
+                          </div>
+
+                          <div
+                            style={{
+                              display: "flex",
+                              flexWrap: "wrap",
+                              gap: 4,
+                              padding: 3,
+                              borderRadius: 8,
+                              background: "var(--bg-muted, rgba(128,128,128,0.12))",
+                            }}
+                          >
+                            {(
+                              [
+                                {
+                                  preset: "default" as const,
+                                  label: t("stage.prefWinToMacPresetDefault"),
+                                },
+                                {
+                                  preset: "physical_mac" as const,
+                                  label: t("stage.prefWinToMacPresetPhysical"),
+                                },
+                                {
+                                  preset: "direct" as const,
+                                  label: t("stage.prefWinToMacPresetDirect"),
+                                },
+                              ] as const
+                            ).map((opt) => {
+                              const active = activePreset === opt.preset;
+                              return (
+                                <Button
+                                  key={opt.preset}
+                                  type="button"
+                                  aria-pressed={active}
+                                  variant="ghost"
+                                  size="sm"
+                                  className="ku-pref-choice"
+                                  onClick={() => {
+                                    triggerHapticSafe("light");
+                                    updateStagePrefs({
+                                      winToMacModifierMap: { ...WIN_TO_MAC_MODIFIER_PRESETS[opt.preset] },
+                                    });
+                                  }}
+                                >
+                                  {opt.label}
+                                </Button>
+                              );
+                            })}
+                          </div>
+
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {physicalRows.map((row) => {
+                              const currentTarget = curWinToMacMap[row.key];
+                              return (
+                                <div
+                                  key={row.key}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                      minWidth: 120,
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                                      {row.keyLabel}
+                                    </span>
+                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {row.posHint}
+                                    </span>
+                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>→</span>
+                                  </div>
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flex: 1,
+                                      minWidth: 230,
+                                      gap: 4,
+                                      padding: 2,
+                                      borderRadius: 7,
+                                      background: "var(--bg-muted, rgba(128,128,128,0.10))",
+                                    }}
+                                  >
+                                    {macTargetOptions.map((opt) => {
+                                      const selected = currentTarget === opt.target;
+                                      return (
+                                        <Button
+                                          key={opt.target}
+                                          type="button"
+                                          aria-pressed={selected}
+                                          variant="ghost"
+                                          size="xs"
+                                          className="ku-pref-choice"
+                                          onClick={() => {
+                                            triggerHapticSafe("light");
+                                            updateStagePrefs({
+                                              winToMacModifierMap: {
+                                                ...curWinToMacMap,
+                                                [row.key]: opt.target,
+                                              },
+                                            });
+                                          }}
+                                        >
+                                          {opt.label}
+                                        </Button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {hasDuplicates && (
+                            <div style={{ fontSize: 11, color: "#d97706", lineHeight: 1.4 }}>
+                              {t("stage.prefWinToMacDuplicateWarn")}
+                            </div>
+                          )}
+
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                            {t(activeHintKey)}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                      {!isWebControllerRuntime() && (
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("stage.prefSystemKeyGrabTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("stage.prefSystemKeyGrabDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={stagePrefs.captureSystemShortcuts}
+                            onCheckedChange={(checked) =>
+                              updateStagePrefs({ captureSystemShortcuts: checked })
+                            }
+                          />
+                        </label>
+                      )}
+
+                      {!isWebControllerRuntime() && (
+                        <label
+                          style={{
+                            ...desktopToggleTileStyle,
+                            opacity: stagePrefs.captureSystemShortcuts ? 1 : 0.55,
+                            cursor: stagePrefs.captureSystemShortcuts ? "pointer" : "not-allowed",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("stage.prefCaptureBareModifiersTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("stage.prefCaptureBareModifiersDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={Boolean(stagePrefs.captureBareModifiers)}
+                            disabled={!stagePrefs.captureSystemShortcuts}
+                            onCheckedChange={(checked) =>
+                              updateStagePrefs({ captureBareModifiers: checked })
+                            }
+                          />
+                        </label>
+                      )}
+
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefTrackpadPassthroughTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("stage.prefTrackpadPassthroughDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={stagePrefs.trackpadGesturePassthrough}
+                          onCheckedChange={(checked) =>
+                            updateStagePrefs({ trackpadGesturePassthrough: checked })
+                          }
+                        />
+                      </label>
+
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefDoubleTapCtrlTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("stage.prefDoubleTapCtrlDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={stagePrefs.doubleTapCtrlUnlock}
+                          onCheckedChange={(checked) => updateStagePrefs({ doubleTapCtrlUnlock: checked })}
+                        />
+                      </label>
+
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefDoubleTapEscTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("stage.prefDoubleTapEscDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={stagePrefs.doubleTapEscExit}
+                          onCheckedChange={(checked) => updateStagePrefs({ doubleTapEscExit: checked })}
+                        />
+                      </label>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                        padding: "8px 10px",
+                        borderRadius: 9,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>
+                          {t("stage.prefDoubleTapIntervalLabel")}
+                        </span>
+                        <span style={{ fontSize: 11.5, fontVariantNumeric: "tabular-nums", color: "var(--accent-text)", fontWeight: 700 }}>
+                          {stagePrefs.doubleTapIntervalMs} ms
+                        </span>
+                      </div>
+                      <Slider
+                        aria-label={t("stage.prefDoubleTapIntervalLabel")}
+                        min={200}
+                        max={500}
+                        step={10}
+                        value={[stagePrefs.doubleTapIntervalMs]}
+                        onValueChange={([next]) =>
+                          updateStagePrefs({
+                            doubleTapIntervalMs: next,
+                            customIntervalAdjusted: true,
+                          })
+                        }
+                        style={{ width: "100%" }}
+                      />
+                    </div>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefSpaceHandPanTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("stage.prefSpaceHandPanDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={stagePrefs.spacebarHandPan}
+                        onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
+                      />
+                    </label>
+                  </Card>
+
+                  {!isWebControllerRuntime() && (
+                    <Card
+                      id="sec-general-bosskey"
+                      data-settings-anchor="sec-general-bosskey"
+                      data-flash={flashingAnchor === "sec-general-bosskey" ? "true" : undefined}
+                      className="overflow-visible p-5 shadow-none"
+                      style={{ display: "flex", flexDirection: "column", gap: 11 }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          <EyeOff size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                                {t("bossKey.sectionTitle")}
+                              </span>
+                              {bossKeyEnabled && bossKeyStatus && (
+                                <Badge variant={bossKeyStatus.registered ? "secondary" : "destructive"}>
+                                  {bossKeyStatus.registered
+                                    ? t("bossKey.statusActive")
+                                    : bossKeyStatus.errorCode === "hotkey_conflict"
+                                    ? t("bossKey.statusConflict")
+                                    : bossKeyStatus.errorCode === "wayland_unsupported"
+                                    ? t("bossKey.statusWayland")
+                                    : t("bossKey.statusInactive")}
+                                </Badge>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                              {t("bossKey.sectionDesc")}
+                            </div>
+                          </div>
+                        </div>
+                        <Switch
+                          checked={bossKeyEnabled}
+                          onCheckedChange={(checked) =>
+                            void handleSaveBossKeyPrefs({ bossKeyEnabled: checked })
+                          }
+                        />
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          flexWrap: "wrap",
+                          padding: "9px 11px",
+                          borderRadius: 9,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("bossKey.shortcutLabel")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {bossKeyRecording
+                              ? t("bossKey.recorderPrompt")
+                              : t("bossKey.recorderIdleHint")}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <Button
+                            type="button"
+                            variant={bossKeyRecording ? "default" : "outline"}
+                            size="sm"
+                            style={{
+                              minWidth: 148,
+                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            }}
+                            onClick={(e) => {
+                              if (bossKeyRecording) {
+                                handleStopBossKeyRecording();
+                              } else {
+                                e.currentTarget.focus();
+                                handleStartBossKeyRecording();
+                              }
+                            }}
+                            onBlur={() => handleStopBossKeyRecording()}
+                          >
+                            {bossKeyRecording
+                              ? t("bossKey.recorderListening")
+                              : bossKeyStatus?.shortcut || bossKeyShortcut}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={
+                              !bossKeyEnabled ||
+                              (bossKeyStatus != null && !bossKeyStatus.registered)
+                            }
+                            onClick={() => {
+                              void remoteApi.triggerBossKey().catch(() => {});
+                            }}
+                          >
+                            {t("bossKey.testBtn")}
+                          </Button>
+                        </div>
+                      </div>
+
+                      {bossKeyEnabled &&
+                        bossKeyStatus &&
+                        !bossKeyStatus.registered &&
+                        bossKeyStatus.errorCode && (
+                          <div
+                            role="alert"
+                            className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
+                          >
+                            {bossKeyStatus.errorCode === "hotkey_conflict"
+                              ? t("bossKey.errConflict")
+                              : bossKeyStatus.errorCode === "wayland_unsupported"
+                              ? t("bossKey.errWayland")
+                              : bossKeyStatus.errorCode === "hotkey_backend_unavailable"
+                              ? t("bossKey.errBackendUnavailable")
+                              : bossKeyStatus.errorCode === "hotkey_backend_timeout"
+                              ? t("bossKey.errBackendTimeout")
+                              : bossKeyStatus.errorCode === "shortcut_requires_modifier"
+                              ? t("bossKey.errRequiresModifier")
+                              : bossKeyStatus.errorCode === "unsupported_shortcut_key"
+                              ? t("bossKey.errUnsupportedKey")
+                              : bossKeyStatus.errorCode}
+                          </div>
+                        )}
+
+                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("bossKey.muteAudioTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("bossKey.muteAudioDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={bossKeyMuteAudio}
+                            onCheckedChange={(checked) =>
+                              void handleSaveBossKeyPrefs({ bossKeyMuteAudio: checked })
+                            }
+                          />
+                        </label>
+
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("bossKey.hideTrayTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("bossKey.hideTrayDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={bossKeyHideTray}
+                            onCheckedChange={(checked) =>
+                              void handleSaveBossKeyPrefs({ bossKeyHideTray: checked })
+                            }
+                          />
+                        </label>
+                      </div>
+                    </Card>
+                  )}
+                </>
+              )}
             </>
           )}
 
-          {/* ================= 4B. DISPLAY, VIDEO & STAGE ================= */}
+          {/* ================= 4B. DISPLAY & NETWORK (Clean Core) ================= */}
           {activeMenu === "display" && (
             <>
               {(isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
@@ -10024,17 +11039,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   ) : (
                     <>
-                            {true && (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  paddingTop: 10,
-                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
+                            <div
+                              style={{
+                                marginTop: 6,
+                                paddingTop: 10,
+                                borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                              }}
+                            >
                                 <div
                                   style={{
                                     display: "flex",
@@ -10255,9 +11269,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {vddMsg}
                                   </div>
                                 )}
-                              </div>
-                            )}
-
+                            </div>
                     </>
                   )}
                 </Card>
@@ -11054,6 +12066,63 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                           />
                         </label>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.desktopMultiDisplayOpenModeTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.desktopMultiDisplayOpenModeDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.desktopMultiDisplayOpenModeTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {(
+                            [
+                              { mode: "single", label: t("stage.multiDisplayDefaultSingle") },
+                              { mode: "all_tabs", label: t("stage.multiDisplayDefaultAllTabs") },
+                              {
+                                mode: "separate_windows",
+                                label: t("stage.multiDisplayDefaultSeparateWindows"),
+                              },
+                            ] as Array<{ mode: DesktopMultiDisplayOpenMode; label: string }>
+                          ).map((opt) => {
+                            const active =
+                              (stagePrefs.desktopMultiDisplayOpenMode ?? "single") === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({ desktopMultiDisplayOpenMode: opt.mode });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
                       </div>
                     );
                   })()}
@@ -11063,6 +12132,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       stagePrefs.fitWindowDisplayTarget ?? "physical";
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("settings.defaultFitWindowOnConnectTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                              {t("settings.defaultFitWindowOnConnectDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={Boolean(stagePrefs.defaultFitWindowResolutionOnConnect)}
+                            onCheckedChange={(checked) => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ defaultFitWindowResolutionOnConnect: checked });
+                            }}
+                          />
+                        </label>
                         <div>
                           <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                             {t("stage.fitWindowDisplayTargetTitle")}
@@ -11127,8 +12213,49 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     );
                   })()}
-                </Card>
 
+                  <div className="flex flex-col gap-3 border-t border-border/60 pt-3">
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.globalDataSaverTitle")}
+                          </span>
+                          {globalDataSaver && (
+                            <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 5px" }}>
+                              {t("stage.dataSaverIdleZeroBadge")}
+                            </Badge>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            marginTop: 2,
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {globalDataSaver
+                            ? t("kuku.globalDataSaverDescOn")
+                            : t("kuku.globalDataSaverDescOff")}
+                        </div>
+                      </div>
+                      <Switch
+                        aria-label={t("kuku.globalDataSaverTitle")}
+                        checked={globalDataSaver}
+                        onCheckedChange={handleToggleGlobalDataSaver}
+                      />
+                    </label>
+                  </div>
+                </Card>
 
               <Card
                 id="sec-display-clipboard-audio"
@@ -11162,6 +12289,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onCheckedChange={(checked) =>
                         updateStagePrefs({ smartClipboardEnabled: checked })
                       }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("permCenter.clipFilesTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("permCenter.clipFilesDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={Boolean(clipboardFileSyncEnabled)}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        onChangeClipboardFileSyncEnabled?.(checked);
+                      }}
                     />
                   </label>
 
@@ -11255,128 +12408,108 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     );
                   })()}
 
-
-              </Card>
-
-            <Card
-              id="sec-general-labs"
-              data-settings-anchor="sec-general-labs"
-              data-flash={flashingAnchor === "sec-general-labs" ? "true" : undefined}
-              className="overflow-visible p-5 shadow-none"
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                  {t("stage.hybridGfxLabsSectionTitle")}
-                </div>
-                <span className="kr-status-pill">
-                  {t("stage.hybridGfxBadgeLabs")}
-                </span>
-              </div>
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    {t("stage.hybridGfxToggle")}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                    {t("stage.hybridGfxHint")}
-                  </div>
-                </div>
-                <Switch
-                  checked={Boolean(hybridGfxEnabled)}
-                  onCheckedChange={(checked) => {
-                    triggerHapticSafe("light");
-                    onChangeHybridGfxEnabled?.(checked);
-                  }}
-                />
-              </label>
-              {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                    paddingTop: 10,
-                    borderTop: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.hybridGfxHostPolicyTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.hybridGfxHostPolicyDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={Boolean(hostHybridGfxAllowed)}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      onChangeHostHybridGfxAllowed(checked);
+                  <div
+                    style={{
+                      borderTop: "1px solid var(--border-subtle)",
+                      paddingTop: 12,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
                     }}
-                  />
-                </label>
-              )}
-            </Card>
-
-
-              <Card
-                id="sec-general-data-saver"
-                data-settings-anchor="sec-general-data-saver"
-                data-flash={flashingAnchor === "sec-general-data-saver" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 10 }}
-              >
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <Activity size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-                      <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                        {t("kuku.globalDataSaverTitle")}
-                      </span>
-                      {globalDataSaver && (
-                        <Badge variant="secondary">
-                          {t("stage.dataSaverIdleZeroBadge")}
-                        </Badge>
-                      )}
-                    </div>
-                    <div
+                  >
+                    <label
                       style={{
-                        fontSize: 11.5,
-                        color: "var(--text-muted)",
-                        marginTop: 3,
-                        lineHeight: 1.45,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
                       }}
                     >
-                      {globalDataSaver
-                        ? t("kuku.globalDataSaverDescOn")
-                        : t("kuku.globalDataSaverDescOff")}
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("pluginCatalog.micUplink.fieldEchoSuppress")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("pluginCatalog.micUplink.desc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={corePeripheralPrefs.micEchoSuppression}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          updateCorePeripheralPrefs({ micEchoSuppression: checked });
+                        }}
+                      />
+                    </label>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("pluginCatalog.gamepadVigem.fieldTargetProfile")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("pluginCatalog.gamepadVigem.desc")}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {(
+                          [
+                            { id: "x360" as const, label: t("pluginCatalog.gamepadVigem.profileX360") },
+                            { id: "ds4" as const, label: t("pluginCatalog.gamepadVigem.profileDs4") },
+                          ]
+                        ).map((opt) => {
+                          const active = corePeripheralPrefs.gamepadTargetProfile === opt.id;
+                          return (
+                            <Button
+                              key={opt.id}
+                              type="button"
+                              size="xs"
+                              variant={active ? "default" : "outline"}
+                              aria-pressed={active}
+                              onClick={() => {
+                                triggerHapticSafe("light");
+                                updateCorePeripheralPrefs({ gamepadTargetProfile: opt.id });
+                              }}
+                            >
+                              {opt.label}
+                            </Button>
+                          );
+                        })}
+                      </div>
                     </div>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("pluginCatalog.gamepadVigem.fieldRumble")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={corePeripheralPrefs.gamepadRumbleEnabled}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          updateCorePeripheralPrefs({ gamepadRumbleEnabled: checked });
+                        }}
+                      />
+                    </label>
                   </div>
-                  <Switch
-                    aria-label={t("kuku.globalDataSaverTitle")}
-                    checked={globalDataSaver}
-                    onCheckedChange={handleToggleGlobalDataSaver}
-                  />
-                </label>
               </Card>
 
               <Card
@@ -11438,6 +12571,205 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     })}
                   </div>
                 </div>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    borderTop: "1px solid var(--border)",
+                    marginTop: 14,
+                    paddingTop: 14,
+                  }}
+                >
+                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.videoDecoderLabel")}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        marginTop: 3,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {t("stage.videoDecoderHint")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoDecoderAuto") },
+                        { value: "hardware", label: t("stage.videoDecoderHardware") },
+                        { value: "software", label: t("stage.videoDecoderSoftware") },
+                      ] as Array<{ value: VideoDecoderMode; label: string }>
+                    ).map((opt) => {
+                      const active = globalDecoderMode === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          onClick={() => {
+                            const saved = saveVideoDecoderMode(opt.value, null);
+                            setGlobalDecoderMode(saved);
+                          }}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {isWinDesktop && agentHostStatus?.supported && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                      marginTop: 14,
+                      paddingTop: 14,
+                      borderTop: "1px solid var(--border)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.winEncoderSectionTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("stage.winEncoderSectionDesc")}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={winAdaptersLoading}
+                        onClick={() => {
+                          triggerHapticSafe("light");
+                          void refreshWinVideoAdapters();
+                        }}
+                      >
+                        {winAdaptersLoading ? t("stage.winEncoderRefreshing") : t("stage.winEncoderRefreshBtn")}
+                      </Button>
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {(
+                        [
+                          { id: "auto", label: t("stage.winEncoderBackendAuto") },
+                          { id: "nvenc", label: t("stage.winEncoderBackendNvenc") },
+                          { id: "mft", label: t("stage.winEncoderBackendMft") },
+                          { id: "software", label: t("stage.winEncoderBackendSoftware") },
+                        ] as Array<{ id: HostVideoEncoderBackendPref; label: string }>
+                      ).map((opt) => {
+                        const active = winEncoderPref.backend === opt.id;
+                        return (
+                          <Button
+                            key={opt.id}
+                            type="button"
+                            size="sm"
+                            variant={active ? "default" : "outline"}
+                            disabled={winEncoderSaving}
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              void updateWinEncoderPref({ backend: opt.id });
+                            }}
+                          >
+                            {opt.label}
+                          </Button>
+                        );
+                      })}
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <label
+                        htmlFor="kuku-win-encoder-adapter-select"
+                        style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}
+                      >
+                        {t("stage.winEncoderAdapterLabel")}
+                      </label>
+                      <select
+                        id="kuku-win-encoder-adapter-select"
+                        value={winEncoderPref.adapter_key ?? ""}
+                        disabled={winEncoderSaving || winEncoderPref.backend === "software"}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          void updateWinEncoderPref({ adapter_key: raw || null });
+                        }}
+                        style={{
+                          width: "100%",
+                          minHeight: 34,
+                          borderRadius: 8,
+                          border: "1px solid var(--border-subtle)",
+                          background: "var(--bg-elevated, var(--background))",
+                          color: "var(--text-strong, var(--foreground))",
+                          padding: "0 10px",
+                          fontSize: 12,
+                        }}
+                      >
+                        <option value="">{t("stage.winEncoderAdapterAuto")}</option>
+                        {winVideoAdapters.map((ad) => {
+                          const vramLabel =
+                            ad.dedicated_vram_mb >= 1024
+                              ? `${(ad.dedicated_vram_mb / 1024).toFixed(ad.dedicated_vram_mb % 1024 === 0 ? 0 : 1)} GB`
+                              : `${ad.dedicated_vram_mb} MB`;
+                          const dispLabel = ad.has_display_output
+                            ? t("stage.winEncoderDisplayAttached")
+                            : t("stage.winEncoderHeadless");
+                          const caps: string[] = [];
+                          if (ad.nvenc_codecs.length > 0) {
+                            caps.push(`NVENC: ${ad.nvenc_codecs.map((c) => c.toUpperCase()).join("/")}`);
+                          }
+                          if (ad.mft_codecs.length > 0) {
+                            caps.push(`MFT: ${ad.mft_codecs.map((c) => c.toUpperCase()).join("/")}`);
+                          }
+                          const activeSuffix = ad.active_now ? ` · ${t("stage.winEncoderActiveBadge")}` : "";
+                          return (
+                            <option key={ad.adapter_key} value={ad.adapter_key}>
+                              {ad.friendly_name} ({vramLabel} · {dispLabel}
+                              {caps.length > 0 ? ` · ${caps.join(" / ")}` : ""})
+                              {activeSuffix}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600 }}>
+                          {t("stage.winEncoderFallbackTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("stage.winEncoderFallbackDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={winEncoderPref.fallback_on_failure}
+                        disabled={winEncoderSaving}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          void updateWinEncoderPref({ fallback_on_failure: checked });
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
               </Card>
 
               {(() => {
@@ -11643,830 +12975,199 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 );
               })()}
 
-
-            </>
-          )}
-
-          {/* ================= 4b. SHORTCUTS & KEYBINDINGS ================= */}
-          {!isNativeMobilePlatform && activeMenu === "shortcuts" && (
-            <>
-              <Card
-                id="sec-shortcuts-custom"
-                data-settings-anchor="sec-shortcuts-custom"
-                data-flash={flashingAnchor === "sec-shortcuts-custom" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              <SettingsDisclosure
+                id="sec-general-labs"
+                icon={Activity}
+                title={t("stage.hybridGfxLabsSectionTitle")}
+                hint={t("stage.hybridGfxBadgeLabs")}
+                open={Boolean(disclosureOpenMap["sec-general-labs"] || hybridGfxEnabled)}
+                onOpenChange={(next) => setDisclosureOpen("sec-general-labs", next)}
+                flashing={!isMobile && flashingAnchor === "sec-general-labs"}
               >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
-                    <Keyboard size={16} style={{ color: "var(--accent-text)", flexShrink: 0, marginTop: 2 }} />
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                        {t("shortcutsPage.customCardTitle")}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("shortcutsPage.customCardDesc")}
-                      </div>
-                    </div>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={!hasCustomStageShortcutChanges(stagePrefs.customShortcuts)}
-                    onClick={() => {
-                      triggerHapticSafe("light");
-                      handleStopCustomShortcutRecording();
-                      setCustomShortcutFeedback(null);
-                      updateStagePrefs({ customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS } });
-                      onShowToast?.(t("shortcutsPage.resetDefaultsToast"));
-                    }}
-                  >
-                    {t("shortcutsPage.resetDefaultsBtn")}
-                  </Button>
-                </div>
-
-                {(() => {
-                  const isMacDisplay =
-                    isMacDesktop ||
-                    isIosMobile ||
-                    (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
-                  const actionMeta: Record<
-                    CustomStageShortcutAction,
-                    { title: string; desc: string }
-                  > = {
-                    toggleFullscreen: {
-                      title: t("shortcutsPage.actionToggleFullscreenTitle"),
-                      desc: t("shortcutsPage.actionToggleFullscreenDesc"),
-                    },
-                    toggleTopBarLock: {
-                      title: t("shortcutsPage.actionToggleTopBarLockTitle"),
-                      desc: t("shortcutsPage.actionToggleTopBarLockDesc"),
-                    },
-                    cycleMonitor: {
-                      title: t("shortcutsPage.actionCycleMonitorTitle"),
-                      desc: t("shortcutsPage.actionCycleMonitorDesc"),
-                    },
-                    toggleMouseLock: {
-                      title: t("shortcutsPage.actionToggleMouseLockTitle"),
-                      desc: t("shortcutsPage.actionToggleMouseLockDesc"),
-                    },
-                    exitStage: {
-                      title: t("shortcutsPage.actionExitStageTitle"),
-                      desc: t("shortcutsPage.actionExitStageDesc"),
-                    },
-                  };
-                  return (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      {CUSTOM_STAGE_SHORTCUT_ACTIONS.map((action) => {
-                        const isRecording = recordingCustomAction === action;
-                        const binding = stagePrefs.customShortcuts[action];
-                        const formatted = binding
-                          ? formatCustomShortcutForDisplay(binding, isMacDisplay)
-                          : "";
-                        return (
-                          <div
-                            key={action}
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                              flexWrap: "wrap",
-                              padding: "9px 11px",
-                              borderRadius: 9,
-                              background: "var(--bg-elevated)",
-                              border: isRecording
-                                ? "1px solid var(--accent-border, var(--border-subtle))"
-                                : "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            <div style={{ flex: "1 1 220px", minWidth: 0 }}>
-                              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-strong)" }}>
-                                {actionMeta[action].title}
-                              </div>
-                              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4, marginTop: 1 }}>
-                                {actionMeta[action].desc}
-                              </div>
-                            </div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <Button
-                                type="button"
-                                variant={isRecording ? "default" : "outline"}
-                                size="sm"
-                                style={{
-                                  minWidth: 148,
-                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                                }}
-                                onClick={(e) => {
-                                  if (isRecording) {
-                                    handleStopCustomShortcutRecording();
-                                  } else {
-                                    e.currentTarget.focus();
-                                    handleStartCustomShortcutRecording(action);
-                                  }
-                                }}
-                                onBlur={() => handleStopCustomShortcutRecording()}
-                              >
-                                {isRecording
-                                  ? t("shortcutsPage.listening")
-                                  : formatted || t("shortcutsPage.unbound")}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                disabled={!binding || isRecording}
-                                aria-label={t("shortcutsPage.clearBtn")}
-                                title={t("shortcutsPage.clearBtn")}
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => {
-                                  triggerHapticSafe("light");
-                                  setCustomShortcutFeedback(null);
-                                  updateStagePrefs({
-                                    customShortcuts: {
-                                      ...stagePrefs.customShortcuts,
-                                      [action]: "",
-                                    },
-                                  });
-                                  onShowToast?.(t("shortcutsPage.clearedToast"));
-                                }}
-                              >
-                                <X className="size-3.5" />
-                              </Button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })()}
-
-                {customShortcutFeedback && (
-                  <div
-                    role="alert"
-                    className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
-                  >
-                    {customShortcutFeedback}
-                  </div>
-                )}
-
-                <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                  {t("shortcutsPage.recorderTip")}
-                </div>
-              </Card>
-
-              <Card
-                id="sec-general-shortcuts"
-                data-settings-anchor="sec-general-shortcuts"
-                data-flash={flashingAnchor === "sec-general-shortcuts" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                  {t("stage.shortcutPrefsTitle")}
-                </div>
-
-                {(() => {
-                  const isMacLocalClient =
-                    isMacDesktop ||
-                    isIosMobile ||
-                    (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
-                  if (isMacLocalClient) {
-                    return (
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 7,
-                          padding: "9px 10px",
-                          borderRadius: 9,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefMacWinKeymapTitle")}
-                        </div>
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 4,
-                            padding: 3,
-                            borderRadius: 8,
-                            background: "var(--bg-muted, rgba(128,128,128,0.12))",
-                          }}
-                        >
-                          {(
-                            [
-                              {
-                                mode: "smart_hybrid" as MacWinKeymapMode,
-                                label: t("stage.prefMacWinKeymapHybrid"),
-                              },
-                              {
-                                mode: "direct" as MacWinKeymapMode,
-                                label: t("stage.prefMacWinKeymapDirect"),
-                              },
-                              {
-                                mode: "swap_cmd_ctrl" as MacWinKeymapMode,
-                                label: t("stage.prefMacWinKeymapSwap"),
-                              },
-                            ] as const
-                          ).map((opt) => {
-                            const active = stagePrefs.macWinKeymapMode === opt.mode;
-                            return (
-                              <Button
-                                key={opt.mode}
-                                type="button"
-                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
-                                onClick={() => {
-                                  triggerHapticSafe("light");
-                                  updateStagePrefs({ macWinKeymapMode: opt.mode });
-                                }}
-                              >
-                                {opt.label}
-                              </Button>
-                            );
-                          })}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                          {t(
-                            stagePrefs.macWinKeymapMode === "smart_hybrid"
-                              ? "stage.prefMacWinKeymapHybridHint"
-                              : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
-                              ? "stage.prefMacWinKeymapSwapHint"
-                              : "stage.prefMacWinKeymapDirectHint"
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
-                  const curWinToMacMap: WinToMacModifierMap = stagePrefs.winToMacModifierMap;
-                  const activePreset = detectWinToMacModifierPreset(curWinToMacMap);
-                  const hasDuplicates = hasDuplicateWinToMacModifierTargets(curWinToMacMap);
-                  const presetBadgeKey =
-                    activePreset === "default"
-                      ? "stage.prefWinToMacBadgeDefault"
-                      : activePreset === "physical_mac"
-                      ? "stage.prefWinToMacBadgePhysical"
-                      : activePreset === "direct"
-                      ? "stage.prefWinToMacBadgeDirect"
-                      : "stage.prefWinToMacBadgeCustom";
-                  const activeHintKey =
-                    activePreset === "default"
-                      ? "stage.prefWinToMacHintDefault"
-                      : activePreset === "physical_mac"
-                      ? "stage.prefWinToMacHintPhysical"
-                      : activePreset === "direct"
-                      ? "stage.prefWinToMacHintDirect"
-                      : "stage.prefWinToMacHintCustom";
-                  const macTargetOptions: ReadonlyArray<{
-                    target: MacModifierTarget;
-                    label: string;
-                  }> = [
-                    { target: "control", label: t("stage.prefWinToMacTargetControl") },
-                    { target: "option", label: t("stage.prefWinToMacTargetOption") },
-                    { target: "command", label: t("stage.prefWinToMacTargetCommand") },
-                  ];
-                  const physicalRows: ReadonlyArray<{
-                    key: keyof WinToMacModifierMap;
-                    keyLabel: string;
-                    posHint: string;
-                  }> = [
-                    {
-                      key: "ctrl",
-                      keyLabel: "Ctrl",
-                      posHint: t("stage.prefWinToMacPosLeft"),
-                    },
-                    {
-                      key: "meta",
-                      keyLabel: "Win",
-                      posHint: t("stage.prefWinToMacPosMiddle"),
-                    },
-                    {
-                      key: "alt",
-                      keyLabel: "Alt",
-                      posHint: t("stage.prefWinToMacPosSpace"),
-                    },
-                  ];
-                  return (
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                        padding: "9px 10px",
-                        borderRadius: 9,
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.prefWinToMacKeymapTitle")}
-                          </span>
-                          <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.25 }}>
-                            {t(presetBadgeKey)}
-                          </Badge>
-                        </div>
-                        {activePreset !== "default" && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => {
-                              triggerHapticSafe("light");
-                              updateStagePrefs({
-                                winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
-                              });
-                            }}
-                          >
-                            {t("stage.prefWinToMacResetBtn")}
-                          </Button>
-                        )}
-                      </div>
-
-                      <div
-                        style={{
-                          display: "flex",
-                          flexWrap: "wrap",
-                          gap: 4,
-                          padding: 3,
-                          borderRadius: 8,
-                          background: "var(--bg-muted, rgba(128,128,128,0.12))",
-                        }}
-                      >
-                        {(
-                          [
-                            {
-                              preset: "default" as const,
-                              label: t("stage.prefWinToMacPresetDefault"),
-                            },
-                            {
-                              preset: "physical_mac" as const,
-                              label: t("stage.prefWinToMacPresetPhysical"),
-                            },
-                            {
-                              preset: "direct" as const,
-                              label: t("stage.prefWinToMacPresetDirect"),
-                            },
-                          ] as const
-                        ).map((opt) => {
-                          const active = activePreset === opt.preset;
-                          return (
-                            <Button
-                              key={opt.preset}
-                              type="button"
-                              aria-pressed={active}
-                              variant="ghost"
-                              size="sm"
-                              className="ku-pref-choice"
-                              onClick={() => {
-                                triggerHapticSafe("light");
-                                updateStagePrefs({
-                                  winToMacModifierMap: { ...WIN_TO_MAC_MODIFIER_PRESETS[opt.preset] },
-                                });
-                              }}
-                            >
-                              {opt.label}
-                            </Button>
-                          );
-                        })}
-                      </div>
-
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        {physicalRows.map((row) => {
-                          const currentTarget = curWinToMacMap[row.key];
-                          return (
-                            <div
-                              key={row.key}
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                flexWrap: "wrap",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 6,
-                                  minWidth: 120,
-                                }}
-                              >
-                                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
-                                  {row.keyLabel}
-                                </span>
-                                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {row.posHint}
-                                </span>
-                                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>→</span>
-                              </div>
-                              <div
-                                style={{
-                                  display: "flex",
-                                  flex: 1,
-                                  minWidth: 230,
-                                  gap: 4,
-                                  padding: 2,
-                                  borderRadius: 7,
-                                  background: "var(--bg-muted, rgba(128,128,128,0.10))",
-                                }}
-                              >
-                                {macTargetOptions.map((opt) => {
-                                  const selected = currentTarget === opt.target;
-                                  return (
-                                    <Button
-                                      key={opt.target}
-                                      type="button"
-                                      aria-pressed={selected}
-                                      variant="ghost"
-                                      size="xs"
-                                      className="ku-pref-choice"
-                                      onClick={() => {
-                                        triggerHapticSafe("light");
-                                        updateStagePrefs({
-                                          winToMacModifierMap: {
-                                            ...curWinToMacMap,
-                                            [row.key]: opt.target,
-                                          },
-                                        });
-                                      }}
-                                    >
-                                      {opt.label}
-                                    </Button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-
-                      {hasDuplicates && (
-                        <div style={{ fontSize: 11, color: "#d97706", lineHeight: 1.4 }}>
-                          {t("stage.prefWinToMacDuplicateWarn")}
-                        </div>
-                      )}
-
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                        {t(activeHintKey)}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                  {!isWebControllerRuntime() && (
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefSystemKeyGrabTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("stage.prefSystemKeyGrabDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={stagePrefs.captureSystemShortcuts}
-                        onCheckedChange={(checked) =>
-                          updateStagePrefs({ captureSystemShortcuts: checked })
-                        }
-                      />
-                    </label>
-                  )}
-
-                  {!isWebControllerRuntime() && (
-                    <label
-                      style={{
-                        ...desktopToggleTileStyle,
-                        opacity: stagePrefs.captureSystemShortcuts ? 1 : 0.55,
-                        cursor: stagePrefs.captureSystemShortcuts ? "pointer" : "not-allowed",
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefCaptureBareModifiersTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("stage.prefCaptureBareModifiersDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={Boolean(stagePrefs.captureBareModifiers)}
-                        disabled={!stagePrefs.captureSystemShortcuts}
-                        onCheckedChange={(checked) =>
-                          updateStagePrefs({ captureBareModifiers: checked })
-                        }
-                      />
-                    </label>
-                  )}
-
-                  <label style={desktopToggleTileStyle}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefTrackpadPassthroughTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefTrackpadPassthroughDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.trackpadGesturePassthrough}
-                      onCheckedChange={(checked) =>
-                        updateStagePrefs({ trackpadGesturePassthrough: checked })
-                      }
-                    />
-                  </label>
-
-                  <label style={desktopToggleTileStyle}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefDoubleTapCtrlTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefDoubleTapCtrlDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.doubleTapCtrlUnlock}
-                      onCheckedChange={(checked) => updateStagePrefs({ doubleTapCtrlUnlock: checked })}
-                    />
-                  </label>
-
-                  <label style={desktopToggleTileStyle}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefDoubleTapEscTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefDoubleTapEscDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.doubleTapEscExit}
-                      onCheckedChange={(checked) => updateStagePrefs({ doubleTapEscExit: checked })}
-                    />
-                  </label>
-                </div>
-
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 5,
-                    padding: "8px 10px",
-                    borderRadius: 9,
-                    background: "var(--bg-elevated)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600 }}>
-                      {t("stage.prefDoubleTapIntervalLabel")}
-                    </span>
-                    <span style={{ fontSize: 11.5, fontVariantNumeric: "tabular-nums", color: "var(--accent-text)", fontWeight: 700 }}>
-                      {stagePrefs.doubleTapIntervalMs} ms
-                    </span>
-                  </div>
-                  <Slider
-                    aria-label={t("stage.prefDoubleTapIntervalLabel")}
-                    min={200}
-                    max={500}
-                    step={10}
-                    value={[stagePrefs.doubleTapIntervalMs]}
-                    onValueChange={([next]) =>
-                      updateStagePrefs({
-                        doubleTapIntervalMs: next,
-                        customIntervalAdjusted: true,
-                      })
-                    }
-                    style={{ width: "100%" }}
-                  />
-                </div>
-
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.prefSpaceHandPanTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      {t("stage.prefSpaceHandPanDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={stagePrefs.spacebarHandPan}
-                    onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
-                  />
-                </label>
-              </Card>
-
-              {!isWebControllerRuntime() && (
-                <Card
-                  id="sec-general-bosskey"
-                  data-settings-anchor="sec-general-bosskey"
-                  data-flash={flashingAnchor === "sec-general-bosskey" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 11 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <EyeOff size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                            {t("bossKey.sectionTitle")}
-                          </span>
-                          {bossKeyEnabled && bossKeyStatus && (
-                            <Badge variant={bossKeyStatus.registered ? "secondary" : "destructive"}>
-                              {bossKeyStatus.registered
-                                ? t("bossKey.statusActive")
-                                : bossKeyStatus.errorCode === "hotkey_conflict"
-                                ? t("bossKey.statusConflict")
-                                : bossKeyStatus.errorCode === "wayland_unsupported"
-                                ? t("bossKey.statusWayland")
-                                : t("bossKey.statusInactive")}
-                            </Badge>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                          {t("bossKey.sectionDesc")}
-                        </div>
-                      </div>
-                    </div>
-                    <Switch
-                      checked={bossKeyEnabled}
-                      onCheckedChange={(checked) =>
-                        void handleSaveBossKeyPrefs({ bossKeyEnabled: checked })
-                      }
-                    />
-                  </div>
-
-                  <div
+                <div className="flex flex-col gap-3 px-5 pb-4">
+                  <label
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: 10,
-                      flexWrap: "wrap",
-                      padding: "9px 11px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
+                      gap: 12,
+                      cursor: "pointer",
                     }}
                   >
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("bossKey.shortcutLabel")}
+                        {t("stage.hybridGfxToggle")}
                       </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {bossKeyRecording
-                          ? t("bossKey.recorderPrompt")
-                          : t("bossKey.recorderIdleHint")}
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.hybridGfxHint")}
                       </div>
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <Button
-                        type="button"
-                        variant={bossKeyRecording ? "default" : "outline"}
-                        size="sm"
-                        style={{
-                          minWidth: 148,
-                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                    <Switch
+                      checked={Boolean(hybridGfxEnabled)}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        onChangeHybridGfxEnabled?.(checked);
+                      }}
+                    />
+                  </label>
+                  {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                        paddingTop: 10,
+                        borderTop: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.hybridGfxHostPolicyTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("stage.hybridGfxHostPolicyDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={Boolean(hostHybridGfxAllowed)}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          onChangeHostHybridGfxAllowed(checked);
                         }}
-                        onClick={(e) => {
-                          if (bossKeyRecording) {
-                            handleStopBossKeyRecording();
-                          } else {
-                            e.currentTarget.focus();
-                            handleStartBossKeyRecording();
-                          }
-                        }}
-                        onBlur={() => handleStopBossKeyRecording()}
-                      >
-                        {bossKeyRecording
-                          ? t("bossKey.recorderListening")
-                          : bossKeyStatus?.shortcut || bossKeyShortcut}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={
-                          !bossKeyEnabled ||
-                          (bossKeyStatus != null && !bossKeyStatus.registered)
-                        }
-                        onClick={() => {
-                          void remoteApi.triggerBossKey().catch(() => {});
-                        }}
-                      >
-                        {t("bossKey.testBtn")}
-                      </Button>
-                    </div>
-                  </div>
+                      />
+                    </label>
+                  )}
+                </div>
+              </SettingsDisclosure>
 
-                  {bossKeyEnabled &&
-                    bossKeyStatus &&
-                    !bossKeyStatus.registered &&
-                    bossKeyStatus.errorCode && (
-                      <div
-                        role="alert"
-                        className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
+              <SettingsDisclosure
+                id="sec-net-connection"
+                icon={Network}
+                title={t("plugins.coreNetConnectionCardTitle")}
+                hint={
+                  privateCloud?.enabled
+                    ? t("me.privateNetOn")
+                    : selfHostedNodes.length > 0
+                      ? t("me.relayCount", { count: selfHostedNodes.length })
+                      : t("me.officialNet")
+                }
+                open={Boolean(disclosureOpenMap["sec-net-connection"])}
+                onOpenChange={(next) => setDisclosureOpen("sec-net-connection", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-connection"}
+              >
+                <div className="flex flex-col gap-3 px-5 pb-4 text-xs text-muted-foreground">
+                  <p className="leading-relaxed">{t("plugins.coreNetConnectionHint")}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setActiveMenu("private_net")}
+                    >
+                      {t("plugins.openAdvancedNetworkBtn")}
+                    </Button>
+                    {props.onOpenPlugins && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={props.onOpenPlugins}
                       >
-                        {bossKeyStatus.errorCode === "hotkey_conflict"
-                          ? t("bossKey.errConflict")
-                          : bossKeyStatus.errorCode === "wayland_unsupported"
-                          ? t("bossKey.errWayland")
-                          : bossKeyStatus.errorCode === "hotkey_backend_unavailable"
-                          ? t("bossKey.errBackendUnavailable")
-                          : bossKeyStatus.errorCode === "hotkey_backend_timeout"
-                          ? t("bossKey.errBackendTimeout")
-                          : bossKeyStatus.errorCode === "shortcut_requires_modifier"
-                          ? t("bossKey.errRequiresModifier")
-                          : bossKeyStatus.errorCode === "unsupported_shortcut_key"
-                          ? t("bossKey.errUnsupportedKey")
-                          : bossKeyStatus.errorCode}
-                      </div>
+                        {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                      </Button>
                     )}
-
-                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("bossKey.muteAudioTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("bossKey.muteAudioDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={bossKeyMuteAudio}
-                        onCheckedChange={(checked) =>
-                          void handleSaveBossKeyPrefs({ bossKeyMuteAudio: checked })
-                        }
-                      />
-                    </label>
-
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("bossKey.hideTrayTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("bossKey.hideTrayDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={bossKeyHideTray}
-                        onCheckedChange={(checked) =>
-                          void handleSaveBossKeyPrefs({ bossKeyHideTray: checked })
-                        }
-                      />
-                    </label>
                   </div>
+                </div>
+              </SettingsDisclosure>
+
+            </>
+          )}
+
+          {/* ================= 5. DYNAMIC EXTENSIONS (ONLY when plugins enabled) ================= */}
+          {activeMenu === "extensions" && hasEnabledPlugins && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                <div>
+                  <h2 className="text-base font-semibold">{t("plugins.coreTabExtensions")}</h2>
+                  <p className="text-xs text-muted-foreground">
+                    {t("plugins.extensionsTabDesc", { count: enabledPlugins.length })}
+                  </p>
+                </div>
+                {props.onOpenPlugins && (
+                  <Button type="button" variant="outline" size="sm" onClick={props.onOpenPlugins}>
+                    <Puzzle className="mr-1.5 size-3.5" />
+                    {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                  </Button>
+                )}
+              </div>
+              {enabledPlugins.map((plugin) => (
+                <Card
+                  key={plugin.id}
+                  id={`sec-ext-${plugin.id}`}
+                  data-settings-anchor={`sec-ext-${plugin.id}`}
+                  data-flash={flashingAnchor === `sec-ext-${plugin.id}` ? "true" : undefined}
+                  className="flex flex-col gap-3 p-5 shadow-none"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-semibold">{t(plugin.titleKey)}</h3>
+                        <Badge variant="outline" className="text-[10px] font-normal">
+                          v{plugin.version}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">{t(plugin.descKey)}</p>
+                    </div>
+                  </div>
+                  <PluginSlotErrorBoundary pluginId={plugin.id}>
+                    {!plugin.hasRichSettingsPanel && (
+                      <PluginSettingsSchemaForm plugin={plugin} t={t} />
+                    )}
+                    {plugin.hasRichSettingsPanel && (
+                      <PluginIframeSandbox
+                        pluginId={plugin.id}
+                        entryPath="ui/index.html?surface=settings"
+                        permissions={plugin.permissions}
+                        title={t(plugin.titleKey)}
+                        hostContext={props.sandboxHostContext}
+                        allowStaticBundledInStore={plugin.storeBundled}
+                        autoHeight={{ min: 64, max: 680 }}
+                        className="block h-[136px] w-full border-0 bg-transparent transition-[height] duration-150"
+                      />
+                    )}
+                  </PluginSlotErrorBoundary>
                 </Card>
-              )}
+              ))}
+              <PluginSlotMount
+                slotId="settings.section"
+                variant="settings"
+                t={t}
+                locale={language}
+                platform={
+                  isNativeMobilePlatform
+                    ? "mobile"
+                    : isWebControllerRuntime()
+                    ? "web"
+                    : "desktop"
+                }
+                hostContext={props.sandboxHostContext}
+              />
             </>
           )}
 
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
           {activeMenu === "about" && (
             <>
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <div
                   id="sec-about-update"
                   data-settings-anchor="sec-about-update"
                   data-flash={flashingAnchor === "sec-about-update" ? "true" : undefined}
                 >
                   <AppUpdateCard
-                    currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                    currentVersion={flavorInfo?.app_version ?? "0.1.9"}
                     language={language}
                     t={t}
                     onShowToast={onShowToast}
@@ -12495,7 +13196,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
                     <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
                       {t("app.aboutCurrentVersion", {
-                        version: flavorInfo?.app_version ?? "0.1.8.0010",
+                        version: flavorInfo?.app_version ?? "0.1.9",
                       })}{" "}
                       · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
                     </div>
@@ -12527,19 +13228,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       >
                         {t("app.aboutFeedbackEntryBtn")}
                       </Button>
-                      <Button
-                        type="button"
-                        variant="outline" size="sm"
-                        onClick={() => onOpenAboutFeedback?.("history")}
-                      >
-                        {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
-                      </Button>
+                      {!isStoreChannel && (
+                        <Button
+                          type="button"
+                          variant="outline" size="sm"
+                          onClick={() => onOpenAboutFeedback?.("about", { focusChangelog: true })}
+                        >
+                          {t("app.aboutChangelogHeading")}
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
               </Card>
 
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <Card
                   id="sec-about-changelog"
                   data-settings-anchor="sec-about-changelog"

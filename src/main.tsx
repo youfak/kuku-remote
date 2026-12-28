@@ -13,6 +13,7 @@ import { scheduleHotUiHealthConfirmation } from "./utils/hotUiWatchdog";
 import "./ui.css";
 import "./styles.css";
 import "./workspace.css";
+import "./styles/touchKeymap.css";
 import { TooltipProvider } from "./components/ui/tooltip";
 
 function GuardViewRoot({

@@ -22,10 +22,14 @@ pub(crate) mod linux_enc;
 pub mod mcp_core;
 pub mod mobile_antifraud;
 pub mod net_profile;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) mod nvenc_abi;
+pub mod p2p;
 pub mod p2p_config;
 #[cfg(feature = "piv")]
 pub mod piv;
 mod piv_software;
+pub mod plugin_pkg;
 pub mod portmap;
 pub mod portable;
 pub mod preflight;
@@ -42,6 +46,7 @@ pub mod system_proxy;
 pub mod udp_fast;
 pub mod udp_stream;
 pub mod vault;
+pub mod win_enc;
 pub mod wol;
 pub mod ws;
 
@@ -125,7 +130,8 @@ pub use cloud::{
 };
 pub use cloud_gate::{CLOUD_DISABLED_ERR, CLOUD_ENABLED, is_cloud_enabled};
 pub use discovery::{
-    DiscoveredPeer, detect_local_lan_ips, is_endpoint_on_local_lan, scan_lan_peers,
+    DiscoveredPeer, detect_local_lan_ips, invalidate_local_lan_ip_cache, is_endpoint_on_local_lan,
+    scan_lan_peers,
     scan_lan_peers_with_hints, scan_lan_peers_with_hints_excluding_self,
     spawn_lan_discovery_responder,
 };
@@ -218,8 +224,18 @@ pub use vault::{
 };
 pub use ws::{apply_tcp_notsent_lowat, base64_decode, base64_encode, rustls_http_client_config};
 
-/// Spawns `fut` onto the active Tokio runtime when present, or onto a dedicated background runtime
-/// thread so callers outside a Tokio context (e.g. AppKit main thread in Tauri `setup`) never panic.
+static GLOBAL_CORE_RT_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> =
+    std::sync::OnceLock::new();
+
+/// Registers the host application's Tokio runtime handle so detached tasks spawned inside
+/// `kuku-remote` reuse the shared runtime instead of creating extra OS threads.
+pub fn register_runtime_handle(handle: tokio::runtime::Handle) {
+    let _ = GLOBAL_CORE_RT_HANDLE.set(handle);
+}
+
+/// Spawns `fut` onto the active Tokio runtime when present, or onto the registered host runtime
+/// handle, falling back to a single shared 2-worker background runtime so callers outside a Tokio
+/// context (e.g. AppKit main thread in Tauri `setup`) never panic or spawn one runtime per call.
 pub(crate) fn spawn_detached<F>(thread_name: &'static str, fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -228,17 +244,76 @@ where
         handle.spawn(fut);
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name(thread_name.to_owned())
-        .spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-            {
-                rt.block_on(fut);
-            }
-        });
+    if let Some(handle) = GLOBAL_CORE_RT_HANDLE.get() {
+        handle.spawn(fut);
+        return;
+    }
+    static FALLBACK_DETACHED_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let _ = thread_name;
+    let rt_opt = FALLBACK_DETACHED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("kuku-core-bg")
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(rt) = rt_opt.as_ref() {
+        drop(rt.spawn(fut));
+    }
+}
+
+/// Spawns `fut` onto a shared dedicated multi-thread Tokio runtime isolated from the caller's
+/// runtime (so UI/cloud worker saturation cannot starve TCP `17582` `accept()`). Calls
+/// `runtime.spawn(fut)` directly without `block_on`, so it is safe inside nested `#[tokio::test]`
+/// contexts.
+pub(crate) fn spawn_on_dedicated_runtime<F>(
+    thread_name: &'static str,
+    worker_threads: usize,
+    fut: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static DEDICATED_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let rt_opt = DEDICATED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads.max(1))
+            .thread_name(thread_name)
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(rt) = rt_opt.as_ref() {
+        drop(rt.spawn(fut));
+    } else {
+        spawn_detached(thread_name, fut);
+    }
+}
+
+/// Spawns `fut` onto a separate shared multi-thread Tokio runtime dedicated to accepted KRP
+/// sessions (`"kuku-krp-session"`, 4 workers) so blocking file/IO work inside sessions can never
+/// starve the 2-worker `"kuku-krp-accept"` listener loop, watchdog, or `HostUdpMux` RX loops.
+pub(crate) fn spawn_on_dedicated_session_runtime<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static SESSION_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let rt_opt = SESSION_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("kuku-krp-session")
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(rt) = rt_opt.as_ref() {
+        drop(rt.spawn(fut));
+    } else {
+        spawn_detached("kuku-krp-session", fut);
+    }
 }
 
 #[cfg(test)]

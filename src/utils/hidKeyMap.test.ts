@@ -18,6 +18,7 @@ const assert: NodeAssertStrict = (
 
 import {
   adaptHidForTargetDesktop,
+  isClipboardCopyPollChord,
   isPrimaryClipboardChord,
   modifierBitForDomCode,
   normalizeModifiersForKeyUp,
@@ -601,6 +602,79 @@ describe("hidKeyMap modifier reconciliation & anti-sticky guards", () => {
         rawAlt: false,
         rawShift: false,
         localMac: false,
+      }),
+      false
+    );
+  });
+
+  it("matches desktop copy/cut poll chords including terminal Ctrl+Shift+C/X without affecting paste", () => {
+    const base = {
+      isDesktopTarget: true,
+      targetNodeKind: "linux_desktop" as const,
+      rawCtrl: false,
+      rawMeta: false,
+      rawAlt: false,
+      rawShift: false,
+      localMac: false,
+    };
+
+    // Ctrl+C / Ctrl+X
+    assert.equal(isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x01, rawCtrl: true, code: "KeyC" }), true);
+    assert.equal(isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x01, rawCtrl: true, code: "KeyX" }), true);
+
+    // Terminal Ctrl+Shift+C / Ctrl+Shift+X (both 4-bit DOM and 8-bit HID right-side masks)
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x03, rawCtrl: true, rawShift: true, code: "KeyC" }),
+      true
+    );
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x30, rawCtrl: true, rawShift: true, code: "KeyX" }),
+      true
+    );
+
+    // CUA Ctrl+Insert / Shift+Delete
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x01, rawCtrl: true, code: "Insert" }),
+      true
+    );
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x02, rawShift: true, code: "Delete" }),
+      true
+    );
+
+    // Rejected chords: Ctrl+Alt+C, Ctrl+Shift+V, non-desktop Ctrl+Shift+C
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x05, rawCtrl: true, rawAlt: true, code: "KeyC" }),
+      false
+    );
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x07, rawCtrl: true, rawShift: true, rawAlt: true, code: "KeyC" }),
+      false
+    );
+    assert.equal(
+      isClipboardCopyPollChord({ ...base, adaptedModifiers: 0x03, rawCtrl: true, rawShift: true, code: "KeyV" }),
+      false
+    );
+    assert.equal(
+      isClipboardCopyPollChord({
+        ...base,
+        isDesktopTarget: false,
+        targetNodeKind: "android_device",
+        adaptedModifiers: 0x03,
+        rawCtrl: true,
+        rawShift: true,
+        code: "KeyC",
+      }),
+      false
+    );
+
+    // Guardrail: isPrimaryClipboardChord MUST stay false for Ctrl+Shift+V
+    assert.equal(
+      isPrimaryClipboardChord({
+        ...base,
+        adaptedModifiers: 0x03,
+        rawCtrl: true,
+        rawShift: true,
       }),
       false
     );

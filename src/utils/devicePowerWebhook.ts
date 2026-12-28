@@ -6,6 +6,11 @@ import {
   markerForDevice,
 } from "./deviceMarker.ts";
 import { isNodeWolConfigured } from "./wolVisibility.ts";
+import {
+  decodePowerWebhookEncryptedBundle,
+  encodePowerWebhookEncryptedBundle,
+  isEncryptedPowerWebhookBundle,
+} from "./relayNodeCode.ts";
 
 export type PowerWebhookMethod = "POST" | "GET" | "PUT";
 export type PowerWebhookTriggerMode = "wol_and_webhook" | "webhook_only";
@@ -17,7 +22,28 @@ export interface DevicePowerWebhookConfig {
   headersText: string;
   body: string;
   triggerMode: PowerWebhookTriggerMode;
+  updatedAtMs?: number;
 }
+
+export interface SyncedPowerWebhooksPayload {
+  version: 1;
+  updatedAtMs: number;
+  webhooks: Record<string, DevicePowerWebhookConfig>;
+  deletedIds: Record<string, number>;
+}
+
+export interface SyncedPowerWebhooksEnvelope {
+  enabled: boolean;
+  mode: "e2ee";
+  updatedAtMs: number;
+  encryptedBundle?: string;
+}
+
+export const DEVICE_POWER_WEBHOOK_TOMBSTONES_KEY = "kuku.remote.devicePowerWebhookTombstones.v1";
+export const DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY = "kuku.remote.devicePowerWebhookSyncEnabled.v1";
+export const DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY = "kuku.remote.devicePowerWebhookSyncOptOut.v1";
+const MAX_SYNCED_WEBHOOK_BUNDLE_LEN = 12_000;
+const MAX_SYNCED_WEBHOOK_TOMBSTONES = 128;
 
 export interface PowerWebhookHeader {
   key: string;
@@ -48,6 +74,10 @@ function normalizeStoredConfig(raw: unknown): DevicePowerWebhookConfig | null {
     methodRaw === "GET" || methodRaw === "PUT" || methodRaw === "POST" ? methodRaw : "POST";
   const triggerMode: PowerWebhookTriggerMode =
     obj.triggerMode === "webhook_only" ? "webhook_only" : "wol_and_webhook";
+  const updatedAtMs =
+    typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs) && obj.updatedAtMs > 0
+      ? Math.trunc(obj.updatedAtMs)
+      : undefined;
   return {
     enabled: Boolean(obj.enabled),
     url,
@@ -55,7 +85,220 @@ function normalizeStoredConfig(raw: unknown): DevicePowerWebhookConfig | null {
     headersText: typeof obj.headersText === "string" ? obj.headersText : "",
     body: typeof obj.body === "string" ? obj.body : "",
     triggerMode,
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
   };
+}
+
+export function loadPowerWebhookTombstones(): Record<string, number> {
+  try {
+    if (typeof localStorage === "undefined") return {};
+    const raw = localStorage.getItem(DEVICE_POWER_WEBHOOK_TOMBSTONES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k.trim() && typeof v === "number" && Number.isFinite(v) && v > 0) {
+        out[k.trim()] = Math.trunc(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function savePowerWebhookTombstones(next: Record<string, number>): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const entries = Object.entries(next)
+      .filter(([id, ts]) => id.trim().length > 0 && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_SYNCED_WEBHOOK_TOMBSTONES);
+    if (entries.length === 0) {
+      localStorage.removeItem(DEVICE_POWER_WEBHOOK_TOMBSTONES_KEY);
+      return;
+    }
+    const compact: Record<string, number> = {};
+    for (const [id, ts] of entries) {
+      compact[id] = Math.trunc(ts);
+    }
+    localStorage.setItem(DEVICE_POWER_WEBHOOK_TOMBSTONES_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function sanitizeSyncedPowerWebhooksEnvelope(
+  raw: unknown
+): SyncedPowerWebhooksEnvelope | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Partial<SyncedPowerWebhooksEnvelope>;
+  if (typeof rec.enabled !== "boolean") return undefined;
+  // Security invariant: power webhooks contain sensitive URLs/Bearer tokens and MUST ONLY ever
+  // travel as domain-separated E2EE ciphertext (`kuku-webhook://enc1/`). Reject plaintext shapes.
+  if (rec.mode !== "e2ee") return undefined;
+  const updatedAtMs =
+    typeof rec.updatedAtMs === "number" && Number.isFinite(rec.updatedAtMs) && rec.updatedAtMs > 0
+      ? Math.trunc(rec.updatedAtMs)
+      : 0;
+  const encryptedBundle =
+    typeof rec.encryptedBundle === "string" &&
+    rec.encryptedBundle.length <= MAX_SYNCED_WEBHOOK_BUNDLE_LEN &&
+    isEncryptedPowerWebhookBundle(rec.encryptedBundle)
+      ? rec.encryptedBundle.trim()
+      : undefined;
+  if (rec.enabled && !encryptedBundle) return undefined;
+  return {
+    enabled: rec.enabled,
+    mode: "e2ee",
+    updatedAtMs,
+    ...(encryptedBundle ? { encryptedBundle } : {}),
+  };
+}
+
+export async function buildSyncedPowerWebhooksEnvelope(params: {
+  enabled: boolean;
+  passphrase: string;
+  webhooks?: Record<string, DevicePowerWebhookConfig>;
+  deletedIds?: Record<string, number>;
+}): Promise<SyncedPowerWebhooksEnvelope | undefined> {
+  if (!params.enabled) return undefined;
+  const now = Date.now();
+  const webhooks = params.webhooks ?? listAllDevicePowerWebhooks();
+  const deletedIds = params.deletedIds ?? loadPowerWebhookTombstones();
+  const payload: SyncedPowerWebhooksPayload = {
+    version: 1,
+    updatedAtMs: now,
+    webhooks,
+    deletedIds,
+  };
+  const encryptedBundle = await encodePowerWebhookEncryptedBundle(
+    JSON.stringify(payload),
+    params.passphrase
+  );
+  if (encryptedBundle.length > MAX_SYNCED_WEBHOOK_BUNDLE_LEN) {
+    throw new Error("POWER_WEBHOOK_SYNC_PAYLOAD_TOO_LARGE");
+  }
+  return {
+    enabled: true,
+    mode: "e2ee",
+    updatedAtMs: now,
+    encryptedBundle,
+  };
+}
+
+export async function decryptSyncedPowerWebhooksEnvelope(
+  envelope: SyncedPowerWebhooksEnvelope,
+  passphrase: string
+): Promise<SyncedPowerWebhooksPayload> {
+  if (envelope.mode !== "e2ee" || !envelope.encryptedBundle) {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  const rawJson = await decodePowerWebhookEncryptedBundle(envelope.encryptedBundle, passphrase);
+  const parsed = JSON.parse(rawJson) as Partial<SyncedPowerWebhooksPayload>;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  const webhooks: Record<string, DevicePowerWebhookConfig> = {};
+  if (parsed.webhooks && typeof parsed.webhooks === "object") {
+    for (const [id, cfg] of Object.entries(parsed.webhooks)) {
+      const cleanId = id.trim();
+      const norm = normalizeStoredConfig(cfg);
+      if (cleanId && norm) {
+        webhooks[cleanId] = norm;
+      }
+    }
+  }
+  const deletedIds: Record<string, number> = {};
+  if (parsed.deletedIds && typeof parsed.deletedIds === "object") {
+    for (const [id, ts] of Object.entries(parsed.deletedIds)) {
+      const cleanId = id.trim();
+      if (cleanId && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+        deletedIds[cleanId] = Math.trunc(ts);
+      }
+    }
+  }
+  return {
+    version: 1,
+    updatedAtMs:
+      typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
+        ? Math.trunc(parsed.updatedAtMs)
+        : 0,
+    webhooks,
+    deletedIds,
+  };
+}
+
+/**
+ * Last-Write-Wins merge of decrypted cloud webhooks + deletion tombstones into local storage.
+ * Dispatches `DEVICE_POWER_WEBHOOK_EVENT` with `detail.source = "remote"` only when local state
+ * actually changes so listeners never echo-upload back to the cloud.
+ */
+export function mergeDevicePowerWebhooksFromCloud(
+  remote: SyncedPowerWebhooksPayload
+): { changed: boolean } {
+  const localStore = readStore();
+  const localTombstones = loadPowerWebhookTombstones();
+  const nextStore: Record<string, DevicePowerWebhookConfig> = { ...localStore };
+  const nextTombstones: Record<string, number> = { ...localTombstones };
+  let changed = false;
+
+  const allIds = new Set<string>([
+    ...Object.keys(localStore),
+    ...Object.keys(localTombstones),
+    ...Object.keys(remote.webhooks),
+    ...Object.keys(remote.deletedIds),
+  ]);
+
+  for (const id of allIds) {
+    const lCfg = localStore[id];
+    const rCfg = remote.webhooks[id];
+    const lDel = localTombstones[id] ?? 0;
+    const rDel = remote.deletedIds[id] ?? 0;
+    const lTs = lCfg?.updatedAtMs ?? 0;
+    const rTs = rCfg?.updatedAtMs ?? 0;
+    const bestDel = Math.max(lDel, rDel);
+
+    if (rDel > lDel) {
+      nextTombstones[id] = rDel;
+    }
+
+    if (rCfg && rTs >= lTs && rTs >= bestDel) {
+      const same =
+        lCfg &&
+        lCfg.enabled === rCfg.enabled &&
+        lCfg.url === rCfg.url &&
+        lCfg.method === rCfg.method &&
+        lCfg.headersText === rCfg.headersText &&
+        lCfg.body === rCfg.body &&
+        lCfg.triggerMode === rCfg.triggerMode &&
+        (lCfg.updatedAtMs ?? 0) === rTs;
+      if (!same) {
+        nextStore[id] = rCfg;
+        changed = true;
+      }
+      if (id in nextTombstones && rTs >= nextTombstones[id]) {
+        delete nextTombstones[id];
+      }
+    } else if (bestDel > lTs && id in nextStore) {
+      delete nextStore[id];
+      changed = true;
+    }
+  }
+
+  savePowerWebhookTombstones(nextTombstones);
+  if (changed) {
+    writeStore(nextStore);
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(
+        new CustomEvent(DEVICE_POWER_WEBHOOK_EVENT, {
+          detail: { source: "remote" },
+        })
+      );
+    }
+  }
+  return { changed };
 }
 
 function readStore(): Record<string, DevicePowerWebhookConfig> {
@@ -104,18 +347,23 @@ export function setDevicePowerWebhook(
 ): void {
   const key = deviceId.trim();
   if (!key) return;
+  const now = Date.now();
   const store = readStore();
-  const normalized = config ? normalizeStoredConfig(config) : null;
+  const tombstones = loadPowerWebhookTombstones();
+  const normalized = config ? normalizeStoredConfig({ ...config, updatedAtMs: now }) : null;
   if (!normalized) {
     delete store[key];
+    tombstones[key] = now;
   } else {
     store[key] = normalized;
+    delete tombstones[key];
   }
   writeStore(store);
+  savePowerWebhookTombstones(tombstones);
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     window.dispatchEvent(
       new CustomEvent(DEVICE_POWER_WEBHOOK_EVENT, {
-        detail: { deviceId: key, config: normalized },
+        detail: { deviceId: key, config: normalized, source: "local" },
       })
     );
   }

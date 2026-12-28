@@ -432,6 +432,18 @@ pub(crate) fn should_respawn_bound_input_worker(
             .is_some_and(|d| !d.is_empty() && !bound_desktop.eq_ignore_ascii_case(d))
 }
 
+/// State for quantizing sub-`WHEEL_DELTA` (`< 120`) scroll events into exact `±120 * k`
+/// Win32 detents when targeting integer-division Win32 consumers (Android emulators such as
+/// LDPlayer / MuMu / BlueStacks / Nox / MEmu and hypervisor VM guest viewports).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinWheelDetentQuantizer {
+    pub accum_v: f32,
+    pub accum_h: f32,
+    pub last_ms: u64,
+    pub smooth_until_v_ms: u64,
+    pub smooth_until_h_ms: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopInputState {
     pub last_buttons: u8,
@@ -457,6 +469,8 @@ pub struct DesktopInputState {
     pub uac_bridge_buttons: u8,
     #[cfg(target_os = "windows")]
     pub uac_bridge_mods: u8,
+    #[cfg(target_os = "windows")]
+    pub win_wheel_quantizer: WinWheelDetentQuantizer,
 }
 
 /// Returns `true` when Windows UIPI requires a `SYSTEM` + `TokenUIAccess = 1` bridge process
@@ -1317,12 +1331,417 @@ impl WinSmartRelativeCursorDetector {
                 && self.post_hide_motion_since_ms > 0
                 && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
                 && cursor_pinned_or_warped;
-            if tight_lock || hidden_camera_lock {
+            // Branch C: Viewport-sized sub-monitor ClipCursor + hidden cursor (e.g. VMware
+            // Workstation grabbed guest without VMware Tools or optimized for games), requiring
+            // sustained post-hide motion and pinned/warped cursor so absolute apps never trigger.
+            let sub_monitor_clip_lock = sample.is_sub_monitor_clip
+                && sample.cursor_in_clip_rect
+                && !sample.cursor_showing
+                && !recent_typing
+                && self.post_hide_motion_since_ms > 0
+                && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
+                && cursor_pinned_or_warped;
+            if tight_lock || hidden_camera_lock || sub_monitor_clip_lock {
                 self.active = true;
             }
         }
         self.active
     }
+}
+
+/// Returns `true` when a Windows host-side `ClipCursor` rectangle is a sub-virtual-screen
+/// confinement (e.g. VMware Workstation/Player guest grab) and an absolute button-down click
+/// targets coordinates strictly outside that rectangle, so the host should call `ClipCursor(NULL)`
+/// to let the remote controller click outside the grabbed VM window.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn should_clear_host_clip_cursor(
+    relative: bool,
+    has_btn_down: bool,
+    target_x: i32,
+    target_y: i32,
+    clip_rect: (i32, i32, i32, i32),
+    virtual_rect: (i32, i32, i32, i32),
+) -> bool {
+    if relative || !has_btn_down {
+        return false;
+    }
+    let clip_w = clip_rect.2.saturating_sub(clip_rect.0);
+    let clip_h = clip_rect.3.saturating_sub(clip_rect.1);
+    let virt_w = virtual_rect.2.saturating_sub(virtual_rect.0);
+    let virt_h = virtual_rect.3.saturating_sub(virtual_rect.1);
+    if clip_w <= 0 || clip_h <= 0 || virt_w <= 0 || virt_h <= 0 {
+        return false;
+    }
+    if clip_w.saturating_add(4) >= virt_w && clip_h.saturating_add(4) >= virt_h {
+        return false;
+    }
+    target_x < clip_rect.0
+        || target_x >= clip_rect.2
+        || target_y < clip_rect.1
+        || target_y >= clip_rect.3
+}
+
+/// Computes the tracked modifier bitmask for the Windows UAC/SYSTEM desktop input bridge,
+/// clearing stale Ctrl, Shift, Alt, and Win pairs symmetrically when caller reports them up
+/// on an unrelated key-up event.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_uac_bridge_next_mods(
+    prev_mods: u8,
+    usb_hid_usage: u16,
+    pressed: bool,
+    modifiers: u8,
+) -> u8 {
+    let mod_bit: u8 = match usb_hid_usage {
+        0xE0 => 0x01,
+        0xE1 => 0x02,
+        0xE2 => 0x04,
+        0xE3 => 0x08,
+        0xE4 => 0x10,
+        0xE5 => 0x20,
+        0xE6 => 0x40,
+        0xE7 => 0x80,
+        _ => 0,
+    };
+    let mut next = prev_mods;
+    if mod_bit != 0 {
+        if pressed {
+            next |= mod_bit;
+        } else {
+            next &= !mod_bit;
+        }
+    }
+    // Combine caller-reported modifier bits without clearing held Right-side bits
+    // unless both sides are released.
+    if !pressed {
+        for &(left, right) in &[
+            (0x01u8, 0x10u8), // Ctrl
+            (0x02, 0x20),     // Shift
+            (0x04, 0x40),     // Alt
+            (0x08, 0x80),     // Win
+        ] {
+            let pair = left | right;
+            if (modifiers & pair) == 0 && (mod_bit & pair) == 0 {
+                next &= !pair;
+            }
+        }
+    } else {
+        next |= modifiers;
+    }
+    next
+}
+
+/// Returns `true` for hypervisor guest viewport window classes whose windowed desktop uses a
+/// sub-monitor `ClipCursor` grab (e.g. VMware Workstation/Player/VMRC, VirtualBox, QEMU).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("MKSEmbedded")
+        || cls.eq_ignore_ascii_case("VMUIFrame")
+        || cls.eq_ignore_ascii_case("VMPlayerFrame")
+        || cls.eq_ignore_ascii_case("VMRC")
+        || cls.eq_ignore_ascii_case("VMRCFrame")
+        || cls.eq_ignore_ascii_case("VirtualBoxVM")
+        || cls.eq_ignore_ascii_case("QEMU")
+        || cls
+            .get(.."MKSWindow".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("MKSWindow"))
+}
+
+/// Returns `true` for hypervisor guest process executable basenames (case-insensitive), used as a
+/// fallback when a guest viewport window uses a generic or versioned window class.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_process_name(exe_name: &str) -> bool {
+    let name = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("vmware.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-debug.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-stats.exe")
+        || name.eq_ignore_ascii_case("vmware-kvm.exe")
+        || name.eq_ignore_ascii_case("mkssandbox.exe")
+        || name.eq_ignore_ascii_case("mkssandbox-debug.exe")
+        || name.eq_ignore_ascii_case("mkssandbox-stats.exe")
+        || name.eq_ignore_ascii_case("vmplayer.exe")
+        || name.eq_ignore_ascii_case("vmrc.exe")
+        || name.eq_ignore_ascii_case("virtualboxvm.exe")
+        || (name
+            .get(.."qemu-system-".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("qemu-system-"))
+            && name
+                .len()
+                .checked_sub(4)
+                .and_then(|start| name.get(start..))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")))
+}
+
+/// Returns `true` for desktop input packets that should route through the Windows
+/// `SYSTEM` + `TokenUIAccess = 1` UAC bridge whenever a hypervisor VM guest window
+/// (VMware Workstation/Player/VMRC `MKSEmbedded` / `VMUIFrame`, VirtualBox, QEMU) owns
+/// foreground or keyboard focus, unifying guest input (`vmware-vmx` / `mkssandbox`) and
+/// outer-menu `ClipCursor(NULL)` escape clicks in a single `TokenUIAccess = 1` context.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_uac_bridge_packet(packet: &kuku_proto::KrpInputPacket) -> bool {
+    match packet {
+        kuku_proto::KrpInputPacket::HidKey { .. }
+        | kuku_proto::KrpInputPacket::TextCommit(_)
+        | kuku_proto::KrpInputPacket::PointerMouse { .. }
+        | kuku_proto::KrpInputPacket::WheelScroll { .. }
+        | kuku_proto::KrpInputPacket::Multitouch { .. }
+        | kuku_proto::KrpInputPacket::TrackpadGesture { .. } => true,
+        kuku_proto::KrpInputPacket::NavAction(_)
+        | kuku_proto::KrpInputPacket::Gamepad { .. }
+        | kuku_proto::KrpInputPacket::ReleaseAll
+        | kuku_proto::KrpInputPacket::TargetBind { .. } => false,
+    }
+}
+
+/// Returns `true` for unmistakable Windows Android emulator window classes (e.g. LDPlayer
+/// `LDPlayerMainFrame` / `subWin`, BlueStacks `BlueStacksApp`, MuMu `nemudisplay`, Nox
+/// `ScreenBoardClassWindow`). Kept intentionally separate from `is_windows_vm_guest_window_class`
+/// so `ClipCursor` grab detection and `KEYEVENTF_UNICODE` CJK text input stay unaffected.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_android_emulator_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("LDPlayerMainFrame")
+        || cls.eq_ignore_ascii_case("subWin")
+        || cls.eq_ignore_ascii_case("BlueStacksApp")
+        || cls.eq_ignore_ascii_case("nemudisplay")
+        || cls.eq_ignore_ascii_case("ScreenBoardClassWindow")
+}
+
+/// Returns `true` for Windows Android emulator process executable basenames (LDPlayer, MuMu,
+/// BlueStacks, Nox, MEmu, Tencent GameLoop, WSA, Google Play Games). Generic child classes
+/// such as `RenderWindow` or `Qt5156QWindowIcon` are matched safely via owning PID image name.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_android_emulator_process_name(exe_name: &str) -> bool {
+    let name = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("dnplayer.exe")
+        || name.eq_ignore_ascii_case("ldplayer.exe")
+        || name.eq_ignore_ascii_case("ldplayer4.exe")
+        || name.eq_ignore_ascii_case("ldplayer9.exe")
+        || name.eq_ignore_ascii_case("ld9boxheadless.exe")
+        || name.eq_ignore_ascii_case("ldvboxheadless.exe")
+        || name.eq_ignore_ascii_case("ldboxheadless.exe")
+        || name.eq_ignore_ascii_case("mumuplayer.exe")
+        || name.eq_ignore_ascii_case("mumunxmain.exe")
+        || name.eq_ignore_ascii_case("mumunxdevice.exe")
+        || name.eq_ignore_ascii_case("mumuvmmheadless.exe")
+        || name.eq_ignore_ascii_case("mumuvmsvc.exe")
+        || name.eq_ignore_ascii_case("nemuplayer.exe")
+        || name.eq_ignore_ascii_case("nemuheadless.exe")
+        || name.eq_ignore_ascii_case("hd-player.exe")
+        || name.eq_ignore_ascii_case("bluestacks.exe")
+        || name.eq_ignore_ascii_case("bstksvc.exe")
+        || name.eq_ignore_ascii_case("nox.exe")
+        || name.eq_ignore_ascii_case("noxvmhandle.exe")
+        || name.eq_ignore_ascii_case("memu.exe")
+        || name.eq_ignore_ascii_case("memuheadless.exe")
+        || name.eq_ignore_ascii_case("androidemulator.exe")
+        || name.eq_ignore_ascii_case("androidemulatoren.exe")
+        || name.eq_ignore_ascii_case("androidemulatorex.exe")
+        || name.eq_ignore_ascii_case("aow_exe.exe")
+        || name.eq_ignore_ascii_case("wsaclient.exe")
+        || name.eq_ignore_ascii_case("crosvm.exe")
+}
+
+/// Quantizes Win32 `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` deltas into exact integer
+/// multiples of `WHEEL_DELTA` (`120`) when targeting Android emulators or VM guest windows
+/// (`quantize_120 == true`), while passing sub-120 pixel deltas straight through for regular
+/// Win32/Chromium/UWP apps (`quantize_120 == false`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn quantize_windows_wheel_detents(
+    q: &mut WinWheelDetentQuantizer,
+    raw_v: Option<i32>,
+    raw_h: Option<i32>,
+    phase_flags: u8,
+    line_units: bool,
+    quantize_120: bool,
+    now_ms: u64,
+) -> (Option<i32>, Option<i32>) {
+    if !quantize_120 {
+        *q = WinWheelDetentQuantizer::default();
+        return (raw_v, raw_h);
+    }
+    if q.last_ms == 0 || now_ms.saturating_sub(q.last_ms) > 800 {
+        q.accum_v = 0.0;
+        q.accum_h = 0.0;
+        q.smooth_until_v_ms = 0;
+        q.smooth_until_h_ms = 0;
+    }
+    q.last_ms = now_ms.max(1);
+
+    let v_abs = raw_v.map_or(0, |v| v.saturating_abs());
+    let h_abs = raw_h.map_or(0, |h| h.saturating_abs());
+    if phase_flags != 0 || (!line_units && v_abs > 0 && v_abs < 55) {
+        q.smooth_until_v_ms = now_ms.saturating_add(180);
+    }
+    if phase_flags != 0 || (!line_units && h_abs > 0 && h_abs < 55) {
+        q.smooth_until_h_ms = now_ms.saturating_add(180);
+    }
+    let in_smooth_v = phase_flags != 0 || now_ms < q.smooth_until_v_ms;
+    let in_smooth_h = phase_flags != 0 || now_ms < q.smooth_until_h_ms;
+
+    let quantize_axis = |raw: Option<i32>, accum: &mut f32, in_smooth_stream: bool| -> Option<i32> {
+        let d = raw?;
+        if d == 0 {
+            return None;
+        }
+        if (*accum > 0.0 && d < 0) || (*accum < 0.0 && d > 0) {
+            *accum = 0.0;
+        }
+        *accum += d as f32;
+        if !in_smooth_stream && !line_units && (55..120).contains(&d.saturating_abs()) {
+            if (*accum).abs() >= 120.0 {
+                let steps = (*accum / 120.0).trunc() as i32;
+                *accum -= (steps * 120) as f32;
+                return Some(steps.saturating_mul(120));
+            }
+            *accum = 0.0;
+            return Some(d.signum() * 120);
+        }
+        let steps = (*accum / 120.0).trunc() as i32;
+        if steps != 0 {
+            *accum -= (steps * 120) as f32;
+            Some(steps.saturating_mul(120))
+        } else {
+            None
+        }
+    };
+
+    let out_v = quantize_axis(raw_v, &mut q.accum_v, in_smooth_v);
+    let out_h = quantize_axis(raw_h, &mut q.accum_h, in_smooth_h);
+    (out_v, out_h)
+}
+
+/// Packs `(wParam, lParam)` for Win32 `WM_MOUSEWHEEL` (`0x020A`) / `WM_MOUSEHWHEEL` (`0x020E`)
+/// with signed 16-bit wheel delta, `MK_*` button/modifier flags, and signed screen coordinates.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn encode_win_mousewheel_message_params(
+    wheel_delta: i32,
+    buttons: u8,
+    held_mods: u8,
+    screen_x: i32,
+    screen_y: i32,
+) -> (usize, isize) {
+    let mut mk: usize = 0;
+    if (buttons & 0x01) != 0 {
+        mk |= 0x0001; // MK_LBUTTON
+    }
+    if (buttons & 0x02) != 0 {
+        mk |= 0x0002; // MK_RBUTTON
+    }
+    if (held_mods & 0x22) != 0 {
+        mk |= 0x0004; // MK_SHIFT
+    }
+    if (held_mods & 0x11) != 0 {
+        mk |= 0x0008; // MK_CONTROL
+    }
+    if (buttons & 0x04) != 0 {
+        mk |= 0x0010; // MK_MBUTTON
+    }
+    if (buttons & 0x08) != 0 {
+        mk |= 0x0020; // MK_XBUTTON1
+    }
+    if (buttons & 0x10) != 0 {
+        mk |= 0x0040; // MK_XBUTTON2
+    }
+    let clamped_delta = wheel_delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16;
+    let wparam = ((clamped_delta as usize) << 16) | mk;
+    let lx = (screen_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as usize;
+    let ly = (screen_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as usize;
+    let lparam = ((ly << 16) | lx) as isize;
+    (wparam, lparam)
+}
+
+/// Computes the worker/bridge reply timeout for a Windows `SendInput` dispatch.
+/// Non-`TextCommit` packets keep the tight `280ms` interactive budget; paced `TextCommit`
+/// batches scale with character count so long inputs do not prematurely time out and trigger
+/// concurrent retry/fallback double-typing.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_win_input_dispatch_timeout_ms(packet: &kuku_proto::KrpInputPacket) -> u64 {
+    match packet {
+        kuku_proto::KrpInputPacket::TextCommit(text) => {
+            (600u64.saturating_add((text.chars().count() as u64).saturating_mul(12)))
+                .clamp(600, 15_000)
+        }
+        _ => 280,
+    }
+}
+
+/// Returns `true` for nested remote-desktop, console, SSH, Java, X11, or VNC window classes that
+/// need single-character paced `TextCommit` dispatch instead of 16-unit bursts.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_paced_text_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    if cls.eq_ignore_ascii_case("TscShellContainerClass")
+        || cls.eq_ignore_ascii_case("InputCaptureWindow")
+        || cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+        || cls.eq_ignore_ascii_case("PuTTY")
+        || cls.eq_ignore_ascii_case("KiTTY")
+        || cls.eq_ignore_ascii_case("mintty")
+        || cls.eq_ignore_ascii_case("VirtualConsoleClass")
+        || cls.eq_ignore_ascii_case("CtxICADisp")
+        || cls.eq_ignore_ascii_case("Transparent Windows Client")
+        || cls.eq_ignore_ascii_case("TvnWindowClass")
+        || cls.eq_ignore_ascii_case("vwr::CDesktopWindow")
+        || cls.eq_ignore_ascii_case("SunAwtFrame")
+        || cls.eq_ignore_ascii_case("SunAwtDialog")
+        || cls.eq_ignore_ascii_case("cygwin/x")
+        || cls.eq_ignore_ascii_case("Xming")
+        || cls.eq_ignore_ascii_case("VcXsrv")
+    {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.starts_with("afx:")
+        || lower.starts_with("afxframeorview")
+        || lower.contains("xshell")
+        || lower.contains("putty")
+        || lower.contains("mobaxterm")
+        || lower.contains("securecrt")
+        || lower.contains("terminal")
+        || lower.contains("xterm")
+        || lower.contains("vnc")
+}
+
+/// Returns `true` for window classes that drop or corrupt `KEYEVENTF_UNICODE` (`VK_PACKET`)
+/// `wScan` payloads and must translate printable ASCII via `VkKeyScanExW` into real VK/scancode
+/// events. Standard Unicode Win32/Chromium/UWP/RDP windows are intentionally excluded so
+/// `KEYEVENTF_UNICODE` continues bypassing Chinese TSF IME composition.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vk_ascii_text_window_class(class_name: &str) -> bool {
+    if is_windows_vm_guest_window_class(class_name) {
+        return true;
+    }
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    if cls.eq_ignore_ascii_case("cygwin/x")
+        || cls.eq_ignore_ascii_case("Xming")
+        || cls.eq_ignore_ascii_case("VcXsrv")
+        || cls.eq_ignore_ascii_case("TvnWindowClass")
+        || cls.eq_ignore_ascii_case("vwr::CDesktopWindow")
+        || cls.eq_ignore_ascii_case("SDL_app")
+    {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.contains("cygwin/x")
+        || lower.contains("xming")
+        || lower.contains("vcxsrv")
+        || lower.contains("vnc")
 }
 
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
@@ -2382,13 +2801,15 @@ fn extract_bitfield_u8(px: u32, mask: u32) -> u8 {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 struct BoundedVecWriter {
     buf: Vec<u8>,
     max: usize,
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl std::io::Write for BoundedVecWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.buf.len().saturating_add(data.len()) > self.max {
@@ -2406,10 +2827,16 @@ impl std::io::Write for BoundedVecWriter {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 const CLIPBOARD_PNG_DOWNSCALE_FACTORS: &[f64] = &[0.75, 0.5, 0.35, 0.25];
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn pack_rgb_if_opaque(rgba: &[u8]) -> Option<Vec<u8>> {
     let pixels = rgba.as_chunks::<4>().0;
     if pixels.iter().any(|px| px[3] < 255) {
@@ -2422,7 +2849,10 @@ fn pack_rgb_if_opaque(rgba: &[u8]) -> Option<Vec<u8>> {
     Some(rgb)
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn encode_png_bounded(
     pixels: &[u8],
     width: u32,
@@ -2446,7 +2876,10 @@ fn encode_png_bounded(
     Some(bounded.buf)
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn downscale_area_u8(
     src: &[u8],
     src_w: u32,
@@ -2502,7 +2935,10 @@ fn downscale_area_u8(
     dst
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn fit_pixels_to_clipboard_png(
     pixels: &[u8],
     width: u32,
@@ -2547,7 +2983,10 @@ fn fit_pixels_to_clipboard_png(
 /// `kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES` (4 MiB). Opaque RGBA PNGs are
 /// stripped to RGB, recompressed with `Default`/`Best` + `Adaptive` filtering,
 /// and progressively area-downscaled if still oversized.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
     if raw_png.len() < CLIPBOARD_PNG_MAGIC.len() || raw_png[..8] != CLIPBOARD_PNG_MAGIC {
         return None;
@@ -2625,6 +3064,42 @@ pub(crate) fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+/// Detects clipboard text buffers that actually contain a raw or mojibaked binary PNG stream
+/// (e.g., UTF-8/CP1252-decoded `\x89PNG\r\n\x1a\n` or stripped `PNG\r\n\x1a\nIHDR` header),
+/// preventing binary payloads from syncing as plain text or suppressing image probing.
+pub fn looks_like_binary_png_text(s: &str) -> bool {
+    let head = if s.len() > 64 {
+        let mut end = 64;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    } else {
+        s
+    };
+    let head_no_bom = head.strip_prefix('\u{FEFF}').unwrap_or(head);
+    if head_no_bom.starts_with("\u{0089}PNG\r\n")
+        || head_no_bom.starts_with("\u{2030}PNG\r\n")
+        || head_no_bom.starts_with("\u{FFFD}PNG\r\n")
+        || head_no_bom.starts_with("PNG\r\n\x1a\n")
+    {
+        return true;
+    }
+    // Raw PNG signature within the first 32 bytes: ordered `PNG` + `\x1a\n` + `IHDR`.
+    let bytes = head_no_bom.as_bytes();
+    let window = &bytes[..bytes.len().min(32)];
+    if let Some(png_pos) = window.windows(3).position(|w| w == b"PNG") {
+        let after_png = &window[png_pos + 3..];
+        if let Some(sub_pos) = after_png.windows(2).position(|w| w == b"\x1a\n") {
+            let after_sub = &after_png[sub_pos + 2..];
+            if after_sub.windows(4).any(|w| w == b"IHDR") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Converts a Windows `CF_DIB` / `CF_DIBV5` memory block (`BITMAPINFOHEADER` / `V4` / `V5`)
 /// into a compact lossless PNG (`<= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -2669,9 +3144,9 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
         ((width as usize).checked_mul(3)?.checked_add(3)?) & !3
     };
     let pixel_bytes = row_stride.checked_mul(height as usize)?;
-    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV5 (`bi_size == 124`)
-    // with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
-    if bi_size == 124
+    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV4 (`bi_size == 108`)
+    // or CF_DIBV5 (`bi_size == 124`) with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
+    if (bi_size == 108 || bi_size == 124)
         && compression == 3
         && clr_used == 0
         && dib.len() >= pixel_offset.checked_add(12)?.checked_add(pixel_bytes)?
@@ -3240,6 +3715,12 @@ pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
     }
 }
 
+/// Performs verified OS lockscreen / pre-login password-field probe (`None`) or submission
+/// (`Some(secret)`). Returns `false` when unlocked, unverified, or unsupported.
+pub fn desktop_unlock_password_field(password: Option<&str>) -> bool {
+    platform::unlock_password_field(password)
+}
+
 #[cfg(target_os = "macos")]
 pub use self::platform::{
     activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,
@@ -3307,11 +3788,11 @@ pub fn unregister_macos_disconnect_hotkey() {
 }
 
 pub fn pause_capture_on_disconnect() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         platform::pause_capture_on_disconnect();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         stop_capture();
     }
@@ -3556,7 +4037,7 @@ pub use platform::{
     capture_monitor_rgba_now, capture_rebind_epoch, dispatch_input_on_bound_desktop,
     dispatch_key_combo_on_bound_desktop,
     apply_firewall_rules_elevated_direct, ensure_windows_firewall_rules_if_elevated,
-    exclude_hwnd_from_capture,
+    exclude_hwnd_from_capture, set_win_window_rounded_corners,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
     latest_captured_rgba_arc, latest_gpu_move_hint_for, mark_system_desktop_worker_mode,
@@ -5813,6 +6294,56 @@ mod tests {
             last_remote_move_ms: 2199,
             last_remote_key_ms: 1000,
         }));
+
+        // 7. VMware-style sub-monitor ClipCursor + hidden cursor (`cursor_showing=false` even when
+        //    `has_hcursor=true`) engages Branch C after 250ms with post-hide motion, and stays off
+        //    during recent typing.
+        let mut det_vm = WinSmartRelativeCursorDetector::default();
+        assert!(!det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (800, 450),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 1300,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (860, 470),
+            remote_move_dist_px: 80,
+            last_remote_move_ms: 1300,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 2250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (805, 452),
+            remote_move_dist_px: 120,
+            last_remote_move_ms: 2250,
+            last_remote_key_ms: 1000,
+        }));
     }
 
     #[test]
@@ -6358,5 +6889,417 @@ mod tests {
                 | super::WIN_POINTER_FLAG_CONFIDENCE
                 | super::WIN_POINTER_FLAG_PRIMARY
         );
+    }
+
+    #[test]
+    fn win_clip_cursor_escape_policy_handles_vmware_sub_monitor_clip() {
+        let virt = (0, 0, 2560, 1440);
+        let vmware_clip = (300, 150, 1900, 1150);
+        // Inside clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, true, 500, 500, vmware_clip, virt
+        ));
+        // Hover only outside clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, false, 100, 100, vmware_clip, virt
+        ));
+        // Relative delta -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            true, true, 100, 100, vmware_clip, virt
+        ));
+        // Full virtual screen clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, true, -10, 100, (0, 0, 2560, 1440), virt
+        ));
+        // Button-down strictly outside sub-monitor clip -> true
+        assert!(super::should_clear_host_clip_cursor(
+            false, true, 100, 100, vmware_clip, virt
+        ));
+        assert!(super::should_clear_host_clip_cursor(
+            false, true, 1900, 500, vmware_clip, virt
+        ));
+    }
+
+    #[test]
+    fn win_uac_bridge_next_mods_clears_shift_ctrl_alt_win_symmetrically() {
+        // Unrelated non-modifier key-up with modifiers=0 clears all stale modifier families
+        // including Shift (0x02 | 0x20).
+        let stale = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80;
+        assert_eq!(super::compute_uac_bridge_next_mods(stale, 0x04, false, 0), 0);
+
+        // Releasing LShift alone while RShift is reported held keeps RShift (0x20).
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0x02 | 0x20, 0xE1, false, 0x20),
+            0x20
+        );
+        // Releasing LShift when caller reports no Shift bits clears LShift and keeps unrelated Ctrl.
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0x01 | 0x02, 0xE1, false, 0x01),
+            0x01
+        );
+        // Pressing Shift sets both key bit and caller modifiers.
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0, 0xE1, true, 0x02),
+            0x02
+        );
+    }
+
+    #[test]
+    fn win_vm_guest_window_class_matches_known_hypervisors() {
+        assert!(super::is_windows_vm_guest_window_class("MKSEmbedded"));
+        assert!(super::is_windows_vm_guest_window_class("vmuiframe"));
+        assert!(super::is_windows_vm_guest_window_class("VMPlayerFrame"));
+        assert!(super::is_windows_vm_guest_window_class("VMRC"));
+        assert!(super::is_windows_vm_guest_window_class("vmrcframe"));
+        assert!(super::is_windows_vm_guest_window_class("MKSWindow"));
+        assert!(super::is_windows_vm_guest_window_class("mkswindow#0"));
+        assert!(super::is_windows_vm_guest_window_class("VirtualBoxVM"));
+        assert!(super::is_windows_vm_guest_window_class("qemu"));
+        assert!(!super::is_windows_vm_guest_window_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn looks_like_binary_png_text_guards_raw_headers_and_allows_normal_text() {
+        assert!(super::looks_like_binary_png_text("\u{0089}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("\u{2030}PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(super::looks_like_binary_png_text("\u{FFFD}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(super::looks_like_binary_png_text("\u{FEFF}\u{0089}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("xPNG\x1a\n\0\0\0\rIHDRrest"));
+
+        assert!(!super::looks_like_binary_png_text(""));
+        assert!(!super::looks_like_binary_png_text("PNG"));
+        assert!(!super::looks_like_binary_png_text("hello.png"));
+        assert!(!super::looks_like_binary_png_text(
+            "The PNG spec starts with an IHDR chunk."
+        ));
+        assert!(!super::looks_like_binary_png_text("PNG\nnot binary\nIHDR"));
+        assert!(!super::looks_like_binary_png_text(
+            &format!("{}PNG\x1a\n\0\0\0\rIHDR", "a".repeat(32))
+        ));
+    }
+
+    #[test]
+    fn dibv4_bitfields_duplicate_masks_decode_properly() {
+        let mut dibv4 = vec![0u8; 108 + 12 + 4];
+        dibv4[0..4].copy_from_slice(&108u32.to_le_bytes());
+        dibv4[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dibv4[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dibv4[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv4[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv4[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv4[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        dibv4[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dibv4[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        dibv4[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        let dup_masks = dibv4[40..52].to_vec();
+        dibv4[108..120].copy_from_slice(&dup_masks);
+        // Pixel: ARGB blue = 0xFF0000FF -> LE [0xFF, 0x00, 0x00, 0xFF]
+        dibv4[120..124].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
+        let png = dib_to_png_bytes(&dibv4).expect("CF_DIBV4 with duplicate masks must decode");
+        let dec = png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf[..info.buffer_size()], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn win_vm_guest_process_name_matches_known_hypervisors() {
+        assert!(super::is_windows_vm_guest_process_name("vmware.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VMWARE-VMX.EXE"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-vmx-debug.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-vmx-stats.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-kvm.exe"));
+        assert!(super::is_windows_vm_guest_process_name("mkssandbox.exe"));
+        assert!(super::is_windows_vm_guest_process_name("MKSSANDBOX-DEBUG.EXE"));
+        assert!(super::is_windows_vm_guest_process_name("mkssandbox-stats.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmplayer.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VMRC.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VirtualBoxVM.exe"));
+        assert!(super::is_windows_vm_guest_process_name(
+            "qemu-system-x86_64.exe"
+        ));
+        assert!(super::is_windows_vm_guest_process_name(
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe"
+        ));
+        assert!(super::is_windows_vm_guest_process_name(
+            r"C:\Program Files (x86)\VMware\VMware Workstation\x64\mkssandbox.exe"
+        ));
+        assert!(!super::is_windows_vm_guest_process_name("notepad.exe"));
+        assert!(!super::is_windows_vm_guest_process_name("qemu-system-x86_64"));
+    }
+
+    #[test]
+    fn win_vm_guest_uac_bridge_packet_classifies_all_krp_variants() {
+        use kuku_core::TouchSlotCommand;
+        use kuku_proto::{
+            KrpInputPacket, NavActionCode, TrackpadGestureKind, TrackpadGesturePhase,
+        };
+
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::HidKey {
+                usb_hid_usage: 0x04,
+                pressed: true,
+                modifiers: 0,
+                lock_flags: 0,
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::TextCommit("hello".into())
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x01,
+                x_or_dx: 1000,
+                y_or_dy: 2000,
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::WheelScroll {
+                line_units: true,
+                dx: 0.0,
+                dy: -1.0,
+                phase_flags: 0,
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::Multitouch {
+                normalized: true,
+                slots: vec![TouchSlotCommand {
+                    slot: 0,
+                    tracking_id: 1,
+                    x: 100,
+                    y: 200,
+                    pressure: 512,
+                }],
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::TrackpadGesture {
+                kind: TrackpadGestureKind::Magnify,
+                phase: TrackpadGesturePhase::Changed,
+                value: 0.1,
+                aux_value: 0.0,
+            }
+        ));
+
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::NavAction(NavActionCode::Back)
+        ));
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::Gamepad {
+                buttons: 0,
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                lt: 0,
+                rt: 0,
+            }
+        ));
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::ReleaseAll
+        ));
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::TargetBind {
+                target_id: "display-0".into(),
+            }
+        ));
+    }
+
+    #[test]
+    fn win_text_commit_classification_and_timeouts_behave_deterministically() {
+        use kuku_proto::KrpInputPacket;
+
+        // Timeout scaling
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::ReleaseAll),
+            280
+        );
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(
+                "hi".into()
+            )),
+            624
+        );
+        let long_txt = "a".repeat(200);
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(long_txt)),
+            3_000
+        );
+        let huge_txt = "x".repeat(5_000);
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(huge_txt)),
+            15_000
+        );
+
+        // Paced terminal/SSH/RDP/Java/X11/VNC classes
+        assert!(super::is_windows_paced_text_window_class("TscShellContainerClass"));
+        assert!(super::is_windows_paced_text_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+        assert!(super::is_windows_paced_text_window_class("ConsoleWindowClass"));
+        assert!(super::is_windows_paced_text_window_class("AfxFrameOrView140u"));
+        assert!(super::is_windows_paced_text_window_class("Afx:00400000:8:00010003:00000006"));
+        assert!(super::is_windows_paced_text_window_class("PuTTY"));
+        assert!(super::is_windows_paced_text_window_class("mintty"));
+        assert!(super::is_windows_paced_text_window_class("MobaXtermForm"));
+        assert!(super::is_windows_paced_text_window_class("SunAwtFrame"));
+        assert!(super::is_windows_paced_text_window_class("TvnWindowClass"));
+        assert!(!super::is_windows_paced_text_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_paced_text_window_class(""));
+
+        // VK-ASCII window classes (VM guests + X11/VNC/SDL, excluding standard Unicode/RDP)
+        assert!(super::is_windows_vk_ascii_text_window_class("MKSEmbedded"));
+        assert!(super::is_windows_vk_ascii_text_window_class("cygwin/x"));
+        assert!(super::is_windows_vk_ascii_text_window_class("Xming"));
+        assert!(super::is_windows_vk_ascii_text_window_class("VcXsrv"));
+        assert!(super::is_windows_vk_ascii_text_window_class("TvnWindowClass"));
+        assert!(super::is_windows_vk_ascii_text_window_class("vwr::CDesktopWindow"));
+        assert!(super::is_windows_vk_ascii_text_window_class("SDL_app"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("TscShellContainerClass"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+    }
+
+    #[test]
+    fn win_android_emulator_classification_matches_ldplayer_mumu_bluestacks_and_skips_regular_apps() {
+        assert!(super::is_windows_android_emulator_window_class("LDPlayerMainFrame"));
+        assert!(super::is_windows_android_emulator_window_class("subWin"));
+        assert!(super::is_windows_android_emulator_window_class("BlueStacksApp"));
+        assert!(super::is_windows_android_emulator_window_class("nemudisplay"));
+        assert!(!super::is_windows_android_emulator_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_android_emulator_window_class("TXGuiFoundation"));
+        assert!(!super::is_windows_android_emulator_window_class("RenderWindow"));
+        // Android emulators must NOT be forced onto VK-ASCII text commit so CJK chat keeps KEYEVENTF_UNICODE.
+        assert!(!super::is_windows_vk_ascii_text_window_class("LDPlayerMainFrame"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("subWin"));
+
+        assert!(super::is_windows_android_emulator_process_name("dnplayer.exe"));
+        assert!(super::is_windows_android_emulator_process_name(
+            r"D:\LDPlayer\LDPlayer9\dnplayer.exe"
+        ));
+        assert!(super::is_windows_android_emulator_process_name("Ld9BoxHeadless.exe"));
+        assert!(super::is_windows_android_emulator_process_name("MuMuNxDevice.exe"));
+        assert!(super::is_windows_android_emulator_process_name("MuMuPlayer.exe"));
+        assert!(super::is_windows_android_emulator_process_name("HD-Player.exe"));
+        assert!(super::is_windows_android_emulator_process_name("Nox.exe"));
+        assert!(super::is_windows_android_emulator_process_name("MEmu.exe"));
+        assert!(super::is_windows_android_emulator_process_name("AndroidEmulatorEx.exe"));
+        assert!(!super::is_windows_android_emulator_process_name("explorer.exe"));
+        assert!(!super::is_windows_android_emulator_process_name("chrome.exe"));
+        assert!(!super::is_windows_android_emulator_process_name("QQ.exe"));
+    }
+
+    #[test]
+    fn win_wheel_detent_quantizer_promotes_discrete_dpi_notches_and_accumulates_smooth_streams() {
+        let mut q = super::WinWheelDetentQuantizer::default();
+
+        // 1. Regular non-emulator windows pass sub-120 pixel deltas straight through.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-26), None, 0, false, false, 100),
+            (Some(-26), None)
+        );
+
+        // 2. Legacy 0.1.9.040 controller (-115) & Windows 125%-200% DPI discrete wheel ticks
+        //    (-96, -80, -60) immediately promote to full ±120 WHEEL_DELTA detents.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-115), None, 0, false, true, 200),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-80), None, 0, false, true, 240),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(60), None, 0, false, true, 280),
+            (Some(120), None)
+        );
+
+        // 3. Coalesced 2-notch DPI event (-160) emits -120 and carries -40 remainder into next -80 notch.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-160), None, 0, false, true, 320),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-80), None, 0, false, true, 350),
+            (Some(-120), None)
+        );
+
+        // 4. Mobile touch scroll / Precision Touchpad stream (-26 steps) accumulates smoothly to -120.
+        let mut emitted = Vec::new();
+        for i in 0..5 {
+            let (v, _) = super::quantize_windows_wheel_detents(
+                &mut q,
+                Some(-26),
+                None,
+                0,
+                false,
+                true,
+                1_200 + i * 16,
+            );
+            emitted.push(v);
+        }
+        assert_eq!(emitted, vec![None, None, None, None, Some(-120)]);
+
+        // Mid-gesture Precision Touchpad flick frame (-70 within 16ms of smooth stream) accumulates
+        // instead of double-promoting (-10 remainder + -70 = -80 -> None, then -50 -> Some(-120)).
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-70), None, 0, false, true, 1_280),
+            (None, None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-50), None, 0, false, true, 1_296),
+            (Some(-120), None)
+        );
+
+        // 5. Direction reversal resets stale remainder cleanly.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(120), None, 0, false, true, 1_320),
+            (Some(120), None)
+        );
+
+        // 6. Per-axis smooth tracking: a horizontal micro-pan (`dx = 15`) 20ms earlier MUST NOT
+        //    suppress vertical discrete 150% DPI wheel promotion (`dy = -80` -> `-120`), and
+        //    diagonal wheel tilt (`dy = -96`, `dx = 8`) promotes vertical while accumulating `dx`.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, None, Some(15), 0, false, true, 1_600),
+            (None, None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-80), None, 0, false, true, 1_620),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(
+                &mut q,
+                Some(-96),
+                Some(8),
+                0,
+                false,
+                true,
+                1_660,
+            ),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-96), None, 0, false, true, 1_690),
+            (Some(-120), None)
+        );
+    }
+
+    #[test]
+    fn encode_win_mousewheel_message_params_packs_signed_delta_modifiers_and_negative_coords() {
+        let (wparam, lparam) =
+            super::encode_win_mousewheel_message_params(-120, 0x01, 0x12, -500, 320);
+        let hi_delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+        let lo_mk = (wparam & 0xFFFF) as u16;
+        let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
+        let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+        assert_eq!(hi_delta, -120);
+        assert_eq!(lo_mk, 0x0001 | 0x0004 | 0x0008); // MK_LBUTTON | MK_SHIFT | MK_CONTROL
+        assert_eq!((x, y), (-500, 320));
     }
 }

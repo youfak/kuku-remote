@@ -1,8 +1,11 @@
 package com.kukuvm.remote
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Color
@@ -10,16 +13,22 @@ import android.graphics.Rect
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.DisplayMetrics
 import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -719,6 +728,128 @@ object KukuWindowInsetsBridge {
                 PhysicalDisplayMetrics(0, 0, 0, 0, 1f)
             }
             return "{\"width\":${m.width},\"height\":${m.height},\"webViewWidth\":${m.webViewWidth},\"webViewHeight\":${m.webViewHeight},\"density\":${m.density}}"
+        }
+
+        private var speechRecognizer: SpeechRecognizer? = null
+
+        private fun dispatchSpeechEvent(wv: WebView, text: String, isFinal: Boolean, error: String?) {
+            val escapedText = org.json.JSONObject.quote(text)
+            val errJson = if (error != null) org.json.JSONObject.quote(error) else "null"
+            val js = "window.dispatchEvent(new CustomEvent('kuku-speech-result',{detail:{text:$escapedText,isFinal:$isFinal,error:$errJson}}));"
+            wv.post { runCatching { wv.evaluateJavascript(js, null) } }
+        }
+
+        @JavascriptInterface
+        fun showSoftKeyboard(): Boolean {
+            val wv = webViewRef.get() ?: return false
+            wv.post {
+                runCatching {
+                    val act = attachedActivityRef?.get()
+                    wv.requestFocus()
+                    if (act != null) {
+                        WindowCompat.getInsetsController(act.window, wv)
+                            .show(WindowInsetsCompat.Type.ime())
+                    }
+                    val imm = wv.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(wv, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun hideSoftKeyboard(): Boolean {
+            val wv = webViewRef.get() ?: return false
+            wv.post {
+                runCatching {
+                    val act = attachedActivityRef?.get()
+                    if (act != null) {
+                        WindowCompat.getInsetsController(act.window, wv)
+                            .hide(WindowInsetsCompat.Type.ime())
+                    }
+                    val imm = wv.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.hideSoftInputFromWindow(wv.windowToken, 0)
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun isSpeechRecognitionAvailable(): Boolean {
+            val wv = webViewRef.get() ?: return false
+            return runCatching {
+                SpeechRecognizer.isRecognitionAvailable(wv.context)
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun startSpeechRecognition(locale: String?, partialResults: Boolean): Boolean {
+            val wv = webViewRef.get() ?: return false
+            val ctx = wv.context
+            if (!runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)) {
+                dispatchSpeechEvent(wv, "", true, "unavailable")
+                return false
+            }
+            val granted = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                dispatchSpeechEvent(wv, "", true, "permission_denied")
+                return false
+            }
+            wv.post {
+                runCatching {
+                    speechRecognizer?.destroy()
+                    val rec = SpeechRecognizer.createSpeechRecognizer(ctx)
+                    speechRecognizer = rec
+                    rec.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                        override fun onError(error: Int) {
+                            dispatchSpeechEvent(wv, "", true, "error_$error")
+                        }
+                        override fun onResults(results: Bundle?) {
+                            val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            dispatchSpeechEvent(wv, list?.firstOrNull().orEmpty(), true, null)
+                        }
+                        override fun onPartialResults(partialResultsBundle: Bundle?) {
+                            val list = partialResultsBundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val txt = list?.firstOrNull().orEmpty()
+                            if (txt.isNotEmpty()) {
+                                dispatchSpeechEvent(wv, txt, false, null)
+                            }
+                        }
+                    })
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partialResults)
+                        if (!locale.isNullOrBlank()) {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale.trim())
+                        }
+                    }
+                    rec.startListening(intent)
+                }.onFailure {
+                    dispatchSpeechEvent(wv, "", true, "start_failed")
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun stopSpeechRecognition() {
+            val wv = webViewRef.get() ?: return
+            wv.post {
+                runCatching {
+                    speechRecognizer?.stopListening()
+                    speechRecognizer?.destroy()
+                    speechRecognizer = null
+                }
+            }
         }
     }
 

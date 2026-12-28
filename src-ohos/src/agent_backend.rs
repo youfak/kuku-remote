@@ -11,7 +11,7 @@
 //!   `KrpInputPacket` events to the C++ `libohinput.so` (`OH_Input_Inject*`) callback **only** when
 //!   `device_type == "2in1"` AND `ohos.permission.CONTROL_DEVICE` injection status is authorized.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -323,6 +323,8 @@ pub struct PendingControlApprovalView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveControllerSessionView {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_device_id: Option<String>,
     pub client_name: String,
     pub client_platform: String,
     pub peer_addr: String,
@@ -366,6 +368,9 @@ pub struct OhosAgentHostBackend {
     host_identity_key: RwLock<HostIdentityKeypair>,
     pending_approvals: Mutex<Vec<PendingApprovalSlot>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
+    session_client_ids: RwLock<HashMap<String, String>>,
+    #[allow(clippy::type_complexity)]
+    active_outbound_client_checker: RwLock<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     shield_paused: AtomicBool,
     blackout_enabled: AtomicBool,
     krp_port: AtomicU16,
@@ -522,6 +527,8 @@ impl OhosAgentHostBackend {
             host_identity_key: RwLock::new(host_key),
             pending_approvals: Mutex::new(Vec::new()),
             active_controllers: RwLock::new(Vec::new()),
+            session_client_ids: RwLock::new(HashMap::new()),
+            active_outbound_client_checker: RwLock::new(None),
             shield_paused: AtomicBool::new(true),
             blackout_enabled: AtomicBool::new(false),
             krp_port: AtomicU16::new(0),
@@ -1059,11 +1066,7 @@ impl OhosAgentHostBackend {
             list.retain(|s| s.view.expires_at_ms > now);
             list.first().map(|s| s.view.clone())
         });
-        let active_ctrls = self
-            .active_controllers
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let active_ctrls = self.resolve_active_controller_views();
         let pubkey_hex = self.host_identity_key.read().ok().map(|k| k.pubkey_hex());
         let trusted_count = self
             .trusted_controllers
@@ -1387,7 +1390,10 @@ impl OhosAgentHostBackend {
                     target_count: 1,
                     running_count: usize::from(beacon_self.is_runtime_capture_ready()),
                     account_id_hint: hint,
-                    candidate_addrs: Vec::new(),
+                    candidate_addrs: kuku_remote::p2p::candidate::collect_local_beacon_candidate_addrs(
+                        port,
+                        beacon_self.allow_overlay_lan_direct(),
+                    ),
                 }
             }),
             shutdown_rx,
@@ -1410,12 +1416,73 @@ impl OhosAgentHostBackend {
         Ok(port)
     }
 
+    pub fn set_active_outbound_client_checker(
+        &self,
+        checker: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) {
+        if let Ok(mut g) = self.active_outbound_client_checker.write() {
+            *g = Some(checker);
+        }
+    }
+
+    fn resolve_active_controller_views(&self) -> Vec<ActiveControllerSessionView> {
+        let meta_map: HashMap<String, String> = self
+            .session_client_ids
+            .read()
+            .ok()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let mut list = self
+            .active_controllers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for item in &mut list {
+            if item.client_device_id.is_none()
+                && let Some(cid) = meta_map.get(&item.session_id)
+            {
+                item.client_device_id = Some(cid.clone());
+            }
+        }
+        list
+    }
+
+    pub fn is_active_controller_device_id(
+        &self,
+        target_id_or_code: &str,
+    ) -> Option<ActiveControllerSessionView> {
+        let clean = target_id_or_code.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let norm_code = kuku_proto::normalize_peer_code(clean);
+        let has_nine_digit_code =
+            norm_code.len() == 9 && norm_code.chars().all(|c| c.is_ascii_digit());
+        self.resolve_active_controller_views()
+            .into_iter()
+            .find(|sess| {
+                let Some(cid) = sess
+                    .client_device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != sess.session_id)
+                else {
+                    return false;
+                };
+                cid.eq_ignore_ascii_case(clean)
+                    || (has_nine_digit_code && kuku_proto::derive_peer_code(cid) == norm_code)
+            })
+    }
+
     pub fn disconnect_active_controllers(&self, reason: &str) -> Value {
         rotate_host_reconnect_secret_epoch();
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.release_all_injected_inputs();
         if let Ok(mut ctrls) = self.active_controllers.write() {
             ctrls.clear();
+        }
+        if let Ok(mut cids) = self.session_client_ids.write() {
+            cids.clear();
         }
         if let Ok(mut r) = self.last_disconnect_reason.write() {
             *r = Some(reason.to_owned());
@@ -1440,6 +1507,9 @@ impl OhosAgentHostBackend {
         }
         if let Ok(mut ctrls) = self.active_controllers.write() {
             ctrls.clear();
+        }
+        if let Ok(mut cids) = self.session_client_ids.write() {
+            cids.clear();
         }
         if let Ok(mut list) = self.pending_approvals.lock() {
             for slot in list.drain(..) {
@@ -1645,6 +1715,39 @@ impl RemoteHostBackend for OhosAgentHostBackend {
         }
     }
 
+    fn is_actively_controlling_device(&self, client_device_id: &str) -> bool {
+        let clean = client_device_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let checker = self
+            .active_outbound_client_checker
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        checker.is_some_and(|f| f(clean))
+    }
+
+    fn update_controller_session_state(
+        &self,
+        session_id: &str,
+        client_id: Option<&str>,
+        _controller_pubkey_hex: Option<&str>,
+        _account_user_id: Option<&str>,
+        _monitor_id: Option<&str>,
+        _stream_quality: Option<kuku_proto::StreamQualityPreset>,
+        _max_fps: Option<u32>,
+        _cursor_capture: Option<bool>,
+    ) {
+        if let Some(cid) = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != session_id)
+            && let Ok(mut map) = self.session_client_ids.write()
+        {
+            map.insert(session_id.to_owned(), cid.to_owned());
+        }
+    }
+
     fn on_controller_connected(
         &self,
         session_id: &str,
@@ -1661,6 +1764,7 @@ impl RemoteHostBackend for OhosAgentHostBackend {
             list.retain(|c| c.session_id != session_id);
             list.push(ActiveControllerSessionView {
                 session_id: session_id.to_owned(),
+                client_device_id: None,
                 client_name: client_name.to_owned(),
                 client_platform: client_platform.to_owned(),
                 peer_addr: peer_desc.to_owned(),
@@ -1691,6 +1795,9 @@ impl RemoteHostBackend for OhosAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|c| c.session_id != session_id);
             no_remaining_controllers = list.is_empty();
+        }
+        if let Ok(mut map) = self.session_client_ids.write() {
+            map.remove(session_id);
         }
         if no_remaining_controllers {
             // Release any held Ctrl/Shift/Alt/Meta keys, mouse buttons, or touch points on disconnect!

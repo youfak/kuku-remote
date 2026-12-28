@@ -1968,8 +1968,8 @@ fn render_hud_bar(
         .items_center()
         .flex_wrap()
         .children_with_response(|ui| {
-            let (transport_short, transport_full) = match session.transport_kind {
-                TransportPathKind::DirectP2p => match session.client.direct_network() {
+            let (transport_short, transport_full) = match session.client.active_transport_kind() {
+                TransportPathKind::DirectP2p => match session.client.active_direct_network() {
                     Some(DirectNetwork::Lan) => (
                         lang.pick("局域网 P2P", "LAN P2P"),
                         lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
@@ -2000,13 +2000,15 @@ fn render_hud_bar(
                     (lbl, lbl)
                 }
             };
-            let enc_label = match session.client.effective_encryption_mode {
+            let enc_label = match session.client.active_effective_encryption_mode() {
                 kuku_proto::DirectCipherMode::Full => lang.pick("完全加密", "Full E2EE"),
                 kuku_proto::DirectCipherMode::Weak => lang.pick("弱加密", "Light Enc"),
                 kuku_proto::DirectCipherMode::None => lang.pick("不加密", "Unencrypted"),
             };
             if let Some(src_node) = session.source_node.clone() {
-                let candidates = state.collect_device_endpoints(&src_node, Some(&session.addr));
+                let active_session_addr = session.client.active_addr();
+                let candidates =
+                    state.collect_device_endpoints(&src_node, Some(&active_session_addr));
                 let default_port = if src_node.krp_port > 0 {
                     src_node.krp_port
                 } else {
@@ -2064,7 +2066,9 @@ fn render_hud_bar(
             } else {
                 ui.badge(transport_short).success();
             }
-            if session.client.effective_encryption_mode == kuku_proto::DirectCipherMode::None {
+            if session.client.active_effective_encryption_mode()
+                == kuku_proto::DirectCipherMode::None
+            {
                 ui.badge(lang.pick("不加密", "Unencrypted")).warning();
             }
             ui.text(format!("{} · {} ms", session.host_name, rtt))
@@ -2759,14 +2763,44 @@ fn render_hud_bar(
                                 .small()
                                 .w_fill()
                                 .clicked()
-                                && let Some(clip) = ui.clipboard_text()
                             {
                                 let cli = Arc::clone(&session.client);
                                 let tid = session.selected_target_id.clone();
+                                let is_desktop = remote_session::is_target_desktop_host(
+                                    &session.targets,
+                                    &session.selected_target_id,
+                                    &session.host_platform,
+                                );
+                                let ls = Arc::clone(&session.last_synced_local_clip_seq);
+                                let ls_files = Arc::clone(&session.last_synced_local_file_clip_seq);
+                                let lr = Arc::clone(&session.last_remote_written_clip_seq);
+                                let cl = Arc::clone(&session.clip_sync_lock);
+                                let fallback_clip = ui.clipboard_text();
+                                let sink = remote_session::ClipboardToastSink {
+                                    tx: state.tx.clone(),
+                                    ui_port: Arc::clone(&state.ui_port),
+                                    lang,
+                                };
                                 state.rt.spawn(async move {
-                                    let _ = cli.set_clipboard(&tid, &clip).await;
+                                    let outcome = remote_session::sync_local_clipboard_with_files(
+                                        Arc::clone(&cli),
+                                        tid.clone(),
+                                        is_desktop,
+                                        ls,
+                                        ls_files,
+                                        lr,
+                                        cl,
+                                        true,
+                                        Some(sink.clone()),
+                                    )
+                                    .await;
+                                    if matches!(outcome, remote_session::LocalClipSyncOutcome::Error(ref e) if e == "read_local_clipboard_failed")
+                                        && let Some(clip) = fallback_clip
+                                        && cli.set_clipboard(&tid, &clip).await.is_ok()
+                                    {
+                                        sink.emit("已推送本机剪贴板", "Clipboard sent", false);
+                                    }
                                 });
-                                state.toast(lang.pick("已推送本机剪贴板", "Clipboard sent"), false);
                             }
                         });
 
@@ -3061,6 +3095,8 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     };
     let mut tab_out = SessionTabBarAction::default();
 
+    let was_popover_open = state.remote_hud_popover_open;
+    let prev_hud_hidden = state.remote_hud_hidden;
     let edge_to_edge = state.remote_fullscreen || state.remote_hud_hidden;
     ui.column()
         .w_fill()
@@ -3114,6 +3150,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
             let area = area_builder.keys(ALL_REMOTE_KEYS).response();
             let viewport = area.rect();
+            let toast_sink = Some(remote_session::ClipboardToastSink {
+                tx: state.tx.clone(),
+                ui_port: Arc::clone(&state.ui_port),
+                lang,
+            });
             remote_session::handle_remote_input(
                 &mut session,
                 &area,
@@ -3122,6 +3163,8 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 &mut state.prev_mouse_buttons,
                 &mut state.prev_mouse_norm,
                 &mut state.remote_needs_focus,
+                state.remote_hud_popover_open,
+                toast_sink,
             );
             if session.use_local_ime && area.focused() && viewport.w > 1.0 && viewport.h > 1.0 {
                 let (cx, cy) = session
@@ -3191,6 +3234,20 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         });
 
     state.remote_hud_popover_open = hud_out.display_popover_open;
+    if (was_popover_open && !hud_out.display_popover_open)
+        || state.remote_hud_hidden != prev_hud_hidden
+        || hud_out.toggle_fullscreen
+        || hud_out.target_changed
+        || hud_out.scale_mode_changed
+        || hud_out.rotation_changed
+        || hud_out.codec_or_fps_changed
+        || hud_out.quality_changed
+        || hud_out.yuv444_changed
+        || hud_out.data_saver_changed
+        || hud_out.hybrid_gfx_changed
+    {
+        state.remote_needs_focus = true;
+    }
 
     if hud_out.rotation_changed {
         state.prev_mouse_norm = None;
@@ -3200,6 +3257,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     if hud_out.toggle_fullscreen {
         state.remote_fullscreen = !state.remote_fullscreen;
         ui.set_fullscreen(state.remote_fullscreen);
+        crate::win_key_hook::request_hook_refresh();
         if state.remote_fullscreen {
             state.remote_hud_hidden = true;
             state.remote_hud_hover_revealed = false;

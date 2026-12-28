@@ -36,6 +36,7 @@ import {
   detectWinToMacModifierPreset,
   hasDuplicateWinToMacModifierTargets,
   isDesktopTopBarEffectivelyPinned,
+  isManualMobileStageOrientationLocked,
   loadHostPrivacyPreferencesMap,
   loadMobileAutoHideToolbar,
   loadMobileAutoVddOnAspectMismatch,
@@ -43,15 +44,20 @@ import {
   loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadPreferYuv444,
+  resolveMobileStageOrientationSessionKey,
+  shouldResetMobileStageOrientationLock,
+  loadVideoDecoderMode,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  mergeStageDisplayPreferencesFromCloud,
   normalizeDesktopStageWindowMode,
   normalizeFitWindowDisplayTarget,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
   normalizeStageScaleMode,
   normalizeStreamQualityPreset,
+  normalizeVideoDecoderMode,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
   resolveIsStageMobile,
@@ -64,6 +70,7 @@ import {
   savePreferYuv444,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  saveVideoDecoderMode,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
   WIN_TO_MAC_MODIFIER_PRESETS,
@@ -1047,5 +1054,151 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.deepEqual(loadStageShortcutPreferences().customRemoteCombos, [
       { id: "ok", label: "Refresh", combo: "f5" },
     ]);
+  });
+
+  void it("defaults desktopMultiDisplayOpenMode to single, persists valid modes, and rejects corrupt values", () => {
+    const store = installMockWindow();
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+
+    const allTabs = saveStageShortcutPreferences({ desktopMultiDisplayOpenMode: "all_tabs" });
+    assert.equal(allTabs.desktopMultiDisplayOpenMode, "all_tabs");
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "all_tabs");
+
+    // Unrelated preference save preserves desktopMultiDisplayOpenMode
+    saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "all_tabs");
+
+    const sepWin = saveStageShortcutPreferences({
+      desktopMultiDisplayOpenMode: "separate_windows",
+    });
+    assert.equal(sepWin.desktopMultiDisplayOpenMode, "separate_windows");
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "separate_windows");
+
+    // Corrupt value falls back safely to default "single"
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ desktopMultiDisplayOpenMode: "invalid_mode_xyz" })
+    );
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+  });
+
+  void it("defaults defaultFitWindowResolutionOnConnect to false and persists boolean updates", () => {
+    const store = installMockWindow();
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, false);
+
+    const enabled = saveStageShortcutPreferences({ defaultFitWindowResolutionOnConnect: true });
+    assert.equal(enabled.defaultFitWindowResolutionOnConnect, true);
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, true);
+
+    saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, true);
+
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ defaultFitWindowResolutionOnConnect: "yes" })
+    );
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, false);
+  });
+
+  void it("persists local video decoder mode per host and preserves it across cloud merge", () => {
+    installMockWindow();
+    assert.equal(DEFAULT_STAGE_DISPLAY_PREFS.decoderMode, "auto");
+    assert.equal(normalizeVideoDecoderMode("software"), "software");
+    assert.equal(normalizeVideoDecoderMode("hardware"), "hardware");
+    assert.equal(normalizeVideoDecoderMode("bogus"), "auto");
+    assert.equal(loadVideoDecoderMode(null), "auto");
+
+    saveVideoDecoderMode("software", "linux-host");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+    assert.equal(loadVideoDecoderMode(null), "software");
+
+    saveVideoDecoderMode("hardware", "mac-host");
+    assert.equal(loadVideoDecoderMode("mac-host"), "hardware");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+
+    // Newer cloud update omits decoderMode; local per-host decoderMode must be preserved
+    const changed = mergeStageDisplayPreferencesFromCloud({
+      "linux-host": {
+        qualityPreset: "p1080",
+        updatedAtMs: Date.now() + 10_000,
+      },
+    });
+    assert.equal(changed, true);
+    assert.equal(resolveInitialStageDisplayPrefs("linux-host").qualityPreset, "p1080");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+  });
+
+  void it("preserves mobile manual orientation lock across same-host monitor switches and resets on host change or disconnect", () => {
+    const hostAMonitor1Key = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: true,
+    });
+    const hostAMonitor2Key = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: true,
+    });
+    assert.equal(hostAMonitor1Key, "host-a");
+    assert.equal(hostAMonitor2Key, "host-a");
+
+    // User manually rotated to landscape while on Host A Monitor 1
+    let manualLockKey: string | null = hostAMonitor1Key;
+
+    // Switching to Monitor 2 on Host A must NOT reset manual orientation lock
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor1Key,
+        nextSessionKey: hostAMonitor2Key,
+      }),
+      false
+    );
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: hostAMonitor2Key,
+      }),
+      true
+    );
+
+    // Switching to a different host resets the manual orientation lock
+    const hostBKey = resolveMobileStageOrientationSessionKey({
+      hostId: "host-b",
+      connected: true,
+    });
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor2Key,
+        nextSessionKey: hostBKey,
+      }),
+      true
+    );
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: hostBKey,
+      }),
+      false
+    );
+
+    // Disconnecting produces an empty key that resets and never falsely matches null/empty
+    const disconnectedKey = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: false,
+    });
+    assert.equal(disconnectedKey, "");
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor2Key,
+        nextSessionKey: disconnectedKey,
+      }),
+      true
+    );
+    manualLockKey = "";
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: disconnectedKey,
+      }),
+      false
+    );
   });
 });

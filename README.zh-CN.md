@@ -5,7 +5,9 @@
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-[English](./README.md) | **简体中文** | [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
+[English](./README.md) | **简体中文** | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
+
+[国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
@@ -41,7 +43,7 @@
 |---|---|:---:|:---:|---|
 | **KuKu 远程**（完整版，Tauri 2 + React） | Windows 10/11、macOS 12.3+、Linux x64 / ARM64 | ✅ | ✅ | 想要全部能力：全景工作台、屏幕墙、终端、文件传输、工具箱、无线副屏 |
 | **KuKu 远程 Lite**（纯 CPU `cpui`，无 WebView） | Windows 7 SP1–11、macOS 11+、Linux glibc ≥ 2.28（统信 UOS 20、麒麟 V10 SP1、Debian 10+、Ubuntu 20.04+） | ✅ | ✅ | 老旧或受限电脑，无 WebView2 / WebKitGTK，资源占用极小 |
-| **Android**（`full` / `controller` / `agent`） | Android 10+ arm64 | ✅ | ✅ | 手机控电脑，或免 Root 让手机被控（10 指不断触） |
+| **Android**（`full` / `controller` / `agent`） | Android 10+ (API 29+) · arm64-v8a | ✅ | ✅ | 手机控电脑，或免 Root 让手机被控（10 指不断触；不支持 Android 9 及以下、32 位 `armeabi-v7a` 或仅 x86 模拟器） |
 | **iOS / iPadOS** | iOS 14+ | ✅ | 仅屏幕共享 | iPhone / iPad 主控，支持妙控键盘、分屏与桌面小组件 |
 | **网页版主控** | 现代浏览器（[web-remote.kukuvm.com](https://web-remote.kukuvm.com)） | ✅ | — | 借用或受管电脑上零安装使用 |
 | **`kuku-remote-agent` + `kuku` 命令行** | 无桌面 Linux x86_64 / aarch64、macOS | 通过 CLI | ✅（终端 / 文件 / MCP） | 服务器、脚本与 AI Agent |
@@ -286,7 +288,7 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 | **Lite** —— Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb`（另有 `.tar.gz`） | glibc ≥ 2.28，支持统信 UOS 20 / 麒麟 V10 SP1 |
 | 无桌面守护端 | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | 单文件免安装，提供终端、文件与 MCP |
 | 命令行 | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` 与 `kuku mcp stdio` |
-| Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md) |
+| Android 10+ (API 29+) · arm64-v8a | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md)；不支持 Android 9 及以下、32 位 `armeabi-v7a` 或仅 x86 模拟器 |
 | iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | 未签名，适用于自签工具安装 |
 
 使用 GitHub 官方 CLI 校验上游发布包的构建来源：
@@ -353,7 +355,23 @@ cargo build --release -p kuku-remote-agent
 
 ## 社区致谢
 
-感谢 **[LINUX DO](https://linux.do/)**，以及所有贡献代码、反馈与建议的朋友，包括 [@WilliamWang1721](https://github.com/WilliamWang1721)、[@jtao1395](https://github.com/jtao1395) 与 [@ultraypy](https://github.com/ultraypy)。
+感谢 **[LINUX DO](https://linux.do/)**，以及所有贡献代码、反馈与建议的朋友，包括 [@WilliamWang1721](https://github.com/WilliamWang1721)、[@jtao1395](https://github.com/jtao1395)、[@ultraypy](https://github.com/ultraypy) 与 [@MonteNegroX](https://github.com/MonteNegroX)。
+
+<!-- KUKU-CONTRIBUTORS:START -->
+### 社区贡献者
+
+感谢 **4** 位社区贡献者（代码、App 反馈、LINUX DO 讨论与中继节点共建）。
+
+<a href="https://yc.kukuvm.com/zh-cn/contributors/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/contributors-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/contributors-light.png" />
+    <img alt="KuKu Remote Contributors" src="./assets/readme/contributors-light.png" />
+  </picture>
+</a>
+
+[查看全部贡献者、积分排行榜与优质节点池 →](https://yc.kukuvm.com/zh-cn/contributors/)
+<!-- KUKU-CONTRIBUTORS:END -->
 
 ---
 

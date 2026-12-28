@@ -728,6 +728,67 @@ static UIWindow *kuku_ios_find_key_window_on_main(void) {
 #pragma clang diagnostic pop
 }
 
+static BOOL kuku_ios_is_transient_system_window(UIWindow *win) {
+    if (!win) return YES;
+    NSString *clsName = NSStringFromClass([win class]);
+    if (!clsName) return NO;
+    return [clsName containsString:@"TextEffects"] ||
+           [clsName containsString:@"Keyboard"] ||
+           [clsName containsString:@"Alert"];
+}
+
+static UIWindow *kuku_ios_find_primary_window_on_main(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    Class taoVcCls = NSClassFromString(@"TaoUIViewController");
+    Class taoWinCls = NSClassFromString(@"TaoUIWindow");
+
+    __block UIWindow *bestTao = nil;
+    __block UIWindow *bestNormal = nil;
+
+    void (^considerWindow)(UIWindow *) = ^(UIWindow *win) {
+        if (!win) return;
+        UIViewController *rvc = win.rootViewController;
+        BOOL isTao = (taoWinCls && [win isKindOfClass:taoWinCls]) ||
+                     (taoVcCls && rvc && [rvc isKindOfClass:taoVcCls]);
+        if (isTao) {
+            if (!bestTao ||
+                (win.isKeyWindow && !bestTao.isKeyWindow) ||
+                (!win.hidden && bestTao.hidden)) {
+                bestTao = win;
+            }
+            return;
+        }
+        if (win.windowLevel == UIWindowLevelNormal &&
+            rvc != nil &&
+            !kuku_ios_is_transient_system_window(win)) {
+            if (!bestNormal ||
+                (win.isKeyWindow && !bestNormal.isKeyWindow) ||
+                (!win.hidden && bestNormal.hidden)) {
+                bestNormal = win;
+            }
+        }
+    };
+
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *win in ws.windows) {
+            considerWindow(win);
+        }
+    }
+    if (!bestTao && !bestNormal) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (UIWindow *win in app.windows) {
+            considerWindow(win);
+        }
+#pragma clang diagnostic pop
+    }
+    if (bestTao) return bestTao;
+    if (bestNormal) return bestNormal;
+    return kuku_ios_find_key_window_on_main();
+}
+
 static UIButton *kuku_ios_find_button_in_view(UIView *root) {
     if (!root) return nil;
     for (UIView *sub in root.subviews) {
@@ -1299,6 +1360,9 @@ static void kuku_ios_set_device_orientation_monitoring_on_main(BOOL active);
 static void kuku_ios_on_device_orientation_did_change_on_main(void);
 static void kuku_ios_reapply_display_state_on_main(void);
 static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void);
+static BOOL kuku_ios_configure_webview_full_bleed_on_main(void);
+static void kuku_ios_eval_js_on_main(NSString *js);
+static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs);
 
 static int gPipDesiredEligible = 0;
 static AVAudioPlayer *sSilentKeepalivePlayer = nil;
@@ -1782,6 +1846,49 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                             dispatch_get_main_queue(),
                             ^{
                                 (void)kuku_ios_suppress_wk_input_accessory_on_main();
+                            }
+                        );
+                    }
+                }
+            );
+        }
+        void (^scheduleSettledFullBleed)(void) = ^{
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 600 * (int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    (void)kuku_ios_configure_webview_full_bleed_on_main();
+                    kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                }
+            );
+        };
+        if (kuku_ios_configure_webview_full_bleed_on_main()) {
+            scheduleSettledFullBleed();
+        } else {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    if (kuku_ios_configure_webview_full_bleed_on_main()) {
+                        scheduleSettledFullBleed();
+                    } else {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, 600 * (int64_t)NSEC_PER_MSEC),
+                            dispatch_get_main_queue(),
+                            ^{
+                                if (kuku_ios_configure_webview_full_bleed_on_main()) {
+                                    scheduleSettledFullBleed();
+                                } else {
+                                    dispatch_after(
+                                        dispatch_time(DISPATCH_TIME_NOW, 1500 * (int64_t)NSEC_PER_MSEC),
+                                        dispatch_get_main_queue(),
+                                        ^{
+                                            if (kuku_ios_configure_webview_full_bleed_on_main()) {
+                                                scheduleSettledFullBleed();
+                                            }
+                                        }
+                                    );
+                                }
                             }
                         );
                     }
@@ -2729,12 +2836,40 @@ static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void) {
 static NSInteger s_kuku_orientation_mode = 0;
 static UIDeviceOrientation s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
 static NSUInteger s_kuku_orient_generation = 0;
+static NSUInteger s_kuku_viewport_sync_generation = 0;
 static BOOL s_kuku_device_orient_active = NO;
 static UIInterfaceOrientation s_kuku_last_scene_orient = UIInterfaceOrientationUnknown;
 static BOOL s_kuku_immersive_bars = NO;
+// 0 = system default, 1 = UIStatusBarStyleDarkContent (light UI), 2 = UIStatusBarStyleLightContent (dark UI)
+static NSInteger s_kuku_status_bar_style = 0;
 static BOOL s_kuku_hw_key_capture_enabled = NO;
 static BOOL s_kuku_trackpad_capture_enabled = NO;
 static __weak UIViewController *s_kuku_root_vc = nil;
+
+static BOOL kuku_ios_is_target_root_vc(id selfObj) {
+    if (!selfObj) {
+        return NO;
+    }
+    if (selfObj == s_kuku_root_vc) {
+        return YES;
+    }
+    Class taoVcCls = NSClassFromString(@"TaoUIViewController");
+    if (taoVcCls && [selfObj isKindOfClass:taoVcCls]) {
+        return YES;
+    }
+    return NO;
+}
+
+static void kuku_ios_sync_tao_status_bar_hidden_on_main(UIViewController *rootVC) {
+    if (!rootVC) {
+        return;
+    }
+    SEL setHiddenSel = NSSelectorFromString(@"setPrefersStatusBarHidden:");
+    if ([rootVC respondsToSelector:setHiddenSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(rootVC, setHiddenSel, s_kuku_immersive_bars);
+    }
+    [rootVC setNeedsStatusBarAppearanceUpdate];
+}
 
 static void kuku_ios_set_device_orientation_monitoring_on_main(BOOL active) {
     UIDevice *dev = [UIDevice currentDevice];
@@ -2764,7 +2899,7 @@ static BOOL kuku_ios_is_ipad_multitasking_on_main(UIWindow *win) {
         return NO;
     }
     if (!win) {
-        win = kuku_ios_find_key_window_on_main();
+        win = kuku_ios_find_primary_window_on_main();
     }
     if (!win) {
         return NO;
@@ -2788,18 +2923,10 @@ static BOOL kuku_ios_is_ipad_multitasking_on_main(UIWindow *win) {
 
 typedef UIInterfaceOrientationMask (*kuku_vc_orient_imp_t)(id, SEL);
 typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
+typedef UIStatusBarStyle (*kuku_vc_status_bar_style_imp_t)(id, SEL);
 typedef UIRectEdge (*kuku_vc_rect_edge_imp_t)(id, SEL);
 typedef void (*kuku_vc_presses_imp_t)(id, SEL, NSSet<UIPress *> *, UIPressesEvent *);
 typedef void (*kuku_wk_eval_js_imp_t)(id, SEL, NSString *, void (^)(id, NSError *));
-
-static IMP s_orig_supported_orientations = NULL;
-static IMP s_orig_should_autorotate = NULL;
-static IMP s_orig_prefers_status_bar_hidden = NULL;
-static IMP s_orig_prefers_home_indicator_auto_hidden = NULL;
-static IMP s_orig_preferred_screen_edges = NULL;
-static IMP s_orig_presses_began = NULL;
-static IMP s_orig_presses_ended = NULL;
-static IMP s_orig_presses_cancelled = NULL;
 
 static UIView *kuku_ios_find_wkwebview_in_view_on_main(UIView *root, Class wkCls) {
     if (!root || !wkCls) return nil;
@@ -2814,7 +2941,7 @@ static UIView *kuku_ios_find_wkwebview_in_view_on_main(UIView *root, Class wkCls
 static UIView *kuku_ios_find_active_wkwebview_on_main(void) {
     Class wkCls = NSClassFromString(@"WKWebView");
     if (!wkCls) return nil;
-    UIWindow *keyWin = kuku_ios_find_key_window_on_main();
+    UIWindow *keyWin = kuku_ios_find_primary_window_on_main();
     if (keyWin) {
         UIView *found = kuku_ios_find_wkwebview_in_view_on_main(keyWin, wkCls);
         if (found) return found;
@@ -3108,124 +3235,173 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
     if (!rootVC) {
         return;
     }
-    s_kuku_root_vc = rootVC;
+    Class taoVcCls = NSClassFromString(@"TaoUIViewController");
+    UIViewController *existingRoot = s_kuku_root_vc;
+    if (!existingRoot ||
+        !taoVcCls ||
+        [rootVC isKindOfClass:taoVcCls] ||
+        ![existingRoot isKindOfClass:taoVcCls]) {
+        s_kuku_root_vc = rootVC;
+    }
     Class vcClass = [rootVC class];
     if (!vcClass) {
         return;
     }
 
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        SEL selOrient = @selector(supportedInterfaceOrientations);
-        IMP newOrientImp = imp_implementationWithBlock(^UIInterfaceOrientationMask(id selfObj) {
-            if (selfObj == s_kuku_root_vc) {
-                UIViewController *vc = (UIViewController *)selfObj;
-                UIWindow *vcWin = vc.isViewLoaded ? vc.view.window : nil;
-                if (kuku_ios_is_ipad_multitasking_on_main(vcWin)) {
-                    return UIInterfaceOrientationMaskAll;
-                }
-                if (s_kuku_orientation_mode == 2 || s_kuku_orientation_mode == 3) {
-                    return UIInterfaceOrientationMaskLandscape;
-                }
-                if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 4) {
-                    return kuku_ios_portrait_mask_for_idiom();
-                }
-                return kuku_ios_full_auto_mask();
+    static CFMutableSetRef sSwizzledVcClasses = NULL;
+    static dispatch_once_t setOnceToken;
+    dispatch_once(&setOnceToken, ^{
+        sSwizzledVcClasses = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+    });
+    if (!sSwizzledVcClasses) {
+        return;
+    }
+    if (CFSetContainsValue(sSwizzledVcClasses, (__bridge const void *)vcClass)) {
+        return;
+    }
+    CFSetAddValue(sSwizzledVcClasses, (__bridge const void *)vcClass);
+
+    SEL selOrient = @selector(supportedInterfaceOrientations);
+    __block IMP origOrient = NULL;
+    IMP newOrientImp = imp_implementationWithBlock(^UIInterfaceOrientationMask(id selfObj) {
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            UIViewController *vc = (UIViewController *)selfObj;
+            UIWindow *vcWin = vc.isViewLoaded ? vc.view.window : nil;
+            if (kuku_ios_is_ipad_multitasking_on_main(vcWin)) {
+                return UIInterfaceOrientationMaskAll;
             }
-            if (s_orig_supported_orientations) {
-                return ((kuku_vc_orient_imp_t)(void *)s_orig_supported_orientations)(selfObj, selOrient);
+            if (s_kuku_orientation_mode == 2 || s_kuku_orientation_mode == 3) {
+                return UIInterfaceOrientationMaskLandscape;
+            }
+            if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 4) {
+                return kuku_ios_portrait_mask_for_idiom();
             }
             return kuku_ios_full_auto_mask();
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selOrient, newOrientImp, &s_orig_supported_orientations);
-
-        SEL selAutorotate = @selector(shouldAutorotate);
-        IMP newAutorotateImp = imp_implementationWithBlock(^BOOL(id selfObj) {
-            if (selfObj == s_kuku_root_vc) {
-                return YES;
-            }
-            if (s_orig_should_autorotate) {
-                return ((kuku_vc_bool_imp_t)(void *)s_orig_should_autorotate)(selfObj, selAutorotate);
-            }
-            return YES;
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selAutorotate, newAutorotateImp, &s_orig_should_autorotate);
-
-        SEL selStatus = @selector(prefersStatusBarHidden);
-        IMP newStatusImp = imp_implementationWithBlock(^BOOL(id selfObj) {
-            if (selfObj == s_kuku_root_vc && s_kuku_immersive_bars) {
-                return YES;
-            }
-            if (s_orig_prefers_status_bar_hidden) {
-                return ((kuku_vc_bool_imp_t)(void *)s_orig_prefers_status_bar_hidden)(selfObj, selStatus);
-            }
-            return NO;
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selStatus, newStatusImp, &s_orig_prefers_status_bar_hidden);
-
-        SEL selHome = @selector(prefersHomeIndicatorAutoHidden);
-        IMP newHomeImp = imp_implementationWithBlock(^BOOL(id selfObj) {
-            if (selfObj == s_kuku_root_vc && s_kuku_immersive_bars) {
-                return YES;
-            }
-            if (s_orig_prefers_home_indicator_auto_hidden) {
-                return ((kuku_vc_bool_imp_t)(void *)s_orig_prefers_home_indicator_auto_hidden)(selfObj, selHome);
-            }
-            return NO;
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selHome, newHomeImp, &s_orig_prefers_home_indicator_auto_hidden);
-
-        SEL selEdges = @selector(preferredScreenEdgesDeferringSystemGestures);
-        IMP newEdgesImp = imp_implementationWithBlock(^UIRectEdge(id selfObj) {
-            if (selfObj == s_kuku_root_vc && s_kuku_immersive_bars) {
-                return UIRectEdgeAll;
-            }
-            if (s_orig_preferred_screen_edges) {
-                return ((kuku_vc_rect_edge_imp_t)(void *)s_orig_preferred_screen_edges)(selfObj, selEdges);
-            }
-            return UIRectEdgeNone;
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selEdges, newEdgesImp, &s_orig_preferred_screen_edges);
-
-        SEL selPressBegan = @selector(pressesBegan:withEvent:);
-        IMP newPressBeganImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
-            if (selfObj == s_kuku_root_vc && s_kuku_hw_key_capture_enabled) {
-                if (kuku_ios_dispatch_magic_keyboard_presses(presses, YES)) {
-                    return;
-                }
-            }
-            if (s_orig_presses_began) {
-                ((kuku_vc_presses_imp_t)(void *)s_orig_presses_began)(selfObj, selPressBegan, presses, event);
-            }
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selPressBegan, newPressBeganImp, &s_orig_presses_began);
-
-        SEL selPressEnded = @selector(pressesEnded:withEvent:);
-        IMP newPressEndedImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
-            if (selfObj == s_kuku_root_vc && kuku_ios_dispatch_magic_keyboard_presses(presses, NO)) {
-                if (s_kuku_hw_key_capture_enabled) {
-                    return;
-                }
-            }
-            if (s_orig_presses_ended) {
-                ((kuku_vc_presses_imp_t)(void *)s_orig_presses_ended)(selfObj, selPressEnded, presses, event);
-            }
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selPressEnded, newPressEndedImp, &s_orig_presses_ended);
-
-        SEL selPressCancelled = @selector(pressesCancelled:withEvent:);
-        IMP newPressCancelledImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
-            if (selfObj == s_kuku_root_vc && kuku_ios_dispatch_magic_keyboard_presses(presses, NO)) {
-                if (s_kuku_hw_key_capture_enabled) {
-                    return;
-                }
-            }
-            if (s_orig_presses_cancelled) {
-                ((kuku_vc_presses_imp_t)(void *)s_orig_presses_cancelled)(selfObj, selPressCancelled, presses, event);
-            }
-        });
-        kuku_ios_swizzle_vc_method(vcClass, selPressCancelled, newPressCancelledImp, &s_orig_presses_cancelled);
+        }
+        if (origOrient) {
+            return ((kuku_vc_orient_imp_t)(void *)origOrient)(selfObj, selOrient);
+        }
+        return kuku_ios_full_auto_mask();
     });
+    kuku_ios_swizzle_vc_method(vcClass, selOrient, newOrientImp, &origOrient);
+
+    SEL selAutorotate = @selector(shouldAutorotate);
+    __block IMP origAutorotate = NULL;
+    IMP newAutorotateImp = imp_implementationWithBlock(^BOOL(id selfObj) {
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            return YES;
+        }
+        if (origAutorotate) {
+            return ((kuku_vc_bool_imp_t)(void *)origAutorotate)(selfObj, selAutorotate);
+        }
+        return YES;
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selAutorotate, newAutorotateImp, &origAutorotate);
+
+    SEL selStatus = @selector(prefersStatusBarHidden);
+    __block IMP origStatus = NULL;
+    IMP newStatusImp = imp_implementationWithBlock(^BOOL(id selfObj) {
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            return s_kuku_immersive_bars;
+        }
+        if (origStatus) {
+            return ((kuku_vc_bool_imp_t)(void *)origStatus)(selfObj, selStatus);
+        }
+        return NO;
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selStatus, newStatusImp, &origStatus);
+
+    SEL selStatusStyle = @selector(preferredStatusBarStyle);
+    __block IMP origStatusStyle = NULL;
+    IMP newStatusStyleImp = imp_implementationWithBlock(^UIStatusBarStyle(id selfObj) {
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            if (s_kuku_immersive_bars) {
+                return UIStatusBarStyleLightContent;
+            }
+            if (s_kuku_status_bar_style == 1) {
+                if (@available(iOS 13.0, *)) {
+                    return UIStatusBarStyleDarkContent;
+                }
+                return UIStatusBarStyleDefault;
+            }
+            if (s_kuku_status_bar_style == 2) {
+                return UIStatusBarStyleLightContent;
+            }
+        }
+        if (origStatusStyle) {
+            return ((kuku_vc_status_bar_style_imp_t)(void *)origStatusStyle)(selfObj, selStatusStyle);
+        }
+        return UIStatusBarStyleDefault;
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selStatusStyle, newStatusStyleImp, &origStatusStyle);
+
+    SEL selHome = @selector(prefersHomeIndicatorAutoHidden);
+    __block IMP origHome = NULL;
+    IMP newHomeImp = imp_implementationWithBlock(^BOOL(id selfObj) {
+        if (kuku_ios_is_target_root_vc(selfObj) && s_kuku_immersive_bars) {
+            return YES;
+        }
+        if (origHome) {
+            return ((kuku_vc_bool_imp_t)(void *)origHome)(selfObj, selHome);
+        }
+        return NO;
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selHome, newHomeImp, &origHome);
+
+    SEL selEdges = @selector(preferredScreenEdgesDeferringSystemGestures);
+    __block IMP origEdges = NULL;
+    IMP newEdgesImp = imp_implementationWithBlock(^UIRectEdge(id selfObj) {
+        if (kuku_ios_is_target_root_vc(selfObj) && s_kuku_immersive_bars) {
+            return UIRectEdgeAll;
+        }
+        if (origEdges) {
+            return ((kuku_vc_rect_edge_imp_t)(void *)origEdges)(selfObj, selEdges);
+        }
+        return UIRectEdgeNone;
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selEdges, newEdgesImp, &origEdges);
+
+    SEL selPressBegan = @selector(pressesBegan:withEvent:);
+    __block IMP origPressBegan = NULL;
+    IMP newPressBeganImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
+        if (kuku_ios_is_target_root_vc(selfObj) && s_kuku_hw_key_capture_enabled) {
+            if (kuku_ios_dispatch_magic_keyboard_presses(presses, YES)) {
+                return;
+            }
+        }
+        if (origPressBegan) {
+            ((kuku_vc_presses_imp_t)(void *)origPressBegan)(selfObj, selPressBegan, presses, event);
+        }
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selPressBegan, newPressBeganImp, &origPressBegan);
+
+    SEL selPressEnded = @selector(pressesEnded:withEvent:);
+    __block IMP origPressEnded = NULL;
+    IMP newPressEndedImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
+        if (kuku_ios_is_target_root_vc(selfObj) && kuku_ios_dispatch_magic_keyboard_presses(presses, NO)) {
+            if (s_kuku_hw_key_capture_enabled) {
+                return;
+            }
+        }
+        if (origPressEnded) {
+            ((kuku_vc_presses_imp_t)(void *)origPressEnded)(selfObj, selPressEnded, presses, event);
+        }
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selPressEnded, newPressEndedImp, &origPressEnded);
+
+    SEL selPressCancelled = @selector(pressesCancelled:withEvent:);
+    __block IMP origPressCancelled = NULL;
+    IMP newPressCancelledImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
+        if (kuku_ios_is_target_root_vc(selfObj) && kuku_ios_dispatch_magic_keyboard_presses(presses, NO)) {
+            if (s_kuku_hw_key_capture_enabled) {
+                return;
+            }
+        }
+        if (origPressCancelled) {
+            ((kuku_vc_presses_imp_t)(void *)origPressCancelled)(selfObj, selPressCancelled, presses, event);
+        }
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selPressCancelled, newPressCancelledImp, &origPressCancelled);
 }
 
 static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(UIWindow *win) {
@@ -3244,19 +3420,21 @@ static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(UIWindo
 static void kuku_ios_schedule_restore_geometry_mask_on_main(NSUInteger gen) {
     if (@available(iOS 16.0, *)) {
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, 260 * (int64_t)NSEC_PER_MSEC),
+            dispatch_time(DISPATCH_TIME_NOW, 420 * (int64_t)NSEC_PER_MSEC),
             dispatch_get_main_queue(),
             ^{
                 if (gen != s_kuku_orient_generation) {
                     return;
                 }
-                UIWindow *win = kuku_ios_find_key_window_on_main();
+                UIWindow *win = kuku_ios_find_primary_window_on_main();
                 UIViewController *rootVC = win.rootViewController;
                 UIWindowScene *ws = win.windowScene;
                 if (!rootVC || !ws) {
                     return;
                 }
+                kuku_ios_install_vc_swizzle_on_main(rootVC);
                 [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+                kuku_ios_sync_tao_status_bar_hidden_on_main(rootVC);
                 if (kuku_ios_is_ipad_multitasking_on_main(win)) {
                     return;
                 }
@@ -3271,18 +3449,20 @@ static void kuku_ios_schedule_restore_geometry_mask_on_main(NSUInteger gen) {
                                             errorHandler:^(NSError * _Nonnull error) {
                     (void)error;
                 }];
+                kuku_ios_schedule_webview_viewport_sync_on_main(YES);
             }
         );
     }
 }
 
 static void kuku_ios_on_device_orientation_did_change_on_main(void) {
-    UIWindow *win = kuku_ios_find_key_window_on_main();
+    UIWindow *win = kuku_ios_find_primary_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
         return;
     }
     kuku_ios_install_vc_swizzle_on_main(rootVC);
+    kuku_ios_sync_tao_status_bar_hidden_on_main(rootVC);
 
     UIDevice *dev = [UIDevice currentDevice];
     BOOL isPad = (dev.userInterfaceIdiom == UIUserInterfaceIdiomPad);
@@ -3396,6 +3576,7 @@ static void kuku_ios_on_device_orientation_did_change_on_main(void) {
         [UIViewController attemptRotationToDeviceOrientation];
 #pragma clang diagnostic pop
     }
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, 160 * (int64_t)NSEC_PER_MSEC),
         dispatch_get_main_queue(),
@@ -3407,12 +3588,14 @@ static void kuku_ios_on_device_orientation_did_change_on_main(void) {
 
 static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
     (void)kuku_ios_suppress_wk_input_accessory_on_main();
-    UIWindow *win = kuku_ios_find_key_window_on_main();
+    (void)kuku_ios_configure_webview_full_bleed_on_main();
+    UIWindow *win = kuku_ios_find_primary_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
         return;
     }
     kuku_ios_install_vc_swizzle_on_main(rootVC);
+    kuku_ios_sync_tao_status_bar_hidden_on_main(rootVC);
 
     UIWindowScene *ws = win.windowScene;
 #pragma clang diagnostic push
@@ -3504,7 +3687,7 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                 // release `TEMP_PORTRAIT -> AUTO` and restore auto geometry preferences
                 // so subsequent `+90°` and `-90°` physical rotations work freely!
                 dispatch_after(
-                    dispatch_time(DISPATCH_TIME_NOW, 250 * (int64_t)NSEC_PER_MSEC),
+                    dispatch_time(DISPATCH_TIME_NOW, 420 * (int64_t)NSEC_PER_MSEC),
                     dispatch_get_main_queue(),
                     ^{
                         if (gen != s_kuku_orient_generation || s_kuku_orientation_mode != 4) {
@@ -3512,11 +3695,13 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                         }
                         s_kuku_orientation_mode = 0;
                         s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
-                        UIWindow *w2 = kuku_ios_find_key_window_on_main();
+                        UIWindow *w2 = kuku_ios_find_primary_window_on_main();
                         UIViewController *vc2 = w2.rootViewController;
                         UIWindowScene *ws2 = w2.windowScene;
                         if (vc2) {
+                            kuku_ios_install_vc_swizzle_on_main(vc2);
                             [vc2 setNeedsUpdateOfSupportedInterfaceOrientations];
+                            kuku_ios_sync_tao_status_bar_hidden_on_main(vc2);
                         }
                         if (ws2 && !kuku_ios_is_ipad_multitasking_on_main(w2) &&
                             [UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPad) {
@@ -3527,6 +3712,7 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                                                          errorHandler:^(NSError * _Nonnull error) {
                                 (void)error;
                             }];
+                            kuku_ios_schedule_webview_viewport_sync_on_main(YES);
                         }
                     }
                 );
@@ -3539,8 +3725,8 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                                             errorHandler:^(NSError * _Nonnull error) {
                     (void)error;
                 }];
-                // Clear iOS 16+ sticky `Portrait` geometry preference after 260ms so future
-                // physical `+90°` and `-90°` rotations are never blocked!
+                // Clear iOS 16+ sticky `Portrait` geometry preference after 420ms (post-animation)
+                // so future physical `+90°` and `-90°` rotations are never blocked!
                 kuku_ios_schedule_restore_geometry_mask_on_main(gen);
             } else if (physicallySideways) {
                 UIWindowSceneGeometryPreferencesIOS *prefs =
@@ -3592,7 +3778,7 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
         }
         if (s_kuku_orientation_mode == 4 && !physicallySideways) {
             dispatch_after(
-                dispatch_time(DISPATCH_TIME_NOW, 250 * (int64_t)NSEC_PER_MSEC),
+                dispatch_time(DISPATCH_TIME_NOW, 420 * (int64_t)NSEC_PER_MSEC),
                 dispatch_get_main_queue(),
                 ^{
                     if (gen != s_kuku_orient_generation || s_kuku_orientation_mode != 4) {
@@ -3600,39 +3786,146 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                     }
                     s_kuku_orientation_mode = 0;
                     s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
-                    UIWindow *w2 = kuku_ios_find_key_window_on_main();
+                    UIWindow *w2 = kuku_ios_find_primary_window_on_main();
+                    if (w2.rootViewController) {
+                        kuku_ios_install_vc_swizzle_on_main(w2.rootViewController);
+                        kuku_ios_sync_tao_status_bar_hidden_on_main(w2.rootViewController);
+                    }
                     if (!kuku_ios_is_ipad_multitasking_on_main(w2) &&
                         [UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPad) {
                         [UIViewController attemptRotationToDeviceOrientation];
+                        kuku_ios_schedule_webview_viewport_sync_on_main(YES);
                     }
                 }
             );
         }
 #pragma clang diagnostic pop
     }
+    kuku_ios_sync_tao_status_bar_hidden_on_main(rootVC);
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
 }
 
 static void kuku_ios_apply_immersive_on_main(void) {
     (void)kuku_ios_suppress_wk_input_accessory_on_main();
-    UIWindow *win = kuku_ios_find_key_window_on_main();
+    (void)kuku_ios_configure_webview_full_bleed_on_main();
+    UIWindow *win = kuku_ios_find_primary_window_on_main();
+    UIViewController *rootVC = win.rootViewController;
+    if (!rootVC) {
+        return;
+    }
+    kuku_ios_install_vc_swizzle_on_main(rootVC);
+    kuku_ios_sync_tao_status_bar_hidden_on_main(rootVC);
+    [rootVC setNeedsUpdateOfHomeIndicatorAutoHidden];
+    [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
+}
+
+static void kuku_ios_apply_status_bar_theme_on_main(void) {
+    UIWindow *win = kuku_ios_find_primary_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
         return;
     }
     kuku_ios_install_vc_swizzle_on_main(rootVC);
     [rootVC setNeedsStatusBarAppearanceUpdate];
-    [rootVC setNeedsUpdateOfHomeIndicatorAutoHidden];
-    [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+}
+
+static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
+    UIView *webView = kuku_ios_find_active_wkwebview_on_main();
+    if (!webView) {
+        return NO;
+    }
+    UIScrollView *scrollView = nil;
+    SEL svSel = NSSelectorFromString(@"scrollView");
+    if ([webView respondsToSelector:svSel]) {
+        IMP imp = [webView methodForSelector:svSel];
+        if (imp) {
+            typedef UIScrollView *(*kuku_wk_scrollview_imp_t)(id, SEL);
+            UIScrollView *candidate = ((kuku_wk_scrollview_imp_t)(void *)imp)(webView, svSel);
+            if (candidate && [candidate isKindOfClass:[UIScrollView class]]) {
+                scrollView = candidate;
+                if (@available(iOS 11.0, *)) {
+                    scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+                }
+                scrollView.contentInset = UIEdgeInsetsZero;
+                scrollView.scrollIndicatorInsets = UIEdgeInsetsZero;
+                if (@available(iOS 13.0, *)) {
+                    scrollView.automaticallyAdjustsScrollIndicatorInsets = NO;
+                }
+                if (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0) {
+                    [scrollView setContentOffset:CGPointZero animated:NO];
+                }
+            }
+        }
+    }
+    UIView *superview = webView.superview;
+    if (superview) {
+        BOOL hasAutoLayoutConstraint = NO;
+        for (NSLayoutConstraint *c in superview.constraints) {
+            if (c.firstItem == webView || c.secondItem == webView) {
+                hasAutoLayoutConstraint = YES;
+                break;
+            }
+        }
+        if (!hasAutoLayoutConstraint) {
+            webView.translatesAutoresizingMaskIntoConstraints = YES;
+            webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+        if (!CGRectEqualToRect(webView.frame, superview.bounds)) {
+            webView.frame = superview.bounds;
+        }
+    }
+    [webView setNeedsLayout];
+    [webView layoutIfNeeded];
+    if (scrollView && (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0)) {
+        [scrollView setContentOffset:CGPointZero animated:NO];
+    }
+    return YES;
+}
+
+static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs) {
+    NSUInteger syncGen = ++s_kuku_viewport_sync_generation;
+    static const int64_t kSyncDelaysMs[2] = { 160, 450 };
+    for (size_t i = 0; i < 2; i++) {
+        int64_t delayMs = kSyncDelaysMs[i];
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, delayMs * (int64_t)NSEC_PER_MSEC),
+            dispatch_get_main_queue(),
+            ^{
+                if (syncGen != s_kuku_viewport_sync_generation) {
+                    return;
+                }
+                (void)kuku_ios_configure_webview_full_bleed_on_main();
+                UIWindow *syncWin = kuku_ios_find_primary_window_on_main();
+                if (syncWin.rootViewController) {
+                    kuku_ios_install_vc_swizzle_on_main(syncWin.rootViewController);
+                    kuku_ios_sync_tao_status_bar_hidden_on_main(syncWin.rootViewController);
+                }
+                if (dispatchResizeJs) {
+                    kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                }
+            }
+        );
+    }
 }
 
 static void kuku_ios_reapply_display_state_on_main(void) {
     (void)kuku_ios_suppress_wk_input_accessory_on_main();
+    (void)kuku_ios_configure_webview_full_bleed_on_main();
     if (s_kuku_orientation_mode != 0) {
         kuku_ios_apply_orientation_on_main(s_kuku_orientation_mode);
     }
     if (s_kuku_immersive_bars) {
         kuku_ios_apply_immersive_on_main();
+    } else {
+        UIWindow *win = kuku_ios_find_primary_window_on_main();
+        UIViewController *rootVC = win.rootViewController;
+        if (rootVC) {
+            kuku_ios_install_vc_swizzle_on_main(rootVC);
+            kuku_ios_sync_tao_status_bar_hidden_on_main(rootVC);
+        }
     }
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
 }
 
 bool kuku_ios_set_screen_orientation(const char *orientation_utf8) {
@@ -3674,12 +3967,21 @@ void kuku_ios_set_immersive_system_bars(bool immersive) {
     });
 }
 
+void kuku_ios_set_status_bar_theme(bool light_ui) {
+    NSInteger nextStyle = light_ui ? 1 : 2;
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        s_kuku_status_bar_style = nextStyle;
+        kuku_ios_apply_status_bar_theme_on_main();
+    });
+}
+
 void kuku_ios_set_hardware_key_capture(bool enabled) {
     BOOL nextEnabled = enabled ? YES : NO;
     kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
         s_kuku_hw_key_capture_enabled = nextEnabled;
-        UIWindow *win = kuku_ios_find_key_window_on_main();
+        UIWindow *win = kuku_ios_find_primary_window_on_main();
         UIViewController *rootVC = win.rootViewController;
         if (rootVC) {
             kuku_ios_install_vc_swizzle_on_main(rootVC);
@@ -3692,7 +3994,7 @@ void kuku_ios_set_trackpad_gesture_capture(bool enabled) {
     kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
         s_kuku_trackpad_capture_enabled = nextEnabled;
-        UIWindow *win = kuku_ios_find_key_window_on_main();
+        UIWindow *win = kuku_ios_find_primary_window_on_main();
         UIViewController *rootVC = win.rootViewController;
         if (rootVC) {
             kuku_ios_install_vc_swizzle_on_main(rootVC);

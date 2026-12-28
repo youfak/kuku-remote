@@ -44,6 +44,13 @@ export interface PersistedWallItem {
   addedAtMs: number;
 }
 
+/** User-defined Screen Wall folder grouping pinned tile keys. */
+export interface ScreenWallFolder {
+  id: string;
+  name: string;
+  itemKeys: string[];
+}
+
 /** Complete persisted configuration for the desktop Screen Wall. */
 export interface ScreenWallConfig {
   items: PersistedWallItem[];
@@ -51,6 +58,8 @@ export interface ScreenWallConfig {
   refreshIntervalMs: WallRefreshIntervalMs;
   aspectFit: WallAspectFit;
   autoConnectOnline: boolean;
+  folders?: ScreenWallFolder[];
+  activeFolderId?: string | null;
 }
 
 /** Live runtime lifecycle state of a resolved Screen Wall tile. */
@@ -95,6 +104,9 @@ export interface WallCandidateDevice {
   pinned: boolean;
 }
 
+/** Maximum trimmed character length allowed for custom Screen Wall folder names. */
+export const MAX_WALL_FOLDER_NAME_LENGTH = 32;
+
 /** Default Screen Wall configuration used when no persisted state exists. */
 export const DEFAULT_SCREEN_WALL_CONFIG: ScreenWallConfig = {
   items: [],
@@ -102,6 +114,8 @@ export const DEFAULT_SCREEN_WALL_CONFIG: ScreenWallConfig = {
   refreshIntervalMs: 3000,
   aspectFit: "contain",
   autoConnectOnline: true,
+  folders: [],
+  activeFolderId: null,
 };
 
 const VALID_GRID_PRESETS: readonly WallGridPreset[] = ["auto", "2x2", "3x3", "4x4"];
@@ -244,12 +258,59 @@ export function detectWallPlatformKind(
   return "android";
 }
 
+function normalizeFolderName(raw: string): string {
+  return Array.from(raw.trim()).slice(0, MAX_WALL_FOLDER_NAME_LENGTH).join("").trim();
+}
+
+function generateWallFolderId(existingIds: ReadonlySet<string>): string {
+  let candidate = "";
+  do {
+    candidate = `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  } while (existingIds.has(candidate));
+  return candidate;
+}
+
+function findMatchingWallItem(
+  items: readonly PersistedWallItem[],
+  hostId: string,
+  targetId: string
+): PersistedWallItem | null {
+  const exactKey = makeWallItemKey(hostId, targetId);
+  const exact = items.find(
+    (it) => it.key === exactKey || (it.hostId === hostId && it.targetId === targetId)
+  );
+  if (exact) {
+    return exact;
+  }
+  if (targetId === "primary") {
+    const placeholder = items.find(
+      (it) =>
+        it.hostId === hostId &&
+        (it.targetId === "primary" || it.targetId === "display-0")
+    );
+    if (placeholder) {
+      return placeholder;
+    }
+    return items.find((it) => it.hostId === hostId) ?? null;
+  }
+  if (isPrimaryDisplayTargetId(targetId)) {
+    return (
+      items.find(
+        (it) =>
+          it.hostId === hostId &&
+          (it.targetId === "primary" || it.targetId === "display-0")
+      ) ?? null
+    );
+  }
+  return null;
+}
+
 /**
  * Loads and validates `ScreenWallConfig` from `localStorage`, purging stale legacy keys.
  */
 export function loadScreenWallConfig(): ScreenWallConfig {
   if (typeof window === "undefined") {
-    return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [] };
+    return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [], folders: [], activeFolderId: null };
   }
 
   try {
@@ -261,11 +322,11 @@ export function loadScreenWallConfig(): ScreenWallConfig {
   try {
     const raw = window.localStorage.getItem(SCREEN_WALL_STORAGE_KEY);
     if (!raw) {
-      return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [] };
+      return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [], folders: [], activeFolderId: null };
     }
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [] };
+      return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [], folders: [], activeFolderId: null };
     }
     const rec = parsed as Record<string, unknown>;
 
@@ -339,15 +400,59 @@ export function loadScreenWallConfig(): ScreenWallConfig {
       }
     }
 
+    const folders: ScreenWallFolder[] = [];
+    const seenFolderIds = new Set<string>();
+    if (Array.isArray(rec.folders)) {
+      for (const entry of rec.folders) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          continue;
+        }
+        const obj = entry as Record<string, unknown>;
+        const id = typeof obj.id === "string" ? obj.id.trim() : "";
+        const name = typeof obj.name === "string" ? normalizeFolderName(obj.name) : "";
+        if (!id || !name || seenFolderIds.has(id)) {
+          continue;
+        }
+        seenFolderIds.add(id);
+
+        const itemKeys: string[] = [];
+        const seenItemKeys = new Set<string>();
+        if (Array.isArray(obj.itemKeys)) {
+          for (const rawKey of obj.itemKeys) {
+            if (typeof rawKey !== "string") {
+              continue;
+            }
+            const key = rawKey.trim();
+            if (!key || !seenKeys.has(key) || seenItemKeys.has(key)) {
+              continue;
+            }
+            seenItemKeys.add(key);
+            itemKeys.push(key);
+          }
+        }
+
+        folders.push({ id, name, itemKeys });
+      }
+    }
+
+    const rawActiveFolderId =
+      typeof rec.activeFolderId === "string" ? rec.activeFolderId.trim() : "";
+    const activeFolderId =
+      rawActiveFolderId && seenFolderIds.has(rawActiveFolderId)
+        ? rawActiveFolderId
+        : null;
+
     return {
       items,
       gridPreset,
       refreshIntervalMs,
       aspectFit,
       autoConnectOnline,
+      folders,
+      activeFolderId,
     };
   } catch {
-    return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [] };
+    return { ...DEFAULT_SCREEN_WALL_CONFIG, items: [], folders: [], activeFolderId: null };
   }
 }
 
@@ -425,7 +530,12 @@ export function toggleScreenWallItem(
     const filtered = cfg.items.filter(
       (it) => it.key !== exactKey && !(it.hostId === hostId && it.targetId === targetId)
     );
-    return { next: { ...cfg, items: filtered }, added: false };
+    const remainingKeys = new Set(filtered.map((it) => it.key));
+    const nextFolders = (cfg.folders ?? []).map((f) => ({
+      ...f,
+      itemKeys: f.itemKeys.filter((k) => remainingKeys.has(k)),
+    }));
+    return { next: { ...cfg, items: filtered, folders: nextFolders }, added: false };
   }
 
   if (targetId === "primary") {
@@ -487,16 +597,352 @@ export function toggleScreenWallItem(
 
 /**
  * Removes a single pinned tile by its composite `key` without touching any live session.
+ * Also prunes `key` from every custom folder's `itemKeys`.
  */
 export function removeScreenWallItem(cfg: ScreenWallConfig, key: string): ScreenWallConfig {
   const nextItems = cfg.items.filter((it) => it.key !== key);
-  if (nextItems.length === cfg.items.length) {
+  const itemsChanged = nextItems.length !== cfg.items.length;
+
+  let foldersChanged = false;
+  const nextFolders = cfg.folders?.map((folder) => {
+    const filtered = folder.itemKeys.filter((k) => k !== key);
+    if (filtered.length !== folder.itemKeys.length) {
+      foldersChanged = true;
+      return { ...folder, itemKeys: filtered };
+    }
+    return folder;
+  });
+
+  if (!itemsChanged && !foldersChanged) {
     return cfg;
   }
   return {
     ...cfg,
-    items: nextItems,
+    items: itemsChanged ? nextItems : cfg.items,
+    ...(nextFolders && foldersChanged ? { folders: nextFolders } : {}),
   };
+}
+
+/**
+ * Creates a new custom Screen Wall folder with a trimmed name (max 32 characters).
+ * Returns `{ next: cfg, folder: null }` if the trimmed name is empty.
+ */
+export function createScreenWallFolder(
+  cfg: ScreenWallConfig,
+  name: string
+): { next: ScreenWallConfig; folder: ScreenWallFolder | null } {
+  const cleanName = normalizeFolderName(name);
+  if (!cleanName) {
+    return { next: cfg, folder: null };
+  }
+  const existing = cfg.folders ?? [];
+  const existingIds = new Set(existing.map((f) => f.id));
+  const folder: ScreenWallFolder = {
+    id: generateWallFolderId(existingIds),
+    name: cleanName,
+    itemKeys: [],
+  };
+  return {
+    next: {
+      ...cfg,
+      folders: [...existing, folder],
+    },
+    folder,
+  };
+}
+
+/**
+ * Renames an existing Screen Wall folder. Returns the same `cfg` reference if unchanged or invalid.
+ */
+export function renameScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string,
+  name: string
+): ScreenWallConfig {
+  const cleanName = normalizeFolderName(name);
+  if (!cleanName || !cfg.folders?.length) {
+    return cfg;
+  }
+  let changed = false;
+  const nextFolders = cfg.folders.map((folder) => {
+    if (folder.id !== folderId || folder.name === cleanName) {
+      return folder;
+    }
+    changed = true;
+    return { ...folder, name: cleanName };
+  });
+  return changed ? { ...cfg, folders: nextFolders } : cfg;
+}
+
+/**
+ * Deletes a custom Screen Wall folder while preserving all pinned `cfg.items`.
+ * Resets `activeFolderId` to `null` if the active folder was deleted.
+ */
+export function deleteScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string
+): ScreenWallConfig {
+  const existing = cfg.folders ?? [];
+  const nextFolders = existing.filter((f) => f.id !== folderId);
+  if (nextFolders.length === existing.length) {
+    return cfg;
+  }
+  const nextActiveFolderId =
+    cfg.activeFolderId === folderId ? null : (cfg.activeFolderId ?? null);
+  return {
+    ...cfg,
+    folders: nextFolders,
+    activeFolderId: nextActiveFolderId,
+  };
+}
+
+/**
+ * Switches the active Screen Wall folder (`null` selects the `"All"` view).
+ * Invalid folder IDs fall back to `null`.
+ */
+export function setActiveScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string | null
+): ScreenWallConfig {
+  const validNext =
+    folderId && cfg.folders?.some((f) => f.id === folderId) ? folderId : null;
+  const current = cfg.activeFolderId ?? null;
+  if (current === validNext) {
+    return cfg;
+  }
+  return {
+    ...cfg,
+    activeFolderId: validNext,
+  };
+}
+
+/**
+ * Pins a device/target into both `cfg.items` (if missing) and the specified folder (deduped).
+ */
+export function pinItemToScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string,
+  input: {
+    hostId: string;
+    targetId: string;
+    label: string;
+    platform: string;
+    nodeKind?: RemoteNodeKind;
+    savedAddr?: string | null;
+  }
+): { next: ScreenWallConfig; added: boolean } {
+  const existingFolders = cfg.folders ?? [];
+  const targetFolder = existingFolders.find((f) => f.id === folderId);
+  if (!targetFolder) {
+    return { next: cfg, added: false };
+  }
+
+  const hostId = input.hostId.trim();
+  const targetId = input.targetId.trim() || "display-0";
+  if (!hostId) {
+    return { next: cfg, added: false };
+  }
+
+  const matched = findMatchingWallItem(cfg.items, hostId, targetId);
+  let nextItems = cfg.items;
+  let itemKey: string;
+
+  if (matched) {
+    itemKey = matched.key;
+  } else {
+    itemKey = makeWallItemKey(hostId, targetId);
+    const nextItem: PersistedWallItem = {
+      key: itemKey,
+      hostId,
+      targetId,
+      label: input.label.trim() || hostId,
+      platform: input.platform.trim(),
+      ...(input.nodeKind ? { nodeKind: input.nodeKind } : {}),
+      savedAddr: input.savedAddr?.trim() || null,
+      addedAtMs: Date.now(),
+    };
+    nextItems = [...cfg.items, nextItem];
+  }
+
+  if (targetFolder.itemKeys.includes(itemKey)) {
+    return {
+      next: nextItems === cfg.items ? cfg : { ...cfg, items: nextItems },
+      added: false,
+    };
+  }
+
+  const nextFolders = existingFolders.map((folder) =>
+    folder.id === folderId
+      ? { ...folder, itemKeys: [...folder.itemKeys, itemKey] }
+      : folder
+  );
+
+  return {
+    next: {
+      ...cfg,
+      items: nextItems,
+      folders: nextFolders,
+    },
+    added: true,
+  };
+}
+
+/**
+ * Toggles a device/target's membership inside a custom folder.
+ * Removing from a folder preserves the item inside `cfg.items` and other folders.
+ */
+export function toggleItemInScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string,
+  input: {
+    hostId: string;
+    targetId: string;
+    label: string;
+    platform: string;
+    nodeKind?: RemoteNodeKind;
+    savedAddr?: string | null;
+  }
+): { next: ScreenWallConfig; added: boolean } {
+  const existingFolders = cfg.folders ?? [];
+  const targetFolder = existingFolders.find((f) => f.id === folderId);
+  if (!targetFolder) {
+    return { next: cfg, added: false };
+  }
+
+  const hostId = input.hostId.trim();
+  const targetId = input.targetId.trim() || "display-0";
+  const matched = findMatchingWallItem(cfg.items, hostId, targetId);
+  const exactKey = makeWallItemKey(hostId, targetId);
+  const keysToRemove = new Set<string>();
+  if (targetFolder.itemKeys.includes(exactKey)) {
+    keysToRemove.add(exactKey);
+  }
+  if (matched && targetFolder.itemKeys.includes(matched.key)) {
+    keysToRemove.add(matched.key);
+  }
+
+  if (keysToRemove.size > 0) {
+    const nextFolders = existingFolders.map((folder) =>
+      folder.id === folderId
+        ? { ...folder, itemKeys: folder.itemKeys.filter((k) => !keysToRemove.has(k)) }
+        : folder
+    );
+    return {
+      next: { ...cfg, folders: nextFolders },
+      added: false,
+    };
+  }
+
+  return pinItemToScreenWallFolder(cfg, folderId, input);
+}
+
+/**
+ * Removes a single tile key from the specified custom folder without affecting `cfg.items`.
+ */
+export function removeItemFromScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string,
+  key: string
+): ScreenWallConfig {
+  if (!cfg.folders?.length) {
+    return cfg;
+  }
+  let changed = false;
+  const nextFolders = cfg.folders.map((folder) => {
+    if (folder.id !== folderId) {
+      return folder;
+    }
+    const filtered = folder.itemKeys.filter((k) => k !== key);
+    if (filtered.length !== folder.itemKeys.length) {
+      changed = true;
+      return { ...folder, itemKeys: filtered };
+    }
+    return folder;
+  });
+  return changed ? { ...cfg, folders: nextFolders } : cfg;
+}
+
+/**
+ * Clears all tile memberships from a single custom folder while preserving the folder and `cfg.items`.
+ */
+export function clearScreenWallFolder(
+  cfg: ScreenWallConfig,
+  folderId: string
+): ScreenWallConfig {
+  if (!cfg.folders?.length) {
+    return cfg;
+  }
+  let changed = false;
+  const nextFolders = cfg.folders.map((folder) => {
+    if (folder.id !== folderId || folder.itemKeys.length === 0) {
+      return folder;
+    }
+    changed = true;
+    return { ...folder, itemKeys: [] };
+  });
+  return changed ? { ...cfg, folders: nextFolders } : cfg;
+}
+
+/**
+ * Clears all pinned items and all folder memberships while preserving custom folder definitions.
+ */
+export function clearAllScreenWallItems(cfg: ScreenWallConfig): ScreenWallConfig {
+  const hasItems = cfg.items.length > 0;
+  const hasFolderItems = Boolean(cfg.folders?.some((f) => f.itemKeys.length > 0));
+  if (!hasItems && !hasFolderItems) {
+    return cfg;
+  }
+  return {
+    ...cfg,
+    items: [],
+    ...(cfg.folders
+      ? {
+          folders: cfg.folders.map((folder) =>
+            folder.itemKeys.length > 0 ? { ...folder, itemKeys: [] } : folder
+          ),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Returns the pinned items visible for the currently active folder (`"All"` when `activeFolderId` is null).
+ */
+export function getVisibleWallItems(cfg: ScreenWallConfig): PersistedWallItem[] {
+  const activeId = cfg.activeFolderId ?? null;
+  if (!activeId) {
+    return cfg.items;
+  }
+  const folder = cfg.folders?.find((f) => f.id === activeId);
+  if (!folder) {
+    return cfg.items;
+  }
+  if (folder.itemKeys.length === 0) {
+    return [];
+  }
+  const keySet = new Set(folder.itemKeys);
+  return cfg.items.filter((it) => keySet.has(it.key));
+}
+
+/**
+ * Counts how many valid (non-dangling) items belong to the specified folder.
+ */
+export function resolveFolderItemCount(
+  cfg: ScreenWallConfig,
+  folderId: string
+): number {
+  const folder = cfg.folders?.find((f) => f.id === folderId);
+  if (!folder || folder.itemKeys.length === 0 || cfg.items.length === 0) {
+    return 0;
+  }
+  const validKeys = new Set(cfg.items.map((it) => it.key));
+  const counted = new Set<string>();
+  for (const key of folder.itemKeys) {
+    if (validKeys.has(key)) {
+      counted.add(key);
+    }
+  }
+  return counted.size;
 }
 
 /**
@@ -524,6 +970,7 @@ export function reconcileConnectedWallTargets(
   let changed = false;
   const nextItems: PersistedWallItem[] = [];
   const seenKeys = new Set<string>();
+  const keyRewrites = new Map<string, string>();
 
   for (const item of cfg.items) {
     const host = connectedById.get(item.hostId);
@@ -572,6 +1019,9 @@ export function reconcileConnectedWallTargets(
     if (shouldReconcileToFirst) {
       const firstTarget = host.targets[0];
       const nextKey = makeWallItemKey(item.hostId, firstTarget.id);
+      if (item.key !== nextKey) {
+        keyRewrites.set(item.key, nextKey);
+      }
       const isVm =
         firstTarget.capabilities.node_kind === "kuku_vm_instance" ||
         Boolean(firstTarget.capabilities.android?.supports_vm_lifecycle);
@@ -608,7 +1058,40 @@ export function reconcileConnectedWallTargets(
     }
   }
 
-  return changed ? { ...cfg, items: nextItems } : cfg;
+  let foldersChanged = false;
+  const nextFolders = cfg.folders?.map((folder) => {
+    const updatedKeys: string[] = [];
+    const seenFolderKeys = new Set<string>();
+    let thisFolderChanged = false;
+
+    for (const key of folder.itemKeys) {
+      const mapped = keyRewrites.get(key) ?? key;
+      if (mapped !== key) {
+        thisFolderChanged = true;
+      }
+      if (seenFolderKeys.has(mapped)) {
+        thisFolderChanged = true;
+        continue;
+      }
+      seenFolderKeys.add(mapped);
+      updatedKeys.push(mapped);
+    }
+
+    if (thisFolderChanged || updatedKeys.length !== folder.itemKeys.length) {
+      foldersChanged = true;
+      return { ...folder, itemKeys: updatedKeys };
+    }
+    return folder;
+  });
+
+  if (!changed && !foldersChanged) {
+    return cfg;
+  }
+  return {
+    ...cfg,
+    items: changed ? nextItems : cfg.items,
+    ...(nextFolders && foldersChanged ? { folders: nextFolders } : {}),
+  };
 }
 
 /**

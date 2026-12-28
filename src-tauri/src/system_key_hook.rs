@@ -61,6 +61,26 @@ pub(crate) fn should_suppress_win_syscommand(
     stage_active && u_msg == WM_SYSCOMMAND_MSG && (w_param & 0xFFF0) == SC_KEYMENU_CMD
 }
 
+/// Determines whether a Windows HWND should have its local IMM32 context detached via
+/// per-HWND `ImmAssociateContext(hwnd, NULL)`.
+///
+/// Only same-process HWNDs (`hwnd_pid == self_pid`) are detached while the stage window
+/// desires IME suppression and currently owns foreground focus. Cross-process WebView2
+/// HWNDs must never receive `WM_IME_CONTROL(IMC_SETOPENSTATUS, 0)`, because on Windows
+/// 10/11 (default shared global IME mode) `IMC_SETOPENSTATUS` mutates the system-wide
+/// Chinese/English state for all local apps and can trigger continuous IME oscillation
+/// with third-party IMEs and nested remote sessions.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) const fn should_suppress_win_hwnd_ime(
+    suppress_desired: bool,
+    window_focused: bool,
+    hwnd_pid: u32,
+    self_pid: u32,
+) -> bool {
+    suppress_desired && window_focused && hwnd_pid != 0 && hwnd_pid == self_pid
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LCTRL: u8 = 1 << 0;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -898,15 +918,6 @@ mod imp {
             lp_enum_func: extern "system" fn(hwnd: *mut c_void, lparam: isize) -> i32,
             lparam: isize,
         ) -> i32;
-        fn SendMessageTimeoutW(
-            hwnd: *mut c_void,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-            fu_flags: u32,
-            u_timeout: u32,
-            lpdw_result: *mut usize,
-        ) -> isize;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(v_key: i32) -> i16;
         fn DefWindowProcW(hwnd: *mut c_void, u_msg: u32, w_param: usize, l_param: isize) -> isize;
@@ -929,7 +940,6 @@ mod imp {
         fn ImmAssociateContext(hwnd: *mut c_void, himc: *mut c_void) -> *mut c_void;
         fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, dw_flags: u32) -> i32;
         fn ImmNotifyIME(himc: *mut c_void, dw_action: u32, dw_index: u32, dw_value: u32) -> i32;
-        fn ImmGetDefaultIMEWnd(hwnd: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "kernel32")]
@@ -1009,9 +1019,6 @@ mod imp {
             blocked: bool,
             cb_count: u64,
             fg_cb_count: u64,
-        },
-        ReassertImeSuppression {
-            target_top_hwnd: isize,
         },
     }
 
@@ -1276,15 +1283,11 @@ mod imp {
     struct SuppressedWindowImeState {
         /// Same-process HWNDs (`hwnd -> original_himc`) detached via `ImmAssociateContext(h, NULL)`.
         own_hwnds: HashMap<isize, isize>,
-        /// Cross-process WebView2 IME windows (`ime_wnd -> was_open_before_suppress`) closed via
-        /// `WM_IME_CONTROL(IMC_SETOPENSTATUS, 0)`.
-        remote_ime_wnds: HashMap<isize, bool>,
     }
 
     static DESIRED_IME_SUPPRESS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     static SUPPRESSED_IME_STATE: OnceLock<Mutex<HashMap<String, SuppressedWindowImeState>>> =
         OnceLock::new();
-    static IME_REASSERT_PENDING: AtomicBool = AtomicBool::new(false);
 
     fn desired_ime_suppress_map() -> &'static Mutex<HashMap<String, bool>> {
         DESIRED_IME_SUPPRESS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1371,16 +1374,39 @@ mod imp {
         out
     }
 
-    fn sync_window_ime_on_ui_thread(window: &tauri::WebviewWindow, label: &str) {
+    fn is_window_currently_foreground(window: &tauri::WebviewWindow) -> bool {
+        let Some(top_hwnd) = resolve_top_hwnd(window) else {
+            return false;
+        };
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            if fg as isize == top_hwnd {
+                return true;
+            }
+            let root = GetAncestor(fg, GA_ROOT);
+            if !root.is_null() && root as isize == top_hwnd {
+                return true;
+            }
+            let owner_root = GetAncestor(fg, GA_ROOTOWNER);
+            !owner_root.is_null() && owner_root as isize == top_hwnd
+        }
+    }
+
+    fn sync_window_ime_on_ui_thread(
+        window: &tauri::WebviewWindow,
+        label: &str,
+        force_restore: bool,
+    ) {
         const NI_COMPOSITIONSTR: u32 = 0x0015;
         const CPS_CANCEL: u32 = 0x0004;
         const IACE_DEFAULT: u32 = 0x0010;
-        const WM_IME_CONTROL: u32 = 0x0283;
-        const IMC_GETOPENSTATUS: usize = 0x0005;
-        const IMC_SETOPENSTATUS: usize = 0x0006;
-        const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
-        let suppress = is_desired_ime_suppress(label);
+        let suppress = !force_restore
+            && is_desired_ime_suppress(label)
+            && is_window_currently_foreground(window);
         if !suppress {
             let drained = suppressed_ime_state_map()
                 .lock()
@@ -1397,24 +1423,6 @@ mod imp {
                             && ImmAssociateContextEx(hwnd, orig_himc_val as *mut c_void, 0) == 0
                         {
                             let _ = ImmAssociateContextEx(hwnd, ptr::null_mut(), IACE_DEFAULT);
-                        }
-                    }
-                    for (ime_wnd_val, was_open) in state.remote_ime_wnds {
-                        if !was_open {
-                            continue;
-                        }
-                        let ime_wnd = ime_wnd_val as *mut c_void;
-                        if !ime_wnd.is_null() && IsWindow(ime_wnd) != 0 {
-                            let mut dummy: usize = 0;
-                            let _ = SendMessageTimeoutW(
-                                ime_wnd,
-                                WM_IME_CONTROL,
-                                IMC_SETOPENSTATUS,
-                                1,
-                                SMTO_ABORTIFHUNG,
-                                30,
-                                &mut dummy,
-                            );
                         }
                     }
                 }
@@ -1439,7 +1447,7 @@ mod imp {
                 }
                 let mut pid: u32 = 0;
                 let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid == self_pid {
+                if super::should_suppress_win_hwnd_ime(true, true, pid, self_pid) {
                     let cur = ImmGetContext(hwnd);
                     if !cur.is_null() {
                         let _ = ImmNotifyIME(cur, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
@@ -1454,38 +1462,6 @@ mod imp {
                     } else if !cur.is_null() {
                         let _ = ImmAssociateContext(hwnd, ptr::null_mut());
                     }
-                } else if pid != 0 {
-                    let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
-                    if !ime_wnd.is_null() && IsWindow(ime_wnd) != 0 {
-                        let mut is_open: usize = 0;
-                        let queried = SendMessageTimeoutW(
-                            ime_wnd,
-                            WM_IME_CONTROL,
-                            IMC_GETOPENSTATUS,
-                            0,
-                            SMTO_ABORTIFHUNG,
-                            30,
-                            &mut is_open,
-                        ) != 0;
-                        if queried {
-                            state
-                                .remote_ime_wnds
-                                .entry(ime_wnd as isize)
-                                .or_insert(is_open != 0);
-                            if is_open != 0 {
-                                let mut dummy: usize = 0;
-                                let _ = SendMessageTimeoutW(
-                                    ime_wnd,
-                                    WM_IME_CONTROL,
-                                    IMC_SETOPENSTATUS,
-                                    0,
-                                    SMTO_ABORTIFHUNG,
-                                    30,
-                                    &mut dummy,
-                                );
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1495,7 +1471,15 @@ mod imp {
         let label = window.label().to_owned();
         let win_for_ui = window.clone();
         let _ = window.run_on_main_thread(move || {
-            sync_window_ime_on_ui_thread(&win_for_ui, &label);
+            sync_window_ime_on_ui_thread(&win_for_ui, &label, false);
+        });
+    }
+
+    fn schedule_window_ime_restore(window: tauri::WebviewWindow) {
+        let label = window.label().to_owned();
+        let win_for_ui = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            sync_window_ime_on_ui_thread(&win_for_ui, &label, true);
         });
     }
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -2142,15 +2126,6 @@ mod imp {
                 });
             }
         }
-        if !is_down
-            && matches!(canon_vk, 0xA0 | 0xA1 | 0x14 | 0x15 | 0x19)
-            && let Some(target_hwnd) = fg_hwnd
-            && let Some(tx) = EMIT_TX.get()
-        {
-            let _ = tx.try_send(HookWorkerMsg::ReassertImeSuppression {
-                target_top_hwnd: target_hwnd,
-            });
-        }
 
         if swallow {
             1
@@ -2356,34 +2331,6 @@ mod imp {
                                 fg_cb_count,
                             } => {
                                 emit_hook_status_event(blocked, cb_count, fg_cb_count);
-                            }
-                            HookWorkerMsg::ReassertImeSuppression { target_top_hwnd } => {
-                                let win_opt = armed_windows_map().lock().ok().and_then(|map| {
-                                    map.values()
-                                        .find(|(hwnd, _)| *hwnd == target_top_hwnd)
-                                        .map(|(_, w)| w.clone())
-                                });
-                                if let Some(win) = win_opt
-                                    && is_desired_ime_suppress(win.label())
-                                    && IME_REASSERT_PENDING
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::Relaxed,
-                                        )
-                                        .is_ok()
-                                {
-                                    let _ = std::thread::Builder::new()
-                                        .name("kuku-win-ime-reassert".into())
-                                        .spawn(move || {
-                                            std::thread::sleep(std::time::Duration::from_millis(25));
-                                            IME_REASSERT_PENDING.store(false, Ordering::Release);
-                                            if is_desired_ime_suppress(win.label()) {
-                                                schedule_window_ime_sync(win);
-                                            }
-                                        });
-                                }
                             }
                         }
                     }
@@ -2864,14 +2811,24 @@ mod imp {
         if cfg!(test) {
             return;
         }
-        let armed_hwnd = armed_windows_map()
+        let (armed_hwnd, win_opt) = armed_windows_map()
             .lock()
             .ok()
-            .and_then(|map| map.get(window_label).map(|(h, _)| *h));
+            .and_then(|map| map.get(window_label).map(|(h, w)| (Some(*h), Some(w.clone()))))
+            .unwrap_or((None, None));
         let cur_desired = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
         if cur_desired != 0 && (armed_hwnd == Some(cur_desired) || armed_hwnd.is_none()) {
             DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
             apply_desired_raw_input_nohotkeys();
+        }
+        let restore_win = win_opt.or_else(|| {
+            release_fallback_windows_map()
+                .lock()
+                .ok()
+                .and_then(|fb| fb.get(window_label).map(|(_, w)| w.clone()))
+        });
+        if let Some(win) = restore_win {
+            schedule_window_ime_restore(win);
         }
     }
 
@@ -5062,6 +5019,15 @@ mod tests {
         assert!(!recovering.observe(3, true, true, 3));
         assert!(!recovering.observe(3, true, true, 4));
         assert!(!recovering.observe(3, true, true, 4));
+    }
+
+    #[test]
+    fn win_ime_suppression_only_detaches_same_process_hwnds_when_focused() {
+        assert!(should_suppress_win_hwnd_ime(true, true, 1234, 1234));
+        assert!(!should_suppress_win_hwnd_ime(true, true, 5678, 1234));
+        assert!(!should_suppress_win_hwnd_ime(true, false, 1234, 1234));
+        assert!(!should_suppress_win_hwnd_ime(false, true, 1234, 1234));
+        assert!(!should_suppress_win_hwnd_ime(true, true, 0, 0));
     }
 
 }

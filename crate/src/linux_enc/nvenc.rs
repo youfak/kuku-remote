@@ -7,13 +7,9 @@
 //! 1-frame instantaneous IDR, and pinned host staging buffers.
 
 #[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
-use super::nvenc_abi::{
-    NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_MULTI_PASS_DISABLED,
-    NV_ENC_PARAMS_RC_CBR, NV_ENC_RC_FLAG_ENABLE_MAX_QP, NV_ENC_RC_FLAG_ENABLE_MIN_QP,
-    NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, NvEncConfig, NvencApiProfile,
-};
+use super::nvenc_abi::{NvEncConfig, NvencApiProfile};
 
-#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
+#[cfg(test)]
 pub(crate) fn apply_rc_and_codec_params(
     profile: NvencApiProfile,
     is_hevc: bool,
@@ -22,54 +18,33 @@ pub(crate) fn apply_rc_and_codec_params(
     qp_bounds: Option<(u8, u8)>,
     cfg: &mut NvEncConfig,
 ) {
-    // 60s GOP eliminates periodic IDR spikes on 3M–5M relays; recovery uses instant force-IDR (`docs/33` §3).
-    let gop_len = fps.saturating_mul(60).clamp(300, 3600);
-    let bps = bitrate_bps.clamp(150_000, 100_000_000);
-    let vbv = if bps <= 8_000_000 {
-        (bps / 4).max(150_000)
+    apply_rc_and_codec_params_ex(profile, is_hevc, fps, bitrate_bps, qp_bounds, true, cfg);
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
+pub(crate) fn apply_rc_and_codec_params_ex(
+    profile: NvencApiProfile,
+    is_hevc: bool,
+    fps: u32,
+    bitrate_bps: u32,
+    qp_bounds: Option<(u8, u8)>,
+    enhanced_rc: bool,
+    cfg: &mut NvEncConfig,
+) {
+    let codec = if is_hevc {
+        kuku_proto::VideoFrameCodec::HevcAnnexB
     } else {
-        (bps / 2).max(150_000)
+        kuku_proto::VideoFrameCodec::H264AnnexB
     };
-
-    cfg.version = profile.config_ver();
-    cfg.profile_guid = if is_hevc {
-        NV_ENC_HEVC_PROFILE_MAIN_GUID
-    } else {
-        NV_ENC_H264_PROFILE_HIGH_GUID
-    };
-    cfg.gop_length = gop_len;
-    cfg.frame_interval_p = 1; // 0 B-frames (IPPP)
-
-    cfg.rc_params.version = profile.rc_params_ver();
-    cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-    cfg.rc_params.average_bit_rate = bps;
-    cfg.rc_params.max_bit_rate = bps;
-    cfg.rc_params.vbv_buffer_size = vbv;
-    cfg.rc_params.vbv_initial_delay = vbv;
-    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
-    cfg.rc_params.low_delay_key_frame_scale = 2;
-
-    let mut rc_flags =
-        (cfg.rc_params.flags & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP))
-            | NV_ENC_RC_FLAG_ZERO_REORDER_DELAY;
-    if let Some((qmin, qmax)) = qp_bounds {
-        let lo = u32::from(qmin.min(51));
-        let hi = u32::from(qmax.max(qmin).min(51));
-        rc_flags |= NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP;
-        cfg.rc_params.min_qp.qp_intra = lo;
-        cfg.rc_params.min_qp.qp_inter_p = lo;
-        cfg.rc_params.min_qp.qp_inter_b = lo;
-        cfg.rc_params.max_qp.qp_intra = hi;
-        cfg.rc_params.max_qp.qp_inter_p = hi;
-        cfg.rc_params.max_qp.qp_inter_b = hi;
-    }
-    cfg.rc_params.flags = rc_flags;
-
-    if is_hevc {
-        cfg.encode_codec_config.configure_hevc_low_latency(gop_len);
-    } else {
-        cfg.encode_codec_config.configure_h264_low_latency(gop_len);
-    }
+    crate::nvenc_abi::apply_nvenc_rc_and_codec_params_ex(
+        profile,
+        codec,
+        fps,
+        bitrate_bps,
+        qp_bounds,
+        enhanced_rc,
+        cfg,
+    );
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -89,7 +64,8 @@ pub(crate) mod imp {
         Guid, NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_HEIGHT_MAX,
         NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE,
         NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
-        NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_INPUT_IMAGE,
+        NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_INVALID_PARAM, NV_ENC_ERR_INVALID_VERSION,
+        NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_ERR_UNSUPPORTED_PARAM, NV_ENC_INPUT_IMAGE,
         NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, NV_ENC_PIC_FLAG_FORCEIDR,
         NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I,
         NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_PRESET_P1_GUID,
@@ -99,9 +75,10 @@ pub(crate) mod imp {
         NvEncMapInputResource, NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig,
         NvEncReconfigureParams, NvEncRegisterResource, NvEncStatus, NvEncodeApiFunctionList,
         NvencApiProfile, is_session_limit_error, nvenc_status_name,
+        select_nvenc_realtime_preset_for_effort,
     };
     use super::super::{LinuxBackendKind, LinuxEncodeParams, LinuxVideoEncoderBackend};
-    use super::apply_rc_and_codec_params;
+    use super::apply_rc_and_codec_params_ex;
 
     #[derive(Clone, Debug)]
     pub(crate) enum NvencInitError {
@@ -140,6 +117,7 @@ pub(crate) mod imp {
         primary_ctx: CuContext,
         profile: NvencApiProfile,
         fn_list: NvEncodeApiFunctionList,
+        create_instance: FnNvEncodeApiCreateInstance,
     }
 
     use super::super::nvenc_abi::CudaMemcpy2D;
@@ -349,6 +327,7 @@ pub(crate) mod imp {
             primary_ctx,
             profile,
             fn_list,
+            create_instance,
         })
     }
 
@@ -357,11 +336,11 @@ pub(crate) mod imp {
         RUNTIME.get_or_init(init_runtime).as_ref().map_err(Clone::clone)
     }
 
-    fn nvenc_last_error(rt: &NvencRuntime, encoder: *mut c_void) -> String {
+    fn nvenc_last_error(fn_list: &NvEncodeApiFunctionList, encoder: *mut c_void) -> String {
         if encoder.is_null() {
             return String::new();
         }
-        let Some(get_err) = rt.fn_list.nv_enc_get_last_error_string else {
+        let Some(get_err) = fn_list.nv_enc_get_last_error_string else {
             return String::new();
         };
         // SAFETY: `encoder` is a valid open session handle.
@@ -376,37 +355,90 @@ pub(crate) mod imp {
             .to_owned()
     }
 
-    fn open_nvenc_session(rt: &NvencRuntime) -> Result<*mut c_void, (NvEncStatus, String)> {
-        let open_ex = rt.fn_list.nv_enc_open_encode_session_ex.ok_or((
+    fn open_nvenc_session(
+        rt: &NvencRuntime,
+    ) -> Result<(*mut c_void, NvencApiProfile, NvEncodeApiFunctionList), (NvEncStatus, String)> {
+        let mut last_err = (
             -1,
             "missing nvEncOpenEncodeSessionEx in NVENC function list".to_owned(),
-        ))?;
-        let mut params = NvEncOpenEncodeSessionExParams {
-            version: rt.profile.open_session_ex_ver(),
-            device_type: NV_ENC_DEVICE_TYPE_CUDA,
-            device: rt.primary_ctx,
-            api_version: rt.profile.api_version(),
-            ..Default::default()
-        };
-        let mut encoder: *mut c_void = ptr::null_mut();
-        // SAFETY: `params` is fully populated with negotiated `api_version` and `CUcontext`.
-        let st = unsafe { open_ex(&mut params, &mut encoder) };
-        if st != NV_ENC_SUCCESS || encoder.is_null() {
-            return Err((
-                st,
-                format!(
-                    "nvEncOpenEncodeSessionEx(v{}) failed: {} ({st})",
-                    rt.profile.label(),
-                    nvenc_status_name(st)
-                ),
-            ));
+        );
+        for profile in super::nvenc_session_profiles(rt.profile) {
+            let fn_list = if *profile == rt.profile {
+                rt.fn_list
+            } else {
+                let mut fb_list = NvEncodeApiFunctionList {
+                    version: profile.function_list_ver(),
+                    ..Default::default()
+                };
+                // SAFETY: `fb_list.version` is initialized for the fallback API profile.
+                let inst_st = unsafe { (rt.create_instance)(&mut fb_list) };
+                if inst_st != NV_ENC_SUCCESS {
+                    last_err = (
+                        inst_st,
+                        format!(
+                            "NvEncodeAPICreateInstance(v{}) failed during session fallback: {} ({inst_st})",
+                            profile.label(),
+                            nvenc_status_name(inst_st)
+                        ),
+                    );
+                    continue;
+                }
+                fb_list
+            };
+            let Some(open_ex) = fn_list.nv_enc_open_encode_session_ex else {
+                last_err = (
+                    -1,
+                    format!(
+                        "missing nvEncOpenEncodeSessionEx in NVENC v{} function list",
+                        profile.label()
+                    ),
+                );
+                continue;
+            };
+            let mut params = NvEncOpenEncodeSessionExParams {
+                version: profile.open_session_ex_ver(),
+                device_type: NV_ENC_DEVICE_TYPE_CUDA,
+                device: rt.primary_ctx,
+                api_version: profile.api_version(),
+                ..Default::default()
+            };
+            let mut encoder: *mut c_void = ptr::null_mut();
+            // SAFETY: `params` is fully populated with negotiated `api_version` and `CUcontext`.
+            let st = unsafe { open_ex(&mut params, &mut encoder) };
+            if st == NV_ENC_SUCCESS && !encoder.is_null() {
+                if *profile != rt.profile {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.encoder",
+                        &format!(
+                            "Linux NVENC session opened via fallback profile=v{} after v{} returned NV_ENC_ERR_INVALID_VERSION",
+                            profile.label(),
+                            rt.profile.label()
+                        ),
+                    );
+                }
+                return Ok((encoder, *profile, fn_list));
+            }
+            let msg = format!(
+                "nvEncOpenEncodeSessionEx(v{}) failed: {} ({st})",
+                profile.label(),
+                nvenc_status_name(st)
+            );
+            if st == NV_ENC_ERR_INVALID_VERSION && *profile == NvencApiProfile::V12_0 {
+                tracing::warn!(
+                    "{msg}; retrying nvEncOpenEncodeSessionEx with v11.1"
+                );
+                last_err = (st, msg);
+                continue;
+            }
+            return Err((st, msg));
         }
-        Ok(encoder)
+        Err(last_err)
     }
 
-    fn destroy_nvenc_session(rt: &NvencRuntime, encoder: *mut c_void) {
+    fn destroy_nvenc_session(fn_list: &NvEncodeApiFunctionList, encoder: *mut c_void) {
         if !encoder.is_null()
-            && let Some(destroy) = rt.fn_list.nv_enc_destroy_encoder
+            && let Some(destroy) = fn_list.nv_enc_destroy_encoder
         {
             // SAFETY: `encoder` is a valid session pointer being torn down.
             unsafe {
@@ -437,17 +469,17 @@ pub(crate) mod imp {
                     hevc: false,
                 };
             };
-            let Ok(enc) = open_nvenc_session(rt) else {
+            let Ok((enc, _profile, fn_list)) = open_nvenc_session(rt) else {
                 return NvencCodecSupport {
                     h264: false,
                     hevc: false,
                 };
             };
             let (Some(get_cnt), Some(get_guids)) = (
-                rt.fn_list.nv_enc_get_encode_guid_count,
-                rt.fn_list.nv_enc_get_encode_guids,
+                fn_list.nv_enc_get_encode_guid_count,
+                fn_list.nv_enc_get_encode_guids,
             ) else {
-                destroy_nvenc_session(rt, enc);
+                destroy_nvenc_session(&fn_list, enc);
                 return NvencCodecSupport {
                     h264: false,
                     hevc: false,
@@ -480,7 +512,7 @@ pub(crate) mod imp {
                     res.hevc = slice.contains(&NV_ENC_CODEC_HEVC_GUID);
                 }
             }
-            destroy_nvenc_session(rt, enc);
+            destroy_nvenc_session(&fn_list, enc);
             res
         });
         (sup.h264, sup.hevc)
@@ -560,7 +592,7 @@ pub(crate) mod imp {
     }
 
     struct MappedInputGuard<'a> {
-        rt: &'a NvencRuntime,
+        fn_list: &'a NvEncodeApiFunctionList,
         encoder: *mut c_void,
         mapped: *mut c_void,
     }
@@ -568,7 +600,7 @@ pub(crate) mod imp {
     impl Drop for MappedInputGuard<'_> {
         fn drop(&mut self) {
             if !self.mapped.is_null()
-                && let Some(unmap) = self.rt.fn_list.nv_enc_unmap_input_resource
+                && let Some(unmap) = self.fn_list.nv_enc_unmap_input_resource
             {
                 // SAFETY: `self.mapped` was produced by `nvEncMapInputResource` on `self.encoder`.
                 unsafe {
@@ -579,7 +611,7 @@ pub(crate) mod imp {
     }
 
     struct LockedBitstreamGuard<'a> {
-        rt: &'a NvencRuntime,
+        fn_list: &'a NvEncodeApiFunctionList,
         encoder: *mut c_void,
         bitstream_buf: *mut c_void,
         locked: bool,
@@ -588,7 +620,7 @@ pub(crate) mod imp {
     impl Drop for LockedBitstreamGuard<'_> {
         fn drop(&mut self) {
             if self.locked
-                && let Some(unlock) = self.rt.fn_list.nv_enc_unlock_bitstream
+                && let Some(unlock) = self.fn_list.nv_enc_unlock_bitstream
             {
                 // SAFETY: `self.bitstream_buf` is locked on `self.encoder`.
                 unsafe {
@@ -607,6 +639,8 @@ pub(crate) mod imp {
 
     pub(crate) struct NvEncEncoder {
         rt: &'static NvencRuntime,
+        profile: NvencApiProfile,
+        fn_list: NvEncodeApiFunctionList,
         encoder: *mut c_void,
         is_hevc: bool,
         stream_tag: &'static str,
@@ -622,6 +656,7 @@ pub(crate) mod imp {
         applied_bitrate_bps: u32,
         qp_bounds: Option<(u8, u8)>,
         applied_qp_bounds: Option<(u8, u8)>,
+        enhanced_rc: bool,
         last_rejected_reconfig: Option<NvEncReconfigKey>,
         encode_config: Box<NvEncConfig>,
         init_params: Box<NvEncInitializeParams>,
@@ -650,7 +685,7 @@ pub(crate) mod imp {
                 }
                 self.cu_stream = ptr::null_mut();
             }
-            destroy_nvenc_session(self.rt, self.encoder);
+            destroy_nvenc_session(&self.fn_list, self.encoder);
             self.encoder = ptr::null_mut();
         }
     }
@@ -663,14 +698,15 @@ pub(crate) mod imp {
         }
 
         fn query_cap(
-            rt: &NvencRuntime,
+            profile: NvencApiProfile,
+            fn_list: &NvEncodeApiFunctionList,
             encoder: *mut c_void,
             codec_guid: Guid,
             cap: u32,
         ) -> Option<i32> {
-            let get_caps = rt.fn_list.nv_enc_get_encode_caps?;
+            let get_caps = fn_list.nv_enc_get_encode_caps?;
             let mut param = NvEncCapsParam {
-                version: rt.profile.caps_param_ver(),
+                version: profile.caps_param_ver(),
                 caps_to_query: cap,
                 ..Default::default()
             };
@@ -690,9 +726,18 @@ pub(crate) mod imp {
             fps: u32,
             bitrate_bps: u32,
             qp_bounds: Option<(u8, u8)>,
+            enhanced_rc: bool,
             cfg: &mut NvEncConfig,
         ) {
-            apply_rc_and_codec_params(profile, is_hevc, fps, bitrate_bps, qp_bounds, cfg);
+            apply_rc_and_codec_params_ex(
+                profile,
+                is_hevc,
+                fps,
+                bitrate_bps,
+                qp_bounds,
+                enhanced_rc,
+                cfg,
+            );
         }
 
         fn allocate_io_resources(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -718,12 +763,11 @@ pub(crate) mod imp {
             self.cu_device_pitch = dev_pitch;
 
             let register_fn = self
-                .rt
                 .fn_list
                 .nv_enc_register_resource
                 .ok_or_else(|| "missing nvEncRegisterResource".to_owned())?;
             let mut reg = NvEncRegisterResource {
-                version: self.rt.profile.register_resource_ver(),
+                version: self.profile.register_resource_ver(),
                 resource_type: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
                 width: w,
                 height: h,
@@ -736,7 +780,7 @@ pub(crate) mod imp {
             // SAFETY: `dev_ptr` is a valid device allocation with pitch `dev_pitch`.
             let reg_st = unsafe { register_fn(self.encoder, &mut reg) };
             if reg_st != NV_ENC_SUCCESS || reg.registered_resource.is_null() {
-                let err_tail = nvenc_last_error(self.rt, self.encoder);
+                let err_tail = nvenc_last_error(&self.fn_list, self.encoder);
                 return Err(format!(
                     "nvEncRegisterResource({w}x{h}) failed: {} ({reg_st}) {err_tail}",
                     nvenc_status_name(reg_st)
@@ -745,18 +789,17 @@ pub(crate) mod imp {
             self.registered_resource = reg.registered_resource;
 
             let create_bs = self
-                .rt
                 .fn_list
                 .nv_enc_create_bitstream_buffer
                 .ok_or_else(|| "missing nvEncCreateBitstreamBuffer".to_owned())?;
             let mut bs = NvEncCreateBitstreamBuffer {
-                version: self.rt.profile.create_bitstream_buffer_ver(),
+                version: self.profile.create_bitstream_buffer_ver(),
                 ..Default::default()
             };
             // SAFETY: `self.encoder` is initialized.
             let bs_st = unsafe { create_bs(self.encoder, &mut bs) };
             if bs_st != NV_ENC_SUCCESS || bs.bitstream_buffer.is_null() {
-                let err_tail = nvenc_last_error(self.rt, self.encoder);
+                let err_tail = nvenc_last_error(&self.fn_list, self.encoder);
                 return Err(format!(
                     "nvEncCreateBitstreamBuffer failed: {} ({bs_st}) {err_tail}",
                     nvenc_status_name(bs_st)
@@ -774,7 +817,7 @@ pub(crate) mod imp {
         fn release_io_resources(&mut self) {
             if !self.encoder.is_null() {
                 if !self.bitstream_buffer.is_null()
-                    && let Some(destroy_bs) = self.rt.fn_list.nv_enc_destroy_bitstream_buffer
+                    && let Some(destroy_bs) = self.fn_list.nv_enc_destroy_bitstream_buffer
                 {
                     // SAFETY: `self.bitstream_buffer` belongs to `self.encoder`.
                     unsafe {
@@ -783,7 +826,7 @@ pub(crate) mod imp {
                     self.bitstream_buffer = ptr::null_mut();
                 }
                 if !self.registered_resource.is_null()
-                    && let Some(unreg) = self.rt.fn_list.nv_enc_unregister_resource
+                    && let Some(unreg) = self.fn_list.nv_enc_unregister_resource
                 {
                     // SAFETY: `self.registered_resource` belongs to `self.encoder`.
                     unsafe {
@@ -816,7 +859,7 @@ pub(crate) mod imp {
                 NV_ENC_CODEC_H264_GUID
             };
 
-            let encoder = open_nvenc_session(rt).map_err(|(st, msg)| {
+            let (encoder, profile, fn_list) = open_nvenc_session(rt).map_err(|(st, msg)| {
                 if is_session_limit_error(st) {
                     NvencInitError::SessionLimit(msg)
                 } else {
@@ -825,38 +868,39 @@ pub(crate) mod imp {
             })?;
 
             // Guard teardown if initialization fails partway through.
-            struct SessionCleanup<'a> {
-                rt: &'a NvencRuntime,
+            struct SessionCleanup {
+                fn_list: NvEncodeApiFunctionList,
                 encoder: *mut c_void,
                 armed: bool,
             }
-            impl Drop for SessionCleanup<'_> {
+            impl Drop for SessionCleanup {
                 fn drop(&mut self) {
                     if self.armed {
-                        destroy_nvenc_session(self.rt, self.encoder);
+                        destroy_nvenc_session(&self.fn_list, self.encoder);
                     }
                 }
             }
             let mut cleanup = SessionCleanup {
-                rt,
+                fn_list,
                 encoder,
                 armed: true,
             };
 
-            let caps_max_w = Self::query_cap(rt, encoder, codec_guid, NV_ENC_CAPS_WIDTH_MAX)
+            let caps_max_w = Self::query_cap(profile, &fn_list, encoder, codec_guid, NV_ENC_CAPS_WIDTH_MAX)
                 .filter(|&v| v > 0)
                 .map(|v| v as u32)
                 .unwrap_or(4096);
-            let caps_max_h = Self::query_cap(rt, encoder, codec_guid, NV_ENC_CAPS_HEIGHT_MAX)
+            let caps_max_h = Self::query_cap(profile, &fn_list, encoder, codec_guid, NV_ENC_CAPS_HEIGHT_MAX)
                 .filter(|&v| v > 0)
                 .map(|v| v as u32)
                 .unwrap_or(4096);
             let supports_dyn_res_change =
-                Self::query_cap(rt, encoder, codec_guid, NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE)
+                Self::query_cap(profile, &fn_list, encoder, codec_guid, NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE)
                     .unwrap_or(1)
                     != 0;
             let supports_dyn_bitrate_change = Self::query_cap(
-                rt,
+                profile,
+                &fn_list,
                 encoder,
                 codec_guid,
                 NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
@@ -867,59 +911,76 @@ pub(crate) mod imp {
             let max_encode_w = even_w.max(2560).min(caps_max_w);
             let max_encode_h = even_h.max(1440).min(caps_max_h);
 
-            let mut preset_cfg = NvEncPresetConfig::new_for_profile(rt.profile);
+            let mut preset_cfg = NvEncPresetConfig::new_for_profile(profile);
             let mut ex_err: Option<String> = None;
+            let preferred_preset_guid = select_nvenc_realtime_preset_for_effort(
+                even_w,
+                even_h,
+                eff_fps,
+                params.high_compression,
+            );
+            let mut enhanced_rc = params.high_compression;
             let (chosen_preset_guid, chosen_tuning_info) =
-                if let Some(get_ex) = rt.fn_list.nv_enc_get_encode_preset_config_ex {
-                    // SAFETY: Both `preset_cfg.version` and nested `preset_cfg.preset_cfg.version`
-                    // are initialized for the negotiated API profile.
-                    let st = unsafe {
-                        get_ex(
-                            encoder,
-                            codec_guid,
-                            NV_ENC_PRESET_P1_GUID,
-                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                            &mut preset_cfg,
-                        )
-                    };
-                    if st == NV_ENC_SUCCESS {
-                        (NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY)
+                if let Some(get_ex) = fn_list.nv_enc_get_encode_preset_config_ex {
+                    let mut picked = None;
+                    let preset_candidates: &[Guid] = if !params.high_compression
+                        || preferred_preset_guid == NV_ENC_PRESET_P1_GUID
+                    {
+                        &[NV_ENC_PRESET_P1_GUID]
                     } else {
-                        let err_tail = nvenc_last_error(rt, encoder);
+                        &[preferred_preset_guid, NV_ENC_PRESET_P1_GUID]
+                    };
+                    for &cand in preset_candidates {
+                        preset_cfg = NvEncPresetConfig::new_for_profile(profile);
+                        // SAFETY: Both `preset_cfg.version` and nested `preset_cfg.preset_cfg.version`
+                        // are initialized for the negotiated API profile.
+                        let st = unsafe {
+                            get_ex(
+                                encoder,
+                                codec_guid,
+                                cand,
+                                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                                &mut preset_cfg,
+                            )
+                        };
+                        if st == NV_ENC_SUCCESS {
+                            picked = Some((cand, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY));
+                            break;
+                        }
+                        let err_tail = nvenc_last_error(&fn_list, encoder);
                         let msg = format!(
-                            "nvEncGetEncodePresetConfigEx(v{}, P1, ULL) failed: {} ({st}) {err_tail}",
-                            rt.profile.label(),
+                            "nvEncGetEncodePresetConfigEx(v{}, ULL) failed: {} ({st}) {err_tail}",
+                            profile.label(),
                             nvenc_status_name(st)
                         );
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
                             "video.encoder",
-                            &format!("{msg}; attempting legacy preset fallback"),
+                            &format!("{msg}; attempting preset fallback"),
                         );
                         ex_err = Some(msg);
-                        (NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_TUNING_INFO_UNDEFINED)
                     }
+                    picked.unwrap_or((NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_TUNING_INFO_UNDEFINED))
                 } else {
                     (NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_TUNING_INFO_UNDEFINED)
                 };
 
-            if chosen_preset_guid != NV_ENC_PRESET_P1_GUID {
-                let get_legacy = rt
-                    .fn_list
+            if chosen_tuning_info == NV_ENC_TUNING_INFO_UNDEFINED {
+                let get_legacy = fn_list
                     .nv_enc_get_encode_preset_config
                     .ok_or_else(|| {
                         NvencInitError::Permanent(ex_err.clone().unwrap_or_else(|| {
                             "missing nvEncGetEncodePresetConfig in NVENC function list".into()
                         }))
                     })?;
-                preset_cfg = NvEncPresetConfig::new_for_profile(rt.profile);
+                preset_cfg = NvEncPresetConfig::new_for_profile(profile);
                 // SAFETY: Legacy fallback preset query without `tuningInfo`; nested
                 // `preset_cfg.preset_cfg.version` is initialized.
                 let st = unsafe {
                     get_legacy(encoder, codec_guid, chosen_preset_guid, &mut preset_cfg)
                 };
                 if st != NV_ENC_SUCCESS {
-                    let err_tail = nvenc_last_error(rt, encoder);
+                    let err_tail = nvenc_last_error(&fn_list, encoder);
                     let legacy_msg = format!(
                         "nvEncGetEncodePresetConfig(LOW_LATENCY_HP) failed: {} ({st}) {err_tail}",
                         nvenc_status_name(st)
@@ -934,16 +995,17 @@ pub(crate) mod imp {
 
             let mut encode_config = Box::new(preset_cfg.preset_cfg);
             Self::apply_rc_and_codec_params(
-                rt.profile,
+                profile,
                 params.prefer_hevc,
                 eff_fps,
                 eff_bps,
                 params.qp_bounds,
+                enhanced_rc,
                 &mut encode_config,
             );
 
             let mut init_params = Box::new(NvEncInitializeParams::new_cuda(
-                rt.profile,
+                profile,
                 codec_guid,
                 chosen_preset_guid,
                 chosen_tuning_info,
@@ -955,13 +1017,50 @@ pub(crate) mod imp {
                 &raw mut *encode_config,
             ));
 
-            let init_fn = rt.fn_list.nv_enc_initialize_encoder.ok_or_else(|| {
+            let init_fn = fn_list.nv_enc_initialize_encoder.ok_or_else(|| {
                 NvencInitError::Permanent("missing nvEncInitializeEncoder".into())
             })?;
             // SAFETY: `init_params` and `encode_config` stay valid and pinned in `Box` for the call.
-            let init_st = unsafe { init_fn(encoder, &mut *init_params) };
+            let mut init_st = unsafe { init_fn(encoder, &mut *init_params) };
+            if (init_st == NV_ENC_ERR_UNSUPPORTED_PARAM || init_st == NV_ENC_ERR_INVALID_PARAM)
+                && enhanced_rc
+            {
+                enhanced_rc = false;
+                if chosen_tuning_info == NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
+                    && chosen_preset_guid != NV_ENC_PRESET_P1_GUID
+                    && let Some(get_ex) = fn_list.nv_enc_get_encode_preset_config_ex
+                {
+                    let mut fb_cfg = NvEncPresetConfig::new_for_profile(profile);
+                    // SAFETY: Fallback preset query on older Maxwell/Pascal drivers.
+                    if unsafe {
+                        get_ex(
+                            encoder,
+                            codec_guid,
+                            NV_ENC_PRESET_P1_GUID,
+                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                            &mut fb_cfg,
+                        )
+                    } == NV_ENC_SUCCESS
+                    {
+                        *encode_config = fb_cfg.preset_cfg;
+                        init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
+                    }
+                }
+                Self::apply_rc_and_codec_params(
+                    profile,
+                    params.prefer_hevc,
+                    eff_fps,
+                    eff_bps,
+                    params.qp_bounds,
+                    false,
+                    &mut encode_config,
+                );
+                init_params.encode_config = &raw mut *encode_config;
+                // SAFETY: Retry init with fallback preset and enhanced_rc disabled.
+                init_st = unsafe { init_fn(encoder, &mut *init_params) };
+            }
             if init_st != NV_ENC_SUCCESS {
-                let err_tail = nvenc_last_error(rt, encoder);
+                let err_tail = nvenc_last_error(&fn_list, encoder);
                 let msg = format!(
                     "nvEncInitializeEncoder({even_w}x{even_h}, hevc={}) failed: {} ({init_st}) {err_tail}",
                     params.prefer_hevc,
@@ -983,7 +1082,7 @@ pub(crate) mod imp {
                 )));
             }
 
-            let io_stream_bound = if let Some(set_streams) = rt.fn_list.nv_enc_set_io_cuda_streams {
+            let io_stream_bound = if let Some(set_streams) = fn_list.nv_enc_set_io_cuda_streams {
                 let mut in_stream = cu_stream;
                 let mut out_stream = cu_stream;
                 // SAFETY: Binds our CUDA stream to NVENC input/output synchronization.
@@ -1003,6 +1102,8 @@ pub(crate) mod imp {
             cleanup.armed = false;
             let mut inst = Self {
                 rt,
+                profile,
+                fn_list,
                 encoder,
                 is_hevc: params.prefer_hevc,
                 stream_tag: params.stream_tag,
@@ -1018,6 +1119,7 @@ pub(crate) mod imp {
                 applied_bitrate_bps: eff_bps,
                 qp_bounds: params.qp_bounds,
                 applied_qp_bounds: params.qp_bounds,
+                enhanced_rc,
                 last_rejected_reconfig: None,
                 encode_config,
                 init_params,
@@ -1041,7 +1143,7 @@ pub(crate) mod imp {
                 &format!(
                     "Linux in-process NVENC initialized: tag={} api=v{} hevc={} size={}x{} max={}x{} fps={} bps={} pinned={} io_stream={}",
                     inst.stream_tag,
-                    rt.profile.label(),
+                    inst.profile.label(),
                     inst.is_hevc,
                     even_w,
                     even_h,
@@ -1099,11 +1201,12 @@ pub(crate) mod imp {
             );
 
             Self::apply_rc_and_codec_params(
-                self.rt.profile,
+                self.profile,
                 self.is_hevc,
                 target_fps,
                 target_bps,
                 self.qp_bounds,
+                self.enhanced_rc,
                 &mut self.encode_config,
             );
             self.init_params.encode_width = self.width;
@@ -1121,7 +1224,7 @@ pub(crate) mod imp {
                 0
             };
             let mut reconfig = NvEncReconfigureParams {
-                version: self.rt.profile.reconfig_params_ver(),
+                version: self.profile.reconfig_params_ver(),
                 re_init_encode_params: *self.init_params,
                 flags,
                 ..Default::default()
@@ -1137,11 +1240,12 @@ pub(crate) mod imp {
                 // Some NVIDIA drivers reject live `frameRateNum` updates without reset; apply
                 // bitrate/QP seamlessly while keeping the already-initialized frame rate.
                 Self::apply_rc_and_codec_params(
-                    self.rt.profile,
+                    self.profile,
                     self.is_hevc,
                     self.applied_fps,
                     target_bps,
                     self.qp_bounds,
+                    self.enhanced_rc,
                     &mut self.encode_config,
                 );
                 self.init_params.frame_rate_num = self.applied_fps;
@@ -1163,11 +1267,12 @@ pub(crate) mod imp {
                     // Minor FPS/bitrate/QP tweak rejected seamlessly: restore cached params and
                     // memoize this rejected tuple so we do not re-issue failing driver ioctls per frame.
                     Self::apply_rc_and_codec_params(
-                        self.rt.profile,
+                        self.profile,
                         self.is_hevc,
                         self.applied_fps,
                         self.applied_bitrate_bps,
                         self.applied_qp_bounds,
+                        self.enhanced_rc,
                         &mut self.encode_config,
                     );
                     self.init_params.frame_rate_num = self.applied_fps;
@@ -1177,7 +1282,7 @@ pub(crate) mod imp {
                 }
             }
             if st != NV_ENC_SUCCESS {
-                let err_tail = nvenc_last_error(self.rt, self.encoder);
+                let err_tail = nvenc_last_error(&self.fn_list, self.encoder);
                 return Err(format!(
                     "nvEncReconfigureEncoder failed: {} ({st}) {err_tail}",
                     nvenc_status_name(st)
@@ -1286,38 +1391,36 @@ pub(crate) mod imp {
             }
 
             let map_fn = self
-                .rt
                 .fn_list
                 .nv_enc_map_input_resource
                 .ok_or_else(|| "missing nvEncMapInputResource".to_owned())?;
             let mut map_res = NvEncMapInputResource {
-                version: self.rt.profile.map_input_resource_ver(),
+                version: self.profile.map_input_resource_ver(),
                 registered_resource: self.registered_resource,
                 ..Default::default()
             };
             // SAFETY: `self.registered_resource` is a valid registered CUDA device pointer resource.
             let map_st = unsafe { map_fn(self.encoder, &mut map_res) };
             if map_st != NV_ENC_SUCCESS || map_res.mapped_resource.is_null() {
-                let err_tail = nvenc_last_error(self.rt, self.encoder);
+                let err_tail = nvenc_last_error(&self.fn_list, self.encoder);
                 return Err(format!(
                     "nvEncMapInputResource failed: {} ({map_st}) {err_tail}",
                     nvenc_status_name(map_st)
                 ));
             }
             let _map_guard = MappedInputGuard {
-                rt: self.rt,
+                fn_list: &self.fn_list,
                 encoder: self.encoder,
                 mapped: map_res.mapped_resource,
             };
 
             let encode_fn = self
-                .rt
                 .fn_list
                 .nv_enc_encode_picture
                 .ok_or_else(|| "missing nvEncEncodePicture".to_owned())?;
             let is_idr_req = force_keyframe || self.frame_idx == 0;
             let mut pic_params = NvEncPicParams {
-                version: self.rt.profile.pic_params_ver(),
+                version: self.profile.pic_params_ver(),
                 input_width: self.width,
                 input_height: self.height,
                 input_pitch: self.cu_device_pitch as u32,
@@ -1345,7 +1448,7 @@ pub(crate) mod imp {
                 return Ok((Vec::new(), false, self.width, self.height));
             }
             if enc_st != NV_ENC_SUCCESS {
-                let err_tail = nvenc_last_error(self.rt, self.encoder);
+                let err_tail = nvenc_last_error(&self.fn_list, self.encoder);
                 return Err(format!(
                     "nvEncEncodePicture failed: {} ({enc_st}) {err_tail}",
                     nvenc_status_name(enc_st)
@@ -1354,26 +1457,25 @@ pub(crate) mod imp {
             self.frame_idx = self.frame_idx.wrapping_add(1);
 
             let lock_fn = self
-                .rt
                 .fn_list
                 .nv_enc_lock_bitstream
                 .ok_or_else(|| "missing nvEncLockBitstream".to_owned())?;
             let mut lock_bs = NvEncLockBitstream {
-                version: self.rt.profile.lock_bitstream_ver(),
+                version: self.profile.lock_bitstream_ver(),
                 output_bitstream: self.bitstream_buffer,
                 ..Default::default()
             };
             // SAFETY: `self.bitstream_buffer` holds the synchronously encoded frame output.
             let lock_st = unsafe { lock_fn(self.encoder, &mut lock_bs) };
             if lock_st != NV_ENC_SUCCESS {
-                let err_tail = nvenc_last_error(self.rt, self.encoder);
+                let err_tail = nvenc_last_error(&self.fn_list, self.encoder);
                 return Err(format!(
                     "nvEncLockBitstream failed: {} ({lock_st}) {err_tail}",
                     nvenc_status_name(lock_st)
                 ));
             }
             let _lock_guard = LockedBitstreamGuard {
-                rt: self.rt,
+                fn_list: &self.fn_list,
                 encoder: self.encoder,
                 bitstream_buf: self.bitstream_buffer,
                 locked: true,
@@ -1449,12 +1551,21 @@ pub(crate) mod imp {
                     kuku_proto::VideoFrameCodec::H264AnnexB
                 },
                 stream_tag: self.stream_tag,
+                high_compression: self.enhanced_rc,
             };
             let rebuilt = Self::new_with_runtime(self.rt, &params)
                 .map_err(|e| e.message().to_owned())?;
             *self = rebuilt;
             Ok(())
         }
+    }
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
+pub(crate) fn nvenc_session_profiles(preferred: NvencApiProfile) -> &'static [NvencApiProfile] {
+    match preferred {
+        NvencApiProfile::V12_0 => &[NvencApiProfile::V12_0, NvencApiProfile::V11_1],
+        NvencApiProfile::V11_1 => &[NvencApiProfile::V11_1],
     }
 }
 
@@ -1465,7 +1576,19 @@ mod tests {
         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NvEncInitializeParams, NvEncPresetConfig,
         NvencApiProfile,
     };
-    use super::apply_rc_and_codec_params;
+    use super::{apply_rc_and_codec_params, nvenc_session_profiles};
+
+    #[test]
+    fn nvenc_session_profiles_falls_back_from_v12_0_to_v11_1() {
+        assert_eq!(
+            nvenc_session_profiles(NvencApiProfile::V12_0),
+            &[NvencApiProfile::V12_0, NvencApiProfile::V11_1]
+        );
+        assert_eq!(
+            nvenc_session_profiles(NvencApiProfile::V11_1),
+            &[NvencApiProfile::V11_1]
+        );
+    }
 
     #[test]
     fn nvenc_preset_init_and_rc_builder_populate_expected_driver_fields() {

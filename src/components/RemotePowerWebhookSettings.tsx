@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Webhook } from "lucide-react";
+import { ChevronDown, ChevronRight, Lock, Webhook } from "lucide-react";
 import type { ConnectedHostView, MeshNodeSummary } from "../types/remote";
 import {
   DEVICE_META_SYNC_EVENT,
@@ -12,6 +12,8 @@ import {
 import { PowerWebhookModal } from "./PowerWebhookModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 
 export interface RemotePowerWebhookSettingsProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -20,6 +22,18 @@ export interface RemotePowerWebhookSettingsProps {
   selfDeviceId?: string | null;
   onShowToast?: (msg: string) => void;
   hasHostWolAbove?: boolean;
+  accountSignedIn?: boolean;
+  isTemporaryAccount?: boolean;
+  powerWebhookSyncEnabled?: boolean;
+  powerWebhookSyncNeedsUnlock?: boolean;
+  hasCloudPowerWebhookEnvelope?: boolean;
+  hasSyncPassphrase?: boolean;
+  onUpdatePowerWebhookCloudSync?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+  }) => Promise<boolean>;
+  onUnlockPowerWebhookCloudSync?: (passphrase: string) => Promise<boolean>;
 }
 
 export function RemotePowerWebhookSettings({
@@ -29,9 +43,19 @@ export function RemotePowerWebhookSettings({
   selfDeviceId,
   onShowToast,
   hasHostWolAbove = false,
+  accountSignedIn = false,
+  isTemporaryAccount = false,
+  powerWebhookSyncEnabled = false,
+  powerWebhookSyncNeedsUnlock = false,
+  hasCloudPowerWebhookEnvelope = false,
+  hasSyncPassphrase = false,
+  onUpdatePowerWebhookCloudSync,
+  onUnlockPowerWebhookCloudSync,
 }: RemotePowerWebhookSettingsProps) {
   const [expanded, setExpanded] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [syncPassInput, setSyncPassInput] = useState("");
+  const [syncBusy, setSyncBusy] = useState(false);
   const [modalTarget, setModalTarget] = useState<{
     deviceId: string;
     displayName: string;
@@ -136,6 +160,132 @@ export function RemotePowerWebhookSettings({
           <p style={{ margin: 0, fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
             {t("powerWebhook.settingsSectionDesc")}
           </p>
+
+          {accountSignedIn && !isTemporaryAccount && onUpdatePowerWebhookCloudSync && (
+            <div className="grid gap-2.5 rounded-lg border bg-muted/20 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Lock className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                  <span className="font-semibold text-foreground">
+                    {t("powerWebhook.syncCardTitle")}
+                  </span>
+                  <Badge
+                    variant={
+                      powerWebhookSyncNeedsUnlock
+                        ? "destructive"
+                        : powerWebhookSyncEnabled
+                        ? "default"
+                        : "secondary"
+                    }
+                    className="px-1.5 py-0 text-[10px]"
+                  >
+                    {powerWebhookSyncNeedsUnlock
+                      ? t("powerWebhook.syncStatusLocked")
+                      : powerWebhookSyncEnabled
+                      ? t("powerWebhook.syncStatusEnabled")
+                      : t("powerWebhook.syncStatusLocalOnly")}
+                  </Badge>
+                </div>
+                <Switch
+                  checked={powerWebhookSyncEnabled}
+                  disabled={syncBusy}
+                  onCheckedChange={(next) => {
+                    if (!next) {
+                      setSyncBusy(true);
+                      void onUpdatePowerWebhookCloudSync({ enabled: false }).finally(() =>
+                        setSyncBusy(false)
+                      );
+                      return;
+                    }
+                    if (hasSyncPassphrase && !powerWebhookSyncNeedsUnlock) {
+                      setSyncBusy(true);
+                      void onUpdatePowerWebhookCloudSync({ enabled: true }).finally(() =>
+                        setSyncBusy(false)
+                      );
+                      return;
+                    }
+                    if (syncPassInput.trim().length >= 6) {
+                      setSyncBusy(true);
+                      void onUpdatePowerWebhookCloudSync({
+                        enabled: true,
+                        passphrase: syncPassInput.trim(),
+                      })
+                        .then((ok) => {
+                          if (ok) setSyncPassInput("");
+                        })
+                        .finally(() => setSyncBusy(false));
+                    } else if (onShowToast) {
+                      onShowToast(t("powerWebhook.syncPassphraseTooShort"));
+                    }
+                  }}
+                />
+              </div>
+              <p className="m-0 text-[11px] leading-relaxed text-muted-foreground">
+                {t("powerWebhook.syncCardDesc")}
+              </p>
+              {(powerWebhookSyncNeedsUnlock || !hasSyncPassphrase) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    className="h-8 min-w-[180px] flex-1 text-xs"
+                    placeholder={
+                      powerWebhookSyncNeedsUnlock
+                        ? t("powerWebhook.syncUnlockPlaceholder")
+                        : t("powerWebhook.syncPassphrasePlaceholder")
+                    }
+                    value={syncPassInput}
+                    onChange={(e) => setSyncPassInput(e.target.value)}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-8 px-3 text-xs"
+                    disabled={syncBusy || !syncPassInput.trim()}
+                    onClick={() => {
+                      setSyncBusy(true);
+                      const action =
+                        powerWebhookSyncNeedsUnlock && onUnlockPowerWebhookCloudSync
+                          ? onUnlockPowerWebhookCloudSync(syncPassInput.trim())
+                          : onUpdatePowerWebhookCloudSync({
+                              enabled: true,
+                              passphrase: syncPassInput.trim(),
+                            });
+                      void action
+                        .then((ok) => {
+                          if (ok) setSyncPassInput("");
+                        })
+                        .finally(() => setSyncBusy(false));
+                    }}
+                  >
+                    {powerWebhookSyncNeedsUnlock
+                      ? t("powerWebhook.syncUnlockBtn")
+                      : t("powerWebhook.syncEnableBtn")}
+                  </Button>
+                </div>
+              )}
+              {hasCloudPowerWebhookEnvelope && (
+                <div className="flex items-center justify-end">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-[11px] text-destructive hover:text-destructive"
+                    disabled={syncBusy}
+                    onClick={() => {
+                      setSyncBusy(true);
+                      void onUpdatePowerWebhookCloudSync({
+                        enabled: false,
+                        wipeCloudCopy: true,
+                      }).finally(() => setSyncBusy(false));
+                    }}
+                  >
+                    {t("powerWebhook.syncWipeBtn")}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
 
           {targets.length === 0 ? (
             <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-2.5 text-xs text-muted-foreground">

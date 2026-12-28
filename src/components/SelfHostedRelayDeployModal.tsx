@@ -12,6 +12,7 @@ import {
   copyTextSafe,
   isWebControllerRuntime,
   pasteTextSafe,
+  remoteApi,
 } from "../api/remote";
 import { normalizeLocaleCode } from "../i18n/localeUtils";
 import type {
@@ -27,6 +28,7 @@ import {
   isEncryptedRelayBundleCode,
   isRelayBundleCode,
 } from "../utils/relayNodeCode";
+import { buildWsUrlFromHostAndPort as buildRelayWsUrl } from "../utils/relayUrl";
 
 export type RelayDeployMode = "systemd" | "docker" | "upgrade" | "uninstall";
 export type RelayDockerFlavor = "script" | "compose";
@@ -68,37 +70,13 @@ function generateRandomRelayKey(): string {
 }
 
 export function buildWsUrlFromHostAndPort(rawHost: string, port: number): string {
-  const trimmed = rawHost.trim().replace(/\/+$/, "");
-  if (!trimmed) return "";
   const defaultScheme =
     isWebControllerRuntime() &&
     typeof window !== "undefined" &&
     window.location.protocol === "https:"
       ? "wss"
       : "ws";
-
-  const schemeMatch = /^(wss?|https?):\/\/(.+)$/i.exec(trimmed);
-  if (schemeMatch) {
-    const rawScheme = schemeMatch[1].toLowerCase();
-    const wsScheme = rawScheme === "https" || rawScheme === "wss" ? "wss" : "ws";
-    const rest = schemeMatch[2].replace(/\/.*$/, "").trim();
-    if (!rest) return "";
-    const hasPort = /:[0-9]{1,5}$/.test(rest) && (!rest.includes("[") || /\]:[0-9]{1,5}$/.test(rest));
-    return hasPort ? `${wsScheme}://${rest}` : `${wsScheme}://${rest}:${port}`;
-  }
-
-  const hostOnly = trimmed.replace(/\/.*$/, "").trim();
-  if (!hostOnly) return "";
-  const colonCount = (hostOnly.match(/:/g) ?? []).length;
-  if (colonCount > 1 && !hostOnly.startsWith("[")) {
-    return `${defaultScheme}://[${hostOnly}]:${port}`;
-  }
-  const hasExplicitPort =
-    /:[0-9]{1,5}$/.test(hostOnly) &&
-    (!hostOnly.startsWith("[") || /\]:[0-9]{1,5}$/.test(hostOnly));
-  return hasExplicitPort
-    ? `${defaultScheme}://${hostOnly}`
-    : `${defaultScheme}://${hostOnly}:${port}`;
+  return buildRelayWsUrl(rawHost, port, defaultScheme);
 }
 
 function formatRelayCodeDecodeError(
@@ -313,20 +291,23 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
       </CollapsibleTrigger>
       <CollapsibleContent forceMount className="ku-node-tools">
         <div className="flex min-w-0 flex-wrap items-center justify-between">
-        <a
-          href="https://github.com/kukuvm/kuku-relay"
-          target="_blank"
-          rel="noopener noreferrer"
+        <button
+          type="button"
+          onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
           style={{
             fontSize: 11,
             fontWeight: 600,
             color: "var(--accent)",
+            background: "transparent",
+            border: "none",
+            padding: 0,
+            cursor: "pointer",
             textDecoration: "none",
             fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
           }}
         >
           github.com/kukuvm/kuku-relay ↗
-        </a>
+        </button>
       </div>
 
       <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>

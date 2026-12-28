@@ -15,13 +15,13 @@ use std::ffi::{CString, c_char, c_int, c_void};
 #[cfg(target_os = "linux")]
 use std::ptr;
 #[cfg(any(target_os = "linux", test))]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicI32;
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Condvar, OnceLock};
+use std::sync::{Arc, Condvar};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ use super::drm_uapi::{
 #[cfg(target_os = "linux")]
 use super::egl_detile::{
     CursorOverlayDesc, DmaBufDesc, blend_rgba_cursor_scaled, detile_dmabuf_to_rgba,
-    is_egl_detile_available, query_supported_dmabuf_modifiers,
+    is_egl_detile_available, last_egl_vendor, query_supported_dmabuf_modifiers,
 };
 #[cfg(any(target_os = "linux", test))]
 use super::pipewire_dl::NegotiatedVideoFormat;
@@ -61,7 +61,7 @@ use super::pipewire_dl::{
 use super::portal_dbus::PortalStreamInfo;
 #[cfg(target_os = "linux")]
 use super::portal_dbus::{
-    PORTAL_CURSOR_METADATA, PortalNegotiatedSession, PortalSessionKind,
+    PORTAL_CURSOR_EMBEDDED, PORTAL_CURSOR_METADATA, PortalNegotiatedSession, PortalSessionKind,
     open_portal_session_blocking,
 };
 #[cfg(target_os = "linux")]
@@ -100,6 +100,7 @@ pub fn portal_streams_to_monitors(streams: &[PortalStreamInfo]) -> Vec<DesktopMo
 #[cfg(target_os = "linux")]
 #[derive(Clone, Default)]
 struct CachedCursorBitmap {
+    cursor_id: u32,
     x: i32,
     y: i32,
     hot_x: i32,
@@ -107,7 +108,22 @@ struct CachedCursorBitmap {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    bitmap_hash: u64,
+    cached_key: Option<(u32, i32, i32, u32, u32, u64)>,
+    cached_shape: Option<kuku_proto::CursorShapeSync>,
     visible: bool,
+    has_meta: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -373,6 +389,30 @@ pub enum PortalCaptureOutcome {
 }
 
 #[cfg(target_os = "linux")]
+struct CachedMemFdMap {
+    ptr: *mut c_void,
+    map_len: usize,
+    delta: usize,
+    fd: i32,
+    raw_off: usize,
+    maxsize: usize,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for CachedMemFdMap {}
+
+#[cfg(target_os = "linux")]
+impl Drop for CachedMemFdMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.ptr != libc::MAP_FAILED && self.map_len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.map_len);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct StreamCallbackCtx {
     lib: &'static PipeWireLib,
     node_id: u32,
@@ -397,12 +437,47 @@ struct StreamCallbackCtx {
     first_frame_logged: AtomicBool,
     stream_broken: AtomicBool,
     scratch: Mutex<Vec<u8>>,
+    memfd_cache: Mutex<HashMap<usize, CachedMemFdMap>>,
 }
 
 #[cfg(target_os = "linux")]
 unsafe impl Send for StreamCallbackCtx {}
 #[cfg(target_os = "linux")]
 unsafe impl Sync for StreamCallbackCtx {}
+
+#[cfg(target_os = "linux")]
+fn env_force_pw_shm() -> bool {
+    std::env::var("KUKU_PW_FORCE_SHM").ok().is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn spa_data_type_label(data_type: u32) -> &'static str {
+    match data_type {
+        SPA_DATA_DMABUF => "DMABUF",
+        SPA_DATA_MEMFD => "MemFd",
+        SPA_DATA_MEMPTR => "MemPtr",
+        _ => "unknown",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_drm_fourcc(fourcc: u32) -> String {
+    let bytes = fourcc.to_le_bytes();
+    let chars: String = bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() {
+                b as char
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    format!("{chars}(0x{fourcc:08x})")
+}
 
 #[cfg(target_os = "linux")]
 fn spa_format_to_drm_fourcc(spa_fmt: u32) -> u32 {
@@ -443,12 +518,16 @@ fn copy_raw_pixels_to_rgba(
                 for y in 0..h {
                     let srow = &src[y * src_stride..y * src_stride + dst_stride];
                     let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-                    for i in 0..w {
-                        let o = i * 4;
-                        drow[o] = srow[o + 2];
-                        drow[o + 1] = srow[o + 1];
-                        drow[o + 2] = srow[o];
-                        drow[o + 3] = srow[o + 3];
+                    for (sp, dp) in srow
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(drow.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = sp[3];
                     }
                 }
             } else {
@@ -461,18 +540,28 @@ fn copy_raw_pixels_to_rgba(
             true
         }
         SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => {
-            for y in 0..h {
-                let srow = &src[y * src_stride..y * src_stride + dst_stride];
-                let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-                if keep_alpha && spa_fmt == SPA_VIDEO_FORMAT_RGBA {
-                    drow.copy_from_slice(srow);
+            if keep_alpha && spa_fmt == SPA_VIDEO_FORMAT_RGBA {
+                if src_stride == dst_stride {
+                    dst[..dst_stride * h].copy_from_slice(&src[..dst_stride * h]);
                 } else {
-                    for i in 0..w {
-                        let o = i * 4;
-                        drow[o] = srow[o];
-                        drow[o + 1] = srow[o + 1];
-                        drow[o + 2] = srow[o + 2];
-                        drow[o + 3] = 255;
+                    for y in 0..h {
+                        let srow = &src[y * src_stride..y * src_stride + dst_stride];
+                        let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+                        drow.copy_from_slice(srow);
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    let srow = &src[y * src_stride..y * src_stride + dst_stride];
+                    let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+                    for (sp, dp) in srow
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(drow.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        let word = u32::from_ne_bytes(*sp) | u32::from_ne_bytes([0, 0, 0, 0xFF]);
+                        *dp = word.to_ne_bytes();
                     }
                 }
             }
@@ -699,12 +788,23 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
             {
                 let cur = unsafe { *(m.data.cast::<SpaMetaCursor>()) };
                 if let Ok(mut cg) = ctx.cursor_cache.lock() {
+                    cg.has_meta = true;
                     if cur.id == 0 {
+                        cg.cursor_id = 0;
                         cg.visible = false;
                         cg.width = 0;
                         cg.height = 0;
                         cg.rgba.clear();
+                        cg.bitmap_hash = 0;
+                        cg.cached_key = None;
+                        cg.cached_shape = Some(kuku_proto::CursorShapeSync {
+                            shape: kuku_proto::CursorShapeKind::Hidden,
+                            visible: false,
+                            hot_x: 0,
+                            hot_y: 0,
+                        });
                     } else {
+                        cg.cursor_id = cur.id;
                         cg.visible = true;
                         cg.x = cur.position.x;
                         cg.y = cur.position.y;
@@ -725,6 +825,9 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                                 cg.width = 0;
                                 cg.height = 0;
                                 cg.rgba.clear();
+                                cg.bitmap_hash = 0;
+                                cg.cached_key = None;
+                                cg.cached_shape = None;
                             } else if bw <= 512 && bh <= 512 && bmp.stride > 0 {
                                 let px_off =
                                     (cur.bitmap_offset as usize).saturating_add(bmp.offset as usize);
@@ -747,6 +850,7 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                                         true,
                                         &mut bmp_rgba,
                                     ) {
+                                        cg.bitmap_hash = fnv1a_64_bytes(&bmp_rgba);
                                         cg.width = bw;
                                         cg.height = bh;
                                         cg.rgba = bmp_rgba;
@@ -755,6 +859,26 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                             }
                         }
                         if cg.visible && cg.width > 0 && cg.height > 0 {
+                            let cache_key = (
+                                cg.cursor_id,
+                                cg.hot_x,
+                                cg.hot_y,
+                                cg.width,
+                                cg.height,
+                                cg.bitmap_hash,
+                            );
+                            if cg.cached_key != Some(cache_key) {
+                                let sync = classify_portal_cursor_rgba(
+                                    true,
+                                    cg.width,
+                                    cg.height,
+                                    cg.hot_x,
+                                    cg.hot_y,
+                                    &cg.rgba,
+                                );
+                                cg.cached_key = Some(cache_key);
+                                cg.cached_shape = Some(sync);
+                            }
                             cursor_snapshot = Some(cg.clone());
                         }
                     }
@@ -828,25 +952,55 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                         converted_dims = Some((fmt.width, fmt.height));
                     }
                 } else {
-                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+                    let buf_key = latest_buf as usize;
                     let raw_off = d0.mapoffset as usize;
-                    let aligned_off = raw_off & !(page_size - 1);
-                    let delta = raw_off - aligned_off;
-                    let map_len = delta.saturating_add(d0.maxsize as usize);
-                    let ptr = unsafe {
-                        libc::mmap(
-                            ptr::null_mut(),
-                            map_len,
-                            libc::PROT_READ,
-                            libc::MAP_SHARED,
-                            d0.fd as c_int,
-                            aligned_off as libc::off_t,
-                        )
-                    };
-                    if ptr != libc::MAP_FAILED {
-                        let mapped =
-                            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) };
-                        let start = delta.saturating_add(chunk_offset);
+                    let maxsize = d0.maxsize as usize;
+                    let fd = d0.fd as c_int;
+                    let mut cache = ctx.memfd_cache.lock().ok();
+                    let cache_hit = cache.as_ref().and_then(|m| m.get(&buf_key)).is_some_and(
+                        |entry| {
+                            entry.fd == fd
+                                && entry.raw_off == raw_off
+                                && entry.maxsize == maxsize
+                        },
+                    );
+                    if !cache_hit && let Some(ref mut m) = cache {
+                        let page_size =
+                            unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+                        let aligned_off = raw_off & !(page_size - 1);
+                        let delta = raw_off - aligned_off;
+                        let map_len = delta.saturating_add(maxsize);
+                        let ptr = unsafe {
+                            libc::mmap(
+                                ptr::null_mut(),
+                                map_len,
+                                libc::PROT_READ,
+                                libc::MAP_SHARED,
+                                fd,
+                                aligned_off as libc::off_t,
+                            )
+                        };
+                        if ptr != libc::MAP_FAILED {
+                            m.insert(
+                                buf_key,
+                                CachedMemFdMap {
+                                    ptr,
+                                    map_len,
+                                    delta,
+                                    fd,
+                                    raw_off,
+                                    maxsize,
+                                },
+                            );
+                        } else {
+                            m.remove(&buf_key);
+                        }
+                    }
+                    if let Some(entry) = cache.as_ref().and_then(|m| m.get(&buf_key)) {
+                        let mapped = unsafe {
+                            std::slice::from_raw_parts(entry.ptr.cast::<u8>(), entry.map_len)
+                        };
+                        let start = entry.delta.saturating_add(chunk_offset);
                         if start < mapped.len()
                             && copy_raw_pixels_to_rgba(
                                 fmt.spa_format,
@@ -859,9 +1013,6 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                             )
                         {
                             converted_dims = Some((fmt.width, fmt.height));
-                        }
-                        unsafe {
-                            let _ = libc::munmap(ptr, map_len);
                         }
                     }
                 }
@@ -961,15 +1112,20 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                     *ra = None;
                 }
                 if !ctx.first_frame_logged.swap(true, Ordering::AcqRel) {
+                    let fourcc = spa_format_to_drm_fourcc(fmt.spa_format);
+                    let egl_vendor = last_egl_vendor().unwrap_or_else(|| "none".to_owned());
                     tracing::info!(
                         node_id = ctx.node_id,
                         src_width = fmt.width,
                         src_height = fmt.height,
                         width = fw,
                         height = fh,
-                        data_type = d0.type_id,
+                        data_type = spa_data_type_label(d0.type_id),
+                        data_type_id = d0.type_id,
+                        fourcc = %format_drm_fourcc(fourcc),
                         spa_format = fmt.spa_format,
                         modifier = ?fmt.modifier,
+                        egl_vendor = %egl_vendor,
                         "Received first PipeWire ScreenCast frame"
                     );
                 }
@@ -1019,6 +1175,17 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
 }
 
 #[cfg(target_os = "linux")]
+unsafe extern "C" fn on_pw_remove_buffer(data: *mut c_void, buf: *mut PwBuffer) {
+    if data.is_null() || buf.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(data.cast::<StreamCallbackCtx>()) };
+    if let Ok(mut cache) = ctx.memfd_cache.lock() {
+        cache.remove(&(buf as usize));
+    }
+}
+
+#[cfg(target_os = "linux")]
 static PW_STREAM_EVENTS: PwStreamEvents = PwStreamEvents {
     version: 2,
     destroy: None,
@@ -1027,7 +1194,7 @@ static PW_STREAM_EVENTS: PwStreamEvents = PwStreamEvents {
     io_changed: None,
     param_changed: Some(on_pw_param_changed),
     add_buffer: None,
-    remove_buffer: None,
+    remove_buffer: Some(on_pw_remove_buffer),
     process: Some(on_pw_process),
     drained: None,
     command: None,
@@ -1067,6 +1234,12 @@ impl Drop for ActivePortalContext {
             if !self.pw_loop.is_null() {
                 (self.lib.pw_thread_loop_lock)(self.pw_loop);
                 for (_, slot) in self.streams.drain() {
+                    if let Ok(mut cg) = slot.ctx.cursor_cache.lock() {
+                        *cg = CachedCursorBitmap::default();
+                    }
+                    if let Ok(mut mc) = slot.ctx.memfd_cache.lock() {
+                        mc.clear();
+                    }
                     slot.ctx.stream_broken.store(true, Ordering::Release);
                     slot.ctx.frame_cond.notify_all();
                     let _ = (self.lib.pw_stream_disconnect)(slot.stream);
@@ -1190,6 +1363,7 @@ impl ActivePortalContext {
                 first_frame_logged: AtomicBool::new(false),
                 stream_broken: AtomicBool::new(false),
                 scratch: Mutex::new(Vec::new()),
+                memfd_cache: Mutex::new(HashMap::new()),
             });
             let ctx_ptr: *mut c_void = Arc::as_ptr(&ctx).cast_mut().cast::<c_void>();
             unsafe {
@@ -1198,8 +1372,9 @@ impl ActivePortalContext {
             // Offer per-FourCC DMA-BUF modifier EnumFormat pods FIRST (matching PipeWire ScreenCast
             // best practices so KWin/Mutter select zero-copy GPU DMA-BUF) and SHM pod LAST as fallback.
             let shm_pod = build_enum_video_format_pod(60);
+            let force_shm = env_force_pw_shm();
             let mut dmabuf_pods = Vec::new();
-            if egl_dmabuf_ok {
+            if egl_dmabuf_ok && !force_shm {
                 for (spa_fmt, fourcc) in [
                     (SPA_VIDEO_FORMAT_BGRX, DRM_FORMAT_XRGB8888),
                     (SPA_VIDEO_FORMAT_BGRA, DRM_FORMAT_ARGB8888),
@@ -1236,7 +1411,8 @@ impl ActivePortalContext {
             tracing::info!(
                 node_id = s.node_id,
                 egl_dmabuf_ok,
-                dmabuf_first = egl_dmabuf_ok,
+                force_shm,
+                dmabuf_first = egl_dmabuf_ok && !force_shm,
                 dmabuf_pod_count,
                 logical_w = s.logical_w,
                 logical_h = s.logical_h,
@@ -1403,6 +1579,122 @@ fn portal_mgr() -> &'static Mutex<Option<ActivePortalContext>> {
     PORTAL_MANAGER.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_portal_cursor_rgba(
+    visible: bool,
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
+    rgba: &[u8],
+) -> kuku_proto::CursorShapeSync {
+    use kuku_proto::{CursorShapeKind, CursorShapeSync};
+    if !visible {
+        return CursorShapeSync {
+            shape: CursorShapeKind::Hidden,
+            visible: false,
+            hot_x: 0,
+            hot_y: 0,
+        };
+    }
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    if width == 0
+        || height == 0
+        || width > 256
+        || height > 256
+        || pixel_count == 0
+        || rgba.len() < pixel_count.saturating_mul(4)
+    {
+        return CursorShapeSync {
+            shape: CursorShapeKind::Default,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+        };
+    }
+    let vis: Vec<bool> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(pixel_count)
+        .map(|px| px[3] >= 64)
+        .collect();
+    let shape = crate::desktop_host::classify_custom_cursor_mask(
+        width as i32,
+        height as i32,
+        hot_x,
+        hot_y,
+        &vis,
+    );
+    CursorShapeSync {
+        shape,
+        visible: shape != CursorShapeKind::Hidden,
+        hot_x: hot_x.clamp(0, u16::MAX as i32) as u16,
+        hot_y: hot_y.clamp(0, u16::MAX as i32) as u16,
+    }
+}
+
+/// Returns the live cursor shape extracted from the active Wayland `xdg-desktop-portal`
+/// PipeWire `SPA_META_Cursor` metadata (`#100`), preventing Wayland hosts from falling through
+/// to stale XWayland `XFixesGetCursorImage` cursors (such as a stuck `ew-resize` border cursor).
+#[cfg(target_os = "linux")]
+pub fn latest_portal_cursor_shape() -> Option<kuku_proto::CursorShapeSync> {
+    use kuku_proto::{CursorShapeKind, CursorShapeSync};
+    let guard = portal_mgr().try_lock().ok()?;
+    let ctx = guard.as_ref()?;
+    if !ctx.is_healthy() {
+        return None;
+    }
+    if ctx.portal.cursor_mode_used == PORTAL_CURSOR_EMBEDDED {
+        return Some(CursorShapeSync {
+            shape: CursorShapeKind::EmbeddedInVideo,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+        });
+    }
+    let mut fallback_hidden: Option<CursorShapeSync> = None;
+    for stream in ctx.streams.values() {
+        if let Ok(cg) = stream.ctx.cursor_cache.try_lock()
+            && cg.has_meta
+        {
+            let sync = cg.cached_shape.unwrap_or_else(|| {
+                classify_portal_cursor_rgba(
+                    cg.visible,
+                    cg.width,
+                    cg.height,
+                    cg.hot_x,
+                    cg.hot_y,
+                    &cg.rgba,
+                )
+            });
+            if cg.visible && cg.width > 0 && cg.height > 0 {
+                return Some(sync);
+            }
+            if fallback_hidden.is_none() {
+                fallback_hidden = Some(sync);
+            }
+        }
+    }
+    Some(fallback_hidden.unwrap_or(CursorShapeSync {
+        shape: CursorShapeKind::Default,
+        visible: true,
+        hot_x: 0,
+        hot_y: 0,
+    }))
+}
+
+/// Returns `true` when the active Wayland portal stream negotiated embedded-in-video cursor mode.
+#[cfg(target_os = "linux")]
+pub fn portal_cursor_mode_is_embedded() -> bool {
+    let Ok(guard) = portal_mgr().try_lock() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .is_some_and(|ctx| ctx.is_healthy() && ctx.portal.cursor_mode_used == PORTAL_CURSOR_EMBEDDED)
+}
+
 #[cfg(target_os = "linux")]
 pub fn is_portal_session_active() -> bool {
     PORTAL_SESSION_HEALTHY.load(Ordering::Acquire)
@@ -1418,6 +1710,27 @@ pub fn active_portal_input_backend_label() -> Option<&'static str> {
     ctx.input_dispatcher
         .as_ref()
         .map(|d| d.backend_label())
+}
+
+#[cfg(any(target_os = "linux", test))]
+static LAST_WAYLAND_PORTAL_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(any(target_os = "linux", test))]
+pub fn set_last_wayland_portal_error(err: Option<String>) {
+    let cell = LAST_WAYLAND_PORTAL_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = err
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn last_wayland_portal_error() -> Option<String> {
+    LAST_WAYLAND_PORTAL_ERROR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -1470,6 +1783,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
             PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
             PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
             PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+            set_last_wayland_portal_error(None);
             return Ok(());
         }
         PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
@@ -1498,13 +1812,21 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
         PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
         PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
         PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+        set_last_wayland_portal_error(None);
         return Ok(());
     }
 
     let ctx = match ActivePortalContext::open(interactive) {
         Ok(c) => c,
         Err(err) => {
-            if !interactive {
+            if interactive {
+                set_last_wayland_portal_error(Some(err.clone()));
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!("wayland interactive portal session failed: {err}"),
+                );
+            } else {
                 PORTAL_SILENT_FAIL_UNTIL_MS.store(
                     portal_now_ms().saturating_add(PORTAL_SILENT_RETRY_BACKOFF_MS),
                     Ordering::Release,
@@ -1524,7 +1846,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
                 }
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
-                    "video.capture",
+                    "host.perm",
                     &format!(
                         "wayland silent portal restore failed err={err} token_still_saved={token_still_saved}"
                     ),
@@ -1543,6 +1865,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
     PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
     PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
     PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+    set_last_wayland_portal_error(None);
     drop(g);
     // The ready session's PipeWire nodes replace pre-Portal monitor identities.
     // Invalidate only after publishing the session and releasing its lock; a
@@ -1580,6 +1903,7 @@ fn drop_portal_ctx_serialized(old_ctx: ActivePortalContext) {
 #[cfg(target_os = "linux")]
 pub fn shutdown_portal_session() {
     PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+    set_last_wayland_portal_error(None);
     let old_ctx = portal_mgr().lock().ok().and_then(|mut g| g.take());
     if let Some(ctx) = old_ctx {
         drop_portal_ctx_serialized(ctx);
@@ -2544,5 +2868,80 @@ mod tests {
             Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
             Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
         ));
+    }
+
+    #[test]
+    fn classify_portal_cursor_rgba_handles_hidden_default_and_resize() {
+        use kuku_proto::CursorShapeKind;
+
+        // 1. Invisible cursor -> Hidden
+        let hidden = classify_portal_cursor_rgba(false, 16, 16, 0, 0, &vec![255u8; 16 * 16 * 4]);
+        assert_eq!(hidden.shape, CursorShapeKind::Hidden);
+        assert!(!hidden.visible);
+
+        // 2. Empty or oversized buffer -> Default
+        assert_eq!(
+            classify_portal_cursor_rgba(true, 0, 0, 0, 0, &[]).shape,
+            CursorShapeKind::Default
+        );
+        assert_eq!(
+            classify_portal_cursor_rgba(true, 16, 16, 0, 0, &[0u8; 12]).shape,
+            CursorShapeKind::Default
+        );
+        assert_eq!(
+            classify_portal_cursor_rgba(true, 300, 300, 0, 0, &[]).shape,
+            CursorShapeKind::Default
+        );
+
+        // 3. Top-left arrow hotspot -> Default
+        let mut arrow = vec![0u8; 24 * 24 * 4];
+        for y in 0..16usize {
+            for x in 0..=y.min(10) {
+                arrow[(y * 24 + x) * 4 + 3] = 255;
+            }
+        }
+        let arrow_sync = classify_portal_cursor_rgba(true, 24, 24, 1, 1, &arrow);
+        assert_eq!(arrow_sync.shape, CursorShapeKind::Default);
+        assert!(arrow_sync.visible);
+
+        // 4. Centered horizontal double-arrow -> EwResize
+        let mut ew = vec![0u8; 24 * 24 * 4];
+        for x in 2..22usize {
+            ew[(11 * 24 + x) * 4 + 3] = 255;
+            ew[(12 * 24 + x) * 4 + 3] = 255;
+        }
+        for d in 1..=3usize {
+            ew[((11 - d) * 24 + (2 + d)) * 4 + 3] = 255;
+            ew[((12 + d) * 24 + (2 + d)) * 4 + 3] = 255;
+            ew[((11 - d) * 24 + (21 - d)) * 4 + 3] = 255;
+            ew[((12 + d) * 24 + (21 - d)) * 4 + 3] = 255;
+        }
+        let ew_sync = classify_portal_cursor_rgba(true, 24, 24, 12, 12, &ew);
+        assert_eq!(ew_sync.shape, CursorShapeKind::EwResize);
+        assert!(ew_sync.visible);
+    }
+
+    #[test]
+    fn last_wayland_portal_error_stores_trims_and_clears() {
+        set_last_wayland_portal_error(None);
+        assert_eq!(last_wayland_portal_error(), None);
+
+        set_last_wayland_portal_error(Some("  PORTAL_START_DECLINED:2  ".to_owned()));
+        assert_eq!(
+            last_wayland_portal_error().as_deref(),
+            Some("PORTAL_START_DECLINED:2")
+        );
+
+        set_last_wayland_portal_error(Some("   ".to_owned()));
+        assert_eq!(last_wayland_portal_error(), None);
+
+        set_last_wayland_portal_error(Some("RemoteDesktop.Start returned zero streams".to_owned()));
+        assert_eq!(
+            last_wayland_portal_error().as_deref(),
+            Some("RemoteDesktop.Start returned zero streams")
+        );
+
+        set_last_wayland_portal_error(None);
+        assert_eq!(last_wayland_portal_error(), None);
     }
 }

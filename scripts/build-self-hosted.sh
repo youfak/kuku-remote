@@ -10,6 +10,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TARGET="all"
 PROFILE="release"
+BUNDLE_PROFILE="${KUKU_BUNDLE_PROFILE:-offline-full}"
+SKIP_PLUGIN_FETCH=0
 
 usage() {
   cat <<'EOF'
@@ -20,9 +22,11 @@ Build self-hosted / cloud-free binaries and frontend bundles of KuKu Remote:
   - Web/UI: `KUKU_ENABLE_CLOUD=0` & `VITE_KUKU_CLOUD=0` (`__KUKU_CLOUD_ENABLED__=false`)
 
 Options:
-  --target <name>   One of: agent, cli, lite, desktop, web, all (default: all)
-  --debug           Build unoptimized debug artifacts instead of release
-  -h, --help        Show this help message
+  --target <name>       One of: agent, cli, lite, desktop, web, all (default: all)
+  --profile <mode>      Plugin bundle profile: offline-full, minimal, store (default: offline-full)
+  --skip-plugin-fetch   Skip running scripts/fetch-official-plugins.mjs
+  --debug               Build unoptimized debug artifacts instead of release
+  -h, --help            Show this help message
 
 Examples:
   bash scripts/build-self-hosted.sh --target agent
@@ -38,6 +42,15 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Missing value for --target" >&2; exit 1; }
       TARGET="$2"
       shift 2
+      ;;
+    --profile)
+      [[ $# -ge 2 ]] || { echo "Missing value for --profile" >&2; exit 1; }
+      BUNDLE_PROFILE="$2"
+      shift 2
+      ;;
+    --skip-plugin-fetch)
+      SKIP_PLUGIN_FETCH=1
+      shift
       ;;
     --debug)
       PROFILE="debug"
@@ -57,6 +70,16 @@ done
 
 export KUKU_ENABLE_CLOUD=0
 export VITE_KUKU_CLOUD=0
+export KUKU_BUNDLE_PROFILE="$BUNDLE_PROFILE"
+
+fetch_official_plugins() {
+  if [[ "$SKIP_PLUGIN_FETCH" == "1" ]]; then
+    echo "[self-hosted] Skipping official plugin fetch (--skip-plugin-fetch)."
+    return 0
+  fi
+  echo "[self-hosted] Fetching official plugins (profile=${BUNDLE_PROFILE})..."
+  node "$ROOT_DIR/scripts/fetch-official-plugins.mjs" --profile "$BUNDLE_PROFILE"
+}
 
 CARGO_PROFILE_ARGS=()
 if [[ "$PROFILE" == "release" ]]; then
@@ -73,9 +96,9 @@ run_tsc() {
 
 run_vite() {
   if [[ -x "$ROOT_DIR/node_modules/.bin/vite" ]]; then
-    (cd "$ROOT_DIR" && KUKU_ENABLE_CLOUD=0 VITE_KUKU_CLOUD=0 ./node_modules/.bin/vite "$@")
+    (cd "$ROOT_DIR" && KUKU_ENABLE_CLOUD=0 VITE_KUKU_CLOUD=0 KUKU_BUNDLE_PROFILE="$BUNDLE_PROFILE" ./node_modules/.bin/vite "$@")
   else
-    (cd "$ROOT_DIR" && KUKU_ENABLE_CLOUD=0 VITE_KUKU_CLOUD=0 pnpm exec vite "$@")
+    (cd "$ROOT_DIR" && KUKU_ENABLE_CLOUD=0 VITE_KUKU_CLOUD=0 KUKU_BUNDLE_PROFILE="$BUNDLE_PROFILE" pnpm exec vite "$@")
   fi
 }
 
@@ -105,12 +128,14 @@ build_lite() {
 }
 
 build_web() {
+  fetch_official_plugins
   echo "[self-hosted] Building cloud-free Web controller bundle -> dist-web/..."
   run_tsc
   run_vite build --config vite.web.config.ts
 }
 
 build_desktop() {
+  fetch_official_plugins
   echo "[self-hosted] Building cloud-free Desktop UI (dist/) + kuku-remote-app ($PROFILE)..."
   run_tsc
   run_vite build

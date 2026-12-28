@@ -22,21 +22,32 @@ const assert: NodeAssertStrict = (
 
 import {
   applyFileTransferProgressPayload,
+  cancelBatchTransfers,
   clearFinishedFileTransferJobs,
   enqueueFileTransferTasks,
   ensureFileTransferProgressListener,
+  getBatchTransferSummary,
   getFileTransferJobsSnapshot,
   getRememberedLocalDir,
   getRememberedLocalHistory,
   getRememberedRemoteDir,
   getRememberedRemoteHistory,
   isTransientTransferConnectionError,
+  MAX_CONCURRENT_HOSTS,
+  registerBatchHostCleanup,
   resetFileTransferStoreForTests,
+  resolveUniqueConflictName,
+  retryFailedBatchTransfers,
   setRememberedLocalDir,
   setRememberedRemoteDir,
   type FileTransferRunnerHooks,
   type RemoteFileTransferProgressPayload,
 } from "./fileTransferStore.ts";
+import {
+  isDesktopBatchTarget,
+  resolveBatchDestDir,
+  sanitizeBatchCustomSubpath,
+} from "./batchFilePush.ts";
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -251,5 +262,293 @@ void describe("fileTransferStore persistence, progress, directory memory & recon
     assert.equal(getFileTransferJobsSnapshot().find((j) => j.id === jobIds[1])?.status, "done");
     assert.ok(isTransientTransferConnectionError("remote peer disconnected"));
     assert.ok(!isTransientTransferConnectionError("permission denied"));
+  });
+
+  void it("runs serially per host and bounded-parallel across hosts (slow host never blocks LAN host)", async () => {
+    const slowHostGate = createDeferred<void>();
+    const activeByHost = new Map<string, number>();
+    let maxConcurrentHosts = 0;
+    const orderByHost: Record<string, string[]> = {};
+    const hostGates = new Map<string, ReturnType<typeof createDeferred<void>>>();
+
+    const hooks: FileTransferRunnerHooks = {
+      createRemoteDir: async () => {},
+      pushLocalFile: async (hostId, _targetId, localPath) => {
+        const cur = (activeByHost.get(hostId) ?? 0) + 1;
+        assert.equal(cur, 1, `host ${hostId} must execute serially`);
+        activeByHost.set(hostId, cur);
+        maxConcurrentHosts = Math.max(maxConcurrentHosts, activeByHost.size);
+        (orderByHost[hostId] ??= []).push(localPath);
+
+        if (hostId === "slow-relay") {
+          await slowHostGate.promise;
+        } else if (hostGates.has(hostId)) {
+          await hostGates.get(hostId)!.promise;
+        }
+
+        activeByHost.delete(hostId);
+        return { package_name: null, detail: `${hostId}:${localPath}`, instant_dedup_hit: false };
+      },
+      pullRemoteFile: async () => ({
+        package_name: null,
+        detail: "ok",
+        instant_dedup_hit: false,
+      }),
+      pullRemoteDir: async () => ({ stagedPaths: [], totalBytes: 0, seq: 0 }),
+    };
+
+    hostGates.set("host-3", createDeferred<void>());
+    hostGates.set("host-4", createDeferred<void>());
+
+    enqueueFileTransferTasks(
+      [
+        {
+          kind: "upload_local",
+          hostId: "slow-relay",
+          hostName: "Slow Relay",
+          targetId: "disp-0",
+          localPath: "/tmp/file1.bin",
+          fileName: "file1.bin",
+          sizeBytes: 100,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-par",
+          batchLabel: "Multi-Send (4 devices)",
+        },
+        {
+          kind: "upload_local",
+          hostId: "lan-fast",
+          hostName: "Fast LAN",
+          targetId: "disp-0",
+          localPath: "/tmp/file1.bin",
+          fileName: "file1.bin",
+          sizeBytes: 100,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-par",
+          batchLabel: "Multi-Send (4 devices)",
+        },
+        {
+          kind: "upload_local",
+          hostId: "lan-fast",
+          hostName: "Fast LAN",
+          targetId: "disp-0",
+          localPath: "/tmp/file2.bin",
+          fileName: "file2.bin",
+          sizeBytes: 200,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-par",
+          batchLabel: "Multi-Send (4 devices)",
+        },
+        {
+          kind: "upload_local",
+          hostId: "host-3",
+          hostName: "Host 3",
+          targetId: "disp-0",
+          localPath: "/tmp/file1.bin",
+          fileName: "file1.bin",
+          sizeBytes: 100,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-par",
+          batchLabel: "Multi-Send (4 devices)",
+        },
+        {
+          kind: "upload_local",
+          hostId: "host-4",
+          hostName: "Host 4",
+          targetId: "disp-0",
+          localPath: "/tmp/file1.bin",
+          fileName: "file1.bin",
+          sizeBytes: 100,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-par",
+          batchLabel: "Multi-Send (4 devices)",
+        },
+      ],
+      hooks
+    );
+
+    await flushMicrotasks(8);
+
+    // Fast LAN host finished BOTH files while slow-relay is still blocked!
+    const lanJobs = getFileTransferJobsSnapshot().filter((j) => j.hostId === "lan-fast");
+    assert.equal(lanJobs.length, 2);
+    assert.ok(lanJobs.every((j) => j.status === "done"));
+    assert.deepEqual(orderByHost["lan-fast"], ["/tmp/file1.bin", "/tmp/file2.bin"]);
+    assert.ok(maxConcurrentHosts <= MAX_CONCURRENT_HOSTS);
+
+    // Release remaining hosts
+    slowHostGate.resolve();
+    hostGates.get("host-3")!.resolve();
+    hostGates.get("host-4")!.resolve();
+    await flushMicrotasks(12);
+
+    const summary = getBatchTransferSummary("batch-par");
+    assert.ok(summary !== null);
+    assert.equal(summary!.hostCount, 4);
+    assert.equal(summary!.doneJobs, 5);
+    assert.equal(summary!.allFinished, true);
+    assert.equal(summary!.percent, 100);
+  });
+
+  void it("supports skip and rename conflict policies, batch cancel/retry, and ephemeral host cleanup", async () => {
+    const pushedCalls: Array<{ hostId: string; destDir: string | null }> = [];
+    const createdDirs: string[] = [];
+    let failHostBOnce = true;
+    const cleanedHosts: string[] = [];
+    const hostCGate = createDeferred<void>();
+
+    const hooks: FileTransferRunnerHooks = {
+      createRemoteDir: async (_h, _t, dir) => {
+        createdDirs.push(dir);
+      },
+      listRemoteFiles: async () => ({
+        entries: [{ name: "report.pdf" }, { name: "report (1)" }],
+      }),
+      pushLocalFile: async (hostId, _t, _localPath, destDir) => {
+        if (hostId === "host-c") {
+          await hostCGate.promise;
+        }
+        if (hostId === "host-b" && failHostBOnce) {
+          failHostBOnce = false;
+          throw new Error("disk full on host-b");
+        }
+        pushedCalls.push({ hostId, destDir });
+        return {
+          package_name: null,
+          detail: `${destDir}/report.pdf`,
+          instant_dedup_hit: false,
+        };
+      },
+      pullRemoteFile: async () => ({
+        package_name: null,
+        detail: "ok",
+        instant_dedup_hit: false,
+      }),
+      pullRemoteDir: async () => ({ stagedPaths: [], totalBytes: 0, seq: 0 }),
+    };
+
+    const unique = resolveUniqueConflictName("report.pdf", ["report.pdf", "report (1)"]);
+    assert.equal(unique.uniqueFileName, "report (2).pdf");
+    assert.equal(unique.uniqueSubDirName, "report (2)");
+
+    enqueueFileTransferTasks(
+      [
+        {
+          kind: "upload_local",
+          hostId: "host-a",
+          hostName: "Host A",
+          targetId: "disp-0",
+          localPath: "/tmp/report.pdf",
+          fileName: "report.pdf",
+          sizeBytes: 512,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-policy",
+          batchLabel: "Multi-Send (3 devices)",
+          conflictPolicy: "skip",
+        },
+        {
+          kind: "upload_local",
+          hostId: "host-b",
+          hostName: "Host B",
+          targetId: "disp-0",
+          localPath: "/tmp/report.pdf",
+          fileName: "report.pdf",
+          sizeBytes: 512,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-policy",
+          batchLabel: "Multi-Send (3 devices)",
+          conflictPolicy: "rename",
+        },
+        {
+          kind: "upload_local",
+          hostId: "host-c",
+          hostName: "Host C",
+          targetId: "disp-0",
+          localPath: "/tmp/report.pdf",
+          fileName: "report.pdf",
+          sizeBytes: 512,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-policy",
+          batchLabel: "Multi-Send (3 devices)",
+          conflictPolicy: "overwrite",
+        },
+        {
+          kind: "upload_local",
+          hostId: "host-c",
+          hostName: "Host C",
+          targetId: "disp-0",
+          localPath: "/tmp/second.pdf",
+          fileName: "second.pdf",
+          sizeBytes: 512,
+          destDir: "@downloads/KukuShare",
+          batchDestDir: "@downloads/KukuShare",
+          batchId: "batch-policy",
+          batchLabel: "Multi-Send (3 devices)",
+          conflictPolicy: "overwrite",
+        },
+      ],
+      hooks
+    );
+
+    registerBatchHostCleanup("batch-policy", "host-a", () => cleanedHosts.push("host-a"));
+    registerBatchHostCleanup("batch-policy", "host-c", () => cleanedHosts.push("host-c"));
+
+    await flushMicrotasks(10);
+
+    // host-a was skipped (never uploaded), cleanup ran
+    const jobA = getFileTransferJobsSnapshot().find((j) => j.hostId === "host-a")!;
+    assert.equal(jobA.status, "done");
+    assert.equal(jobA.skippedReason, "existing_skipped");
+    assert.ok(cleanedHosts.includes("host-a"));
+    assert.ok(!cleanedHosts.includes("host-c"));
+
+    // host-b failed on first attempt after creating renamed subdir
+    const jobB = getFileTransferJobsSnapshot().find((j) => j.hostId === "host-b")!;
+    assert.equal(jobB.status, "error");
+    assert.ok(createdDirs.includes("@downloads/KukuShare/report (2)"));
+
+    // Cancel remaining in batch (host-c second queued file cancelled)
+    const cancelled = cancelBatchTransfers("batch-policy");
+    assert.ok(cancelled >= 1);
+    hostCGate.resolve();
+    await flushMicrotasks(10);
+    assert.ok(cleanedHosts.includes("host-c"));
+
+    // Retry only failed host-b
+    const retried = retryFailedBatchTransfers("batch-policy", hooks, ["host-b"]);
+    assert.equal(retried.jobIds.length, 1);
+    await flushMicrotasks(10);
+
+    const jobBRetried = getFileTransferJobsSnapshot().find((j) => j.id === retried.jobIds[0])!;
+    assert.equal(jobBRetried.status, "done");
+    assert.ok(
+      pushedCalls.some(
+        (c) => c.hostId === "host-b" && c.destDir === "@downloads/KukuShare/report (2)"
+      )
+    );
+  });
+
+  void it("resolves cross-OS batch destination paths and sanitizes custom subpaths", () => {
+    assert.equal(sanitizeBatchCustomSubpath("..\\KukuShare\\deploy///v1:2"), "KukuShare/deploy/v12");
+    assert.equal(resolveBatchDestDir("default", "", true), "@downloads/KukuShare");
+    assert.equal(resolveBatchDestDir("default", "", false), "/sdcard/Download/KukuShare");
+    assert.equal(resolveBatchDestDir("downloads", "", true), "@downloads");
+    assert.equal(resolveBatchDestDir("downloads", "", false), "/sdcard/Download");
+    assert.equal(resolveBatchDestDir("desktop", "", true), "@desktop");
+    assert.equal(resolveBatchDestDir("desktop", "", false), "/sdcard/Download");
+    assert.equal(resolveBatchDestDir("custom", "KukuShare\\deploy", true), "@downloads/KukuShare/deploy");
+    assert.equal(
+      resolveBatchDestDir("custom", "KukuShare\\deploy", false),
+      "/sdcard/Download/KukuShare/deploy"
+    );
+    assert.equal(isDesktopBatchTarget({ hostPlatform: "Windows 11", nodeKind: "windows_desktop" }), true);
+    assert.equal(isDesktopBatchTarget({ hostPlatform: "Android 14", nodeKind: "android_device" }), false);
   });
 });

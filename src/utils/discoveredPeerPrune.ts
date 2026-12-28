@@ -45,3 +45,53 @@ export function pruneDiscoveredPeersOnCloudOffline(
 
   return filtered.length === prevDiscovered.length ? prevDiscovered : filtered;
 }
+
+export interface EffectiveDeviceOnlineInput {
+  cloudOnline?: boolean;
+  cloudKrpPort?: number | null;
+  verifiedDirectReachable?: boolean;
+  activeSessionConnected?: boolean;
+  lanBeaconFresh?: boolean;
+}
+
+/**
+ * S11 / GH #71: Single authoritative online-state computation shared between Home device cards
+ * and Account Settings device list:
+ * - A host with `cloudKrpPort <= 0` (agent paused / controller-only) is NEVER online solely via
+ *   cloud directory unless a verified KRP endpoint probe or active session confirms reachability.
+ * - Any verified direct KRP probe (`X-KuKu-Host-Proof` checked) or live session marks online.
+ * - Unverified bookmarks (merely having a `peerCode` or historical IP) NEVER force `online: true`.
+ */
+export function computeEffectiveDeviceOnlineState(
+  input: EffectiveDeviceOnlineInput
+): boolean {
+  if (input.activeSessionConnected) return true;
+  if (input.verifiedDirectReachable) return true;
+  if (input.lanBeaconFresh) return true;
+  if (input.cloudOnline) {
+    if (typeof input.cloudKrpPort === "number" && input.cloudKrpPort <= 0) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * S11: Prevents transient empty cloud poll responses or transient network errors from wiping
+ * the rendered device list (anti-flicker guard). Only replaces a non-empty list with empty when
+ * `authoritativeEmpty === true` (e.g. explicit sign-out or confirmed 0-device account).
+ */
+export function mergeDeviceListPreservingTransientEmpty<T>(
+  prev: readonly T[],
+  next: readonly T[] | null | undefined,
+  opts?: { authoritativeEmpty?: boolean; hadTransientError?: boolean }
+): readonly T[] {
+  if (opts?.hadTransientError || next == null) {
+    return prev;
+  }
+  if (next.length === 0 && prev.length > 0 && !opts?.authoritativeEmpty) {
+    return prev;
+  }
+  return next;
+}

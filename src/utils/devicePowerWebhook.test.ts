@@ -7,6 +7,7 @@ interface NodeAssertStrict {
   ok(value: unknown, message?: string): void;
   equal<T>(actual: T, expected: T, message?: string): void;
   deepEqual<T>(actual: T, expected: T, message?: string): void;
+  rejects(fn: () => Promise<unknown>): Promise<void>;
 }
 
 const NODE_TEST_SPEC: string = "node:test";
@@ -20,15 +21,21 @@ const assert: NodeAssertStrict = (
 import type { ConnectedHostView, MeshNodeSummary } from "../types/remote.ts";
 import {
   DEVICE_POWER_WEBHOOK_STORAGE_KEY,
+  buildSyncedPowerWebhooksEnvelope,
   collectPowerWebhookTargets,
   countActiveDevicePowerWebhooks,
+  decryptSyncedPowerWebhooksEnvelope,
   getDevicePowerWebhook,
   hasActiveDevicePowerWebhook,
   listAllDevicePowerWebhooks,
+  mergeDevicePowerWebhooksFromCloud,
   parsePowerWebhookHeaders,
+  sanitizeSyncedPowerWebhooksEnvelope,
   setDevicePowerWebhook,
   validateDevicePowerWebhook,
+  type DevicePowerWebhookConfig,
 } from "./devicePowerWebhook.ts";
+import { encodeSessionPrefsEncryptedBundle } from "./relayNodeCode.ts";
 
 function makeNode(
   overrides: Partial<MeshNodeSummary> &
@@ -300,5 +307,103 @@ await describe("devicePowerWebhook", async () => {
     assert.equal(targets[1]?.webhookActive, false);
     assert.equal(targets[2]?.online, true);
     assert.equal(targets[3]?.online, true);
+  });
+
+  void it("round-trips E2EE power webhook sync bundle and rejects cross-domain AAD", async () => {
+    const webhook: DevicePowerWebhookConfig = {
+      enabled: true,
+      url: "https://ha.example.com/api/webhook/pc_on",
+      method: "POST",
+      headersText: "Authorization: Bearer secret-token-123",
+      body: '{"entity_id":"switch.pc"}',
+      triggerMode: "wol_and_webhook",
+      updatedAtMs: 2000,
+    };
+    const env = await buildSyncedPowerWebhooksEnvelope({
+      enabled: true,
+      passphrase: "strong-passphrase-1",
+      webhooks: { "dev-a": webhook },
+      deletedIds: { "dev-old": 1500 },
+    });
+    assert.ok(env?.encryptedBundle?.startsWith("kuku-webhook://enc1/"));
+    assert.equal(env?.mode, "e2ee");
+    assert.equal(env?.encryptedBundle?.includes("secret-token-123"), false);
+
+    assert.equal(
+      sanitizeSyncedPowerWebhooksEnvelope({
+        enabled: true,
+        mode: "plaintext",
+        updatedAtMs: 2000,
+        webhooks: { "dev-a": webhook },
+      }),
+      undefined
+    );
+
+    const decoded = await decryptSyncedPowerWebhooksEnvelope(env!, "strong-passphrase-1");
+    assert.equal(decoded.webhooks["dev-a"]?.url, webhook.url);
+    assert.equal(decoded.webhooks["dev-a"]?.headersText, webhook.headersText);
+    assert.equal(decoded.deletedIds["dev-old"], 1500);
+
+    const prefsCode = await encodeSessionPrefsEncryptedBundle(
+      JSON.stringify({ version: 1, updatedAtMs: 1, webhooks: {}, deletedIds: {} }),
+      "strong-passphrase-1"
+    );
+    const forgedCode = prefsCode.replace("kuku-prefs://enc1/", "kuku-webhook://enc1/");
+    await assert.rejects(() =>
+      decryptSyncedPowerWebhooksEnvelope(
+        { enabled: true, mode: "e2ee", updatedAtMs: 1, encryptedBundle: forgedCode },
+        "strong-passphrase-1"
+      )
+    );
+  });
+
+  void it("merges cloud webhooks using LWW timestamps and deletion tombstones", () => {
+    setDevicePowerWebhook("dev-keep-local", {
+      enabled: true,
+      url: "https://local.example.com/hook",
+      method: "POST",
+      headersText: "",
+      body: "",
+      triggerMode: "wol_and_webhook",
+    });
+    const localTs = getDevicePowerWebhook("dev-keep-local")?.updatedAtMs ?? 0;
+
+    const { changed } = mergeDevicePowerWebhooksFromCloud({
+      version: 1,
+      updatedAtMs: localTs + 1000,
+      webhooks: {
+        "dev-keep-local": {
+          enabled: true,
+          url: "https://stale-remote.example.com/hook",
+          method: "POST",
+          headersText: "",
+          body: "",
+          triggerMode: "wol_and_webhook",
+          updatedAtMs: Math.max(1, localTs - 5000),
+        },
+        "dev-from-remote": {
+          enabled: true,
+          url: "https://remote.example.com/hook",
+          method: "GET",
+          headersText: "",
+          body: "",
+          triggerMode: "webhook_only",
+          updatedAtMs: localTs + 500,
+        },
+      },
+      deletedIds: {},
+    });
+    assert.equal(changed, true);
+    assert.equal(getDevicePowerWebhook("dev-keep-local")?.url, "https://local.example.com/hook");
+    assert.equal(getDevicePowerWebhook("dev-from-remote")?.url, "https://remote.example.com/hook");
+
+    const delRes = mergeDevicePowerWebhooksFromCloud({
+      version: 1,
+      updatedAtMs: localTs + 2000,
+      webhooks: {},
+      deletedIds: { "dev-from-remote": localTs + 2000 },
+    });
+    assert.equal(delRes.changed, true);
+    assert.equal(getDevicePowerWebhook("dev-from-remote"), null);
   });
 });

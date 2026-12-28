@@ -1,12 +1,21 @@
 import { DecisionDialog } from "./DecisionDialog";
 import { ManualRollbackDialog } from "./OtaRollbackFeedbackDialog";
-import { Bell, Download, ExternalLink, RotateCcw } from "lucide-react";
+import { Bell, Download, ExternalLink, History, RotateCcw } from "lucide-react";
 import { getAnnouncementContent } from "../utils/announcement";
 import { FORCE_OFFICIAL_UPDATE_EVENT, isForceOfficialUpdateError } from "../utils/errorLocalizer";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getOtaRollbackStatus, isIosClient, remoteApi } from "../api/remote";
+import {
+  fetchPublicReleaseHistory,
+  getOtaRollbackStatus,
+  isAndroidClient,
+  isIosClient,
+  listenHostEvent,
+  remoteApi,
+  type PublicReleaseHistoryItem,
+} from "../api/remote";
 import {
   beginAppUpdateRun,
   failAppUpdateRun,
@@ -15,21 +24,27 @@ import {
   useAppUpdateProgressStore,
 } from "../utils/appUpdateProgressStore";
 import {
+  clearLastStartupUpdatePrompt,
   clearSkippedUpdateVersion,
   isUpdateVersionSkipped,
+  loadLastStartupUpdatePromptAtMs,
   loadSkippedUpdateVersion,
   normalizeUpdateVersionTag,
+  recordStartupUpdatePromptShown,
   saveSkippedUpdateVersion,
   shouldSuppressStartupUpdatePrompt,
   SKIPPED_UPDATE_VERSION_EVENT,
 } from "../utils/skippedUpdateVersion";
+import { isStorePluginChannel } from "../plugins/pluginRegistry";
 import type {
   AppUpdateCheckView,
   AppUpdateProgressEvent,
+  BuildFlavorInfo,
   ClientAnnouncementItem,
   OtaRollbackStatusView,
   PersistedOtaFailure,
   PublicChangelogEntry,
+  UiPreferencesView,
 } from "../types/remote";
 
 const READ_IDS_STORAGE_KEY = "kuku_remote_read_announcements_v1";
@@ -550,10 +565,16 @@ function triggerUiHotReload(version: string) {
 async function checkSessionActiveForUiHot(hasActiveRemoteSession?: boolean): Promise<boolean> {
   if (hasActiveRemoteSession) return true;
   try {
-    const hosts = await remoteApi.listConnectedHosts();
-    return hosts.some((h) => h.connected);
+    const [hosts, agentStatus] = await Promise.all([
+      remoteApi.listConnectedHosts(),
+      remoteApi.getAgentHostStatus(),
+    ]);
+    return (
+      hosts.some((h) => h.connected) ||
+      (agentStatus?.active_controllers?.length ?? 0) > 0
+    );
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -646,6 +667,96 @@ export function StartupUpdateAndAnnouncementPopups({
   const [popupItem, setPopupItem] = useState<ClientAnnouncementItem | null>(null);
   const [sessionDismissedIds, setSessionDismissedIds] = useState<Set<string>>(() => new Set());
   const [visitedCenter, setVisitedCenter] = useState(false);
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(false);
+  const autoUpdateAttemptedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    let active = true;
+    void remoteApi
+      .getUiPreferences()
+      .then((prefs) => {
+        if (active && typeof prefs?.auto_update_enabled === "boolean") {
+          setAutoUpdateEnabled(prefs.auto_update_enabled);
+        }
+      })
+      .catch(() => {});
+    let unlisten: (() => void) | undefined;
+    void listenHostEvent<UiPreferencesView>("kuku-ui-preferences-updated", (ev) => {
+      if (typeof ev.payload?.auto_update_enabled === "boolean") {
+        setAutoUpdateEnabled(ev.payload.auto_update_enabled);
+      }
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const hasActiveRemoteSessionRef = useRef(hasActiveRemoteSession);
+  hasActiveRemoteSessionRef.current = hasActiveRemoteSession;
+
+  const triggerUpdateInstall = useCallback(
+    (target: AppUpdateCheckView, isAuto = false) => {
+      beginAppUpdateRun();
+      setInstallingUpdate(true);
+      void remoteApi
+        .downloadAndInstallAppUpdate()
+        .then((res) => {
+          finishAppUpdateRun();
+          void hydrateAppUpdateProgressStore();
+          if (res.startsWith("ui_hot_applied:")) {
+            const ver = res.slice("ui_hot_applied:".length);
+            setDismissedUpdateVer(target.latest_version);
+            void checkSessionActiveForUiHot(hasActiveRemoteSessionRef.current).then(
+              (sessionActive) => {
+                if (sessionActive) {
+                  setPendingUiHotVersion(ver);
+                  onShowToast(t("proHome.updUiHotReadyToast", { version: ver }));
+                } else {
+                  onShowToast(t("updateCenter.uiHotStagingReloading", { version: ver }));
+                  window.setTimeout(() => triggerUiHotReload(ver), 350);
+                }
+              }
+            );
+            return;
+          }
+          if (res.startsWith("core_restarting:")) {
+            const ver = res.slice("core_restarting:".length);
+            onShowToast(t("proHome.updCoreRestartToast", { version: ver }));
+            setDismissedUpdateVer(target.latest_version);
+            return;
+          }
+          if (res.startsWith("external_opened:") || res.startsWith("external:")) {
+            if (!isAuto) {
+              onShowToast(t("proHome.updExternalOpenedToast"));
+            }
+            setDismissedUpdateVer(target.latest_version);
+            return;
+          }
+          onShowToast(
+            t("proHome.updLaunchedToast", {
+              info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
+            })
+          );
+          setDismissedUpdateVer(target.latest_version);
+        })
+        .catch((e) => {
+          const msg = String(e);
+          failAppUpdateRun(target.latest_version, msg);
+          void hydrateAppUpdateProgressStore();
+          if (!isAuto) {
+            onShowToast(msg);
+          }
+        })
+        .finally(() => {
+          setInstallingUpdate(false);
+        });
+    },
+    [onShowToast, t]
+  );
 
   const openForcedOfficialUpdatePrompt = useCallback(() => {
     void remoteApi
@@ -685,7 +796,8 @@ export function StartupUpdateAndAnnouncementPopups({
     void Promise.all([
       remoteApi.checkAppUpdate().catch(() => null),
       getOtaRollbackStatus().catch(() => null),
-    ]).then(([info, rb]) => {
+      remoteApi.getUiPreferences().catch(() => null),
+    ]).then(([info, rb, prefs]) => {
       if (cancelled || !info) return;
       const skippedVersion = loadSkippedUpdateVersion();
       if (!info.has_update) {
@@ -699,8 +811,13 @@ export function StartupUpdateAndAnnouncementPopups({
         skippedVersion,
         rollbackSuppressedVersions: rb?.suppressedVersions,
         forcedOfficialUpdate: false,
+        updateChannel: isStorePluginChannel() ? "stable" : (prefs?.update_channel ?? "stable"),
+        updatePromptMode: prefs?.update_prompt_mode ?? "normal",
+        isMajorBaselineUpdate: Boolean(info.is_major_baseline_update),
+        lastPromptShownAtMs: loadLastStartupUpdatePromptAtMs(),
       });
       if (!suppressed) {
+        recordStartupUpdatePromptShown(info.latest_version);
         setUpdatePrompt(info);
       }
     });
@@ -720,6 +837,46 @@ export function StartupUpdateAndAnnouncementPopups({
       cancelled = true;
     };
   }, [enabled]);
+
+  useEffect(() => {
+    if (
+      !enabled ||
+      !autoUpdateEnabled ||
+      forcedOfficialUpdate ||
+      hasActiveRemoteSession ||
+      effectiveInstallingUpdate ||
+      !updatePrompt?.has_update ||
+      isIosExternalUpdateInfo(updatePrompt)
+    ) {
+      return;
+    }
+    const normVer = normalizeVersionTag(updatePrompt.latest_version);
+    if (!normVer || autoUpdateAttemptedRef.current.has(normVer)) return;
+    const guardKey = `kuku_auto_update_attempted:${normVer}`;
+    try {
+      if (window.sessionStorage.getItem(guardKey) === "1") {
+        autoUpdateAttemptedRef.current.add(normVer);
+        return;
+      }
+      window.sessionStorage.setItem(guardKey, "1");
+    } catch {
+      // ignore sessionStorage errors
+    }
+    autoUpdateAttemptedRef.current.add(normVer);
+    setDismissedUpdateVer(updatePrompt.latest_version);
+    onShowToast(t("proHome.updAutoStartedToast", { version: updatePrompt.latest_version }));
+    triggerUpdateInstall(updatePrompt, true);
+  }, [
+    autoUpdateEnabled,
+    effectiveInstallingUpdate,
+    enabled,
+    forcedOfficialUpdate,
+    hasActiveRemoteSession,
+    onShowToast,
+    t,
+    triggerUpdateInstall,
+    updatePrompt,
+  ]);
 
   if ((centerOpen && !forcedOfficialUpdate) || (!enabled && !pendingUiHotVersion && !forcedOfficialUpdate)) return null;
 
@@ -839,56 +996,7 @@ export function StartupUpdateAndAnnouncementPopups({
             <Button
               type="button"
               disabled={effectiveInstallingUpdate}
-              onClick={() => {
-                beginAppUpdateRun();
-                setInstallingUpdate(true);
-                void remoteApi
-                  .downloadAndInstallAppUpdate()
-                  .then((res) => {
-                    finishAppUpdateRun();
-                    void hydrateAppUpdateProgressStore();
-                    if (res.startsWith("ui_hot_applied:")) {
-                      const ver = res.slice("ui_hot_applied:".length);
-                      setDismissedUpdateVer(updatePrompt.latest_version);
-                      void checkSessionActiveForUiHot(hasActiveRemoteSession).then((sessionActive) => {
-                        if (sessionActive) {
-                          setPendingUiHotVersion(ver);
-                          onShowToast(t("proHome.updUiHotReadyToast", { version: ver }));
-                        } else {
-                          onShowToast(t("updateCenter.uiHotStagingReloading", { version: ver }));
-                          window.setTimeout(() => triggerUiHotReload(ver), 350);
-                        }
-                      });
-                      return;
-                    }
-                    if (res.startsWith("core_restarting:")) {
-                      const ver = res.slice("core_restarting:".length);
-                      onShowToast(t("proHome.updCoreRestartToast", { version: ver }));
-                      setDismissedUpdateVer(updatePrompt.latest_version);
-                      return;
-                    }
-                    if (res.startsWith("external_opened:") || res.startsWith("external:")) {
-                      onShowToast(t("proHome.updExternalOpenedToast"));
-                      setDismissedUpdateVer(updatePrompt.latest_version);
-                      return;
-                    }
-                    onShowToast(
-                      t("proHome.updLaunchedToast", {
-                        info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
-                      })
-                    );
-                    setDismissedUpdateVer(updatePrompt.latest_version);
-                  })
-                  .catch((e) => {
-                    const msg = String(e);
-                    failAppUpdateRun(updatePrompt.latest_version, msg);
-                    void hydrateAppUpdateProgressStore();
-                    onShowToast(msg);
-                  })
-                  .finally(() => {
-                    setInstallingUpdate(false);
-                  });
-              }}
+              onClick={() => triggerUpdateInstall(updatePrompt, false)}
             >
               {effectiveInstallingUpdate
                 ? isIosExternalUpdate
@@ -986,6 +1094,479 @@ export function StartupUpdateAndAnnouncementPopups({
   return null;
 }
 
+const GITHUB_RELEASES_URL = "https://github.com/kukuvm/kuku-remote/releases";
+
+const MAX_U32 = 0xffffffff;
+
+interface ParsedVersionQuad {
+  quad: [number, number, number, number];
+  isPrerelease: boolean;
+}
+
+function parseVersionQuadTuple(
+  v: string | null | undefined
+): ParsedVersionQuad | null {
+  const clean = normalizeVersionTag(v).trim().replace(/^[vV]+/, "").trim();
+  if (!clean) return null;
+  const dashIdx = clean.indexOf("-");
+  const plusIdx = clean.indexOf("+");
+  const isPrerelease =
+    dashIdx !== -1 && (plusIdx === -1 || dashIdx < plusIdx);
+  const core = clean.split(/[-+]/)[0]?.trim() ?? "";
+  if (!core) return null;
+  const parts = core.split(".");
+  if (parts.length < 2 || parts.length > 4) return null;
+  if (parts.some((p) => !/^\d+$/.test(p))) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isFinite(n) || n > MAX_U32)) return null;
+  const major = nums[0] ?? 0;
+  const minor = nums[1] ?? 0;
+  const patch = nums[2] ?? 0;
+  const build =
+    parts.length === 4
+      ? Math.min(nums[3] ?? 0, MAX_U32 - 1)
+      : isPrerelease
+        ? 0
+        : MAX_U32;
+  return {
+    quad: [major, minor, patch, build],
+    isPrerelease,
+  };
+}
+
+function compareVersionTags(a: string, b: string): number {
+  const pa = parseVersionQuadTuple(a);
+  const pb = parseVersionQuadTuple(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 4; i += 1) {
+    if (pa.quad[i] !== pb.quad[i]) return pa.quad[i] - pb.quad[i];
+  }
+  if (pa.isPrerelease !== pb.isPrerelease) {
+    return pa.isPrerelease ? -1 : 1;
+  }
+  return 0;
+}
+
+function normalizePlatformSlotName(raw: string | null | undefined): string {
+  const clean = (raw ?? "").trim().toLowerCase();
+  switch (clean) {
+    case "windows-x64":
+    case "windows-x86_64":
+    case "windows-amd64":
+    case "win-x86_64":
+    case "win-amd64":
+    case "win64":
+    case "windows":
+    case "win_x64":
+      return "win-x64";
+    case "windows-x64-lite":
+    case "win-x64-lite":
+    case "win_x64_lite":
+      return "win-x64-lite";
+    case "windows-x64-msi":
+    case "win-x64-msi":
+    case "win-msi":
+      return "win-x64-msi";
+    case "macos-arm64":
+    case "macos-aarch64":
+    case "mac-arm64":
+    case "mac-aarch64":
+    case "darwin-aarch64":
+    case "darwin_arm64":
+    case "darwin-arm64":
+      return "darwin-arm64";
+    case "darwin-arm64-lite":
+    case "macos-arm64-lite":
+      return "darwin-arm64-lite";
+    case "macos-x64":
+    case "macos-x86_64":
+    case "macos-amd64":
+    case "darwin-x86_64":
+    case "darwin_x64":
+    case "darwin-x64":
+      return "darwin-x64";
+    case "darwin-x64-lite":
+    case "macos-x64-lite":
+      return "darwin-x64-lite";
+    case "linux-amd64":
+    case "linux-x86_64":
+    case "linux64":
+    case "linux-appimage":
+    case "linux_x64":
+    case "linux-x64":
+      return "linux-x64";
+    case "linux-amd64-deb":
+    case "linux-x64-deb":
+    case "linux-deb":
+      return "linux-deb";
+    case "linux-arm64":
+    case "linux-aarch64":
+    case "linux_arm64":
+    case "linux-arm64-appimage":
+    case "linux-aarch64-appimage":
+      return "linux-arm64";
+    case "linux-arm64-deb":
+    case "linux-aarch64-deb":
+      return "linux-arm64-deb";
+    case "android_full":
+    case "android":
+    case "apk":
+    case "android-full":
+      return "android-full";
+    case "android_controller":
+    case "android-controller":
+      return "android-controller";
+    case "android_agent":
+    case "android-agent":
+      return "android-agent";
+    case "ios":
+    case "ios-arm64":
+    case "ipados":
+      return "ios";
+    default:
+      return clean;
+  }
+}
+
+function detectPreferredPlatformSlots(
+  flavorInfo: BuildFlavorInfo | null,
+  updateInfoSlot?: string | null
+): string[] {
+  const slots: string[] = [];
+  const push = (raw: string | null | undefined) => {
+    const norm = normalizePlatformSlotName(raw);
+    if (!norm || norm === "web" || slots.includes(norm)) return;
+    slots.push(norm);
+  };
+  push(updateInfoSlot);
+
+  const osPlat = (flavorInfo?.os_platform ?? "").toLowerCase();
+  const cpuArch = (flavorInfo?.cpu_arch ?? "").toLowerCase();
+  const flavor = (flavorInfo?.flavor ?? "").toLowerCase();
+  const ua = typeof navigator !== "undefined" ? (navigator.userAgent || "").toLowerCase() : "";
+
+  if (isAndroidClient() || osPlat.includes("android")) {
+    if (flavor === "controller") {
+      push("android-controller");
+      push("android-full");
+    } else if (flavor === "agent") {
+      push("android-agent");
+      push("android-full");
+    } else {
+      push("android-full");
+      push("android-controller");
+    }
+    return slots;
+  }
+  if (isIosClient() || osPlat.includes("ios")) {
+    push("ios");
+    return slots;
+  }
+  const isArm =
+    cpuArch.includes("arm") || cpuArch.includes("aarch64") || ua.includes("arm64") || ua.includes("aarch64");
+  if (osPlat.includes("mac") || osPlat.includes("darwin") || ua.includes("mac os x")) {
+    if (isArm || (!cpuArch && !ua.includes("intel"))) {
+      push("darwin-arm64");
+      push("darwin-arm64-lite");
+    } else {
+      push("darwin-x64");
+      push("darwin-x64-lite");
+    }
+    return slots;
+  }
+  if (osPlat.includes("win") || ua.includes("windows")) {
+    push("win-x64");
+    push("win-x64-lite");
+    push("win-x64-msi");
+    return slots;
+  }
+  if (osPlat.includes("linux") || ua.includes("linux")) {
+    if (isArm) {
+      push("linux-arm64-deb");
+      push("linux-arm64");
+      push("linux-arm64-lite");
+    } else {
+      push("linux-deb");
+      push("linux-x64");
+      push("linux-x64-lite");
+    }
+    return slots;
+  }
+  return slots;
+}
+
+function parseSafeHttpsUrl(raw: unknown): URL | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildGithubReleaseTagUrl(version: string): string {
+  const safe = version.replace(/[^0-9A-Za-z._+-]/g, "");
+  if (!safe || safe.includes("..")) {
+    return GITHUB_RELEASES_URL;
+  }
+  return `${GITHUB_RELEASES_URL}/tag/v${safe}`;
+}
+
+function pickCdnMirrorUrl(item: PublicReleaseHistoryItem | null): string | null {
+  if (!item || !Array.isArray(item.mirrors)) return null;
+  let fallbackUrl: string | null = null;
+  for (const m of item.mirrors) {
+    const parsed = parseSafeHttpsUrl(m?.url);
+    if (!parsed) continue;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "downloads.kukuvm.com" || host.endsWith(".kukuvm.com")) {
+      return parsed.toString();
+    }
+    if (!fallbackUrl && host !== "github.com" && !host.endsWith(".github.com")) {
+      fallbackUrl = parsed.toString();
+    }
+  }
+  return fallbackUrl;
+}
+
+function formatDateFromMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  try {
+    return new Date(ms).toISOString().slice(0, 10);
+  } catch {
+    return "";
+  }
+}
+
+interface HistoricalVersionRow {
+  version: string;
+  date: string;
+  platform: string | null;
+  fileSizeBytes: number;
+  cdnUrl: string | null;
+  githubUrl: string;
+  title?: string;
+}
+
+function HistoricalVersionsDialog({
+  currentVersion,
+  updateInfoPlatformSlot,
+  isZh,
+  onClose,
+  t,
+}: {
+  currentVersion: string;
+  updateInfoPlatformSlot?: string | null;
+  isZh: boolean;
+  onClose: () => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [rows, setRows] = useState<HistoricalVersionRow[]>([]);
+  const [preferredSlot, setPreferredSlot] = useState<string | null>(null);
+  const androidClient = isAndroidClient();
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        const flavorInfo = await remoteApi.getBuildFlavorInfo().catch(() => null);
+        const preferredSlots = detectPreferredPlatformSlots(flavorInfo, updateInfoPlatformSlot);
+        if (!cancelled) {
+          setPreferredSlot(preferredSlots[0] ?? null);
+        }
+        const history = await fetchPublicReleaseHistory({
+          product: "kuku-remote",
+          limit: 8,
+        });
+        if (cancelled) return;
+
+        const olderArtifacts = history.filter(
+          (item) => item?.version && compareVersionTags(item.version, currentVersion) < 0
+        );
+        const byVersion = new Map<string, PublicReleaseHistoryItem[]>();
+        for (const item of olderArtifacts) {
+          const key = normalizeVersionTag(item.version);
+          if (!key) continue;
+          const bucket = byVersion.get(key) ?? [];
+          bucket.push(item);
+          byVersion.set(key, bucket);
+        }
+
+        const builtRows: HistoricalVersionRow[] = [];
+        for (const [ver, bucket] of byVersion.entries()) {
+          let chosen: PublicReleaseHistoryItem | null = null;
+          for (const slot of preferredSlots) {
+            const match = bucket.find(
+              (b) => normalizePlatformSlotName(b.platform) === slot
+            );
+            if (match) {
+              chosen = match;
+              break;
+            }
+          }
+          if (!chosen && preferredSlots.length === 0) {
+            chosen = bucket[0] ?? null;
+          }
+          const refItem = chosen ?? bucket[0] ?? null;
+          builtRows.push({
+            version: ver,
+            date: refItem ? formatDateFromMs(refItem.published_at_ms) : "",
+            platform: chosen?.platform ?? null,
+            fileSizeBytes: chosen?.file_size_bytes ?? 0,
+            cdnUrl: pickCdnMirrorUrl(chosen),
+            githubUrl: buildGithubReleaseTagUrl(ver),
+          });
+        }
+
+        if (builtRows.length > 0) {
+          builtRows.sort((a, b) => compareVersionTags(b.version, a.version));
+          if (!cancelled) {
+            setRows(builtRows.slice(0, 6));
+          }
+          return;
+        }
+
+        const changelogs = await remoteApi.fetchAppChangelogs().catch(() => []);
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const fallbackRows: HistoricalVersionRow[] = [];
+        for (const cl of changelogs) {
+          const ver = normalizeVersionTag(cl?.version);
+          if (!ver || seen.has(ver)) continue;
+          if (compareVersionTags(ver, currentVersion) >= 0) continue;
+          seen.add(ver);
+          const title = (isZh ? cl.title_zh || cl.title_en : cl.title_en || cl.title_zh)?.trim();
+          fallbackRows.push({
+            version: ver,
+            date: cl.date || "",
+            platform: null,
+            fileSizeBytes: 0,
+            cdnUrl: null,
+            githubUrl: buildGithubReleaseTagUrl(ver),
+            title: title || undefined,
+          });
+        }
+        fallbackRows.sort((a, b) => compareVersionTags(b.version, a.version));
+        setRows(fallbackRows.slice(0, 6));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentVersion, isZh, updateInfoPlatformSlot]);
+
+  return (
+    <DecisionDialog
+      title={t("otaRollback.historyTitle")}
+      description={t("otaRollback.historyDesc")}
+      icon={History}
+      closeLabel={t("common.close")}
+      onCancel={onClose}
+      actions={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void remoteApi.openExternalUrl(GITHUB_RELEASES_URL)}
+          >
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+            {t("otaRollback.historyAllReleasesBtn")}
+          </Button>
+          <Button type="button" size="sm" data-initial-focus onClick={onClose}>
+            {t("common.close")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-2.5 text-xs">
+        {androidClient && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 leading-relaxed text-amber-900 dark:text-amber-200">
+            {t("otaRollback.historyAndroidHint")}
+          </div>
+        )}
+        <div className="rounded-lg border border-border bg-muted/40 p-2.5 leading-relaxed text-muted-foreground">
+          {t("otaRollback.historySkipTip")}
+          {preferredSlot ? (
+            <span className="ml-1 font-medium text-foreground">
+              ({t("otaRollback.historyPlatformLabel", { platform: preferredSlot })})
+            </span>
+          ) : null}
+        </div>
+        {loading ? (
+          <div className="py-5 text-center text-muted-foreground">
+            {t("otaRollback.historyLoading")}
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="py-5 text-center text-muted-foreground">
+            {t("otaRollback.historyEmpty")}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {rows.map((row) => (
+              <div
+                key={row.version}
+                className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 font-semibold text-foreground">
+                    <span>v{row.version}</span>
+                    {row.date ? (
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {row.date}
+                      </span>
+                    ) : null}
+                    {row.fileSizeBytes > 0 ? (
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {formatBytesSize(row.fileSizeBytes)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {row.title ? (
+                    <div className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                      {row.title}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 flex-wrap gap-1.5">
+                  {row.cdnUrl && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() => void remoteApi.openExternalUrl(row.cdnUrl!)}
+                    >
+                      <Download className="size-3.5" aria-hidden="true" />
+                      {t("otaRollback.historyCdnBtn")}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => void remoteApi.openExternalUrl(row.githubUrl)}
+                  >
+                    <ExternalLink className="size-3.5" aria-hidden="true" />
+                    {t("otaRollback.historyGithubBtn")}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </DecisionDialog>
+  );
+}
+
 export function AppUpdateCard({
   currentVersion,
   language = "en",
@@ -1000,10 +1581,14 @@ export function AppUpdateCard({
   hasActiveRemoteSession?: boolean;
 }) {
   const isZh = language.toLowerCase().startsWith("zh");
+  const isStoreChannel = isStorePluginChannel();
   const [checking, setChecking] = useState(false);
   const [triggeringInstall, setTriggeringInstall] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckView | null>(null);
   const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
+  const [updateChannel, setUpdateChannel] = useState<"stable" | "dev">("stable");
+  const [updatePromptMode, setUpdatePromptMode] = useState<"normal" | "quiet">("normal");
+  const [savingPrefs, setSavingPrefs] = useState(false);
   const {
     inFlight: storeInFlight,
     progress,
@@ -1014,9 +1599,56 @@ export function AppUpdateCard({
   const resolvedChangelog = useResolvedTargetChangelog(updateInfo);
   const [rollbackStatus, setRollbackStatus] = useState<OtaRollbackStatusView | null>(null);
   const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false);
+  const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
   const [skippedVersion, setSkippedVersion] = useState<string | null>(() =>
     loadSkippedUpdateVersion()
   );
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(false);
+  const [savingAutoUpdate, setSavingAutoUpdate] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void remoteApi
+      .getUiPreferences()
+      .then((prefs) => {
+        if (active && typeof prefs?.auto_update_enabled === "boolean") {
+          setAutoUpdateEnabled(prefs.auto_update_enabled);
+        }
+      })
+      .catch(() => {});
+    let unlisten: (() => void) | undefined;
+    void listenHostEvent<UiPreferencesView>("kuku-ui-preferences-updated", (ev) => {
+      if (typeof ev.payload?.auto_update_enabled === "boolean") {
+        setAutoUpdateEnabled(ev.payload.auto_update_enabled);
+      }
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleToggleAutoUpdate = (next: boolean) => {
+    setAutoUpdateEnabled(next);
+    setSavingAutoUpdate(true);
+    void remoteApi
+      .syncUiPreferences({ autoUpdateEnabled: next })
+      .then((saved) => {
+        if (typeof saved?.auto_update_enabled === "boolean") {
+          setAutoUpdateEnabled(saved.auto_update_enabled);
+        }
+      })
+      .catch((e) => {
+        setAutoUpdateEnabled(!next);
+        onShowToast?.(String(e));
+      })
+      .finally(() => {
+        setSavingAutoUpdate(false);
+      });
+  };
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1094,7 +1726,48 @@ export function AppUpdateCard({
   useEffect(() => {
     void handleCheck(true);
     refreshRollbackStatus();
-  }, [refreshRollbackStatus]);
+    void remoteApi
+      .getUiPreferences()
+      .then((prefs) => {
+        setUpdateChannel(prefs?.update_channel === "dev" && !isStoreChannel ? "dev" : "stable");
+        setUpdatePromptMode(prefs?.update_prompt_mode === "quiet" ? "quiet" : "normal");
+      })
+      .catch(() => {});
+  }, [refreshRollbackStatus, isStoreChannel]);
+
+  const handleSelectChannel = async (next: "stable" | "dev") => {
+    if (isStoreChannel || next === updateChannel || savingPrefs) return;
+    setSavingPrefs(true);
+    try {
+      await remoteApi.syncUiPreferences({ updateChannel: next });
+      setUpdateChannel(next);
+      clearLastStartupUpdatePrompt();
+      onShowToast?.(
+        t("proHome.updChannelSwitchedToast", {
+          channel: t(next === "dev" ? "proHome.updChannelDev" : "proHome.updChannelStable"),
+        })
+      );
+      await handleCheck(false);
+    } catch (e) {
+      onShowToast?.(String(e));
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const handleSelectPromptMode = async (next: "normal" | "quiet") => {
+    if (next === updatePromptMode || savingPrefs) return;
+    setSavingPrefs(true);
+    try {
+      await remoteApi.syncUiPreferences({ updatePromptMode: next });
+      setUpdatePromptMode(next);
+      onShowToast?.(t("proHome.updPromptModeSavedToast"));
+    } catch (e) {
+      onShowToast?.(String(e));
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
 
   const isSuppressedTarget = Boolean(
     updateInfo?.has_update &&
@@ -1104,6 +1777,12 @@ export function AppUpdateCard({
   );
   const isUserSkippedTarget = Boolean(
     updateInfo?.has_update && isUpdateVersionSkipped(updateInfo.latest_version, skippedVersion)
+  );
+  const canLocalRollback = Boolean(
+    rollbackStatus?.canRollback &&
+      rollbackStatus.allowRollback &&
+      rollbackStatus.fromVersion &&
+      rollbackStatus.toVersion
   );
   const isIosExternalUpdate = isIosExternalUpdateInfo(updateInfo);
   const isNativeCatchup = isNativeCoreCatchupUpdate(updateInfo, currentVersion);
@@ -1137,10 +1816,7 @@ export function AppUpdateCard({
           </div>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {rollbackStatus?.canRollback &&
-            rollbackStatus.allowRollback &&
-            rollbackStatus.fromVersion &&
-            rollbackStatus.toVersion && (
+          {canLocalRollback && rollbackStatus?.fromVersion && (
               <Button
                 type="button"
                 variant="outline"
@@ -1152,6 +1828,18 @@ export function AppUpdateCard({
                 {t("otaRollback.rollbackBtn", { version: rollbackStatus.fromVersion })}
               </Button>
             )}
+          {!isStoreChannel && !canLocalRollback && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={checking || installing}
+              onClick={() => setHistoryDialogOpen(true)}
+            >
+              <History className="size-3.5" aria-hidden="true" />
+              {t("otaRollback.historyBtn")}
+            </Button>
+          )}
           <Button
             type="button"
             variant="outline" size="sm"
@@ -1248,6 +1936,142 @@ export function AppUpdateCard({
           )}
         </div>
       </div>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 8,
+          paddingTop: 10,
+          borderTop: "1px solid var(--border)",
+        }}
+      >
+        {!isStoreChannel && !isIosClient() && (() => {
+          const activeVer = normalizeVersionTag(
+            updateInfo?.current_version || currentVersion || ""
+          );
+          const segs = activeVer.split(".").filter(Boolean);
+          const isRunningDevBuildOnStable =
+            updateChannel === "stable" &&
+            segs.length === 4 &&
+            segs.every((s) => /^\d+$/.test(s));
+          const pendingStableBase = isRunningDevBuildOnStable
+            ? segs.slice(0, 3).join(".")
+            : "";
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {t("proHome.updReceiveDevLabel")}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                    {t(
+                      updateChannel === "dev"
+                        ? "proHome.updChannelDevHint"
+                        : "proHome.updChannelStableHint"
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={updateChannel === "dev"}
+                  aria-label={t("proHome.updReceiveDevLabel")}
+                  disabled={savingPrefs || checking}
+                  onClick={() =>
+                    void handleSelectChannel(updateChannel === "dev" ? "stable" : "dev")
+                  }
+                  style={{
+                    width: 40,
+                    height: 22,
+                    borderRadius: 999,
+                    border: "1px solid var(--border)",
+                    background:
+                      updateChannel === "dev" ? "var(--accent)" : "var(--bg-elevated)",
+                    padding: 2,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: updateChannel === "dev" ? "flex-end" : "flex-start",
+                    cursor: savingPrefs || checking ? "not-allowed" : "pointer",
+                    opacity: savingPrefs || checking ? 0.6 : 1,
+                    transition: "background 0.15s ease",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 16,
+                      height: 16,
+                      borderRadius: "50%",
+                      background:
+                        updateChannel === "dev" ? "#ffffff" : "var(--text-muted)",
+                      display: "block",
+                    }}
+                  />
+                </button>
+              </div>
+              {isRunningDevBuildOnStable && (
+                <div style={{ fontSize: 11.5, color: "var(--accent)" }}>
+                  {t("proHome.updDevToStablePendingHint", {
+                    version: pendingStableBase,
+                  })}
+                </div>
+              )}
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                {t("proHome.updPluginManualOnlyHint")}
+              </div>
+            </div>
+          );
+        })()}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+              {t("proHome.updPromptModeLabel")}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+              {t("proHome.updPromptModeHint")}
+            </div>
+          </div>
+          <div style={{ display: "inline-flex", gap: 4 }}>
+            <Button
+              type="button"
+              size="sm"
+              variant={updatePromptMode === "normal" ? "secondary" : "ghost"}
+              className="h-7 px-2.5 text-xs"
+              disabled={savingPrefs}
+              onClick={() => void handleSelectPromptMode("normal")}
+            >
+              {t("proHome.updPromptModeNormal")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={updatePromptMode === "quiet" ? "secondary" : "ghost"}
+              className="h-7 px-2.5 text-xs"
+              disabled={savingPrefs}
+              onClick={() => void handleSelectPromptMode("quiet")}
+            >
+              {t("proHome.updPromptModeQuiet")}
+            </Button>
+          </div>
+        </div>
+      </div>
       {pendingUiHotVersion && (
         <UiHotReadyReloadBanner
           version={pendingUiHotVersion}
@@ -1256,6 +2080,31 @@ export function AppUpdateCard({
           onReloadNow={() => triggerUiHotReload(pendingUiHotVersion)}
         />
       )}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          paddingTop: 8,
+          borderTop: "1px solid var(--border-subtle)",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("proHome.updAutoUpdateLabel")}
+          </div>
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+            {t("proHome.updAutoUpdateDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={autoUpdateEnabled}
+          disabled={savingAutoUpdate}
+          aria-label={t("proHome.updAutoUpdateLabel")}
+          onCheckedChange={handleToggleAutoUpdate}
+        />
+      </div>
       {!updateInfo?.has_update &&
         !installing &&
         lastFailure != null &&
@@ -1341,6 +2190,15 @@ export function AppUpdateCard({
             t={t}
           />
         )}
+      {historyDialogOpen && !isStoreChannel && (
+        <HistoricalVersionsDialog
+          currentVersion={currentVersion}
+          updateInfoPlatformSlot={updateInfo?.platform_slot ?? null}
+          isZh={isZh}
+          onClose={() => setHistoryDialogOpen(false)}
+          t={t}
+        />
+      )}
     </Card>
   );
 }

@@ -190,6 +190,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
         LanMulticastLockManager.registerActivity(activity)
+        com.kukuvm.remote.KukuNetworkTopologyMonitor.attach(activity)
         KukuKeyAttestationBridge.attach(activity)
         inspectReauthIntent(activity.intent)
     }
@@ -746,37 +747,52 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
 
-        if (!verifySelfMatchesOfficialArchive(apkFile)) {
-            runCatching { apkFile.delete() }
-            invoke.reject("UPDATE_INSTALL_FAILED")
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                runCatching { activity.finishAndRemoveTask() }
-                kotlin.system.exitProcess(1)
-            }, 350L)
-            return
+        when (val sigCheck = verifySelfMatchesOfficialArchive(apkFile)) {
+            is ArchiveSigCheck.Verified -> Unit
+            is ArchiveSigCheck.ParserUnavailable -> {
+                android.util.Log.w(
+                    "KukuAgentPlugin",
+                    "Archive signature parser unavailable (${sigCheck.reason}); deferring verification to Android PackageInstaller",
+                )
+            }
+            is ArchiveSigCheck.Mismatch -> {
+                android.util.Log.e(
+                    "KukuAgentPlugin",
+                    "Rejected self-update APK (${sigCheck.reason})",
+                )
+                runCatching { apkFile.delete() }
+                // Let Rust `ops.rs` (`fail_update_and_silent_flash_exit`) own the clean exit
+                // after logging `ota.android` / `ota.failed` and writing `mark_clean_process_exit`.
+                invoke.reject("UPDATE_INSTALL_FAILED: ${sigCheck.reason}")
+                return
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
             pendingSelfUpdateApk = apkFile
-            val openedSettings = runCatching {
-                val permIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${activity.packageName}"),
-                )
-                startActivityForResult(invoke, permIntent, "onUnknownSourcesResult")
-                true
-            }.getOrElse {
-                runCatching {
-                    val fallbackIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                    startActivityForResult(invoke, fallbackIntent, "onUnknownSourcesResult")
+            activity.runOnUiThread {
+                val openedSettings = runCatching {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${activity.packageName}"),
+                    )
+                    startActivityForResult(invoke, permIntent, "onUnknownSourcesResult")
                     true
-                }.getOrDefault(false)
+                }.getOrElse {
+                    runCatching {
+                        val fallbackIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                        startActivityForResult(invoke, fallbackIntent, "onUnknownSourcesResult")
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!openedSettings) {
+                    pendingSelfUpdateApk = null
+                    invoke.reject("UNKNOWN_SOURCES_REQUIRED: Unable to open unknown app sources settings")
+                }
             }
-            if (openedSettings) {
-                return
-            }
+            return
         }
 
         launchSelfUpdateUi(apkFile, invoke)
@@ -807,6 +823,13 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val stagingDir = File(activity.cacheDir, "updates").apply { mkdirs() }
         val stagedFile = File(stagingDir, apkFile.name.ifBlank { "kuku-remote-update.apk" })
+        runCatching {
+            stagingDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name != stagedFile.name && f.name.endsWith(".apk", ignoreCase = true)) {
+                    f.delete()
+                }
+            }
+        }
         if (stagedFile.absolutePath != apkFile.absolutePath) {
             apkFile.copyTo(stagedFile, overwrite = true)
         }
@@ -814,19 +837,47 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun launchSelfUpdateUi(apkFile: File, invoke: Invoke) {
-        activity.runOnUiThread {
+        // Perform FileProvider staging copy and PackageInstaller session streaming off the UI
+        // thread so large APK updates never trigger an ANR on HarmonyOS / Android 10+.
+        Thread({
             runCatching {
                 val (contentUri, stagedFile) = resolveShareableApkUri(apkFile)
-                val launchedView = runCatching {
-                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(contentUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-                        putExtra(Intent.EXTRA_RETURN_RESULT, false)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                    putExtra(Intent.EXTRA_RETURN_RESULT, false)
+                }
+                // Prefer AOSP/Google system package installers ahead of OEM stores, and exclude
+                // KuKu's own MainActivity `.apk` intent filter so self-updates never loop or
+                // show a chooser containing our own app.
+                val preferredInstallers = listOf(
+                    "com.google.android.packageinstaller",
+                    "com.android.packageinstaller",
+                    "com.huawei.appmarket",
+                    "com.hihonor.appmarket",
+                )
+                @Suppress("DEPRECATION")
+                val nonSelfHandlers = activity.packageManager
+                    .queryIntentActivities(installIntent, 0)
+                    .mapNotNull { it.activityInfo }
+                    .filter { it.packageName != activity.packageName }
+                val targetInstallerPkg = preferredInstallers.firstOrNull { pref ->
+                    nonSelfHandlers.any { it.packageName == pref }
+                } ?: nonSelfHandlers.firstOrNull { info ->
+                    (info.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                }?.packageName ?: nonSelfHandlers.firstOrNull()?.packageName
+
+                val launchedView = if (targetInstallerPkg != null) {
+                    installIntent.setPackage(targetInstallerPkg)
+                    runCatching {
+                        activity.runOnUiThread { activity.startActivity(installIntent) }
+                        true
+                    }.getOrElse {
+                        KukuPackageInstallerBridge.installStagedPackage(activity, stagedFile)
+                        true
                     }
-                    activity.startActivity(installIntent)
-                    true
-                }.getOrElse {
+                } else {
                     KukuPackageInstallerBridge.installStagedPackage(activity, stagedFile)
                     true
                 }
@@ -837,7 +888,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             }.onFailure { err ->
                 invoke.reject(err.message ?: "Failed to launch Android package installer")
             }
-        }
+        }, "kuku-agent-ota-launch").apply { isDaemon = true }.start()
     }
 
     @Command
@@ -1022,41 +1073,112 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         return digests
     }
 
-    private fun verifySelfMatchesOfficialArchive(apkFile: File): Boolean {
+    private sealed class ArchiveSigCheck {
+        data object Verified : ArchiveSigCheck()
+        data class Mismatch(val reason: String) : ArchiveSigCheck()
+        data class ParserUnavailable(val reason: String) : ArchiveSigCheck()
+    }
+
+    private fun extractJarV1CertDigestsSha256(apkFile: File): Set<String> {
+        return runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val digests = HashSet<String>()
+            java.util.jar.JarFile(apkFile, true).use { jar ->
+                val manifestEntry = jar.getJarEntry("AndroidManifest.xml") ?: return emptySet()
+                jar.getInputStream(manifestEntry).use { input ->
+                    val buf = ByteArray(8192)
+                    while (input.read(buf) >= 0) {
+                        // Drain entry so JarFile populates and verifies v1 certificates.
+                    }
+                }
+                val signers = manifestEntry.codeSigners ?: return emptySet()
+                for (signer in signers) {
+                    val leaf = signer.signerCertPath.certificates.firstOrNull() ?: return emptySet()
+                    val encoded = runCatching { leaf.encoded }.getOrNull() ?: return emptySet()
+                    digests.add(md.digest(encoded).joinToString("") { "%02x".format(it) })
+                }
+            }
+            digests
+        }.getOrDefault(emptySet())
+    }
+
+    private fun readSelfPackageInfoAndDigests(): Pair<String?, Set<String>> {
         val pm = activity.packageManager
-        val (archiveInfo, selfInfo) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val pkgName = activity.packageName
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             @Suppress("DEPRECATION")
-            val flags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
-            val archive = runCatching {
-                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            val modernInfo = runCatching {
+                pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
             }.getOrNull()
-            val self = runCatching {
-                pm.getPackageInfo(activity.packageName, flags)
-            }.getOrNull()
-            archive to self
-        } else {
-            @Suppress("DEPRECATION")
-            val archive = runCatching {
-                pm.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.GET_SIGNATURES,
-                )
-            }.getOrNull()
-            @Suppress("DEPRECATION")
-            val self = runCatching {
-                pm.getPackageInfo(
-                    activity.packageName,
-                    PackageManager.GET_SIGNATURES,
-                )
-            }.getOrNull()
-            archive to self
+            val modernDigests = certDigestsSha256(modernInfo)
+            if (modernDigests.isNotEmpty()) {
+                return (modernInfo?.packageName ?: pkgName) to modernDigests
+            }
         }
-        if (archiveInfo == null || selfInfo == null || archiveInfo.packageName != activity.packageName) {
-            return false
+        @Suppress("DEPRECATION")
+        val legacyInfo = runCatching {
+            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+        }.getOrNull()
+        return (legacyInfo?.packageName ?: pkgName) to certDigestsSha256(legacyInfo)
+    }
+
+    private fun readArchivePackageInfoAndDigests(apkFile: File): Pair<String?, Set<String>> {
+        val pm = activity.packageManager
+        val path = apkFile.absolutePath
+        var archivePkgName: String? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            val modernInfo = runCatching {
+                pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
+            }.getOrNull()
+            if (modernInfo != null) {
+                archivePkgName = modernInfo.packageName?.takeIf { it.isNotBlank() }
+                val modernDigests = certDigestsSha256(modernInfo)
+                if (modernDigests.isNotEmpty()) {
+                    return archivePkgName to modernDigests
+                }
+            }
         }
-        val archiveDigests = certDigestsSha256(archiveInfo)
-        val selfDigests = certDigestsSha256(selfInfo)
-        return archiveDigests.isNotEmpty() && selfDigests.isNotEmpty() && archiveDigests == selfDigests
+        @Suppress("DEPRECATION")
+        val legacyInfo = runCatching {
+            pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
+        }.getOrNull()
+        if (legacyInfo != null) {
+            archivePkgName = archivePkgName ?: legacyInfo.packageName?.takeIf { it.isNotBlank() }
+            val legacyDigests = certDigestsSha256(legacyInfo)
+            if (legacyDigests.isNotEmpty()) {
+                return archivePkgName to legacyDigests
+            }
+        }
+        if (archivePkgName == null) {
+            @Suppress("DEPRECATION")
+            archivePkgName = runCatching {
+                pm.getPackageArchiveInfo(path, 0)?.packageName?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+        // HarmonyOS 4.0 / Android 10 `HwPackageParser` can return null or empty signers for
+        // modern compileSdk=36 / v3-signed archives; fall back to JAR v1 certificate verification.
+        val jarDigests = extractJarV1CertDigestsSha256(apkFile)
+        return archivePkgName to jarDigests
+    }
+
+    private fun verifySelfMatchesOfficialArchive(apkFile: File): ArchiveSigCheck {
+        val (selfPkgName, selfDigests) = readSelfPackageInfoAndDigests()
+        val (archivePkgName, archiveDigests) = readArchivePackageInfoAndDigests(apkFile)
+        val expectedPkg = selfPkgName?.takeIf { it.isNotBlank() } ?: activity.packageName
+        if (!archivePkgName.isNullOrBlank() && archivePkgName != expectedPkg) {
+            return ArchiveSigCheck.Mismatch("package_mismatch:$archivePkgName")
+        }
+        if (selfDigests.isNotEmpty() && archiveDigests.isNotEmpty()) {
+            return if (archiveDigests == selfDigests) {
+                ArchiveSigCheck.Verified
+            } else {
+                ArchiveSigCheck.Mismatch("cert_digest_mismatch")
+            }
+        }
+        return ArchiveSigCheck.ParserUnavailable(
+            "self=${selfDigests.size},archive=${archiveDigests.size},archivePkg=${archivePkgName ?: "null"}",
+        )
     }
 
     @Command

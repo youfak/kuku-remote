@@ -1,5 +1,10 @@
 import { useSyncExternalStore } from "react";
-import type { FileTransferJob, RemoteInstallOutcome } from "../types/remote.ts";
+import type {
+  FileTransferConflictPolicy,
+  FileTransferJob,
+  FileTransferSkippedReason,
+  RemoteInstallOutcome,
+} from "../types/remote.ts";
 
 export interface RemoteFileTransferProgressPayload {
   transfer_id?: string;
@@ -15,7 +20,15 @@ export interface RemoteFileTransferProgressPayload {
   active?: boolean;
 }
 
-export type FileTransferTaskSpec =
+export interface FileTransferTaskMeta {
+  batchId?: string;
+  batchLabel?: string;
+  hostName?: string;
+  conflictPolicy?: FileTransferConflictPolicy;
+  skippedReason?: FileTransferSkippedReason;
+}
+
+export type FileTransferTaskSpec = (
   | {
       kind: "create_remote_dir";
       hostId: string;
@@ -60,10 +73,42 @@ export type FileTransferTaskSpec =
       fileName: string;
       sizeBytes: number;
       localDest: string;
-    };
+    }
+) &
+  FileTransferTaskMeta;
+
+export type EnqueueTransferInput = FileTransferTaskSpec;
+
+export interface EnqueueTransferBatchOptions {
+  batchId?: string;
+  batchLabel?: string;
+  hostName?: string;
+  conflictPolicy?: FileTransferConflictPolicy;
+}
+
+export interface BatchTransferSummary {
+  batchId: string;
+  batchLabel: string;
+  totalJobs: number;
+  doneJobs: number;
+  skippedJobs: number;
+  failedJobs: number;
+  cancelledJobs: number;
+  activeJobs: number;
+  hostCount: number;
+  totalBytes: number;
+  transferredBytes: number;
+  percent: number;
+  allFinished: boolean;
+}
 
 export interface FileTransferRunnerHooks {
   createRemoteDir: (hostId: string, targetId: string, remoteDir: string) => Promise<void>;
+  listRemoteFiles?: (
+    hostId: string,
+    targetId: string,
+    path: string | null
+  ) => Promise<{ entries: Array<{ name: string; is_dir?: boolean }> }>;
   pushLocalFile: (
     hostId: string,
     targetId: string,
@@ -92,6 +137,7 @@ export interface FileTransferRunnerHooks {
     hostId: string;
     targetId: string;
     destDir: string | null;
+    batchId?: string;
   }) => void;
   onToast?: (message: string) => void;
   formatUploadDoneToast?: (detail: string) => string;
@@ -103,7 +149,7 @@ interface InternalQueuedTask {
   spec: FileTransferTaskSpec;
   jobId: string | null;
   transferId: string | null;
-  batchId: number;
+  trackerId: number;
 }
 
 interface BatchCompletionTracker {
@@ -111,9 +157,11 @@ interface BatchCompletionTracker {
   hostId: string;
   targetId: string;
   destDir: string | null;
+  batchId?: string;
   remaining: number;
 }
 
+export const MAX_CONCURRENT_HOSTS = 3;
 const MAX_RETAINED_FINISHED_JOBS = 200;
 const MAX_TRANSIENT_RETRIES = 2;
 
@@ -125,10 +173,14 @@ let rememberedLocalHistory: string[] = [];
 const rememberedRemotePathByTarget = new Map<string, string>();
 const rememberedRemoteHistoryByTarget = new Map<string, string[]>();
 
-const pendingQueue: InternalQueuedTask[] = [];
-const activeBatches = new Map<number, BatchCompletionTracker>();
-let nextBatchSeq = 1;
-let workerRunning = false;
+const pendingByHost = new Map<string, InternalQueuedTask[]>();
+const runningHosts = new Set<string>();
+const activeTrackers = new Map<number, BatchCompletionTracker>();
+const taskSpecByJobId = new Map<string, FileTransferTaskSpec>();
+const cancelledJobIds = new Set<string>();
+const cancelledBatchIds = new Set<string>();
+const batchHostCleanups = new Map<string, () => void>();
+let nextTrackerSeq = 1;
 let latestHooks: FileTransferRunnerHooks | null = null;
 
 type UnlistenFn = () => void;
@@ -140,9 +192,32 @@ type ProgressListenFn = (
 let progressListenerSetupStarted = false;
 let progressUnlistenFn: UnlistenFn | null = null;
 
+function isTerminalStatus(status: FileTransferJob["status"]): boolean {
+  return status === "done" || status === "error" || status === "cancelled";
+}
+
+function isActiveStatus(status: FileTransferJob["status"]): boolean {
+  return status === "queued" || status === "running" || status === "reconnecting";
+}
+
+function batchHostCleanupKey(batchId: string, hostId: string): string {
+  return `${batchId}::${hostId}`;
+}
+
 function notifyJobListeners(): void {
   for (const fn of jobListeners) {
     fn();
+  }
+}
+
+function pruneOrphanedSpecs(retained: FileTransferJob[]): void {
+  if (taskSpecByJobId.size === 0) return;
+  const liveIds = new Set(retained.map((j) => j.id));
+  for (const id of Array.from(taskSpecByJobId.keys())) {
+    if (!liveIds.has(id)) {
+      taskSpecByJobId.delete(id);
+      cancelledJobIds.delete(id);
+    }
   }
 }
 
@@ -150,13 +225,14 @@ function updateJobs(updater: (prev: FileTransferJob[]) => FileTransferJob[]): vo
   const next = updater(jobsSnapshot);
   if (next === jobsSnapshot) return;
   jobsSnapshot = trimFinishedJobs(next);
+  pruneOrphanedSpecs(jobsSnapshot);
   notifyJobListeners();
 }
 
 function trimFinishedJobs(list: FileTransferJob[]): FileTransferJob[] {
   let finishedCount = 0;
   for (const j of list) {
-    if (j.status === "done" || j.status === "error") {
+    if (isTerminalStatus(j.status)) {
       finishedCount += 1;
     }
   }
@@ -165,7 +241,7 @@ function trimFinishedJobs(list: FileTransferJob[]): FileTransferJob[] {
   }
   let keepFinished = MAX_RETAINED_FINISHED_JOBS;
   return list.filter((j) => {
-    if (j.status !== "done" && j.status !== "error") return true;
+    if (!isTerminalStatus(j.status)) return true;
     if (keepFinished > 0) {
       keepFinished -= 1;
       return true;
@@ -179,6 +255,78 @@ function makeTransferId(prefix: string): string {
     return `${prefix}-${crypto.randomUUID()}`;
   }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function hasActiveWorkForBatchHost(batchId: string, hostId: string): boolean {
+  const hostQueue = pendingByHost.get(hostId);
+  if (hostQueue?.some((t) => t.spec.batchId === batchId)) {
+    return true;
+  }
+  return jobsSnapshot.some(
+    (j) => j.batchId === batchId && j.hostId === hostId && isActiveStatus(j.status)
+  );
+}
+
+function maybeRunBatchHostCleanup(batchId: string | undefined, hostId: string): void {
+  if (!batchId || !hostId) return;
+  const key = batchHostCleanupKey(batchId, hostId);
+  const cleanup = batchHostCleanups.get(key);
+  if (!cleanup) return;
+  if (hasActiveWorkForBatchHost(batchId, hostId)) return;
+  batchHostCleanups.delete(key);
+  try {
+    cleanup();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+/**
+ * Registers a one-shot cleanup callback (such as disconnecting an ephemeral auto-connected host)
+ * that fires as soon as all jobs for `(batchId, hostId)` reach a terminal state — even if the
+ * originating modal has already been closed.
+ */
+export function registerBatchHostCleanup(
+  batchId: string,
+  hostId: string,
+  cleanup: () => void
+): void {
+  const key = batchHostCleanupKey(batchId, hostId);
+  if (!hasActiveWorkForBatchHost(batchId, hostId)) {
+    try {
+      cleanup();
+    } catch {
+      // ignore cleanup errors
+    }
+    return;
+  }
+  batchHostCleanups.set(key, cleanup);
+}
+
+/**
+ * Resolves a non-conflicting `"name (1).ext"` file name and matching `"name (1)"` folder name
+ * against an existing directory listing (case-insensitive).
+ */
+export function resolveUniqueConflictName(
+  fileName: string,
+  existingNames: Iterable<string>
+): { uniqueFileName: string; uniqueSubDirName: string } {
+  const taken = new Set<string>();
+  for (const name of existingNames) {
+    taken.add(name.toLowerCase());
+  }
+  const dotIdx = fileName.lastIndexOf(".");
+  const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : "";
+  let n = 1;
+  for (;;) {
+    const candFile = `${stem} (${n})${ext}`;
+    const candDir = `${stem} (${n})`;
+    if (!taken.has(candFile.toLowerCase()) && !taken.has(candDir.toLowerCase())) {
+      return { uniqueFileName: candFile, uniqueSubDirName: candDir };
+    }
+    n += 1;
+  }
 }
 
 /**
@@ -232,7 +380,7 @@ export function applyFileTransferProgressPayload(
   let changed = false;
   const next = jobsSnapshot.map((job) => {
     if (job.transferId !== tid) return job;
-    if (job.status === "done" || job.status === "error") return job;
+    if (isTerminalStatus(job.status)) return job;
     const effectiveTotal = Math.max(job.sizeBytes || 0, totalRaw);
     const effectiveDone =
       effectiveTotal > 0 ? Math.min(effectiveTotal, doneRaw) : doneRaw;
@@ -334,11 +482,7 @@ export function getRememberedRemoteHistory(targetKey: string | null | undefined)
 }
 
 export function clearFinishedFileTransferJobs(): void {
-  updateJobs((prev) =>
-    prev.filter(
-      (j) => j.status === "queued" || j.status === "running" || j.status === "reconnecting"
-    )
-  );
+  updateJobs((prev) => prev.filter((j) => isActiveStatus(j.status)));
 }
 
 export function getFileTransferJobsSnapshot(): FileTransferJob[] {
@@ -360,9 +504,79 @@ export function useFileTransferJobs(): FileTransferJob[] {
   );
 }
 
+/**
+ * Aggregates progress across all jobs sharing `batchId` (spanning one or multiple hosts).
+ */
+export function getBatchTransferSummary(
+  batchId: string,
+  jobs: readonly FileTransferJob[] = jobsSnapshot
+): BatchTransferSummary | null {
+  const matched = jobs.filter((j) => j.batchId === batchId);
+  if (matched.length === 0) return null;
+  let doneJobs = 0;
+  let skippedJobs = 0;
+  let failedJobs = 0;
+  let cancelledJobs = 0;
+  let activeJobs = 0;
+  let totalBytes = 0;
+  let transferredBytes = 0;
+  const hostSet = new Set<string>();
+  let batchLabel = "";
+
+  for (const job of matched) {
+    if (!batchLabel && job.batchLabel) batchLabel = job.batchLabel;
+    if (job.hostId) hostSet.add(job.hostId);
+    const jobTotal = Math.max(0, job.totalBytes ?? job.sizeBytes ?? 0);
+    totalBytes += jobTotal;
+
+    if (job.status === "done") {
+      doneJobs += 1;
+      if (job.skippedReason) skippedJobs += 1;
+      transferredBytes += jobTotal;
+    } else if (job.status === "error") {
+      failedJobs += 1;
+    } else if (job.status === "cancelled") {
+      cancelledJobs += 1;
+    } else {
+      activeJobs += 1;
+      transferredBytes += Math.min(jobTotal, Math.max(0, job.transferredBytes ?? 0));
+    }
+  }
+
+  const percent =
+    totalBytes > 0
+      ? Math.min(100, Math.max(0, Math.round((transferredBytes / totalBytes) * 100)))
+      : matched.length > 0
+        ? Math.round(((doneJobs + failedJobs + cancelledJobs) / matched.length) * 100)
+        : 0;
+
+  return {
+    batchId,
+    batchLabel,
+    totalJobs: matched.length,
+    doneJobs,
+    skippedJobs,
+    failedJobs,
+    cancelledJobs,
+    activeJobs,
+    hostCount: hostSet.size,
+    totalBytes,
+    transferredBytes,
+    percent,
+    allFinished: activeJobs === 0,
+  };
+}
+
+function isTaskCancelled(jobId: string | null, batchId: string | undefined): boolean {
+  if (jobId && cancelledJobIds.has(jobId)) return true;
+  if (batchId && cancelledBatchIds.has(batchId)) return true;
+  return false;
+}
+
 async function runWithTransientReconnectRetry<T>(
   hostId: string,
   jobId: string | null,
+  batchId: string | undefined,
   hooks: FileTransferRunnerHooks,
   op: () => Promise<T>
 ): Promise<T> {
@@ -371,6 +585,9 @@ async function runWithTransientReconnectRetry<T>(
     try {
       return await op();
     } catch (err) {
+      if (isTaskCancelled(jobId, batchId)) {
+        throw err;
+      }
       const canRetry =
         attempt < MAX_TRANSIENT_RETRIES &&
         isTransientTransferConnectionError(err) &&
@@ -389,7 +606,7 @@ async function runWithTransientReconnectRetry<T>(
         );
       }
       const reconnected = await hooks.waitForHostReconnect!(hostId);
-      if (!reconnected) {
+      if (!reconnected || isTaskCancelled(jobId, batchId)) {
         throw err;
       }
       if (jobId) {
@@ -413,14 +630,104 @@ async function runWithTransientReconnectRetry<T>(
   }
 }
 
+function markTrackerStepDone(trackerId: number): void {
+  const tracker = activeTrackers.get(trackerId);
+  if (!tracker) return;
+  tracker.remaining -= 1;
+  if (tracker.remaining <= 0) {
+    activeTrackers.delete(trackerId);
+    latestHooks?.onBatchFinished?.({
+      side: tracker.side,
+      hostId: tracker.hostId,
+      targetId: tracker.targetId,
+      destDir: tracker.destDir,
+      batchId: tracker.batchId,
+    });
+  }
+}
+
+async function resolveUploadConflict(
+  spec: Extract<FileTransferTaskSpec, { kind: "upload_local" | "upload_web_file" }>,
+  jobId: string | null,
+  hooks: FileTransferRunnerHooks
+): Promise<
+  | { action: "skip"; existingPath: string }
+  | { action: "upload"; destDir: string | null; renamedFileName?: string }
+> {
+  const policy: FileTransferConflictPolicy = spec.conflictPolicy ?? "overwrite";
+  const destDir = spec.destDir;
+  if (policy === "overwrite" || !destDir || !hooks.listRemoteFiles) {
+    return { action: "upload", destDir };
+  }
+
+  let existingNames: string[] = [];
+  try {
+    const listing = await runWithTransientReconnectRetry(
+      spec.hostId,
+      jobId,
+      spec.batchId,
+      hooks,
+      () => hooks.listRemoteFiles!(spec.hostId, spec.targetId, destDir)
+    );
+    existingNames = (listing?.entries ?? []).map((e) => e.name);
+  } catch {
+    // Target directory may not exist yet; proceed without conflict.
+    return { action: "upload", destDir };
+  }
+
+  const lowerTarget = spec.fileName.toLowerCase();
+  const hasConflict = existingNames.some((n) => n.toLowerCase() === lowerTarget);
+  if (!hasConflict) {
+    return { action: "upload", destDir };
+  }
+
+  const trimmedDir = destDir.replace(/\/+$/, "");
+  if (policy === "skip") {
+    return {
+      action: "skip",
+      existingPath: `${trimmedDir}/${spec.fileName}`,
+    };
+  }
+
+  const { uniqueFileName, uniqueSubDirName } = resolveUniqueConflictName(
+    spec.fileName,
+    existingNames
+  );
+  if (spec.kind === "upload_web_file") {
+    return {
+      action: "upload",
+      destDir,
+      renamedFileName: uniqueFileName,
+    };
+  }
+
+  const renamedSubDir = `${trimmedDir}/${uniqueSubDirName}`;
+  await hooks.createRemoteDir(spec.hostId, spec.targetId, renamedSubDir).catch(() => {});
+  return {
+    action: "upload",
+    destDir: renamedSubDir,
+  };
+}
+
 async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
   const hooks = latestHooks;
   if (!hooks) return;
   const { spec, jobId, transferId } = item;
 
+  if (isTaskCancelled(jobId, spec.batchId)) {
+    if (jobId) {
+      updateJobs((prev) =>
+        prev.map((j) =>
+          j.id === jobId && !isTerminalStatus(j.status) ? { ...j, status: "cancelled" } : j
+        )
+      );
+    }
+    return;
+  }
+
   if (spec.kind === "create_remote_dir") {
     try {
-      await runWithTransientReconnectRetry(spec.hostId, null, hooks, () =>
+      await runWithTransientReconnectRetry(spec.hostId, null, spec.batchId, hooks, () =>
         hooks.createRemoteDir(spec.hostId, spec.targetId, spec.remoteDir)
       );
     } catch (err) {
@@ -450,9 +757,48 @@ async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
 
   try {
     if (spec.kind === "upload_local") {
+      const conflict = await resolveUploadConflict(spec, jobId, hooks);
+      if (isTaskCancelled(jobId, spec.batchId)) {
+        if (jobId) {
+          updateJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? { ...j, status: "cancelled" } : j))
+          );
+        }
+        return;
+      }
+      if (conflict.action === "skip") {
+        if (jobId) {
+          updateJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId
+                ? {
+                    ...j,
+                    status: "done",
+                    phase: "transferring",
+                    transferredBytes: spec.sizeBytes,
+                    totalBytes: Math.max(spec.sizeBytes, j.totalBytes ?? 0),
+                    percent: 100,
+                    skippedReason: "existing_skipped",
+                    detail: conflict.existingPath,
+                    elapsedMs: 0,
+                  }
+                : j
+            )
+          );
+        }
+        return;
+      }
+
+      const effectiveDestDir = conflict.destDir ?? spec.destDir;
+      if (jobId && effectiveDestDir !== spec.destDir) {
+        updateJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, toPath: effectiveDestDir } : j))
+        );
+      }
+
       const tid = transferId ?? makeTransferId("up");
-      const out = await runWithTransientReconnectRetry(spec.hostId, jobId, hooks, () =>
-        hooks.pushLocalFile(spec.hostId, spec.targetId, spec.localPath, spec.destDir, tid)
+      const out = await runWithTransientReconnectRetry(spec.hostId, jobId, spec.batchId, hooks, () =>
+        hooks.pushLocalFile(spec.hostId, spec.targetId, spec.localPath, effectiveDestDir, tid)
       );
       const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
       const speedBps =
@@ -479,18 +825,66 @@ async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
           )
         );
       }
-      hooks.onToast?.(
-        hooks.formatUploadDoneToast ? hooks.formatUploadDoneToast(out.detail) : out.detail
-      );
+      if (!spec.batchId) {
+        hooks.onToast?.(
+          hooks.formatUploadDoneToast ? hooks.formatUploadDoneToast(out.detail) : out.detail
+        );
+      }
     } else if (spec.kind === "upload_web_file") {
+      const conflict = await resolveUploadConflict(spec, jobId, hooks);
+      if (isTaskCancelled(jobId, spec.batchId)) {
+        if (jobId) {
+          updateJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? { ...j, status: "cancelled" } : j))
+          );
+        }
+        return;
+      }
+      if (conflict.action === "skip") {
+        if (jobId) {
+          updateJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId
+                ? {
+                    ...j,
+                    status: "done",
+                    phase: "transferring",
+                    transferredBytes: spec.sizeBytes,
+                    totalBytes: Math.max(spec.sizeBytes, j.totalBytes ?? 0),
+                    percent: 100,
+                    skippedReason: "existing_skipped",
+                    detail: conflict.existingPath,
+                    elapsedMs: 0,
+                  }
+                : j
+            )
+          );
+        }
+        return;
+      }
+
       const tid = transferId ?? makeTransferId("up");
       if (!hooks.stageLocalFile) {
         throw new Error("stageLocalFile handler unavailable");
       }
-      const stagedPath = await hooks.stageLocalFile(spec.file);
+      const fileToStage =
+        conflict.renamedFileName && typeof File !== "undefined"
+          ? new File([spec.file], conflict.renamedFileName, {
+              type: spec.file.type,
+              lastModified: spec.file.lastModified,
+            })
+          : spec.file;
+      if (jobId && conflict.renamedFileName) {
+        updateJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId ? { ...j, fileName: conflict.renamedFileName! } : j
+          )
+        );
+      }
+      const stagedPath = await hooks.stageLocalFile(fileToStage);
       const pushStartedAt = performance.now();
-      const out = await runWithTransientReconnectRetry(spec.hostId, jobId, hooks, () =>
-        hooks.pushLocalFile(spec.hostId, spec.targetId, stagedPath, spec.destDir, tid)
+      const out = await runWithTransientReconnectRetry(spec.hostId, jobId, spec.batchId, hooks, () =>
+        hooks.pushLocalFile(spec.hostId, spec.targetId, stagedPath, conflict.destDir, tid)
       );
       const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
       const netElapsedMs = Math.max(1, Math.round(performance.now() - pushStartedAt));
@@ -518,12 +912,14 @@ async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
           )
         );
       }
-      hooks.onToast?.(
-        hooks.formatUploadDoneToast ? hooks.formatUploadDoneToast(out.detail) : out.detail
-      );
+      if (!spec.batchId) {
+        hooks.onToast?.(
+          hooks.formatUploadDoneToast ? hooks.formatUploadDoneToast(out.detail) : out.detail
+        );
+      }
     } else if (spec.kind === "download_dir") {
       const tid = transferId ?? makeTransferId("dl");
-      const res = await runWithTransientReconnectRetry(spec.hostId, jobId, hooks, () =>
+      const res = await runWithTransientReconnectRetry(spec.hostId, jobId, spec.batchId, hooks, () =>
         hooks.pullRemoteDir(spec.targetId, [spec.remotePath], spec.localDest, spec.hostId, tid)
       );
       const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
@@ -558,7 +954,7 @@ async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
       );
     } else if (spec.kind === "download_file") {
       const tid = transferId ?? makeTransferId("dl");
-      const out = await runWithTransientReconnectRetry(spec.hostId, jobId, hooks, () =>
+      const out = await runWithTransientReconnectRetry(spec.hostId, jobId, spec.batchId, hooks, () =>
         hooks.pullRemoteFile(
           spec.hostId,
           spec.targetId,
@@ -599,6 +995,14 @@ async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
       );
     }
   } catch (err) {
+    if (isTaskCancelled(jobId, spec.batchId)) {
+      if (jobId) {
+        updateJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, status: "cancelled" } : j))
+        );
+      }
+      return;
+    }
     const msg = hooks.localizeError ? hooks.localizeError(err) : String(err);
     if (jobId) {
       updateJobs((prev) =>
@@ -607,90 +1011,126 @@ async function executeQueuedTask(item: InternalQueuedTask): Promise<void> {
         )
       );
     }
-    hooks.onToast?.(msg);
+    if (!spec.batchId) {
+      hooks.onToast?.(msg);
+    }
   }
 }
 
-async function drainPendingQueue(): Promise<void> {
-  if (workerRunning) return;
-  workerRunning = true;
+async function runHostWorker(hostId: string): Promise<void> {
+  if (runningHosts.has(hostId)) return;
+  runningHosts.add(hostId);
   try {
-    while (pendingQueue.length > 0) {
-      const item = pendingQueue.shift();
-      if (!item) continue;
+    for (;;) {
+      const queue = pendingByHost.get(hostId);
+      if (!queue || queue.length === 0) {
+        pendingByHost.delete(hostId);
+        break;
+      }
+      const item = queue.shift()!;
+      if (queue.length === 0) {
+        pendingByHost.delete(hostId);
+      }
       try {
         await executeQueuedTask(item);
       } finally {
-        const tracker = activeBatches.get(item.batchId);
-        if (tracker) {
-          tracker.remaining -= 1;
-          if (tracker.remaining <= 0) {
-            activeBatches.delete(item.batchId);
-            latestHooks?.onBatchFinished?.({
-              side: tracker.side,
-              hostId: tracker.hostId,
-              targetId: tracker.targetId,
-              destDir: tracker.destDir,
-            });
-          }
-        }
+        markTrackerStepDone(item.trackerId);
+        maybeRunBatchHostCleanup(item.spec.batchId, hostId);
       }
     }
   } finally {
-    workerRunning = false;
+    runningHosts.delete(hostId);
+    scheduleHostWorkers();
+  }
+}
+
+function scheduleHostWorkers(): void {
+  if (runningHosts.size >= MAX_CONCURRENT_HOSTS) return;
+  for (const [hostId, queue] of pendingByHost) {
+    if (runningHosts.size >= MAX_CONCURRENT_HOSTS) break;
+    if (queue.length === 0 || runningHosts.has(hostId)) continue;
+    void runHostWorker(hostId);
   }
 }
 
 /**
- * Enqueues a batch of file/folder transfer tasks into the persistent FIFO worker queue so
- * transfers survive component unmounts, track live byte progress, allow adding more files while
- * running, and auto-resume after transient disconnects.
+ * Enqueues a batch of file/folder transfer tasks into the persistent per-host serial /
+ * cross-host bounded-parallel (`MAX_CONCURRENT_HOSTS = 3`) worker queue so transfers survive
+ * component unmounts, slow relay hosts never head-of-line block LAN hosts, and transient
+ * disconnects auto-resume cleanly.
  */
 export function enqueueFileTransferTasks(
-  tasks: FileTransferTaskSpec[],
-  hooks: FileTransferRunnerHooks
+  tasks: EnqueueTransferInput[],
+  hooks: FileTransferRunnerHooks,
+  options?: EnqueueTransferBatchOptions
 ): { jobIds: string[]; hadActiveJobs: boolean } {
   latestHooks = hooks;
   if (tasks.length === 0) {
     return {
       jobIds: [],
-      hadActiveJobs: jobsSnapshot.some(
-        (j) => j.status === "queued" || j.status === "running" || j.status === "reconnecting"
-      ),
+      hadActiveJobs: jobsSnapshot.some((j) => isActiveStatus(j.status)),
     };
   }
 
-  const hadActiveJobs = jobsSnapshot.some(
-    (j) => j.status === "queued" || j.status === "running" || j.status === "reconnecting"
-  );
+  const hadActiveJobs = jobsSnapshot.some((j) => isActiveStatus(j.status));
+  const trackerByGroupKey = new Map<string, number>();
 
-  const first = tasks[0];
-  const side: "local" | "remote" =
-    first.kind === "download_file" || first.kind === "download_dir" ? "local" : "remote";
-  const destDir =
-    first.kind === "download_file" || first.kind === "download_dir"
-      ? first.localDest
-      : first.batchDestDir;
-
-  const batchId = nextBatchSeq++;
-  activeBatches.set(batchId, {
-    side,
-    hostId: first.hostId,
-    targetId: first.targetId,
-    destDir,
-    remaining: tasks.length,
-  });
+  const getOrCreateTrackerId = (spec: FileTransferTaskSpec): number => {
+    const side: "local" | "remote" =
+      spec.kind === "download_file" || spec.kind === "download_dir" ? "local" : "remote";
+    const destDir =
+      spec.kind === "download_file" || spec.kind === "download_dir"
+        ? spec.localDest
+        : spec.batchDestDir;
+    const key = `${side}::${spec.hostId}::${spec.targetId}::${destDir ?? ""}::${spec.batchId ?? ""}`;
+    const existing = trackerByGroupKey.get(key);
+    if (existing !== undefined) {
+      const tr = activeTrackers.get(existing);
+      if (tr) tr.remaining += 1;
+      return existing;
+    }
+    const id = nextTrackerSeq++;
+    activeTrackers.set(id, {
+      side,
+      hostId: spec.hostId,
+      targetId: spec.targetId,
+      destDir,
+      batchId: spec.batchId,
+      remaining: 1,
+    });
+    trackerByGroupKey.set(key, id);
+    return id;
+  };
 
   const newJobs: FileTransferJob[] = [];
   const jobIds: string[] = [];
 
-  for (const spec of tasks) {
+  for (const rawSpec of tasks) {
+    const spec: FileTransferTaskSpec = {
+      ...rawSpec,
+      batchId: rawSpec.batchId ?? options?.batchId,
+      batchLabel: rawSpec.batchLabel ?? options?.batchLabel,
+      hostName: rawSpec.hostName ?? options?.hostName,
+      conflictPolicy: rawSpec.conflictPolicy ?? options?.conflictPolicy,
+    };
+
+    if (spec.batchId) {
+      cancelledBatchIds.delete(spec.batchId);
+    }
+
+    const trackerId = getOrCreateTrackerId(spec);
+    let hostQueue = pendingByHost.get(spec.hostId);
+    if (!hostQueue) {
+      hostQueue = [];
+      pendingByHost.set(spec.hostId, hostQueue);
+    }
+
     if (spec.kind === "create_remote_dir") {
-      pendingQueue.push({
+      hostQueue.push({
         spec,
         jobId: null,
         transferId: null,
-        batchId,
+        trackerId,
       });
       continue;
     }
@@ -700,12 +1140,18 @@ export function enqueueFileTransferTasks(
     const jobId = makeTransferId(prefix);
     const transferId = makeTransferId(`xfer-${prefix}`);
     jobIds.push(jobId);
+    taskSpecByJobId.set(jobId, spec);
 
     const job: FileTransferJob = {
       id: jobId,
       transferId,
       hostId: spec.hostId,
+      hostName: spec.hostName,
       targetId: spec.targetId,
+      batchId: spec.batchId,
+      batchLabel: spec.batchLabel,
+      conflictPolicy: spec.conflictPolicy,
+      skippedReason: spec.skippedReason,
       direction: isDownload ? "download" : "upload",
       fileName: spec.fileName,
       sizeBytes: spec.sizeBytes,
@@ -728,11 +1174,11 @@ export function enqueueFileTransferTasks(
       status: "queued",
     };
     newJobs.push(job);
-    pendingQueue.push({
+    hostQueue.push({
       spec,
       jobId,
       transferId,
-      batchId,
+      trackerId,
     });
   }
 
@@ -740,8 +1186,101 @@ export function enqueueFileTransferTasks(
     updateJobs((prev) => [...newJobs.slice().reverse(), ...prev]);
   }
 
-  void drainPendingQueue();
+  scheduleHostWorkers();
   return { jobIds, hadActiveJobs };
+}
+
+/**
+ * Cancels all pending/active transfer jobs belonging to `batchId`. Queued tasks are removed
+ * immediately; in-flight tasks will not retry and will settle cleanly.
+ */
+export function cancelBatchTransfers(batchId: string): number {
+  if (!batchId) return 0;
+  cancelledBatchIds.add(batchId);
+  const affectedHosts = new Set<string>();
+
+  for (const [hostId, queue] of Array.from(pendingByHost.entries())) {
+    const kept: InternalQueuedTask[] = [];
+    for (const item of queue) {
+      if (item.spec.batchId === batchId) {
+        affectedHosts.add(hostId);
+        if (item.jobId) cancelledJobIds.add(item.jobId);
+        markTrackerStepDone(item.trackerId);
+      } else {
+        kept.push(item);
+      }
+    }
+    if (kept.length === 0) {
+      pendingByHost.delete(hostId);
+    } else {
+      pendingByHost.set(hostId, kept);
+    }
+  }
+
+  let cancelledCount = 0;
+  updateJobs((prev) =>
+    prev.map((j) => {
+      if (j.batchId !== batchId) return j;
+      if (j.hostId) affectedHosts.add(j.hostId);
+      if (j.status === "queued") {
+        cancelledCount += 1;
+        cancelledJobIds.add(j.id);
+        return { ...j, status: "cancelled" };
+      }
+      if (j.status === "running" || j.status === "reconnecting") {
+        cancelledCount += 1;
+        cancelledJobIds.add(j.id);
+      }
+      return j;
+    })
+  );
+
+  for (const hostId of affectedHosts) {
+    maybeRunBatchHostCleanup(batchId, hostId);
+  }
+
+  return cancelledCount;
+}
+
+/**
+ * Re-enqueues all failed (or cancelled) jobs in `batchId` under the same batch identifier.
+ */
+export function retryFailedBatchTransfers(
+  batchId: string,
+  hooks?: FileTransferRunnerHooks,
+  hostIds?: string[]
+): { jobIds: string[] } {
+  const effectiveHooks = hooks ?? latestHooks;
+  if (!batchId || !effectiveHooks) {
+    return { jobIds: [] };
+  }
+  const hostFilter = hostIds && hostIds.length > 0 ? new Set(hostIds) : null;
+  const toRetryIds = new Set<string>();
+  const specsToEnqueue: FileTransferTaskSpec[] = [];
+
+  for (const job of jobsSnapshot) {
+    if (job.batchId !== batchId) continue;
+    if (job.status !== "error" && job.status !== "cancelled") continue;
+    if (hostFilter && (!job.hostId || !hostFilter.has(job.hostId))) continue;
+    const spec = taskSpecByJobId.get(job.id);
+    if (!spec) continue;
+    toRetryIds.add(job.id);
+    specsToEnqueue.push(spec);
+  }
+
+  if (specsToEnqueue.length === 0) {
+    return { jobIds: [] };
+  }
+
+  cancelledBatchIds.delete(batchId);
+  for (const oldId of toRetryIds) {
+    taskSpecByJobId.delete(oldId);
+    cancelledJobIds.delete(oldId);
+  }
+
+  updateJobs((prev) => prev.filter((j) => !toRetryIds.has(j.id)));
+  const { jobIds } = enqueueFileTransferTasks(specsToEnqueue, effectiveHooks);
+  return { jobIds };
 }
 
 /** Updates runner hooks when `TransferToolsView` re-mounts after switching tabs. */
@@ -757,9 +1296,14 @@ export function resetFileTransferStoreForTests(): void {
   rememberedLocalHistory = [];
   rememberedRemotePathByTarget.clear();
   rememberedRemoteHistoryByTarget.clear();
-  pendingQueue.length = 0;
-  activeBatches.clear();
-  workerRunning = false;
+  pendingByHost.clear();
+  runningHosts.clear();
+  activeTrackers.clear();
+  taskSpecByJobId.clear();
+  cancelledJobIds.clear();
+  cancelledBatchIds.clear();
+  batchHostCleanups.clear();
+  nextTrackerSeq = 1;
   latestHooks = null;
   progressUnlistenFn?.();
   progressUnlistenFn = null;

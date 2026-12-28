@@ -207,10 +207,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
-                                        LiteMsg::DesktopPermissions(
-                                            ops::request_desktop_permission("all".to_owned(), &b)
-                                                .await,
+                                        let res = ops::request_desktop_permission(
+                                            "all".to_owned(),
+                                            &b,
                                         )
+                                        .await;
+                                        crate::ui_service::mark_pending_perm_feedback(
+                                            crate::ui_service::PermRequestKind::All,
+                                        );
+                                        LiteMsg::DesktopPermissions(res)
                                     });
                                 }
                             } else {
@@ -335,10 +340,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
-                                        LiteMsg::DesktopPermissions(
-                                            ops::request_desktop_permission("all".to_owned(), &b)
-                                                .await,
+                                        let res = ops::request_desktop_permission(
+                                            "all".to_owned(),
+                                            &b,
                                         )
+                                        .await;
+                                        crate::ui_service::mark_pending_perm_feedback(
+                                            crate::ui_service::PermRequestKind::All,
+                                        );
+                                        LiteMsg::DesktopPermissions(res)
                                     });
                                 }
                             }
@@ -1003,12 +1013,42 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     };
                     ui.text(totp_status_label).text_sm().muted();
                     if !state.host_totp_last_recovery_codes.is_empty() {
-                        ui.text(format!(
-                            "{}: {}",
-                            lang.pick("应急恢复码（仅展示一次，请保存）", "Recovery codes (save now)"),
-                            state.host_totp_last_recovery_codes.join("  ")
-                        ))
-                        .text_sm();
+                        let recovery_joined = state.host_totp_last_recovery_codes.join("  ");
+                        let recovery_copy_text = state.host_totp_last_recovery_codes.join("\n");
+                        let mut copied_recovery = false;
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(6)
+                            .flex_wrap()
+                            .children(|ui| {
+                                ui.text(format!(
+                                    "{}: {}",
+                                    lang.pick(
+                                        "应急恢复码（仅展示一次，请保存）",
+                                        "Recovery codes (save now)",
+                                    ),
+                                    recovery_joined
+                                ))
+                                .text_sm()
+                                .mono();
+                                if ui
+                                    .button(lang.pick("复制恢复码", "Copy recovery codes"))
+                                    .icon(IconName::Copy)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    ui.copy_text(&recovery_copy_text);
+                                    copied_recovery = true;
+                                }
+                            });
+                        if copied_recovery {
+                            state.toast(
+                                lang.pick("已复制应急恢复码", "Recovery codes copied"),
+                                false,
+                            );
+                        }
                     }
                     if !totp_enabled {
                         if state.host_status.has_static_pin && state.host_totp_setup.is_none() {
@@ -1017,8 +1057,38 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .revealable()
                                 .placeholder(lang.pick("当前静态连接密码", "Current static password"));
                         }
-                        if let Some(ref setup) = state.host_totp_setup {
-                            ui.text(format!("Base32: {}", setup.secret_base32)).text_sm();
+                        if let Some(secret_base32) = state
+                            .host_totp_setup
+                            .as_ref()
+                            .map(|setup| setup.secret_base32.clone())
+                        {
+                            let mut copied_secret = false;
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .flex_wrap()
+                                .children(|ui| {
+                                    ui.text(format!("Base32: {secret_base32}"))
+                                        .text_sm()
+                                        .mono();
+                                    if ui
+                                        .button(lang.pick("复制密钥", "Copy key"))
+                                        .icon(IconName::Copy)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        ui.copy_text(&secret_base32);
+                                        copied_secret = true;
+                                    }
+                                });
+                            if copied_secret {
+                                state.toast(
+                                    lang.pick("已复制 Base32 密钥", "Base32 key copied"),
+                                    false,
+                                );
+                            }
                             ui.text_input(&mut state.host_totp_code_input)
                                 .placeholder(lang.pick("输入 6 位验证码", "6-digit TOTP code"));
                             if ui
@@ -1355,6 +1425,131 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         let _ = ops::set_host_hybrid_gfx_policy(allow, &backend);
                     }
                 });
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(rx) = state.win_adapters_rx.as_ref()
+                        && let Ok(list) = rx.try_recv()
+                    {
+                        state.win_video_adapters = list;
+                        state.win_adapters_rx = None;
+                        state.win_adapters_loaded = true;
+                    }
+                    let mut trigger_refresh = !state.win_adapters_loaded && state.win_adapters_rx.is_none();
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                            ui.text(lang.pick(
+                                "Windows 硬件编码后端:",
+                                "Windows Video Encoder Backend:",
+                            ))
+                            .text_sm()
+                            .muted();
+                            for (b_val, zh_lbl, en_lbl) in [
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Auto, "自动", "Auto"),
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Nvenc, "原生 NVENC", "Native NVENC"),
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Mft, "硬件 MFT", "Hardware MFT"),
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Software, "CPU 软编", "Software CPU"),
+                            ] {
+                                let active = state.win_encoder_pref.backend == b_val;
+                                let clicked = if active {
+                                    ui.button(lang.pick(zh_lbl, en_lbl)).primary().small().clicked()
+                                } else {
+                                    ui.button(lang.pick(zh_lbl, en_lbl)).outline().small().clicked()
+                                };
+                                if clicked && !active {
+                                    let mut next = state.win_encoder_pref.clone();
+                                    next.backend = b_val;
+                                    if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                        state.win_encoder_pref = saved;
+                                    }
+                                }
+                            }
+                            if ui
+                                .button(lang.pick("刷新显卡", "Refresh GPUs"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                trigger_refresh = true;
+                            }
+                        });
+                        if state.win_encoder_pref.backend != kuku_remote::win_enc::HostVideoEncoderBackendPref::Software {
+                            ui.row().w_fill().gap(6).items_center().flex_wrap().children(|ui| {
+                                ui.text(lang.pick("编码显卡适配器:", "Encoder GPU:"))
+                                    .text_sm()
+                                    .muted();
+                                let auto_active = state.win_encoder_pref.adapter_key.is_none();
+                                let auto_clicked = if auto_active {
+                                    ui.button(lang.pick("自动选择", "Auto")).primary().small().clicked()
+                                } else {
+                                    ui.button(lang.pick("自动选择", "Auto")).outline().small().clicked()
+                                };
+                                if auto_clicked && !auto_active {
+                                    let mut next = state.win_encoder_pref.clone();
+                                    next.adapter_key = None;
+                                    if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                        state.win_encoder_pref = saved;
+                                    }
+                                }
+                                for ad in state.win_video_adapters.clone() {
+                                    let active = state
+                                        .win_encoder_pref
+                                        .adapter_key
+                                        .as_deref()
+                                        .is_some_and(|k| k.eq_ignore_ascii_case(&ad.adapter_key));
+                                    let disp = if ad.has_display_output {
+                                        lang.pick("主显/VDD", "Display/VDD")
+                                    } else {
+                                        lang.pick("无显示输出", "Headless")
+                                    };
+                                    let tag = if !ad.nvenc_codecs.is_empty() {
+                                        " · NVENC"
+                                    } else {
+                                        ""
+                                    };
+                                    let lbl = format!("{} ({disp}{tag})", ad.friendly_name);
+                                    let clicked = if active {
+                                        ui.button(&lbl).primary().small().clicked()
+                                    } else {
+                                        ui.button(&lbl).outline().small().clicked()
+                                    };
+                                    if clicked && !active {
+                                        let mut next = state.win_encoder_pref.clone();
+                                        next.adapter_key = Some(ad.adapter_key);
+                                        if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                            state.win_encoder_pref = saved;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        if ui
+                            .switch(
+                                &mut state.win_encoder_pref.fallback_on_failure,
+                                lang.pick(
+                                    "失败自动回退保底（防黑屏）",
+                                    "Auto-fallback on failure (prevents black screen)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            let next = state.win_encoder_pref.clone();
+                            if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                state.win_encoder_pref = saved;
+                            }
+                        }
+                    });
+                    if trigger_refresh {
+                        state.win_adapters_loaded = true;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        state.win_adapters_rx = Some(rx);
+                        std::thread::Builder::new()
+                            .name("kuku-lite-gpu-probe".into())
+                            .spawn(move || {
+                                let _ = tx.send(ops::list_host_video_adapters());
+                            })
+                            .ok();
+                    }
+                }
                 if state.mcp_allowed_toggle {
                     ui.row().w_fill().gap(16).flex_wrap().children(|ui| {
                         if ui

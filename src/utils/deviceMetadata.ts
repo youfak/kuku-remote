@@ -20,9 +20,13 @@ import {
   sanitizeSyncedSessionPrefsEnvelope,
   type SyncedSessionPrefsEnvelope,
 } from "./sessionPrefsCloudSync";
+import {
+  sanitizeSyncedPowerWebhooksEnvelope,
+  type SyncedPowerWebhooksEnvelope,
+} from "./devicePowerWebhook";
 
 export { mergeSelfHostedRelayLists };
-export type { SyncedSessionPrefsEnvelope };
+export type { SyncedSessionPrefsEnvelope, SyncedPowerWebhooksEnvelope };
 
 /**
  * Per-device user metadata (`remark` alias, `favorite` pin, `lastConnectedAtMs`) stored locally
@@ -73,6 +77,7 @@ export interface CloudClientPreferencesPayload {
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope;
   portMapping?: SyncedPortMappingEnvelope;
   sessionPrefs?: SyncedSessionPrefsEnvelope;
+  powerWebhooks?: SyncedPowerWebhooksEnvelope;
 }
 
 export const DEVICE_META_STORAGE_KEY = "kuku-remote-device-meta-v1";
@@ -323,7 +328,8 @@ export function serializeCloudClientPreferences(
   devices: DeviceUserMetaMap,
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope,
   portMapping?: SyncedPortMappingEnvelope,
-  sessionPrefs?: SyncedSessionPrefsEnvelope
+  sessionPrefs?: SyncedSessionPrefsEnvelope,
+  powerWebhooks?: SyncedPowerWebhooksEnvelope
 ): string {
   // Prune empty tombstones older than active entries to keep payload compact (< 16 KiB)
   const compactDevices: DeviceUserMetaMap = {};
@@ -354,6 +360,15 @@ export function serializeCloudClientPreferences(
   }
   if (sessionPrefs) {
     payload.sessionPrefs = sessionPrefs;
+  }
+  // Security invariant: only attach `powerWebhooks` when opt-in E2EE ciphertext is enabled.
+  if (
+    powerWebhooks &&
+    powerWebhooks.enabled &&
+    powerWebhooks.mode === "e2ee" &&
+    powerWebhooks.encryptedBundle
+  ) {
+    payload.powerWebhooks = powerWebhooks;
   }
 
   let serialized = pruneSessionPrefsEnvelopeToFit(
@@ -581,6 +596,7 @@ export function parseCloudClientPreferences(
       selfHostedRelays: sanitizeSyncedRelaysEnvelope(parsed.selfHostedRelays),
       portMapping: sanitizeSyncedPortMappingEnvelope(parsed.portMapping),
       sessionPrefs: sanitizeSyncedSessionPrefsEnvelope(parsed.sessionPrefs),
+      powerWebhooks: sanitizeSyncedPowerWebhooksEnvelope(parsed.powerWebhooks),
     };
   } catch {
     return null;

@@ -328,6 +328,7 @@ pub(crate) mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_avcodec_context(
         rt: &LavcRuntime,
         codec: LavcCodecKind,
@@ -336,6 +337,7 @@ pub(crate) mod imp {
         fps: u32,
         bitrate_bps: u32,
         qp_bounds: Option<(u8, u8)>,
+        high_compression: bool,
     ) -> Result<(*mut c_void, Option<LinuxNvencProfile>), String> {
         let name_ptr = codec.ffmpeg_cstr().as_ptr().cast::<c_char>();
         // SAFETY: `codec.ffmpeg_cstr()` is NUL-terminated.
@@ -423,13 +425,37 @@ pub(crate) mod imp {
                     let is_av1 = matches!(codec, LavcCodecKind::Av1Nvenc);
                     match nv_profile {
                         Some(LinuxNvencProfile::ModernUll) => {
-                            opt_set_str(rt, raw_ctx, "preset", "p1", true);
-                            opt_set_str(rt, raw_ctx, "tune", "ull", true);
-                            opt_set_str(rt, raw_ctx, "rc", "cbr", true);
-                            opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
-                            if !is_av1 {
-                                opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
-                                opt_set_int(rt, raw_ctx, "aud", 1, true);
+                            if high_compression {
+                                let preset = if u64::from(width) * u64::from(height) <= 2560 * 1600
+                                    && eff_fps <= 60
+                                {
+                                    "p4"
+                                } else {
+                                    "p3"
+                                };
+                                opt_set_str(rt, raw_ctx, "preset", preset, true);
+                                opt_set_str(rt, raw_ctx, "tune", "ull", true);
+                                opt_set_str(rt, raw_ctx, "rc", "cbr", true);
+                                opt_set_str(rt, raw_ctx, "multipass", "qres", true);
+                                opt_set_int(rt, raw_ctx, "spatial-aq", 1, true);
+                                opt_set_int(rt, raw_ctx, "refs", 2, true);
+                                opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
+                                if !is_av1 {
+                                    opt_set_int(rt, raw_ctx, "aq-strength", 8, true);
+                                    opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
+                                    opt_set_int(rt, raw_ctx, "aud", 1, true);
+                                }
+                            } else {
+                                opt_set_str(rt, raw_ctx, "preset", "p1", true);
+                                opt_set_str(rt, raw_ctx, "tune", "ull", true);
+                                opt_set_str(rt, raw_ctx, "rc", "cbr", true);
+                                opt_set_str(rt, raw_ctx, "multipass", "disabled", true);
+                                opt_set_int(rt, raw_ctx, "refs", 1, true);
+                                opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
+                                if !is_av1 {
+                                    opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
+                                    opt_set_int(rt, raw_ctx, "aud", 1, true);
+                                }
                             }
                         }
                         Some(LinuxNvencProfile::LegacyLlhp) => {
@@ -488,15 +514,45 @@ pub(crate) mod imp {
                     );
                 }
                 LavcCodecKind::Libx264 => {
-                    opt_set_str(rt, raw_ctx, "preset", "ultrafast", true);
+                    let (preset, x264_params) = if high_compression {
+                        #[cfg(target_arch = "aarch64")]
+                        let pair = {
+                            let p = if u64::from(width) * u64::from(height) <= 1280 * 720
+                                && eff_fps <= 30
+                            {
+                                "superfast"
+                            } else {
+                                "ultrafast"
+                            };
+                            (
+                                p,
+                                "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1",
+                            )
+                        };
+                        #[cfg(not(target_arch = "aarch64"))]
+                        let pair = {
+                            let p = if u64::from(width) * u64::from(height) <= 1920 * 1080
+                                && eff_fps <= 60
+                            {
+                                "veryfast"
+                            } else {
+                                "superfast"
+                            };
+                            (
+                                p,
+                                "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:aq-mode=2:ref=2",
+                            )
+                        };
+                        pair
+                    } else {
+                        (
+                            "ultrafast",
+                            "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1",
+                        )
+                    };
+                    opt_set_str(rt, raw_ctx, "preset", preset, true);
                     opt_set_str(rt, raw_ctx, "tune", "zerolatency", true);
-                    opt_set_str(
-                        rt,
-                        raw_ctx,
-                        "x264-params",
-                        "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0",
-                        true,
-                    );
+                    opt_set_str(rt, raw_ctx, "x264-params", x264_params, true);
                 }
             }
 
@@ -602,7 +658,8 @@ pub(crate) mod imp {
         const PROBE_W: u32 = 256;
         const PROBE_H: u32 = 144;
 
-        let Ok((ctx_ptr, _)) = open_avcodec_context(rt, codec, PROBE_W, PROBE_H, 30, 500_000, None)
+        let Ok((ctx_ptr, _)) =
+            open_avcodec_context(rt, codec, PROBE_W, PROBE_H, 30, 500_000, None, false)
         else {
             return false;
         };
@@ -808,6 +865,7 @@ pub(crate) mod imp {
         bitrate_bps: u32,
         applied_bitrate_bps: u32,
         qp_bounds: Option<(u8, u8)>,
+        high_compression: bool,
         pending_reopen: bool,
         avctx: *mut c_void,
         frame: *mut c_void,
@@ -888,6 +946,7 @@ pub(crate) mod imp {
                 eff_fps,
                 eff_bps,
                 params.qp_bounds,
+                params.high_compression,
             )?;
             let mut ctx_guard = AvCtxGuard { rt, ptr: avctx };
             let frame = alloc_nv12_frame(rt, even_w, even_h)?;
@@ -929,6 +988,7 @@ pub(crate) mod imp {
                 bitrate_bps: eff_bps,
                 applied_bitrate_bps: eff_bps,
                 qp_bounds: params.qp_bounds,
+                high_compression: params.high_compression,
                 pending_reopen: false,
                 avctx,
                 frame,
@@ -949,6 +1009,7 @@ pub(crate) mod imp {
                 self.fps,
                 self.bitrate_bps,
                 self.qp_bounds,
+                self.high_compression,
             )?;
             let mut ctx_guard = AvCtxGuard {
                 rt: self.rt,
@@ -1196,7 +1257,7 @@ pub(crate) mod imp {
                 return Ok(());
             }
             self.fps = eff;
-            let gop = i64::from(eff.saturating_mul(10).clamp(120, 600));
+            let gop = i64::from(eff.saturating_mul(60).clamp(300, 3600));
             // SAFETY: `self.avctx` is valid.
             unsafe {
                 let _ = (self.rt.av_opt_set_q)(

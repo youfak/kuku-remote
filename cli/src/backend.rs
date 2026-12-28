@@ -301,10 +301,11 @@ impl McpBackendHost for HeadlessCliMcpHost {
                         "host_id": cli.host_id,
                         "host_name": cli.host_name,
                         "platform": cli.host_platform,
+                        "addr": cli.active_addr(),
                         "online": true,
                         "connected": true,
-                        "transport_kind": cli.transport_kind,
-                        "rtt_ms": cli.handshake_rtt_ms,
+                        "transport_kind": cli.active_transport_kind(),
+                        "rtt_ms": cli.live_rtt_ms().max(cli.handshake_rtt_ms),
                         "targets": cli.cached_targets(),
                     }));
                 }
@@ -471,40 +472,53 @@ impl McpBackendHost for HeadlessCliMcpHost {
                     .or(standby_sh)
             };
 
-            // 1. Saved bookmark direct dial (if direct endpoint succeeds; otherwise fall through to mesh!)
+            // 1. Saved bookmark direct dial (probes LAN, OverlayMesh, and Custom corporate-VPN
+            //    endpoints via unified `collect_bookmark_direct_addrs`; falls through to mesh on miss)
             let mut last_direct_err: Option<String> = None;
             if let Some(ref bm) = bm_opt {
+                let (mut direct_eps, custom_eps) =
+                    kuku_remote::p2p::path_manager::collect_bookmark_direct_addrs(bm);
+                for ep in custom_eps {
+                    if !direct_eps.iter().any(|c| c.eq_ignore_ascii_case(&ep)) {
+                        direct_eps.push(ep);
+                    }
+                }
                 let mut pin_copy = bm.security_pin.clone();
-                let res = KrpRemoteClient::connect_with_account(
-                    &bm.addr,
-                    &client_name,
-                    os_label,
-                    pin_copy.clone(),
-                    token_opt.clone(),
-                    uid_opt.clone(),
-                )
-                .await;
+                for ep in direct_eps {
+                    let res = KrpRemoteClient::connect_with_account(
+                        &ep,
+                        &client_name,
+                        os_label,
+                        pin_copy.clone(),
+                        token_opt.clone(),
+                        uid_opt.clone(),
+                    )
+                    .await;
+                    match res {
+                        Ok(cli) => {
+                            if let Some(ref mut p) = pin_copy {
+                                zeroize_string(p);
+                            }
+                            if let Some(ref pinned_pk) = bm.host_identity_pubkey_hex
+                                && let Err(err) = cli.verify_pinned_host_identity(pinned_pk)
+                            {
+                                cli.disconnect();
+                                return Err(McpStructuredError::new(
+                                    "HOST_IDENTITY_MISMATCH",
+                                    err,
+                                    false,
+                                    false,
+                                ));
+                            }
+                            return self.insert_client_bounded(cli);
+                        }
+                        Err(e) => {
+                            last_direct_err = Some(e);
+                        }
+                    }
+                }
                 if let Some(ref mut p) = pin_copy {
                     zeroize_string(p);
-                }
-                match res {
-                    Ok(cli) => {
-                        if let Some(ref pinned_pk) = bm.host_identity_pubkey_hex
-                            && let Err(err) = cli.verify_pinned_host_identity(pinned_pk)
-                        {
-                            cli.disconnect();
-                            return Err(McpStructuredError::new(
-                                "HOST_IDENTITY_MISMATCH",
-                                err,
-                                false,
-                                false,
-                            ));
-                        }
-                        return self.insert_client_bounded(cli);
-                    }
-                    Err(e) => {
-                        last_direct_err = Some(e);
-                    }
                 }
             }
 

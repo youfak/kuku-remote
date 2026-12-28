@@ -990,7 +990,16 @@ impl WindowsWasapiVirtualMicSink {
                         }
                         let padding = client.GetCurrentPadding().unwrap_or(buf_frames);
                         let avail = buf_frames.saturating_sub(padding) as usize;
-                        let frames = avail.min((sr / 50) as usize);
+                        if avail == 0 {
+                            continue;
+                        }
+                        let frames = if !pending.is_empty() {
+                            avail.min(pending.len())
+                        } else if padding == 0 {
+                            ((sr / 100) as usize).min(avail)
+                        } else {
+                            0
+                        };
                         if frames == 0 {
                             continue;
                         }
@@ -1682,5 +1691,39 @@ mod tests {
         assert!(ev.2);
         assert_eq!(ev.3.as_deref(), Some("privacy_shield"));
         assert!(mgr.poll_state_changed("sess-1").is_none());
+    }
+
+    #[test]
+    fn ingest_frame_enforces_session_binding_policy_cutoff_and_survives_monitor_switch() {
+        let mgr = MicUplinkManager::new(true);
+        let jitter = Arc::new(Mutex::new(AdaptiveMicJitterBuffer::new(16_000)));
+        {
+            let mut g = mgr.inner.lock().unwrap();
+            g.probe.supported = true;
+            g.active = true;
+            g.sample_rate_hz = 16_000;
+            g.controller_session_id = Some("sess-owner".to_owned());
+            g.target_id = Some("display-0".to_owned());
+            g.jitter = Arc::clone(&jitter);
+        }
+
+        let mut enc = ImaAdpcmMonoEncoder::new(16_000);
+        let wave: Vec<i16> = (0..320).map(|i| ((i % 12) * 900) as i16).collect();
+        let pkt = enc.encode_frame(&wave).unwrap();
+
+        // Wrong session and truncated packet must be dropped.
+        mgr.ingest_frame("sess-intruder", "display-0", &pkt);
+        mgr.ingest_frame("sess-owner", "display-0", &pkt[..8]);
+        assert_eq!(jitter.lock().unwrap().buffered_packets(), 0);
+
+        // Authorized session succeeds even across monitor target switches ("display-1").
+        mgr.ingest_frame("sess-owner", "display-1", &pkt);
+        assert_eq!(jitter.lock().unwrap().buffered_packets(), 1);
+
+        // Once muted/stopped by host, further frames from the same session are dropped.
+        assert!(mgr.host_mute(Some("user_stopped")));
+        let pkt2 = enc.encode_frame(&wave).unwrap();
+        mgr.ingest_frame("sess-owner", "display-0", &pkt2);
+        assert_eq!(jitter.lock().unwrap().buffered_packets(), 0);
     }
 }

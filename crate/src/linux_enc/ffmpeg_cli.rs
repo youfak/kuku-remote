@@ -510,9 +510,30 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
     bitrate_bps: u32,
     vaapi_render_node: Option<&str>,
 ) -> Vec<String> {
+    build_linux_ffmpeg_args_with_node_and_effort(
+        codec,
+        width,
+        height,
+        fps,
+        bitrate_bps,
+        vaapi_render_node,
+        true,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_linux_ffmpeg_args_with_node_and_effort(
+    codec: LinuxFfmpegCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    vaapi_render_node: Option<&str>,
+    high_compression: bool,
+) -> Vec<String> {
     let fps = fps.clamp(5, 144);
     let bps = bitrate_bps.clamp(150_000, 100_000_000);
-    let gop = fps.saturating_mul(2).clamp(30, 120);
+    let gop = fps.saturating_mul(60).clamp(300, 3600);
     let nvenc_bufsize = (bps / 2).max(150_000);
     let is_vaapi = matches!(
         codec,
@@ -562,30 +583,76 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
         LinuxFfmpegCodec::H264Nvenc(profile) | LinuxFfmpegCodec::HevcNvenc(profile) => {
             match profile {
                 LinuxNvencProfile::ModernUll => {
-                    args.extend([
-                        "-preset".into(),
-                        "p1".into(),
-                        "-tune".into(),
-                        "ull".into(),
-                        "-rc".into(),
-                        "cbr".into(),
-                        "-zerolatency".into(),
-                        "1".into(),
-                        "-bf".into(),
-                        "0".into(),
-                        "-forced-idr".into(),
-                        "1".into(),
-                        "-g".into(),
-                        gop.to_string(),
-                        "-b:v".into(),
-                        bps.to_string(),
-                        "-maxrate".into(),
-                        bps.to_string(),
-                        "-bufsize".into(),
-                        nvenc_bufsize.to_string(),
-                        "-aud".into(),
-                        "1".into(),
-                    ]);
+                    if high_compression {
+                        let preset = if u64::from(width) * u64::from(height) <= 2560 * 1600
+                            && fps <= 60
+                        {
+                            "p4"
+                        } else {
+                            "p3"
+                        };
+                        args.extend([
+                            "-preset".into(),
+                            preset.into(),
+                            "-tune".into(),
+                            "ull".into(),
+                            "-rc".into(),
+                            "cbr".into(),
+                            "-multipass".into(),
+                            "qres".into(),
+                            "-spatial-aq".into(),
+                            "1".into(),
+                            "-aq-strength".into(),
+                            "8".into(),
+                            "-refs".into(),
+                            "2".into(),
+                            "-zerolatency".into(),
+                            "1".into(),
+                            "-bf".into(),
+                            "0".into(),
+                            "-forced-idr".into(),
+                            "1".into(),
+                            "-g".into(),
+                            gop.to_string(),
+                            "-b:v".into(),
+                            bps.to_string(),
+                            "-maxrate".into(),
+                            bps.to_string(),
+                            "-bufsize".into(),
+                            nvenc_bufsize.to_string(),
+                            "-aud".into(),
+                            "1".into(),
+                        ]);
+                    } else {
+                        args.extend([
+                            "-preset".into(),
+                            "p1".into(),
+                            "-tune".into(),
+                            "ull".into(),
+                            "-rc".into(),
+                            "cbr".into(),
+                            "-multipass".into(),
+                            "disabled".into(),
+                            "-refs".into(),
+                            "1".into(),
+                            "-zerolatency".into(),
+                            "1".into(),
+                            "-bf".into(),
+                            "0".into(),
+                            "-forced-idr".into(),
+                            "1".into(),
+                            "-g".into(),
+                            gop.to_string(),
+                            "-b:v".into(),
+                            bps.to_string(),
+                            "-maxrate".into(),
+                            bps.to_string(),
+                            "-bufsize".into(),
+                            nvenc_bufsize.to_string(),
+                            "-aud".into(),
+                            "1".into(),
+                        ]);
+                    }
                 }
                 LinuxNvencProfile::LegacyLlhp => {
                     args.extend([
@@ -670,9 +737,41 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
             ]);
         }
         LinuxFfmpegCodec::Libx264 => {
+            let (preset, x264_params) = if high_compression {
+                #[cfg(target_arch = "aarch64")]
+                let pair = {
+                    let p = if u64::from(width) * u64::from(height) <= 1280 * 720 && fps <= 30 {
+                        "superfast"
+                    } else {
+                        "ultrafast"
+                    };
+                    (
+                        p,
+                        "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1",
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let pair = {
+                    let p = if u64::from(width) * u64::from(height) <= 1920 * 1080 && fps <= 60 {
+                        "veryfast"
+                    } else {
+                        "superfast"
+                    };
+                    (
+                        p,
+                        "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:aq-mode=2:ref=2",
+                    )
+                };
+                pair
+            } else {
+                (
+                    "ultrafast",
+                    "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1",
+                )
+            };
             args.extend([
                 "-preset".into(),
-                "ultrafast".into(),
+                preset.into(),
                 "-tune".into(),
                 "zerolatency".into(),
                 "-bf".into(),
@@ -686,23 +785,52 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
                 "-bufsize".into(),
                 bps.to_string(),
                 "-x264-params".into(),
-                "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0"
-                    .into(),
+                x264_params.into(),
             ]);
         }
         LinuxFfmpegCodec::Av1Nvenc(profile) => {
             match profile {
                 LinuxNvencProfile::ModernUll => {
-                    args.extend([
-                        "-preset".into(),
-                        "p1".into(),
-                        "-tune".into(),
-                        "ull".into(),
-                        "-rc".into(),
-                        "cbr".into(),
-                        "-zerolatency".into(),
-                        "1".into(),
-                    ]);
+                    if high_compression {
+                        let preset = if u64::from(width) * u64::from(height) <= 2560 * 1600
+                            && fps <= 60
+                        {
+                            "p4"
+                        } else {
+                            "p3"
+                        };
+                        args.extend([
+                            "-preset".into(),
+                            preset.into(),
+                            "-tune".into(),
+                            "ull".into(),
+                            "-rc".into(),
+                            "cbr".into(),
+                            "-multipass".into(),
+                            "qres".into(),
+                            "-spatial-aq".into(),
+                            "1".into(),
+                            "-refs".into(),
+                            "2".into(),
+                            "-zerolatency".into(),
+                            "1".into(),
+                        ]);
+                    } else {
+                        args.extend([
+                            "-preset".into(),
+                            "p1".into(),
+                            "-tune".into(),
+                            "ull".into(),
+                            "-rc".into(),
+                            "cbr".into(),
+                            "-multipass".into(),
+                            "disabled".into(),
+                            "-refs".into(),
+                            "1".into(),
+                            "-zerolatency".into(),
+                            "1".into(),
+                        ]);
+                    }
                 }
                 LinuxNvencProfile::LegacyLlhp => {
                     args.extend([
@@ -1548,6 +1676,7 @@ pub(crate) mod imp {
         fps: u32,
         bitrate_bps: u32,
         vaapi_render_node: Option<&'a str>,
+        high_compression: bool,
         stream_tag: &'static str,
         reason: &'static str,
     }
@@ -1563,16 +1692,18 @@ pub(crate) mod imp {
             fps,
             bitrate_bps,
             vaapi_render_node,
+            high_compression,
             stream_tag,
             reason,
         } = spec;
-        let args = super::build_linux_ffmpeg_args_with_node(
+        let args = super::build_linux_ffmpeg_args_with_node_and_effort(
             codec,
             width,
             height,
             fps,
             bitrate_bps,
             vaapi_render_node,
+            high_compression,
         );
         let mut child = super::build_linux_ffmpeg_command(&args)
             .stdin(Stdio::piped())
@@ -1699,6 +1830,7 @@ pub(crate) mod imp {
         fps: u32,
         bitrate_bps: u32,
         applied_bitrate_bps: u32,
+        high_compression: bool,
         child: Option<Child>,
         stdin: Option<ChildStdin>,
         reader_thread: Option<JoinHandle<()>>,
@@ -1765,6 +1897,7 @@ pub(crate) mod imp {
                     fps: eff_fps,
                     bitrate_bps: eff_bps,
                     vaapi_render_node: vaapi_render_node.as_deref(),
+                    high_compression: params.high_compression,
                     stream_tag: params.stream_tag,
                     reason: "init",
                 },
@@ -1781,6 +1914,7 @@ pub(crate) mod imp {
                 fps: eff_fps,
                 bitrate_bps: eff_bps,
                 applied_bitrate_bps: eff_bps,
+                high_compression: params.high_compression,
                 child: Some(spawned.child),
                 stdin: Some(spawned.stdin),
                 reader_thread: Some(spawned.reader_thread),
@@ -2042,6 +2176,7 @@ pub(crate) mod imp {
                     fps: self.fps,
                     bitrate_bps: self.bitrate_bps,
                     vaapi_render_node: self.vaapi_render_node.as_deref(),
+                    high_compression: self.high_compression,
                     stream_tag: self.stream_tag,
                     reason,
                 },

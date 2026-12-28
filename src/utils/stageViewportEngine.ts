@@ -538,11 +538,31 @@ export interface PendingNativeRecenterWarp {
   targetY: number;
 }
 
+export function shouldAllowUnlockedEdgeAutoPan(params: {
+  isLocked: boolean;
+  active: boolean;
+  buttons: number;
+  handToolActive: boolean;
+  spacePanHeld: boolean;
+  isMobile: boolean;
+}): boolean {
+  if (params.isLocked) return false;
+  if (!params.active) return false;
+  // Never auto-pan the stage while a mouse button is held down (e.g. dragging a window
+  // titlebar or selecting text near the viewport edge), otherwise the viewport scrolls
+  // under a stationary mouse and continuously drifts both the remote cursor and window.
+  if ((params.buttons & 0x1f) !== 0) return false;
+  if (params.handToolActive || params.spacePanHeld || params.isMobile) return false;
+  return true;
+}
+
 /**
  * Cancels the synthetic `SetCursorPos` jump vector emitted by Windows/Linux non-DOM-locked
  * `ClipCursor` recenter warps while preserving real 500Hz–1000Hz user deltas accumulated in the
  * same event frame.
  */
+export const NATIVE_RECENTER_WARP_EXPIRY_MS = 600;
+
 export function compensateNativeRecenterWarpDelta(params: {
   rawMoveX: number;
   rawMoveY: number;
@@ -560,7 +580,7 @@ export function compensateNativeRecenterWarpDelta(params: {
   if (!warp) {
     return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: false };
   }
-  if (nowMs - warp.at >= 240) {
+  if (nowMs - warp.at >= NATIVE_RECENTER_WARP_EXPIRY_MS) {
     return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: true };
   }
   const expDx = warp.targetX - warp.fromX;

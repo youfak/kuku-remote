@@ -75,6 +75,16 @@ def patch_settings():
         raise SystemExit(f"No settings.gradle(.kts) found under {ANDROID_GEN}")
 
 
+def is_store_channel_env() -> bool:
+    if os.environ.get("KUKU_STORE_CHANNEL", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return True
+    return os.environ.get("KUKU_BUNDLE_PROFILE", "").strip().lower() == "store"
+
+
 def is_community_android_build() -> bool:
     if is_unlocked_community_mobile_host():
         return True
@@ -172,6 +182,11 @@ def patch_app_gradle(flavor: str):
     if len(ver_parts) == 4 and all(p.isdigit() for p in ver_parts):
         maj_i, min_i, pat_i, bld_i = (int(x) for x in ver_parts)
         build_seq = ((maj_i * 100 + min_i) * 100 + pat_i) * 10000 + bld_i
+    elif len(ver_parts) == 3 and all(p.isdigit() for p in ver_parts):
+        maj_i, min_i, pat_i = (int(x) for x in ver_parts)
+        raw_seq = os.environ.get("KUKU_STORE_SEQ", "0").strip()
+        store_seq = max(0, min(999, int(raw_seq))) if raw_seq.isdigit() else 0
+        build_seq = ((maj_i * 100 + min_i) * 100 + pat_i) * 10000 + 9000 + store_seq
     else:
         build_seq = 1000
     text = re.sub(r'versionName\s*=\s*[^\n]+', f'versionName = "{app_ver}"', text)
@@ -234,6 +249,14 @@ def patch_manifest_deeplink():
     xml_dir = ANDROID_GEN / "app" / "src" / "main" / "res" / "xml"
     xml_dir.mkdir(parents=True, exist_ok=True)
     net_cfg = xml_dir / "network_security_config.xml"
+    ota_domain_line = (
+        ""
+        if is_store_channel_env()
+        else (
+            '        <domain includeSubdomains="true">kukuota.localhost</domain>\n'
+            '        <domain includeSubdomains="true">kukuplugin.localhost</domain>\n'
+        )
+    )
     write_if_changed(
         net_cfg,
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -244,7 +267,7 @@ def patch_manifest_deeplink():
         '        <domain includeSubdomains="true">localhost</domain>\n'
         '        <domain includeSubdomains="true">tauri.localhost</domain>\n'
         '        <domain includeSubdomains="true">ipc.localhost</domain>\n'
-        '        <domain includeSubdomains="true">kukuota.localhost</domain>\n'
+        f"{ota_domain_line}"
         '    </domain-config>\n'
         '</network-security-config>\n',
     )
@@ -320,6 +343,8 @@ def resolve_android_default_features(flavor: str) -> str:
     feat_list = [f'"flavor-{flavor}"']
     if is_cloud_enabled_env():
         feat_list.append('"cloud"')
+    if is_store_channel_env():
+        feat_list.append('"store-channel"')
     if is_unlocked_community_mobile_host():
         feat_list.append('"community-unrestricted-mobile-host"')
     elif is_community_android_build():
@@ -384,6 +409,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.webkit.CookieManager
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -396,10 +422,17 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     appWebView = webView
+    runCatching {
+      CookieManager.getInstance().setAcceptCookie(true)
+      CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+    }
     KukuHardwareInputBridge.attachWebView(webView)
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (KukuHardwareInputBridge.observeKeyEvent(event)) {
+      return true
+    }
     if (KukuHardwareInputBridge.onActivityKeyEvent(event)) {
       return true
     }
@@ -407,12 +440,16 @@ class MainActivity : TauriActivity() {
   }
 
   override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-    KukuHardwareInputBridge.observePointerMotion(ev)
+    if (KukuHardwareInputBridge.observePointerMotion(ev)) {
+      return true
+    }
     return super.dispatchTouchEvent(ev)
   }
 
   override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-    KukuHardwareInputBridge.observePointerMotion(ev)
+    if (KukuHardwareInputBridge.observePointerMotion(ev)) {
+      return true
+    }
     return super.dispatchGenericMotionEvent(ev)
   }
 
@@ -424,7 +461,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     KukuHardwareInputBridge.setActivityFocused(hasWindowFocus())
-    KukuWindowInsetsBridge.reapplyImmersiveIfNeeded(this)
+    KukuWindowInsetsBridge.onActivityResume(this)
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -445,6 +482,9 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     KukuHardwareInputBridge.setActivityFocused(false)
+    if (!isInPictureInPictureMode) {
+      KukuWindowInsetsBridge.onActivityPause(this)
+    }
     super.onPause()
     if (isInPictureInPictureMode) {
       runCatching {

@@ -247,6 +247,16 @@ pub fn select_linux_capture_monitor_source(
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn should_notify_audio_wake_on_poll(
+    was_stopped: bool,
+    idle_parked: bool,
+    elapsed_since_prev_poll_ms: u64,
+    idle_timeout_ms: u64,
+) -> bool {
+    was_stopped || idle_parked || elapsed_since_prev_poll_ms > idle_timeout_ms
+}
+
 /// Stateful PCM `s16le` chunk-to-IMA-ADPCM framer preserving monotonic packet sequence numbers.
 #[cfg(any(target_os = "linux", test))]
 pub struct LinuxAudioFrameFramer {
@@ -294,7 +304,7 @@ impl LinuxAudioFrameFramer {
 
         while self.accum.len() >= LINUX_AUDIO_FRAME_SAMPLES {
             let frame = &self.accum[..LINUX_AUDIO_FRAME_SAMPLES];
-            let is_digital_silence = frame.iter().all(|&s| s == 0);
+            let is_digital_silence = frame.iter().all(|&s| s.unsigned_abs() <= 20);
             if is_digital_silence {
                 self.silent_frame_streak = self.silent_frame_streak.saturating_add(1);
             } else {
@@ -436,6 +446,7 @@ mod runtime {
     static LINUX_AUDIO_LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
     static LINUX_AUDIO_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
     static LINUX_AUDIO_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static LINUX_AUDIO_IDLE_PARKED: AtomicBool = AtomicBool::new(false);
     static LINUX_AUDIO_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
     static LINUX_AUDIO_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
     static LINUX_AUDIO_LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
@@ -879,15 +890,15 @@ mod runtime {
             {
                 break PipeWireSessionOutcome::CleanIdleExit;
             }
-            if let Some(ref c) = session.ctx {
+            let is_linked = if let Some(ref c) = session.ctx {
                 if c.failed.load(Ordering::Acquire) {
                     break PipeWireSessionOutcome::FallbackToPulse;
                 }
                 let st = c.state.load(Ordering::Acquire);
-                let is_linked = st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING;
+                let linked = st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING;
                 if update_pw_unlinked_timeout(
                     &mut unlinked_since_ms,
-                    is_linked,
+                    linked,
                     now_ms,
                     PW_START_TIMEOUT_MS,
                 ) {
@@ -896,8 +907,16 @@ mod runtime {
                     );
                     break PipeWireSessionOutcome::FallbackToPulse;
                 }
-            }
-            if sleep_audio_interruptible(Duration::from_millis(20)) {
+                linked
+            } else {
+                false
+            };
+            let poll_sleep = if is_linked {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(20)
+            };
+            if sleep_audio_interruptible(poll_sleep) {
                 break PipeWireSessionOutcome::CleanIdleExit;
             }
         };
@@ -1723,7 +1742,18 @@ mod runtime {
                     f.reset_buffers_for_rebind();
                 }
                 open_fail_streak = 0;
-                if sleep_audio_interruptible(Duration::from_millis(250)) {
+                LINUX_AUDIO_IDLE_PARKED.store(true, Ordering::SeqCst);
+                let recheck_now = monotonic_ms();
+                let still_idle = LINUX_AUDIO_STOP_REQUESTED.load(Ordering::SeqCst)
+                    || recheck_now.saturating_sub(LINUX_AUDIO_LAST_POLL_MS.load(Ordering::SeqCst))
+                        > AUDIO_IDLE_TIMEOUT_MS;
+                if !still_idle {
+                    LINUX_AUDIO_IDLE_PARKED.store(false, Ordering::Release);
+                    continue;
+                }
+                let exit = sleep_audio_interruptible(Duration::from_millis(250));
+                LINUX_AUDIO_IDLE_PARKED.store(false, Ordering::Release);
+                if exit {
                     break;
                 }
                 continue;
@@ -1816,7 +1846,7 @@ mod runtime {
         }
     }
 
-    fn ensure_worker_started() {
+    fn ensure_worker_started(needs_wake: bool) {
         if should_block_linux_audio_capture(
             crate::linux_service::is_linux_prelogin_service_mode(),
             LINUX_AUDIO_SHUTTING_DOWN.load(Ordering::Acquire),
@@ -1827,7 +1857,9 @@ mod runtime {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            notify_audio_wake();
+            if needs_wake {
+                notify_audio_wake();
+            }
             return;
         }
         LINUX_AUDIO_ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
@@ -1849,15 +1881,21 @@ mod runtime {
             return None;
         }
         let now_ms = monotonic_ms();
-        LINUX_AUDIO_STOP_REQUESTED.store(false, Ordering::Release);
-        LINUX_AUDIO_LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
-        ensure_worker_started();
+        let was_stopped = LINUX_AUDIO_STOP_REQUESTED.swap(false, Ordering::SeqCst);
+        let prev_poll_ms = LINUX_AUDIO_LAST_POLL_MS.fetch_max(now_ms, Ordering::SeqCst);
+        let needs_wake = should_notify_audio_wake_on_poll(
+            was_stopped,
+            LINUX_AUDIO_IDLE_PARKED.load(Ordering::SeqCst),
+            now_ms.saturating_sub(prev_poll_ms),
+            AUDIO_IDLE_TIMEOUT_MS,
+        );
+        ensure_worker_started(needs_wake);
         let mut ring = audio_ring().lock().ok()?;
         ring.take(after_seq, now_ms)
     }
 
     pub fn on_capture_stopped() {
-        LINUX_AUDIO_STOP_REQUESTED.store(true, Ordering::Release);
+        LINUX_AUDIO_STOP_REQUESTED.store(true, Ordering::SeqCst);
         if let Ok(mut ring) = audio_ring().lock() {
             ring.clear();
         }
@@ -2186,14 +2224,14 @@ mod tests {
             .sqrt();
         assert!(rms > 2_000.0, "unexpectedly low RMS={rms}");
 
-        // `ImaAdpcmStereoEncoder` gates silence after a 2-frame tail (outer framer also gates
-        // after 10 frames / 200ms to skip encoder calls during sustained silence).
+        // `ImaAdpcmStereoEncoder` gates silence after an 8-frame (160ms) reverb-decay hangover
+        // (outer framer also gates after 10 frames / 200ms to skip encoder calls during sustained silence).
         let silence = vec![0u8; LINUX_AUDIO_FRAME_BYTES];
         out.clear();
         for _ in 0..15 {
             framer.push_pcm_s16le_bytes(&silence, &mut out);
         }
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 8);
         let last_tail_seq = out.last().unwrap().0;
         out.clear();
         for _ in 0..10 {
@@ -2439,6 +2477,47 @@ mod tests {
 
         shutdown_for_process_exit();
         assert_eq!(runtime::active_workers(), 0);
+    }
+
+    #[test]
+    fn should_notify_audio_wake_on_poll_avoids_active_wake_storm() {
+        const IDLE_TIMEOUT_MS: u64 = 4_000;
+        assert!(!should_notify_audio_wake_on_poll(
+            false,
+            false,
+            0,
+            IDLE_TIMEOUT_MS
+        ));
+        assert!(!should_notify_audio_wake_on_poll(
+            false,
+            false,
+            5,
+            IDLE_TIMEOUT_MS
+        ));
+        assert!(!should_notify_audio_wake_on_poll(
+            false,
+            false,
+            IDLE_TIMEOUT_MS,
+            IDLE_TIMEOUT_MS
+        ));
+        assert!(should_notify_audio_wake_on_poll(
+            true,
+            false,
+            5,
+            IDLE_TIMEOUT_MS
+        ));
+        assert!(should_notify_audio_wake_on_poll(
+            false,
+            true,
+            5,
+            IDLE_TIMEOUT_MS
+        ));
+        assert!(should_notify_audio_wake_on_poll(
+            false,
+            false,
+            IDLE_TIMEOUT_MS + 1,
+            IDLE_TIMEOUT_MS
+        ));
     }
 
     #[cfg(target_os = "linux")]

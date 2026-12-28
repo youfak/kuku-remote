@@ -24,6 +24,7 @@ import {
   normalizeStageRotationDeg,
   projectClientToStageNorm,
   rotateDeltaForStage,
+  shouldAllowUnlockedEdgeAutoPan,
   zoomStageAtAnchor,
 } from "./stageViewportEngine.ts";
 
@@ -342,17 +343,67 @@ void describe("stageViewportEngine physical device pixel snapping & stretch mode
     assert.equal(small.moveX, 12);
     assert.equal(small.moveY, 2);
 
-    // Expired warp (>=240ms) is dropped cleanly
+    // Delayed warp arrival (350ms, within 600ms window) is still suppressed
+    const delayed = compensateNativeRecenterWarpDelta({
+      rawMoveX: -560,
+      rawMoveY: 0,
+      clientX: 960,
+      clientY: 540,
+      nowMs: 1350,
+      warp,
+    });
+    assert.equal(delayed.consumedWarp, true);
+    assert.equal(delayed.expiredWarp, false);
+    assert.equal(delayed.moveX, 0);
+    assert.equal(delayed.moveY, 0);
+
+    // Expired warp (>=600ms) is dropped cleanly
     const expired = compensateNativeRecenterWarpDelta({
       rawMoveX: -560,
       rawMoveY: 0,
       clientX: 960,
       clientY: 540,
-      nowMs: 1250,
+      nowMs: 1650,
       warp,
     });
     assert.equal(expired.consumedWarp, false);
     assert.equal(expired.expiredWarp, true);
+  });
+
+  void it("disables unlocked edge auto-pan while any mouse button is held", () => {
+    assert.equal(
+      shouldAllowUnlockedEdgeAutoPan({
+        isLocked: false,
+        active: true,
+        buttons: 0,
+        handToolActive: false,
+        spacePanHeld: false,
+        isMobile: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldAllowUnlockedEdgeAutoPan({
+        isLocked: false,
+        active: true,
+        buttons: 1,
+        handToolActive: false,
+        spacePanHeld: false,
+        isMobile: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldAllowUnlockedEdgeAutoPan({
+        isLocked: true,
+        active: true,
+        buttons: 0,
+        handToolActive: false,
+        spacePanHeld: false,
+        isMobile: false,
+      }),
+      false
+    );
   });
 
   void it("excludes passive unlocked mouse hover from visual-mutating desktop input", () => {

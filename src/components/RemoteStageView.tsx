@@ -13,6 +13,8 @@ import { ArrowLeft, Check, Circle, Loader2, X } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -24,6 +26,7 @@ import {
   type RefObject,
 } from "react";
 import { capturePointerSafe, isIosClient, remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -64,6 +67,7 @@ import {
   type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
@@ -80,6 +84,11 @@ import {
   type StageViewportState,
 } from "../utils/stageViewportEngine";
 import { KukuLogo, OfflineScreenArt } from "./Icons";
+import {
+  createSignalBarsStabilityState,
+  stabilizeSignalBars,
+  type SignalBarsStabilityState,
+} from "../utils/signalBarsStability";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -96,6 +105,42 @@ import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter, type ControlCenterPage } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
+import { PluginStageOverlay } from "../plugins/PluginStageOverlay";
+import {
+  detectMultiTouchSwipe,
+  emitPluginBusEvent,
+  isWithinMoveTolerance,
+  openPluginFloatingPanel,
+  publishStageLongPressProgress,
+  publishStagePointerPosition,
+  usePluginGestureBindings,
+  usePluginHudDockLayout,
+  usePluginHudPolicy,
+  usePluginStageCursor,
+} from "../plugins/pluginRuntimeBus";
+
+const LazyTouchKeymapOverlay = lazy(() =>
+  import("./TouchKeymapOverlay").then((m) => ({ default: m.TouchKeymapOverlay }))
+);
+const LazyTouchKeymapEditor = lazy(() =>
+  import("./TouchKeymapEditor").then((m) => ({ default: m.TouchKeymapEditor }))
+);
+const LazyTouchKeymapPlanDrawer = lazy(() =>
+  import("./TouchKeymapPlanDrawer").then((m) => ({ default: m.TouchKeymapPlanDrawer }))
+);
+import {
+  TOUCH_KEYMAP_SYNC_EVENT,
+  deleteCustomPlan,
+  loadTouchKeymapStore,
+  mergeCloudKeymapPlansIntoStore,
+  reconcileStoreForCloudAccount,
+  resolveEffectivePlan,
+  sanitizeTouchKeymapPlan,
+  saveTouchKeymapStore,
+  upsertCustomPlan,
+  type TouchKeymapPlan,
+  type TouchKeymapStoreState,
+} from "../utils/touchKeymapSchema";
 import { DisplayResolutionScopeModal } from "./DisplayResolutionScopeModal";
 import {
   clearSavedDisplayResolutionPolicy,
@@ -135,7 +180,7 @@ import {
   computeFullscreenTargetDimensions,
   FitOscillationGuard,
 } from "../utils/fitWindowGuard";
-import { shouldAutoEnableHiDpi } from "./WirelessSecondDisplayModal";
+import { shouldAutoEnableHiDpi } from "../utils/secondDisplayEligibility";
 
 function formatTransferBytes(bytes: number): string {
   const safe = Math.max(0, Number(bytes) || 0);
@@ -149,6 +194,7 @@ interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile?: boolean;
   account: AccountSessionView | null;
+  cloudEnabled?: boolean;
   singleWindowMode?: boolean;
   separateStageWindow?: boolean;
   mainWindowVisible?: boolean;
@@ -209,6 +255,17 @@ interface RemoteStageViewProps {
   onFloatingMouseButton?: (buttonMask: number, pressed: boolean) => void;
   onFloatingWheelDelta?: (dy: number, dx?: number, phase?: WheelGesturePhase) => void;
   onVirtualMousePointer?: (buttonsMask: number, normX: number, normY: number) => void;
+  onKeymapRelativePointer?: (buttonsMask: number, dx: number, dy: number) => void;
+  onKeymapGamepad?: (
+    buttons: number,
+    lx: number,
+    ly: number,
+    rx: number,
+    ry: number,
+    lt: number,
+    rt: number
+  ) => void;
+  onKeymapReleaseAll?: () => void;
   onApplyMobileViewportPan?: (nextVp: ViewportTransform, commitState?: boolean) => void;
   lastDesktopFocusNormRef?: RefObject<{ x: number; y: number }>;
   onMobileObstacleMetricsChange?: (metrics: {
@@ -241,6 +298,8 @@ interface RemoteStageViewProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   sessionTrafficBytes?: number;
   liveRttMs?: number;
   udpFastActive?: boolean;
@@ -341,6 +400,7 @@ interface RemoteStageViewProps {
     attempt: number;
     maxAttempts: number;
     exhausted: boolean;
+    zeroFrameExhausted?: boolean;
   } | null;
   onRetryReconnectNow?: () => void;
   onSendNav: (
@@ -850,6 +910,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     t,
     isMobile = false,
     account,
+    cloudEnabled,
+    onOpenAuthModal,
     singleWindowMode = false,
     separateStageWindow = true,
     mainWindowVisible = false,
@@ -895,6 +957,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onFloatingMouseButton,
     onFloatingWheelDelta,
     onVirtualMousePointer,
+    onKeymapRelativePointer,
+    onKeymapGamepad,
+    onKeymapReleaseAll,
     onApplyMobileViewportPan,
     lastDesktopFocusNormRef,
     onMobileObstacleMetricsChange,
@@ -920,6 +985,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     sessionTrafficBytes = 0,
     liveRttMs = 0,
     udpFastActive = false,
@@ -1085,6 +1152,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const qualityPresetRef = useRef<StreamQualityPreset>(qualityPreset);
   qualityPresetRef.current = qualityPreset;
   const hostSupportsHiDpiMapRef = useRef<Record<string, boolean>>({});
+  const signalBarsStabilityRef = useRef<SignalBarsStabilityState>(
+    createSignalBarsStabilityState()
+  );
   const onDisplayResolutionAppliedRef = useRef(onDisplayResolutionApplied);
   onDisplayResolutionAppliedRef.current = onDisplayResolutionApplied;
   const onChangeStageScaleModeRef = useRef(onChangeStageScaleMode);
@@ -1332,6 +1402,113 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   );
   const [touchVirtualMouseEnabled, setTouchVirtualMouseEnabled] = useState<boolean>(() =>
     loadTouchVirtualMouseEnabled()
+  );
+  const [touchKeymapStore, setTouchKeymapStore] = useState<TouchKeymapStoreState>(() =>
+    loadTouchKeymapStore()
+  );
+  const pluginStageCursor = usePluginStageCursor();
+  const pluginGestureBindings = usePluginGestureBindings();
+  const pluginHudPolicy = usePluginHudPolicy();
+  const pluginHudDock = usePluginHudDockLayout();
+  const pluginLpTimerRef = useRef<number | null>(null);
+  const pluginLpRafRef = useRef<number | null>(null);
+  const pluginLpStartRef = useRef<{ x: number; y: number; button: number; ts: number } | null>(null);
+  const stageBoxRectCacheRef = useRef<{ rect: DOMRect; ts: number } | null>(null);
+  const pluginTouchStartRef = useRef<{ x: number; y: number; fingers: number; ts: number } | null>(null);
+
+  const cancelPluginLongPress = useCallback(() => {
+    if (pluginLpTimerRef.current !== null) {
+      window.clearTimeout(pluginLpTimerRef.current);
+      pluginLpTimerRef.current = null;
+    }
+    if (pluginLpRafRef.current !== null) {
+      window.cancelAnimationFrame(pluginLpRafRef.current);
+      pluginLpRafRef.current = null;
+    }
+    pluginLpStartRef.current = null;
+    publishStageLongPressProgress(null);
+  }, []);
+
+  const executePluginGestureBinding = useCallback(
+    (binding: (typeof pluginGestureBindings)[number], x: number, y: number) => {
+      emitPluginBusEvent({
+        name: "gesture.triggered",
+        targetPluginId: binding.pluginId,
+        params: { id: binding.id, trigger: binding.trigger, x, y },
+      });
+      if (!activeHost || !activeTarget) return;
+      if (binding.action === "right_click") {
+        void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, Math.round(x), Math.round(y));
+        window.setTimeout(() => {
+          void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        }, 40);
+      } else if (binding.action === "middle_click") {
+        void remoteApi.sendRemotePointer(activeHost.host_id, false, 4, Math.round(x), Math.round(y));
+        window.setTimeout(() => {
+          void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        }, 40);
+      } else if (binding.action === "key_combo" && binding.keyCombo) {
+        void remoteApi.sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, binding.keyCombo);
+      } else if (binding.action === "open_floating") {
+        openPluginFloatingPanel({ pluginId: binding.pluginId });
+      }
+    },
+    [activeHost, activeTarget]
+  );
+
+  useEffect(() => () => cancelPluginLongPress(), [cancelPluginLongPress]);
+  const [touchKeymapEditorOpen, setTouchKeymapEditorOpen] = useState(false);
+  const [touchKeymapDrawerOpen, setTouchKeymapDrawerOpen] = useState(false);
+  const [touchKeymapEditingPlan, setTouchKeymapEditingPlan] = useState<TouchKeymapPlan | null>(null);
+
+  useEffect(() => {
+    const sync = (ev: Event) => {
+      const detail = (ev as CustomEvent<TouchKeymapStoreState>).detail;
+      if (detail && detail.v === 1) {
+        setTouchKeymapStore(detail);
+      } else {
+        setTouchKeymapStore(loadTouchKeymapStore());
+      }
+    };
+    window.addEventListener(TOUCH_KEYMAP_SYNC_EVENT, sync);
+    return () => window.removeEventListener(TOUCH_KEYMAP_SYNC_EVENT, sync);
+  }, []);
+
+  const updateTouchKeymapStore = useCallback(
+    (updater: (prev: TouchKeymapStoreState) => TouchKeymapStoreState) => {
+      setTouchKeymapStore((prev) => saveTouchKeymapStore(updater(prev)));
+    },
+    []
+  );
+
+  // Isolate synced cloud keymap plans when switching signed-in accounts.
+  const cloudAccountEmailKey =
+    CLOUD_COMPILED_IN && (cloudEnabled ?? true) && account?.signed_in && account?.email
+      ? account.email.trim().toLowerCase()
+      : null;
+  useEffect(() => {
+    if (!cloudAccountEmailKey) return;
+    setTouchKeymapStore((prev) => {
+      const next = reconcileStoreForCloudAccount(prev, cloudAccountEmailKey);
+      return next === prev ? prev : saveTouchKeymapStore(next);
+    });
+  }, [cloudAccountEmailKey]);
+
+  const activeTouchKeymapPlan = useMemo(
+    () => resolveEffectivePlan(touchKeymapStore, activeHost?.host_id),
+    [touchKeymapStore, activeHost?.host_id]
+  );
+
+  const handleSelectTouchKeymapPlan = useCallback(
+    (planId: string) => {
+      const hostId = activeHost?.host_id;
+      updateTouchKeymapStore((prev) => ({
+        ...prev,
+        activePlanId: planId,
+        planByHost: hostId ? { ...prev.planByHost, [hostId]: planId } : prev.planByHost,
+      }));
+    },
+    [activeHost?.host_id, updateTouchKeymapStore]
   );
   const touchVmouseBackRef = useRef<(() => boolean) | null>(null);
   const mobileControlCenterBackRef = useRef<(() => boolean) | null>(null);
@@ -1709,6 +1886,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   useEffect(() => {
     if (!stageBackHandlerRef) return;
     stageBackHandlerRef.current = () => {
+      if (touchKeymapEditorOpen) {
+        setTouchKeymapEditorOpen(false);
+        setTouchKeymapEditingPlan(null);
+        return true;
+      }
+      if (touchKeymapDrawerOpen) {
+        setTouchKeymapDrawerOpen(false);
+        return true;
+      }
       if (pendingResScopeSpec) {
         if (!applyingResScope) {
           setPendingResScopeSpec(null);
@@ -1747,6 +1933,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, [
     stageBackHandlerRef,
+    touchKeymapEditorOpen,
+    touchKeymapDrawerOpen,
     pendingResScopeSpec,
     applyingResScope,
     signalPopupOpen,
@@ -2082,6 +2270,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     const savedScale = savedScaleRaw?.applyOnConnect ? savedScaleRaw : null;
 
     if (!policy && !savedScale) {
+      if (
+        !isMobile &&
+        activeDesktopSessionKey &&
+        stagePrefs.defaultFitWindowResolutionOnConnect
+      ) {
+        fitWindowEdidHintShownRef.current.delete(activeDesktopSessionKey);
+        fitWindowErrHintShownRef.current.delete(activeDesktopSessionKey);
+        setFitWindowPermanentMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+        setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: true }));
+        lastFitReqRef.current = { key: "", w: 0, h: 0 };
+        if (stageScaleModeRef.current !== "adaptive") {
+          onChangeStageScaleModeRef.current?.("adaptive", { transient: true });
+        }
+      }
       appliedConnEpochRef.current = epochKey;
       return;
     }
@@ -2414,6 +2616,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeHost?.connected,
     activeTarget?.id,
     activeTarget?.capabilities.desktop?.is_virtual,
+    stagePrefs.defaultFitWindowResolutionOnConnect,
     stagePrefs.fitWindowDisplayTarget,
     isTargetRunning,
     isMacTarget,
@@ -4532,29 +4735,133 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         display: "flex",
         flexDirection: "column",
         position: "relative",
-        cursor: desktopLockedPointerActive ? "none" : undefined,
+        cursor:
+          desktopLockedPointerActive || pluginStageCursor?.hideNativeCursor
+            ? "none"
+            : undefined,
       }}
       onPointerDown={(e) => {
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("down", e);
+        }
+        if (pluginGestureBindings.length > 0 && stageBoxRef?.current) {
+          const lp = pluginGestureBindings.find((g) => g.trigger === "mouse_long_press");
+          if (lp) {
+            const btnMatch =
+              (lp.button === "right" && e.button === 2) ||
+              (lp.button === "middle" && e.button === 1) ||
+              ((!lp.button || lp.button === "left") && e.button === 0);
+            if (btnMatch) {
+              const rect = stageBoxRef.current.getBoundingClientRect();
+              const rx = e.clientX - rect.left;
+              const ry = e.clientY - rect.top;
+              cancelPluginLongPress();
+              pluginLpStartRef.current = { x: rx, y: ry, button: e.button, ts: Date.now() };
+              const holdMs = lp.holdMs;
+              const tick = () => {
+                const start = pluginLpStartRef.current;
+                if (!start) return;
+                const progress = Math.min(1, (Date.now() - start.ts) / holdMs);
+                publishStageLongPressProgress({ x: start.x, y: start.y, progress });
+                if (progress < 1) {
+                  pluginLpRafRef.current = window.requestAnimationFrame(tick);
+                }
+              };
+              pluginLpRafRef.current = window.requestAnimationFrame(tick);
+              pluginLpTimerRef.current = window.setTimeout(() => {
+                const start = pluginLpStartRef.current;
+                cancelPluginLongPress();
+                if (start) {
+                  executePluginGestureBinding(lp, start.x, start.y);
+                }
+              }, holdMs);
+            }
+          }
         }
       }}
       onPointerMove={(e) => {
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("move", e);
         }
+        if ((pluginStageCursor || pluginLpStartRef.current) && stageBoxRef?.current) {
+          const nowMs = performance.now();
+          let cached = stageBoxRectCacheRef.current;
+          if (!cached || nowMs - cached.ts > 250) {
+            cached = { rect: stageBoxRef.current.getBoundingClientRect(), ts: nowMs };
+            stageBoxRectCacheRef.current = cached;
+          }
+          const rect = cached.rect;
+          const rx = e.clientX - rect.left;
+          const ry = e.clientY - rect.top;
+          if (pluginStageCursor) {
+            publishStagePointerPosition({ x: rx, y: ry });
+          }
+          if (pluginLpStartRef.current) {
+            const lp = pluginGestureBindings.find((g) => g.trigger === "mouse_long_press");
+            if (
+              lp &&
+              !isWithinMoveTolerance(
+                rx - pluginLpStartRef.current.x,
+                ry - pluginLpStartRef.current.y,
+                lp.moveTolerancePx
+              )
+            ) {
+              cancelPluginLongPress();
+            }
+          }
+        }
       }}
       onPointerUp={(e) => {
+        cancelPluginLongPress();
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("up", e);
         }
       }}
+      onTouchStart={(e) => {
+        if (pluginGestureBindings.length === 0) return;
+        if (e.touches.length === 2 || e.touches.length === 3) {
+          const t0 = e.touches[0];
+          pluginTouchStartRef.current = {
+            x: t0.clientX,
+            y: t0.clientY,
+            fingers: e.touches.length,
+            ts: Date.now(),
+          };
+        }
+      }}
+      onTouchEnd={(e) => {
+        const start = pluginTouchStartRef.current;
+        if (!start || pluginGestureBindings.length === 0) return;
+        if (e.touches.length > 0) return;
+        pluginTouchStartRef.current = null;
+        const ct = e.changedTouches[0];
+        if (!ct) return;
+        const dx = ct.clientX - start.x;
+        const dy = ct.clientY - start.y;
+        const elapsed = Date.now() - start.ts;
+        let matchedTrigger: string | null = null;
+        if (start.fingers === 2 && elapsed < 320 && isWithinMoveTolerance(dx, dy, 24)) {
+          matchedTrigger = "two_finger_tap";
+        } else if (start.fingers === 3 && elapsed < 320 && isWithinMoveTolerance(dx, dy, 24)) {
+          matchedTrigger = "three_finger_tap";
+        } else if (start.fingers === 3) {
+          matchedTrigger = detectMultiTouchSwipe(dx, dy, 3);
+        }
+        if (matchedTrigger) {
+          const hit = pluginGestureBindings.find((g) => g.trigger === matchedTrigger);
+          if (hit) executePluginGestureBinding(hit, ct.clientX, ct.clientY);
+        }
+      }}
       onPointerCancel={(e) => {
+        cancelPluginLongPress();
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("up", e);
         }
       }}
       onMouseDown={(e) => {
+        if (e.button === 2 || e.button === 3) {
+          e.preventDefault();
+        }
         if (
           e.button === 1 &&
           (desktopLockedPointerActive || stageWrapRef?.current?.contains(e.target as Node)) &&
@@ -4564,7 +4871,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         }
       }}
       onAuxClick={(e) => {
-        if (e.button === 1 || desktopLockedPointerActive) {
+        if (e.button === 1 || e.button === 2 || e.button === 3 || desktopLockedPointerActive) {
           e.preventDefault();
         }
       }}
@@ -4574,9 +4881,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         }
       }}
       onContextMenu={(e) => {
-        if (desktopLockedPointerActive) {
-          e.preventDefault();
-        }
+        e.preventDefault();
       }}
       onDragEnter={(e) => {
         if (!activeHost?.connected || !onStageDragOverChange) return;
@@ -4690,6 +4995,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           preferredCodec={preferredCodec}
           supportedCodecs={supportedCodecs}
           onChangePreferredCodec={onChangePreferredCodec}
+          videoDecoderMode={videoDecoderMode}
+          onChangeVideoDecoderMode={onChangeVideoDecoderMode}
           onChangeQualityPreset={onChangeQualityPreset}
           onChangeTargetFps={onChangeTargetFps}
           onApplyStreamQuality={onApplyStreamQuality}
@@ -4737,6 +5044,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           activeKeymap={activeKeymap}
           presets={presets}
           onToggleKeymapMaster={onToggleKeymapMaster}
+          touchKeymapEnabled={touchKeymapStore.enabled}
+          onToggleTouchKeymap={() =>
+            updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+          }
+          onOpenTouchKeymapEditor={() => {
+            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+            setTouchKeymapEditorOpen(true);
+          }}
+          onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
           stickyModifiers={stickyModifiers}
           onToggleStickyModifier={onToggleStickyModifier}
           onTapVirtualHidKey={(u) => onTapVirtualHidKey?.(u)}
@@ -4767,6 +5083,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleBlackout={onToggleBlackout}
           lockHostOnExit={lockHostOnExit}
           onToggleLockHostOnExit={onToggleLockHostOnExit}
+          autoUnlockEnabled={autoUnlockEnabled}
+          autoUnlockPassword={autoUnlockPassword}
+          onChangeAutoUnlock={onChangeAutoUnlock}
+          onTriggerAutoUnlockNow={onTriggerAutoUnlockNow}
           fitWindowResolution={fitWindowResolution}
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
           hiDpiOverride={activeHiDpiOverride}
@@ -4787,6 +5107,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           endpointDefaultPort={endpointDefaultPort}
           onReconnectWithEndpoint={onReconnectWithEndpoint}
           onAddCustomEndpoint={onAddCustomEndpoint}
+          handoffHold={handoffHold}
           remoteHostUpdateStatus={remoteHostUpdateStatus}
           onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
         />
@@ -4884,6 +5205,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     targetEl?.closest("button, input, textarea, select, .kr-kuku-floating-ctl")
                   ) {
                     return;
+                  }
+                  if (e.button === 2 || e.button === 3) {
+                    e.preventDefault();
                   }
                   if (desktopLockedPointerActive && e.pointerType !== "touch") {
                     e.preventDefault();
@@ -4993,6 +5317,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }
                 }}
                 onMouseDown={(e) => {
+                  if (e.button === 2 || e.button === 3) {
+                    e.preventDefault();
+                  }
                   if (
                     e.button === 1 &&
                     !(e.target as HTMLElement | null)?.closest("input, textarea, select")
@@ -5001,7 +5328,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }
                 }}
                 onAuxClick={(e) => {
-                  if (e.button === 1 || desktopLockedPointerActive) {
+                  if (e.button === 1 || e.button === 2 || e.button === 3 || desktopLockedPointerActive) {
                     e.preventDefault();
                   }
                 }}
@@ -5032,18 +5359,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
                         pipelineDiag?.sessionState === "degraded")
                   );
-                  const signalBars: 1 | 2 | 3 =
-                    !activeHost.connected ||
-                    streamStale ||
-                    effRtt > 150 ||
-                    (autoEquilibriumTier >= 4 &&
-                      (effRtt > 90 || pipelineDiag?.sessionState === "degraded"))
-                      ? 1
-                      : effRtt >= 65 ||
-                        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
-                        pipelineDiag?.sessionState === "degraded"
-                      ? 2
-                      : 3;
+                  const stabilizedSignal = stabilizeSignalBars({
+                    state: signalBarsStabilityRef.current,
+                    input: {
+                      connected: activeHost.connected,
+                      streamStale,
+                      effRttMs: effRtt,
+                      autoEquilibriumTier,
+                      sessionState: pipelineDiag?.sessionState,
+                    },
+                    nowMs: typeof performance !== "undefined" ? performance.now() : Date.now(),
+                    sessionKey: activeHost.host_id,
+                  });
+                  signalBarsStabilityRef.current = stabilizedSignal.nextState;
+                  const signalBars = stabilizedSignal.bars;
                   const signalColor =
                     signalBars === 1 ? "#ef4444" : signalBars === 2 ? "#f59e0b" : "#22c55e";
                   const isTopHudCollapsed =
@@ -5198,12 +5527,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           minWidth: 0,
                         }}
                       >
-                        {/* Dedicated Back Pill (never squeezed by signal or lag icons) */}
+                        {/* Dedicated Back / Collapse Pill (respects ABI v1.4 hud.policy topBarLeftAction) */}
                         <Button variant="ghost" size="sm"
                           type="button"
                           className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                           style={{ flexShrink: 0 }}
-                          onClick={onBackToDevices}
+                          onClick={() => {
+                            if (pluginHudPolicy.topBarLeftAction === "collapse") {
+                              setMobileTopHudCollapsed((v) => !v);
+                              setMobileTopHudTempExpanded(false);
+                            } else {
+                              onBackToDevices();
+                            }
+                          }}
                         >
                           <span style={{ fontSize: 13, lineHeight: 1 }}>‹</span>
                           <span
@@ -5774,14 +6110,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                         type="button"
                                         aria-pressed={active}
                                         onClick={() => {
-                                          setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
-                                          setDeviceRouteMode(opt.mode);
-                                          if (opt.mode === "force_relay") {
-                                            setPreferredEndpoint(null);
-                                          }
                                           if (onReconnectWithRouteMode) {
                                             onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                           } else {
+                                            setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
+                                            setDeviceRouteMode(opt.mode);
+                                            if (opt.mode === "force_relay") {
+                                              setPreferredEndpoint(null);
+                                            }
                                             onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                           }
                                         }}
@@ -5838,23 +6174,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                           : undefined
                                       }
                                       onSelect={(payload) => {
-                                        if (payload.forceRelay) {
-                                          setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                                          setDeviceRouteMode("force_relay");
-                                          setPreferredEndpoint(null);
-                                        } else {
-                                          setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                                          setPreferredEndpoint(payload.addr);
-                                          if (deviceRouteMode === "force_relay") {
-                                            setDeviceRouteMode("inherit");
-                                          }
-                                        }
                                         if (onReconnectWithEndpoint) {
                                           onReconnectWithEndpoint(activeHost.host_id, {
                                             ...payload,
                                             persist: true,
                                           });
                                         } else {
+                                          if (payload.forceRelay) {
+                                            setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                            setDeviceRouteMode("force_relay");
+                                            setPreferredEndpoint(null);
+                                          } else {
+                                            setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                            setPreferredEndpoint(payload.addr);
+                                            if (deviceRouteMode === "force_relay") {
+                                              setDeviceRouteMode("inherit");
+                                            }
+                                          }
                                           onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                         }
                                         setSignalPopupOpen(false);
@@ -6386,11 +6722,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               : "auto",
                             background: "transparent",
                             touchAction: "none",
-                            cursor: isDesktopTarget ? desktopCanvasCursor : "default",
+                            cursor: pluginStageCursor?.hideNativeCursor
+                              ? "none"
+                              : isDesktopTarget
+                              ? desktopCanvasCursor
+                              : "default",
                             opacity: hasFirstFrame && !isStopped ? (isHandoffHolding ? 0.96 : 1) : 0,
                             transition: "opacity 0.18s ease",
                           }}
                         />
+                        <PluginStageOverlay t={t} />
                         {isDesktopTarget &&
                           hasFirstFrame &&
                           !isStopped &&
@@ -6465,11 +6806,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             ? t("stage.stoppedOverlay")
                             : isStarting
                             ? t("stage.bootingOverlay", { name: activeTarget.name })
+                            : !hasFirstFrame && (streamStale || showZeroFrameDiagHint)
+                            ? t("stage.zeroFrameWaitingTitle")
                             : streamStale
                             ? t("stage.reconnecting")
                             : t("desk.stageProgress", { name: activeTarget.name })}
                         </div>
-                        {!isStopped && !isStarting && !streamStale && !isMobile && (
+                        {!isStopped && !isStarting && !streamStale && !showZeroFrameDiagHint && !isMobile && (
                           <ol aria-label={t("desk.stageDetails")} className="grid gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
                             <li><Check />{t("proHome.connStep1")}</li>
                             <li><Check />{t("proHome.connStep2")}</li>
@@ -6496,14 +6839,40 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             )}
                           </div>
                         )}
-                        {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                          <Button variant="default" size="sm"
-                            type="button"
-                            className="kr-kuku-floating-ctl self-center"
-                            onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
-                          >
-                            {t("stage.startNowBtn")}
-                          </Button>
+                        {isStopped && (
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {activeTarget.capabilities.android?.supports_vm_lifecycle && (
+                              <Button variant="default" size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
+                              >
+                                {t("stage.startNowBtn")}
+                              </Button>
+                            )}
+                            {onOpenEndpointSwitchForHost && activeHost?.host_id && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                              >
+                                {t("endpointSwitch.switchRouteBtn")}
+                              </Button>
+                            )}
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              type="button"
+                              className="kr-kuku-floating-ctl"
+                              onClick={() => (onDisconnectSession ?? onBackToDevices)()}
+                            >
+                              {onDisconnectSession
+                                ? t("stage.disconnectAndBackBtn")
+                                : t("stage.backToDevicesShort")}
+                            </Button>
+                          </div>
                         )}
 
                         {!isStopped && (streamStale || showZeroFrameDiagHint) && !isHandoffHolding && (
@@ -6528,6 +6897,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             >
                               {t("stage.reconnectBtn")}
                             </Button>
+                            {(zeroFrameSlowHint || showZeroFrameDiagHint) &&
+                              onOpenEndpointSwitchForHost &&
+                              activeHost?.host_id && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  type="button"
+                                  className="kr-kuku-floating-ctl"
+                                  onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                                >
+                                  {t("endpointSwitch.switchRouteBtn")}
+                                </Button>
+                              )}
+                            {(zeroFrameSlowHint || showZeroFrameDiagHint || streamStale) && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => (onDisconnectSession ?? onBackToDevices)()}
+                              >
+                                {onDisconnectSession
+                                  ? t("stage.disconnectAndBackBtn")
+                                  : t("stage.backToDevicesShort")}
+                              </Button>
+                            )}
                           </div>
                         )}
                       </Card>
@@ -6676,7 +7071,18 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         </>
                       ) : (
                         <>
-                          <h2 className="text-base font-semibold">{t("kuku.reconnectExhaustedTitle")}</h2>
+                          <h2 className="text-base font-semibold">
+                            {reconnectStatus.zeroFrameExhausted
+                              ? t("kuku.reconnectZeroFrameExhaustedTitle")
+                              : t("kuku.reconnectExhaustedTitle")}
+                          </h2>
+                          {reconnectStatus.zeroFrameExhausted && (
+                            <p className="max-w-xs text-center text-xs leading-relaxed text-muted-foreground">
+                              {t("kuku.reconnectZeroFrameExhaustedDesc", {
+                                max: reconnectStatus.maxAttempts,
+                              })}
+                            </p>
+                          )}
                           <div className="flex flex-wrap items-center justify-center gap-2">
                             <Button type="button" onClick={() => onRetryReconnectNow?.()}>
                               {t("kuku.reconnectRetryBtn")}
@@ -7247,6 +7653,59 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     </div>
                   )}
 
+                {/* Touch Virtual Key Mapping Overlay (buttons, 8-way joystick, combos, macros) */}
+                {hasFirstFrame &&
+                  activeHost.connected &&
+                  !isStopped &&
+                  !viewOnlyMode &&
+                  touchKeymapStore.enabled &&
+                  !touchKeymapEditorOpen &&
+                  !mobileKeyboardOpen &&
+                  stageWrapRef && (
+                    <PanelErrorBoundary>
+                      <Suspense fallback={null}>
+                        <LazyTouchKeymapOverlay
+                          t={t}
+                          plan={activeTouchKeymapPlan}
+                          visible={true}
+                          controlsVisible={touchKeymapStore.controlsVisible}
+                          globalOpacity={touchKeymapStore.globalOpacity}
+                          globalScale={touchKeymapStore.globalScale}
+                          cameraSens={touchKeymapStore.cameraSens}
+                          hapticEnabled={touchKeymapStore.hapticEnabled}
+                          isMacTarget={isMacTarget}
+                          capabilities={activeTarget.capabilities.input}
+                          cssRotated90={isMobile ? cssRotDeg : 0}
+                          stageWrapRef={stageWrapRef}
+                          inputSuspended={Boolean(mobileActionsOpen || touchKeymapDrawerOpen || isAutoReconnecting)}
+                          sessionResetKey={`${activeHost.host_id}:${activeTarget.id}:${streamReconnectNonce}`}
+                          onToggleControlsVisible={() =>
+                            updateTouchKeymapStore((prev) => ({
+                              ...prev,
+                              controlsVisible: !prev.controlsVisible,
+                            }))
+                          }
+                          onOpenEditor={() => {
+                            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                            setTouchKeymapEditorOpen(true);
+                          }}
+                          onOpenPlans={() => setTouchKeymapDrawerOpen(true)}
+                          onHidKey={(usage, pressed, modifiers) =>
+                            onHoldVirtualHidKey?.(usage, pressed, modifiers)
+                          }
+                          onRelativePointer={(buttonsMask, dx, dy) =>
+                            onKeymapRelativePointer?.(buttonsMask, dx, dy)
+                          }
+                          onWheel={(dx, dy) => onFloatingWheelDelta?.(dy, dx)}
+                          onGamepad={(buttons, lx, ly, rx, ry, lt, rt) =>
+                            onKeymapGamepad?.(buttons, lx, ly, rx, ry, lt, rt)
+                          }
+                          onReleaseAll={() => onKeymapReleaseAll?.()}
+                        />
+                      </Suspense>
+                    </PanelErrorBoundary>
+                  )}
+
                 {/* Floating mouse for direct touch */}
                 {isMobile &&
                   isDesktopTarget &&
@@ -7291,6 +7750,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   !viewOnlyMode &&
                   desktopTouchMode === "trackpad" &&
                   floatingMouseVisible &&
+                  !(touchKeymapStore.enabled && touchKeymapStore.controlsVisible) &&
                   !mobileKeyboardOpen && (() => {
                     const orientKey = isLandscapeStage ? "landscape" : "portrait";
                     const curPos = mouseBtnLayout[orientKey];
@@ -7839,6 +8299,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       isLandscape={isLandscapeStage}
                       imeShortcutBarMode={stagePrefs.mobileImeShortcutBarMode}
                       imeShortcutBarStyle={stagePrefs.mobileImeShortcutBarStyle}
+                      showImeHint={pluginHudPolicy.showImeHint}
+                      showImeShortcutBar={pluginHudPolicy.showImeShortcutBar}
                       pcKeyboardLayout={stagePrefs.mobilePcKeyboardLayout}
                       onChangeImeShortcutBar={(mode, style) => {
                         saveStageShortcutPreferences({
@@ -7886,11 +8348,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   </PanelErrorBoundary>
 
                   {/* KuKu-Remote Frosted-Glass Bar (Bottom in Portrait, Collapsible Right Rail in Landscape) */}
-                  {!mobileKeyboardOpen && (
+                  {(!mobileKeyboardOpen || pluginHudPolicy.keepSideDockOnIme) && (
                     <>
                       <div
                         {...panelNavigation}
                         data-btn-count={isDesktopTarget ? 4 : 5}
+                        data-hud-dock-edge={pluginHudDock.edge}
+                        data-hud-dock-order={pluginHudDock.order.join(",")}
+                        data-hud-dock-hidden={pluginHudDock.hiddenIds.join(",")}
                         className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
                           toolbarAutoHidden || (isLandscapeStage && railCollapsed) ? "auto-hidden" : ""
                         }`}
@@ -8102,6 +8567,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     preferredCodec={preferredCodec}
                     supportedCodecs={supportedCodecs}
                     onChangePreferredCodec={onChangePreferredCodec}
+                    videoDecoderMode={videoDecoderMode}
+                    onChangeVideoDecoderMode={onChangeVideoDecoderMode}
                     onApplyStreamQuality={(preset, mbps) => {
                       if (onApplyStreamQuality) {
                         onApplyStreamQuality(preset, mbps);
@@ -8193,6 +8660,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     activeKeymap={activeKeymap}
                     onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
                     onSelectPreset={(p) => onSelectPreset?.(p)}
+                    touchKeymapStore={touchKeymapStore}
+                    activeTouchKeymapPlan={activeTouchKeymapPlan}
+                    onToggleTouchKeymap={() =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+                    }
+                    onSelectTouchKeymapPlan={handleSelectTouchKeymapPlan}
+                    onChangeTouchKeymapOpacity={(opacity) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
+                    }
+                    onChangeTouchKeymapSettings={(patch) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
+                    }
+                    onOpenTouchKeymapEditor={() => {
+                      setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                      setTouchKeymapEditorOpen(true);
+                    }}
+                    onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
                     autoClipboard={autoClipboard}
                     onToggleAutoClipboard={onToggleAutoClipboard}
                     onPushClipboard={onPushClipboard}
@@ -8220,6 +8704,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onOpenGestureGuide={() => setGestureGuideOpen(true)}
                     onExitKeepBackground={onBackToDevices}
                     onDisconnectSession={() => onDisconnectSession?.()}
+                    handoffHold={handoffHold}
                     remoteHostUpdateStatus={remoteHostUpdateStatus}
                     onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
                   />
@@ -8231,6 +8716,199 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onClose={() => setGestureGuideOpen(false)}
                   />
                 </>
+              )}
+              {touchKeymapEditorOpen && stageWrapRef && (
+                <PanelErrorBoundary>
+                  <Suspense fallback={null}>
+                    <LazyTouchKeymapEditor
+                  t={t}
+                  plan={touchKeymapEditingPlan ?? activeTouchKeymapPlan}
+                  globalOpacity={touchKeymapStore.globalOpacity}
+                  globalScale={touchKeymapStore.globalScale}
+                  isMacTarget={isMacTarget}
+                  capabilities={activeTarget.capabilities.input}
+                  cssRotated90={isMobile ? cssRotDeg : 0}
+                  stageWrapRef={stageWrapRef}
+                  onChangeGlobalOpacity={(opacity) =>
+                    updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
+                  }
+                  onSave={(savedPlan) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    updateTouchKeymapStore((prev) => ({
+                      ...upsertCustomPlan(prev, savedPlan, activeHost?.host_id),
+                      enabled: true,
+                      controlsVisible: true,
+                    }));
+                    setTouchKeymapEditorOpen(false);
+                    setTouchKeymapEditingPlan(null);
+                    if (signedIn && savedPlan.controls.length > 0) {
+                      void remoteApi
+                        .upsertCloudUserKeymapPlan({
+                          id: savedPlan.id,
+                          name: savedPlan.name,
+                          description: "",
+                          category: savedPlan.category,
+                          game_tag: "",
+                          target_os: "all",
+                          control_count: savedPlan.controls.length,
+                          plan_json: JSON.stringify(savedPlan),
+                        })
+                        .then(() => {
+                          updateTouchKeymapStore((prev) => ({
+                            ...prev,
+                            plans: prev.plans.map((p) =>
+                              p.id === savedPlan.id
+                                ? { ...p, cloudSynced: true, cloudOwner: ownerKey }
+                                : p
+                            ),
+                          }));
+                        })
+                        .catch(() => {});
+                    }
+                  }}
+                  onCancel={() => {
+                    setTouchKeymapEditorOpen(false);
+                    setTouchKeymapEditingPlan(null);
+                  }}
+                />
+                  </Suspense>
+                </PanelErrorBoundary>
+              )}
+              {touchKeymapDrawerOpen && (
+                <PanelErrorBoundary>
+                  <Suspense fallback={null}>
+                    <LazyTouchKeymapPlanDrawer
+                  t={t}
+                  open={touchKeymapDrawerOpen}
+                  store={touchKeymapStore}
+                  activePlan={activeTouchKeymapPlan}
+                  capabilities={activeTarget.capabilities.input}
+                  cloudEnabled={CLOUD_COMPILED_IN && (cloudEnabled ?? true)}
+                  isSignedIn={Boolean(CLOUD_COMPILED_IN && (cloudEnabled ?? true) && account?.signed_in)}
+                  onOpenAuthModal={onOpenAuthModal}
+                  onClose={() => setTouchKeymapDrawerOpen(false)}
+                  onApplyPlan={(planId) => {
+                    handleSelectTouchKeymapPlan(planId);
+                    updateTouchKeymapStore((prev) => ({
+                      ...prev,
+                      enabled: true,
+                      controlsVisible: true,
+                      activePlanId: planId,
+                      planByHost: activeHost?.host_id
+                        ? { ...prev.planByHost, [activeHost.host_id]: planId }
+                        : prev.planByHost,
+                    }));
+                  }}
+                  onCreateOrClonePlan={(newPlan, openEditor) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    updateTouchKeymapStore((prev) => ({
+                      ...upsertCustomPlan(prev, newPlan, activeHost?.host_id),
+                      enabled: true,
+                    }));
+                    if (signedIn && newPlan.controls.length > 0) {
+                      void remoteApi
+                        .upsertCloudUserKeymapPlan({
+                          id: newPlan.id,
+                          name: newPlan.name,
+                          description: "",
+                          category: newPlan.category,
+                          game_tag: "",
+                          target_os: "all",
+                          control_count: newPlan.controls.length,
+                          plan_json: JSON.stringify(newPlan),
+                        })
+                        .then(() => {
+                          updateTouchKeymapStore((prev) => ({
+                            ...prev,
+                            plans: prev.plans.map((p) =>
+                              p.id === newPlan.id
+                                ? { ...p, cloudSynced: true, cloudOwner: ownerKey }
+                                : p
+                            ),
+                          }));
+                        })
+                        .catch(() => {});
+                    }
+                    if (openEditor) {
+                      setTouchKeymapDrawerOpen(false);
+                      setTouchKeymapEditingPlan(newPlan);
+                      setTouchKeymapEditorOpen(true);
+                    }
+                  }}
+                  onEditPlan={(targetPlan) => {
+                    setTouchKeymapDrawerOpen(false);
+                    setTouchKeymapEditingPlan(targetPlan);
+                    setTouchKeymapEditorOpen(true);
+                  }}
+                  onDeletePlan={(planId) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    updateTouchKeymapStore((prev) => deleteCustomPlan(prev, planId));
+                    if (signedIn) {
+                      void remoteApi.deleteCloudUserKeymapPlan(planId).catch(() => {});
+                    }
+                  }}
+                  onImportPlan={(importedPlan) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    updateTouchKeymapStore((prev) => ({
+                      ...upsertCustomPlan(prev, importedPlan, activeHost?.host_id),
+                      enabled: true,
+                      controlsVisible: true,
+                    }));
+                    setTouchKeymapDrawerOpen(false);
+                    if (signedIn && importedPlan.controls.length > 0) {
+                      void remoteApi
+                        .upsertCloudUserKeymapPlan({
+                          id: importedPlan.id,
+                          name: importedPlan.name,
+                          description: "",
+                          category: importedPlan.category,
+                          game_tag: "",
+                          target_os: "all",
+                          control_count: importedPlan.controls.length,
+                          plan_json: JSON.stringify(importedPlan),
+                        })
+                        .then(() => {
+                          updateTouchKeymapStore((prev) => ({
+                            ...prev,
+                            plans: prev.plans.map((p) =>
+                              p.id === importedPlan.id
+                                ? { ...p, cloudSynced: true, cloudOwner: ownerKey }
+                                : p
+                            ),
+                          }));
+                        })
+                        .catch(() => {});
+                    }
+                  }}
+                  onMergeCloudPlans={(remotePlans) => {
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    const cleanPlans: TouchKeymapPlan[] = [];
+                    for (let i = 0; i < remotePlans.length; i += 1) {
+                      const sanitized = sanitizeTouchKeymapPlan(remotePlans[i], {
+                        preserveBuiltin: false,
+                      });
+                      if (sanitized) {
+                        cleanPlans.push({
+                          ...sanitized,
+                          cloudSynced: true,
+                          ...(ownerKey ? { cloudOwner: ownerKey } : {}),
+                        });
+                      }
+                    }
+                    updateTouchKeymapStore((prev) =>
+                      mergeCloudKeymapPlansIntoStore(prev, cleanPlans)
+                    );
+                  }}
+                />
+                  </Suspense>
+                </PanelErrorBoundary>
               )}
             </>
           );
@@ -8263,7 +8941,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             </ol>
             <p role="status" className="text-xs text-muted-foreground">{t("stage.fastConnectingHint")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              {pendingSlowHint && onOpenEndpointSwitchForPending && (
+              {pendingSlowHint && Boolean(pendingConnect.hostId) && onOpenEndpointSwitchForPending && (
                 <Button
                   type="button"
                   variant="secondary"

@@ -294,6 +294,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/self_connection_forbidden|SELF_CONNECTION_FORBIDDEN/i.test(raw)) {
     return t("kuku.selfConnectionForbiddenToast");
   }
+  if (/circular_control_forbidden|CIRCULAR_CONTROL_FORBIDDEN/i.test(raw)) {
+    return t("kuku.circularControlForbiddenToast");
+  }
   if (/cross_account_forbidden|CROSS_ACCOUNT_FORBIDDEN|cross-account control is disabled/i.test(raw)) {
     return t("kuku.crossAccountForbiddenToast");
   }
@@ -531,6 +534,13 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
 
   // 6. General Cloud API, Update, Network & Timeout Errors
+  if (
+    /INSUFFICIENT_STORAGE|no space left on device|os error 28\b|os error 112\b|storage full/i.test(
+      raw
+    )
+  ) {
+    return t("errors.insufficientStorageOta");
+  }
   if (/\bforbidden\b|\bhttp 403\b/i.test(raw)) {
     return t("errors.forbidden");
   }

@@ -64,6 +64,139 @@ pub fn is_virtual_connector_name(name: &str) -> bool {
         || up.starts_with("VKMS")
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XrandrOutputSummary {
+    pub name: String,
+    pub is_primary: bool,
+    pub has_active_crtc: bool,
+    pub has_kuku_active_mode: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_xrandr_output_summaries(xrandr_query: &str) -> Vec<XrandrOutputSummary> {
+    let mut outputs: Vec<XrandrOutputSummary> = Vec::new();
+    let mut cur: Option<XrandrOutputSummary> = None;
+    for line in xrandr_query.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(done) = cur.take() {
+                outputs.push(done);
+            }
+            if !line.contains(" connected") {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 2 || tokens[1] != "connected" {
+                continue;
+            }
+            let mut is_primary = false;
+            let mut has_active_crtc = false;
+            for &tok in &tokens[2..] {
+                if tok.starts_with('(') {
+                    break;
+                }
+                if tok == "primary" {
+                    is_primary = true;
+                } else if !has_active_crtc && parse_xrandr_geometry_token(tok).is_some() {
+                    has_active_crtc = true;
+                }
+            }
+            cur = Some(XrandrOutputSummary {
+                name: tokens[0].to_owned(),
+                is_primary,
+                has_active_crtc,
+                has_kuku_active_mode: false,
+            });
+        } else if let Some(ref mut active) = cur {
+            let trimmed = line.trim();
+            if trimmed.starts_with("KuKu_") && trimmed.contains('*') {
+                active.has_kuku_active_mode = true;
+            }
+        }
+    }
+    if let Some(done) = cur.take() {
+        outputs.push(done);
+    }
+    outputs
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_removable_linux_virtual_outputs(
+    xrandr_query: &str,
+    tracked: &[String],
+    target_filter: Option<&str>,
+    target_native_id: Option<u64>,
+) -> Vec<String> {
+    let outputs = parse_xrandr_output_summaries(xrandr_query);
+    let mut remaining_active = outputs.iter().filter(|o| o.has_active_crtc).count();
+    let mut selected = Vec::new();
+    for o in &outputs {
+        let kuku_owned = tracked.iter().any(|t| t.eq_ignore_ascii_case(&o.name))
+            || o.has_kuku_active_mode;
+        if !kuku_owned || o.is_primary {
+            continue;
+        }
+        if let Some(clean) = target_filter {
+            let matches_filter = o.name.eq_ignore_ascii_case(clean)
+                || target_native_id.is_some_and(|nid| fnv1a_str_id(&o.name) == nid)
+                || clean
+                    .rsplit([':', '/'])
+                    .next()
+                    .is_some_and(|suf| !suf.is_empty() && o.name.eq_ignore_ascii_case(suf));
+            if !matches_filter {
+                continue;
+            }
+        }
+        if o.has_active_crtc {
+            if remaining_active <= 1 {
+                continue;
+            }
+            remaining_active -= 1;
+        }
+        selected.push(o.name.clone());
+    }
+    selected
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_x11_outputs_needing_crtc_recovery(xrandr_query: &str) -> Vec<String> {
+    let outputs = parse_xrandr_output_summaries(xrandr_query);
+    if outputs.is_empty() || outputs.iter().any(|o| o.has_active_crtc) {
+        return Vec::new();
+    }
+    let primaries: Vec<String> = outputs
+        .iter()
+        .filter(|o| o.is_primary)
+        .map(|o| o.name.clone())
+        .collect();
+    if !primaries.is_empty() {
+        primaries
+    } else {
+        vec![outputs[0].name.clone()]
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_x11_brightness_restore_outputs(
+    xrandr_query: &str,
+    dimmed_prev: &[String],
+) -> Vec<String> {
+    let outputs = parse_xrandr_output_summaries(xrandr_query);
+    let active_names: Vec<&str> = outputs
+        .iter()
+        .filter(|o| o.has_active_crtc)
+        .map(|o| o.name.as_str())
+        .collect();
+    if dimmed_prev.is_empty() {
+        return active_names.into_iter().map(str::to_owned).collect();
+    }
+    dimmed_prev
+        .iter()
+        .filter(|name| active_names.iter().any(|a| a.eq_ignore_ascii_case(name)))
+        .cloned()
+        .collect()
+}
+
 /// Parses an `xrandr` geometry token such as `2560x1440+1920+0`, `1920x1080-1920-200`,
 /// or `2560/597x1440/336+0+0` into `(width, height, origin_x, origin_y)`.
 #[cfg(any(target_os = "linux", test))]
@@ -142,6 +275,7 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
         origin_y: i32,
         refresh_rate: u32,
         is_primary: bool,
+        has_kuku_active_mode: bool,
         is_virtual: bool,
     }
 
@@ -174,7 +308,6 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
                 }
             }
             if let Some((w, h, ox, oy)) = geom {
-                let is_virtual = is_virtual_connector_name(&connector);
                 cur = Some(RawParsedOutput {
                     connector,
                     width: w,
@@ -183,13 +316,14 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
                     origin_y: oy,
                     refresh_rate: 60,
                     is_primary,
-                    is_virtual,
+                    has_kuku_active_mode: false,
+                    is_virtual: false,
                 });
             }
         } else if let Some(ref mut active) = cur {
             let trimmed = line.trim();
             if trimmed.starts_with("KuKu_") && trimmed.contains('*') {
-                active.is_virtual = true;
+                active.has_kuku_active_mode = true;
             }
             if let Some(hz) = parse_refresh_rate_from_mode_line(trimmed) {
                 active.refresh_rate = hz;
@@ -215,6 +349,12 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
         && let Some(first) = outputs.first_mut()
     {
         first.is_primary = true;
+    }
+
+    let total_outputs = outputs.len();
+    for o in &mut outputs {
+        o.is_virtual = o.has_kuku_active_mode
+            || (!o.is_primary && total_outputs > 1 && is_virtual_connector_name(&o.connector));
     }
 
     outputs
@@ -299,6 +439,7 @@ pub fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<Des
     });
 
     let mut cur_x: i32 = 0;
+    let total_connected = connected.len();
     connected
         .into_iter()
         .enumerate()
@@ -306,7 +447,7 @@ pub fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<Des
             let ox = cur_x;
             cur_x = cur_x.saturating_add(w as i32);
             let is_primary = idx == 0;
-            let is_virtual = is_virtual_connector_name(&conn);
+            let is_virtual = !is_primary && total_connected > 1 && is_virtual_connector_name(&conn);
             let suffix = if is_virtual {
                 " (Virtual)"
             } else if is_primary {
@@ -453,6 +594,7 @@ pub struct X11RasterFormat {
     pub stride: usize,
     pub bits_per_pixel: u32,
     pub red_mask: u32,
+    pub green_mask: u32,
     pub blue_mask: u32,
 }
 
@@ -470,6 +612,7 @@ pub fn swizzle_bgra_to_rgba_into(
         stride: src_stride,
         bits_per_pixel,
         red_mask,
+        green_mask: _,
         blue_mask,
     } = fmt;
     if width == 0 || height == 0 {
@@ -619,6 +762,103 @@ pub fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
         super::fast_hash_frame_u64(rgba)
     };
     base ^ ((u64::from(width) << 32) | u64::from(height))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn x11_raw_hash_mix(state: &mut u64, word: u64) {
+    *state = (*state ^ word).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    *state = state.rotate_left(27);
+}
+
+/// Computes a 64-bit dirty hash over an X11 raw `ZPixmap` raster before swizzle, cursor
+/// compositing, or downscaling. For 32-bpp rasters (`BGRX`/`RGBX`), masks out undefined
+/// padding/alpha bytes so driver garbage in the unused channel never triggers false dirty frames.
+#[cfg(any(target_os = "linux", test))]
+fn hash_x11_raw_raster_dirty(raw: &[u8], fmt: X11RasterFormat) -> u64 {
+    let X11RasterFormat {
+        width,
+        height,
+        stride: src_stride,
+        bits_per_pixel,
+        red_mask,
+        green_mask,
+        blue_mask,
+    } = fmt;
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15
+        ^ (width as u64).rotate_left(7)
+        ^ (height as u64).rotate_left(19)
+        ^ (src_stride as u64).rotate_left(31)
+        ^ u64::from(bits_per_pixel).rotate_left(43)
+        ^ u64::from(red_mask).rotate_left(11)
+        ^ u64::from(green_mask).rotate_left(37)
+        ^ u64::from(blue_mask).rotate_left(29);
+    if width == 0 || height == 0 {
+        return h;
+    }
+    let (row_bytes, rgb_mask_opt) = match bits_per_pixel {
+        32 => {
+            let raw_mask = red_mask | green_mask | blue_mask;
+            let rgb_mask = if raw_mask == 0 { 0x00FF_FFFF } else { raw_mask };
+            (width.saturating_mul(4), Some(rgb_mask))
+        }
+        24 => (width.saturating_mul(3), None),
+        16 => (width.saturating_mul(2), None),
+        _ => (
+            width
+                .saturating_mul(bits_per_pixel.max(8) as usize)
+                .div_ceil(8),
+            None,
+        ),
+    };
+    let stride = src_stride.max(row_bytes);
+    let Some(req) = height
+        .saturating_sub(1)
+        .checked_mul(stride)
+        .and_then(|o| o.checked_add(row_bytes))
+    else {
+        return h;
+    };
+    if raw.len() < req {
+        return h ^ (raw.len() as u64);
+    }
+    let sample_step = if req > 2 * 1024 * 1024 && height >= 16 {
+        4
+    } else {
+        1
+    };
+    let hash_row = |state: &mut u64, row: &[u8]| {
+        if let Some(mask) = rgb_mask_opt {
+            let mut rh: u64 = 0x517C_C1B7_2722_0A95 ^ (row.len() as u64);
+            let (chunks, _) = row.as_chunks::<4>();
+            let (pairs, rem_chunks) = chunks.as_chunks::<2>();
+            for pair in pairs {
+                let p0 = u64::from(u32::from_ne_bytes(pair[0]) & mask);
+                let p1 = u64::from(u32::from_ne_bytes(pair[1]) & mask);
+                let combined = p0 | (p1 << 32);
+                rh = (rh ^ combined).wrapping_mul(0x94D0_49BB_1331_11EB);
+            }
+            for rem in rem_chunks {
+                let p = u64::from(u32::from_ne_bytes(*rem) & mask);
+                rh = (rh ^ p).wrapping_mul(0x94D0_49BB_1331_11EB);
+            }
+            x11_raw_hash_mix(state, rh);
+        } else {
+            let rh = super::fast_hash_frame_u64(row);
+            x11_raw_hash_mix(state, rh);
+        }
+    };
+    for y in (0..height).step_by(sample_step) {
+        let start = y * stride;
+        let end = (start + row_bytes).min(raw.len());
+        hash_row(&mut h, &raw[start..end]);
+    }
+    if sample_step > 1 {
+        let last_start = (height - 1) * stride;
+        let last_end = (last_start + row_bytes).min(raw.len());
+        hash_row(&mut h, &raw[last_start..last_end]);
+    }
+    h
 }
 
 /// Maps USB HID Usage Page `0x07` (`0x04..=0xE7`) to standard X11 `KeySym` (`<X11/keysymdef.h>`).
@@ -921,12 +1161,13 @@ pub fn should_prefer_uinput_first(
 /// Prioritizes privilege-isolated `xdg-desktop-portal` on Wayland and optional isolated systemd Root
 /// DRM/KMS daemon for lockscreen/unattended use rather than adding the user to the global `input` group.
 #[cfg(any(target_os = "linux", test))]
-pub fn format_linux_permission_hint(
+pub fn format_linux_permission_hint_with_error(
     has_gui: bool,
     is_wayland: bool,
     _has_x11: bool,
     screen_ok: bool,
     input_ok: bool,
+    last_wayland_error: Option<&str>,
 ) -> Option<String> {
     if screen_ok && input_ok {
         return None;
@@ -944,10 +1185,18 @@ pub fn format_linux_permission_hint(
         if !input_ok {
             missing.push("authorize Wayland RemoteDesktop portal input via xdg-desktop-portal (no input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service");
         }
-        return Some(format!(
+        let mut hint = format!(
             "Wayland session missing permissions/tools: {}",
             missing.join("; ")
-        ));
+        );
+        if !screen_ok
+            && let Some(err) = last_wayland_error.map(str::trim).filter(|s| !s.is_empty())
+        {
+            hint.push_str(" (最近授权失败: ");
+            hint.push_str(err);
+            hint.push(')');
+        }
+        return Some(hint);
     }
     let mut missing = Vec::new();
     if !screen_ok {
@@ -962,6 +1211,29 @@ pub fn format_linux_permission_hint(
         "X11 session missing permissions/tools: {} (ensure XAUTHORITY / DISPLAY grants local X11 access)",
         missing.join("; ")
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn format_linux_permission_hint(
+    has_gui: bool,
+    is_wayland: bool,
+    has_x11: bool,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    let last_err = if screen_ok {
+        None
+    } else {
+        crate::linux::pipewire_capture::last_wayland_portal_error()
+    };
+    format_linux_permission_hint_with_error(
+        has_gui,
+        is_wayland,
+        has_x11,
+        screen_ok,
+        input_ok,
+        last_err.as_deref(),
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1670,7 +1942,7 @@ fn run_command_stdout_bounded_inner(
             let _ = tx.send(buf);
         });
 
-    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1706,6 +1978,36 @@ fn run_command_stdout_bounded(
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     run_command_stdout_bounded_inner(bin, args, timeout, max_bytes, false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_status_bounded(bin: &str, args: &[&str], timeout: Duration) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_preserved_wayland_env(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(60));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1752,7 +2054,7 @@ fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8],
         }
     }
 
-    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -1858,12 +2160,42 @@ fn probe_x11_root_monitor() -> Vec<DesktopMonitorInfo> {
     }
 }
 
+/// Selects active DRM sysfs connectors when present, otherwise falls back to connected-but-
+/// disabled connectors (GNOME/Mutter DPMS-Off) so monitor enumeration and wake input never deadlock.
+#[cfg(any(target_os = "linux", test))]
+pub fn select_drm_sysfs_entries_with_dpms_fallback(
+    enabled_entries: &[(String, String, String)],
+    disabled_entries: &[(String, String, String)],
+) -> Vec<DesktopMonitorInfo> {
+    let active = parse_drm_sysfs_monitors(enabled_entries);
+    if !active.is_empty() {
+        return active;
+    }
+    parse_drm_sysfs_monitors(disabled_entries)
+}
+
+/// Returns `true` when DRM capture is genuinely available even if all CRTCs are temporarily
+/// powered off by KMS DPMS blanking at GDM pre-login or the GNOME lockscreen.
+#[cfg(any(target_os = "linux", test))]
+pub fn is_drm_capture_capable_even_if_dpms_off(
+    active_crtcs: u32,
+    monitors_len: usize,
+    cards_found: u32,
+    cap_sys_admin_ok: bool,
+    sysfs_connected: bool,
+) -> bool {
+    active_crtcs > 0
+        || monitors_len > 0
+        || (cards_found > 0 && cap_sys_admin_ok && sysfs_connected)
+}
+
 #[cfg(target_os = "linux")]
 fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
     let Ok(rd) = std::fs::read_dir("/sys/class/drm") else {
         return Vec::new();
     };
-    let mut raw_entries: Vec<(String, String, String)> = Vec::new();
+    let mut enabled_entries: Vec<(String, String, String)> = Vec::new();
+    let mut disabled_entries: Vec<(String, String, String)> = Vec::new();
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
         if !name.starts_with("card") || !name.contains('-') {
@@ -1873,17 +2205,18 @@ fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
         let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
             continue;
         };
-        if let Ok(enabled) = std::fs::read_to_string(dir.join("enabled"))
-            && enabled.trim().eq_ignore_ascii_case("disabled")
-        {
-            continue;
-        }
+        let is_disabled = std::fs::read_to_string(dir.join("enabled"))
+            .is_ok_and(|e| e.trim().eq_ignore_ascii_case("disabled"));
         let Ok(modes) = std::fs::read_to_string(dir.join("modes")) else {
             continue;
         };
-        raw_entries.push((name, status, modes));
+        if is_disabled {
+            disabled_entries.push((name, status, modes));
+        } else {
+            enabled_entries.push((name, status, modes));
+        }
     }
-    parse_drm_sysfs_monitors(&raw_entries)
+    select_drm_sysfs_entries_with_dpms_fallback(&enabled_entries, &disabled_entries)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2182,17 +2515,99 @@ fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
 }
 
 #[cfg(target_os = "linux")]
+static LAST_KNOWN_DRM_MONITORS: OnceLock<Mutex<Vec<DesktopMonitorInfo>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn record_last_known_drm_monitors(monitors: &[DesktopMonitorInfo]) {
+    if monitors.is_empty() {
+        return;
+    }
+    let lk = LAST_KNOWN_DRM_MONITORS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = lk.lock() {
+        *g = monitors.to_vec();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn load_last_known_drm_monitors() -> Vec<DesktopMonitorInfo> {
+    LAST_KNOWN_DRM_MONITORS
+        .get()
+        .and_then(|lk| lk.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+/// Builds the DPMS-off DRM fallback monitor list when live DRM/KMS and sysfs queries return
+/// empty (e.g., NVIDIA DPMS Off powering down CRTCs and clearing connector modes).
+///
+/// Active whenever running inside the root Linux pre-login service (`prelogin`) or when a
+/// user session with `prefer_drm` enabled has a reachable root helper (`prefer_drm && helper_ok`).
+/// Prefers the last known DRM monitor snapshot if available, otherwise synthesizes a
+/// 1920x1080 `display-0` placeholder so `resolve_desktop_monitor` never returns `None` and
+/// the capture loop can fire the escalated root `/dev/uinput` DPMS wake nudge.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_drm_dpms_off_fallback_monitors(
+    prelogin: bool,
+    prefer_drm: bool,
+    helper_ok: bool,
+    last_known_drm: &[DesktopMonitorInfo],
+) -> Vec<DesktopMonitorInfo> {
+    if !(prelogin || (prefer_drm && helper_ok)) {
+        return Vec::new();
+    }
+    if !last_known_drm.is_empty() {
+        return last_known_drm.to_vec();
+    }
+    vec![DesktopMonitorInfo {
+        id: "display-0".into(),
+        name: "Display 1 · DRM (DPMS Off)".into(),
+        width: 1920,
+        height: 1080,
+        pixel_width: 0,
+        pixel_height: 0,
+        origin_x: 0,
+        origin_y: 0,
+        refresh_rate: 60,
+        is_primary: true,
+        is_virtual: false,
+        native_id: fnv1a_str_id("drm-dpms-off-0"),
+    }]
+}
+
+#[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
-    if crate::linux_service::is_linux_prelogin_service_mode() {
+    let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+    let prefer_drm = super::is_linux_prefer_drm_capture();
+    let helper_ok = !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available();
+    if prelogin {
         let drm = crate::linux::drm_capture::list_drm_monitors();
         if !drm.is_empty() {
+            record_last_known_drm_monitors(&drm);
             return drm;
         }
+        // S17 / GH #60 & #61: Under Linux pre-login systemd service with DPMS Off,
+        // `list_drm_monitors()` returns empty; probe DRM sysfs BEFORE `!has_gui_session()`
+        // early-returns `[]` so the capture thread can start and wake the display!
+        let sysfs = probe_drm_sysfs_monitors_live();
+        if !sysfs.is_empty() {
+            record_last_known_drm_monitors(&sysfs);
+            return sysfs;
+        }
+        let fallback = resolve_drm_dpms_off_fallback_monitors(
+            true,
+            prefer_drm,
+            helper_ok,
+            &load_last_known_drm_monitors(),
+        );
+        if !fallback.is_empty() {
+            return fallback;
+        }
     }
-    if super::is_linux_prefer_drm_capture()
+    if !prelogin
+        && prefer_drm
         && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
+        record_last_known_drm_monitors(&resp.monitors);
         return resp.monitors;
     }
     if !has_gui_session() {
@@ -2250,11 +2665,14 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     }
     let drm_mons = probe_drm_sysfs_monitors_live();
     if !drm_mons.is_empty() {
+        record_last_known_drm_monitors(&drm_mons);
         return drm_mons;
     }
-    if let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
+    if !prelogin
+        && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
+        record_last_known_drm_monitors(&resp.monitors);
         return resp.monitors;
     }
     if has_wayland_env() && command_exists("grim") {
@@ -2279,7 +2697,12 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
             }];
         }
     }
-    Vec::new()
+    resolve_drm_dpms_off_fallback_monitors(
+        prelogin,
+        prefer_drm,
+        helper_ok,
+        &load_last_known_drm_monitors(),
+    )
 }
 
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
@@ -2324,8 +2747,13 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             Duration::from_secs(5)
         };
         let generation = if let Ok(g) = lk.lock() {
+            let effective_ttl = if g.monitors.is_empty() {
+                Duration::from_millis(400)
+            } else {
+                ttl
+            };
             if let Some(ts) = g.fetched_at
-                && ts.elapsed() < ttl
+                && ts.elapsed() < effective_ttl
             {
                 return g.monitors.clone();
             }
@@ -2558,12 +2986,27 @@ static HELPER_DRM_SCREEN_CACHE: OnceLock<Mutex<(Option<Instant>, bool)>> = OnceL
 fn helper_has_screen_capture_ready() -> bool {
     let cell = HELPER_DRM_SCREEN_CACHE.get_or_init(|| Mutex::new((None, false)));
     if let Ok(g) = cell.lock()
-        && g.0.is_some_and(|ts| ts.elapsed() < Duration::from_secs(3))
+        && let Some(ts) = g.0
     {
-        return g.1;
+        let ttl = if g.1 {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(500)
+        };
+        if ts.elapsed() < ttl {
+            return g.1;
+        }
     }
-    let ready = crate::linux::helper_ipc::helper_list_drm_monitors()
-        .is_some_and(|resp| resp.probe.active_crtcs > 0 || !resp.monitors.is_empty());
+    let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
+    let ready = crate::linux::helper_ipc::helper_list_drm_monitors().is_some_and(|resp| {
+        is_drm_capture_capable_even_if_dpms_off(
+            resp.probe.active_crtcs,
+            resp.monitors.len(),
+            resp.probe.cards_found,
+            resp.probe.cap_sys_admin_ok,
+            sysfs_connected,
+        )
+    });
     if let Ok(mut g) = cell.lock() {
         *g = (Some(Instant::now()), ready);
     }
@@ -2578,7 +3021,18 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     let uinput_ok = probe_uinput_writable();
     if prelogin {
         let drm = crate::linux::drm_capture::probe_drm_kms_status();
-        let screen_ok = drm.active_crtcs > 0;
+        let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
+        // When Root pre-login has CAP_SYS_ADMIN and at least one DRM card, keep `screen_ok = true`
+        // even if `active_crtcs == 0` / sysfs `modes` is transiently empty right after boot so the
+        // DRM capture worker + periodic DPMS wake loop always start instead of deadlocking.
+        let screen_ok = (drm.cards_found > 0 && drm.cap_sys_admin_ok)
+            || is_drm_capture_capable_even_if_dpms_off(
+                drm.active_crtcs,
+                0,
+                drm.cards_found,
+                drm.cap_sys_admin_ok,
+                sysfs_connected,
+            );
         let input_ok = uinput_ok;
         return DesktopPermissionStatus {
             supported: false,
@@ -2591,7 +3045,21 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
             virtual_display_ready: is_virtual_display_ready(),
             session_type: Some("drm_prelogin".to_owned()),
             permission_hint: if include_hint {
-                build_linux_permission_hint(screen_ok, input_ok)
+                if screen_ok && input_ok {
+                    None
+                } else {
+                    let mut missing = Vec::new();
+                    if !screen_ok {
+                        missing.push("pre-login Root DRM unavailable (check /dev/dri/card* and CAP_SYS_ADMIN)");
+                    }
+                    if !input_ok {
+                        missing.push("pre-login /dev/uinput unavailable");
+                    }
+                    Some(format!(
+                        "Linux pre-login service: {} (Remote Terminal & File Transfer remain available)",
+                        missing.join("; ")
+                    ))
+                }
             } else {
                 None
             },
@@ -2633,8 +3101,19 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         wayland && crate::linux::pipewire_capture::is_portal_silent_restore_failed();
     let portal_ready = portal_active
         || (portal_probe.screencast_available && pw_ok && portal_tok_saved && !portal_silent_failed);
-    let root_drm_ok = unsafe { libc::geteuid() == 0 }
-        && crate::linux::drm_capture::probe_drm_kms_status().active_crtcs > 0;
+    let root_drm_ok = if unsafe { libc::geteuid() == 0 } {
+        let drm = crate::linux::drm_capture::probe_drm_kms_status();
+        let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
+        is_drm_capture_capable_even_if_dpms_off(
+            drm.active_crtcs,
+            0,
+            drm.cards_found,
+            drm.cap_sys_admin_ok,
+            sysfs_connected,
+        )
+    } else {
+        false
+    };
     let wayland_capture_ok = has_wayland_env() && command_exists("grim");
     let cli_input_ok = if wayland {
         command_exists("ydotool")
@@ -2649,6 +3128,9 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     } else {
         gui && (x11_ok || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     };
+    if screen_ok {
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
+    }
     let portal_input_active =
         crate::linux::pipewire_capture::active_portal_input_backend_label().is_some();
     let portal_input_ready = portal_input_active
@@ -2869,19 +3351,50 @@ pub fn request_permission(kind: &str) -> bool {
             }
             invalidate_permission_status_cache();
             crate::linux::portal_dbus::invalidate_portal_probe_cache();
-            let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            let probe = crate::linux::portal_dbus::probe_portal_desktop_available_interactive();
             let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
-            if !probe.dbus_reachable || !probe.screencast_available || !pw_ok {
+            if !pw_ok {
+                let detail = crate::linux::pipewire_dl::last_pipewire_load_error()
+                    .unwrap_or_else(|| "libpipewire-0.3.so.0 not found".to_owned());
+                let reason = format!("PipeWire 动态库加载失败 ({detail})");
+                crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(reason.clone()));
                 tracing::warn!(
                     kind,
-                    dbus_reachable = probe.dbus_reachable,
-                    screencast_available = probe.screencast_available,
-                    remote_desktop_available = probe.remote_desktop_available,
-                    pipewire_available = pw_ok,
-                    "Wayland Portal/PipeWire unavailable for interactive permission request; \
+                    error = %detail,
+                    "Wayland PipeWire library unavailable for interactive permission request; \
+                     install libpipewire-0.3 or the optional isolated systemd Root DRM pre-login service"
+                );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!(
+                        "interactive wayland permission request blocked (kind={kind}): {reason}"
+                    ),
+                );
+            } else if !probe.dbus_reachable {
+                let reason = "D-Bus 会话总线不可达 (dbus_unreachable; 请检查 DBUS_SESSION_BUS_ADDRESS 与 xdg-desktop-portal 服务)".to_owned();
+                crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(reason.clone()));
+                tracing::warn!(
+                    kind,
+                    "Wayland session D-Bus unreachable for interactive permission request; \
                      install the optional isolated systemd Root DRM pre-login service for unattended / lockscreen control"
                 );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!(
+                        "interactive wayland permission request blocked (kind={kind}): {reason}"
+                    ),
+                );
             } else {
+                if !probe.screencast_available {
+                    let msg = format!(
+                        "Wayland ScreenCast probe returned unavailable (rd_avail={}, rd_ver={}); attempting interactive portal session anyway",
+                        probe.remote_desktop_available, probe.remote_desktop_version
+                    );
+                    tracing::warn!(kind, "{msg}");
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                }
                 if wants_input && !probe.remote_desktop_available {
                     tracing::warn!(
                         kind,
@@ -2890,13 +3403,24 @@ pub fn request_permission(kind: &str) -> bool {
                     );
                 }
                 if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
+                    crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(err.clone()));
                     tracing::warn!(
                         %err,
                         kind,
+                        screencast_available = probe.screencast_available,
                         remote_desktop_available = probe.remote_desktop_available,
                         "Interactive Wayland Portal authorization failed or cancelled"
                     );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.perm",
+                        &format!(
+                            "interactive wayland portal request failed (kind={kind}, sc_avail={}, rd_avail={}): {err}",
+                            probe.screencast_available, probe.remote_desktop_available
+                        ),
+                    );
                 } else {
+                    crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
                     invalidate_monitor_cache();
                 }
             }
@@ -3302,6 +3826,13 @@ impl Drop for ShmSegmentGuard {
 }
 
 #[cfg(target_os = "linux")]
+enum X11CaptureOutcome {
+    Changed(u32, u32),
+    Unchanged,
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
 struct X11CaptureSession {
     x11: &'static X11Lib,
     dpy: *mut c_void,
@@ -3311,6 +3842,7 @@ struct X11CaptureSession {
     shm_supported: bool,
     shm_guard: Option<ShmSegmentGuard>,
     xfixes_ready: bool,
+    last_raw_hash: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3360,6 +3892,7 @@ impl X11CaptureSession {
             shm_supported,
             shm_guard: None,
             xfixes_ready,
+            last_raw_hash: None,
         })
     }
 
@@ -3460,8 +3993,75 @@ impl X11CaptureSession {
         }
     }
 
-    fn capture_monitor_into(&mut self, mon: &DesktopMonitorInfo, rgba_buf: &mut Vec<u8>) -> Option<(u32, u32)> {
-        let (root_w, root_h) = self.root_dimensions()?;
+    fn probe_x11_cursor_sig(&self, cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32) -> Option<u64> {
+        if !super::is_cursor_capture_enabled() {
+            return Some(0);
+        }
+        if !self.xfixes_ready {
+            return Some(0);
+        }
+        let xf = XFixesLib::get()?;
+        let (cur_ptr, had_err) = self
+            .x11
+            .with_error_trap(|| unsafe { (xf.get_cursor_image)(self.dpy) });
+        if cur_ptr.is_null() || had_err {
+            if !cur_ptr.is_null() {
+                unsafe {
+                    let _ = (self.x11.free)(cur_ptr.cast());
+                }
+            }
+            return None;
+        }
+        let sig = unsafe {
+            let cur = &*cur_ptr;
+            let cw = i32::from(cur.width);
+            let ch = i32::from(cur.height);
+            let base_x = i32::from(cur.x) - i32::from(cur.xhot) - cap_x;
+            let base_y = i32::from(cur.y) - i32::from(cur.yhot) - cap_y;
+            let overlaps = cw > 0
+                && ch > 0
+                && base_x < (cap_w as i32)
+                && base_y < (cap_h as i32)
+                && base_x.saturating_add(cw) > 0
+                && base_y.saturating_add(ch) > 0;
+            let s = if overlaps {
+                #[allow(clippy::unnecessary_cast)]
+                let cursor_serial = cur.cursor_serial as u64;
+                let mut h: u64 = 0xD6E8_FEB8_6659_FD93;
+                for v in [
+                    cursor_serial,
+                    u64::from(cur.x as u16),
+                    u64::from(cur.y as u16),
+                    u64::from(cur.width),
+                    u64::from(cur.height),
+                    u64::from(cur.xhot),
+                    u64::from(cur.yhot),
+                ] {
+                    h = (h ^ v).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    h = h.rotate_left(23);
+                }
+                h
+            } else {
+                0
+            };
+            let _ = (self.x11.free)(cur_ptr.cast());
+            s
+        };
+        Some(sig)
+    }
+
+    fn capture_monitor_into(
+        &mut self,
+        mon: &DesktopMonitorInfo,
+        rgba_buf: &mut Vec<u8>,
+        allow_unchanged_skip: bool,
+    ) -> X11CaptureOutcome {
+        if !allow_unchanged_skip {
+            self.last_raw_hash = None;
+        }
+        let Some((root_w, root_h)) = self.root_dimensions() else {
+            return X11CaptureOutcome::Failed;
+        };
         let cap_x = mon.origin_x.clamp(0, (root_w.saturating_sub(1)) as i32);
         let cap_y = mon.origin_y.clamp(0, (root_h.saturating_sub(1)) as i32);
         let avail_w = root_w.saturating_sub(cap_x as u32);
@@ -3469,7 +4069,13 @@ impl X11CaptureSession {
         let cap_w = mon.width.min(avail_w);
         let cap_h = mon.height.min(avail_h);
         if cap_w < 64 || cap_h < 64 {
-            return None;
+            return X11CaptureOutcome::Failed;
+        }
+
+        enum X11Step {
+            Changed(Option<u64>),
+            Unchanged,
+            Failed,
         }
 
         // Tier 1a: MIT-SHM zero-socket-copy shared-memory capture (`XShmGetImage`)
@@ -3481,6 +4087,7 @@ impl X11CaptureSession {
                 .as_ref()
                 .is_none_or(|g| g.width != cap_w || g.height != cap_h);
             if needs_recreate {
+                self.last_raw_hash = None;
                 self.shm_guard = None;
                 self.shm_guard = ShmSegmentGuard::create(
                     self.x11,
@@ -3501,33 +4108,50 @@ impl X11CaptureSession {
                     (xshm.get_image)(self.dpy, self.root, ximg_ptr, cap_x, cap_y, ALL_PLANES) != 0
                 });
                 if ok && !had_err {
-                    let converted = unsafe {
+                    let cursor_sig = self.probe_x11_cursor_sig(cap_x, cap_y, cap_w, cap_h);
+                    let step = unsafe {
                         let img = &*ximg_ptr;
                         let bpl = img.bytes_per_line.max(0) as usize;
                         let total = bpl.saturating_mul(cap_h as usize);
                         if !img.data.is_null() && total > 0 {
                             let raw = std::slice::from_raw_parts(img.data.cast::<u8>(), total);
-                            swizzle_bgra_to_rgba_into(
-                                raw,
-                                X11RasterFormat {
-                                    width: cap_w as usize,
-                                    height: cap_h as usize,
-                                    stride: bpl,
-                                    bits_per_pixel: img.bits_per_pixel.max(0) as u32,
-                                    red_mask: img.red_mask as u32,
-                                    blue_mask: img.blue_mask as u32,
-                                },
-                                rgba_buf,
-                            )
+                            let fmt = X11RasterFormat {
+                                width: cap_w as usize,
+                                height: cap_h as usize,
+                                stride: bpl,
+                                bits_per_pixel: img.bits_per_pixel.max(0) as u32,
+                                red_mask: img.red_mask as u32,
+                                green_mask: img.green_mask as u32,
+                                blue_mask: img.blue_mask as u32,
+                            };
+                            let combined = cursor_sig.map(|csig| {
+                                hash_x11_raw_raster_dirty(raw, fmt) ^ csig.rotate_left(17)
+                            });
+                            if allow_unchanged_skip
+                                && let Some(c) = combined
+                                && self.last_raw_hash == Some(c)
+                            {
+                                X11Step::Unchanged
+                            } else if swizzle_bgra_to_rgba_into(raw, fmt, rgba_buf) {
+                                X11Step::Changed(combined)
+                            } else {
+                                X11Step::Failed
+                            }
                         } else {
-                            false
+                            X11Step::Failed
                         }
                     };
-                    if converted {
-                        self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
-                        return Some((cap_w, cap_h));
+                    match step {
+                        X11Step::Unchanged => return X11CaptureOutcome::Unchanged,
+                        X11Step::Changed(combined) => {
+                            self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
+                            self.last_raw_hash = combined;
+                            return X11CaptureOutcome::Changed(cap_w, cap_h);
+                        }
+                        X11Step::Failed => {}
                     }
                 } else {
+                    self.last_raw_hash = None;
                     self.shm_guard = None;
                     self.shm_supported = false;
                 }
@@ -3553,37 +4177,51 @@ impl X11CaptureSession {
                     self.x11.destroy_ximage(img_ptr);
                 }
             }
-            return None;
+            return X11CaptureOutcome::Failed;
         }
-        let converted = unsafe {
+        let cursor_sig = self.probe_x11_cursor_sig(cap_x, cap_y, cap_w, cap_h);
+        let step = unsafe {
             let img = &*img_ptr;
             let bpl = img.bytes_per_line.max(0) as usize;
             let total = bpl.saturating_mul(cap_h as usize);
-            let ok = if !img.data.is_null() && total > 0 {
+            let res = if !img.data.is_null() && total > 0 {
                 let raw = std::slice::from_raw_parts(img.data.cast::<u8>(), total);
-                swizzle_bgra_to_rgba_into(
-                    raw,
-                    X11RasterFormat {
-                        width: cap_w as usize,
-                        height: cap_h as usize,
-                        stride: bpl,
-                        bits_per_pixel: img.bits_per_pixel.max(0) as u32,
-                        red_mask: img.red_mask as u32,
-                        blue_mask: img.blue_mask as u32,
-                    },
-                    rgba_buf,
-                )
+                let fmt = X11RasterFormat {
+                    width: cap_w as usize,
+                    height: cap_h as usize,
+                    stride: bpl,
+                    bits_per_pixel: img.bits_per_pixel.max(0) as u32,
+                    red_mask: img.red_mask as u32,
+                    green_mask: img.green_mask as u32,
+                    blue_mask: img.blue_mask as u32,
+                };
+                let combined = cursor_sig.map(|csig| {
+                    hash_x11_raw_raster_dirty(raw, fmt) ^ csig.rotate_left(17)
+                });
+                if allow_unchanged_skip
+                    && let Some(c) = combined
+                    && self.last_raw_hash == Some(c)
+                {
+                    X11Step::Unchanged
+                } else if swizzle_bgra_to_rgba_into(raw, fmt, rgba_buf) {
+                    X11Step::Changed(combined)
+                } else {
+                    X11Step::Failed
+                }
             } else {
-                false
+                X11Step::Failed
             };
             self.x11.destroy_ximage(img_ptr);
-            ok
+            res
         };
-        if converted {
-            self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
-            Some((cap_w, cap_h))
-        } else {
-            None
+        match step {
+            X11Step::Unchanged => X11CaptureOutcome::Unchanged,
+            X11Step::Changed(combined) => {
+                self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
+                self.last_raw_hash = combined;
+                X11CaptureOutcome::Changed(cap_w, cap_h)
+            }
+            X11Step::Failed => X11CaptureOutcome::Failed,
         }
     }
 }
@@ -3729,6 +4367,22 @@ fn should_use_direct_root_drm_fallback(
     !captured_already && !portal_unchanged && !has_portal_frame && !prelogin_mode && is_root_euid
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn compute_still_capture_backoff_fps(req_fps: u32, still_elapsed_ms: u64) -> u32 {
+    let base = req_fps.max(1);
+    if still_elapsed_ms < 300 {
+        base
+    } else if still_elapsed_ms < 1_000 {
+        base.min(30)
+    } else if still_elapsed_ms < 2_000 {
+        base.min(15)
+    } else if still_elapsed_ms < 4_000 {
+        base.min(8)
+    } else {
+        base.min(4)
+    }
+}
+
 #[cfg(target_os = "linux")]
 static ACTIVE_CAPTURE_USING_DRM: AtomicBool = AtomicBool::new(false);
 
@@ -3741,6 +4395,7 @@ fn linux_capture_worker_loop() {
     let mut scratch_rgba: Vec<u8> = Vec::new();
     let mut last_dirty_hash: u64 = 0;
     let mut has_emitted_seed = false;
+    let mut still_since: Option<Instant> = None;
     let mut active_mon_key: (String, u32, u32, i32, i32) = (String::new(), 0, 0, 0, 0);
     let mut last_lock_probe_at: Option<Instant> = None;
     let mut last_prelogin_drm_warn_at: Option<Instant> = None;
@@ -3796,6 +4451,7 @@ fn linux_capture_worker_loop() {
                     scratch_rgba.shrink_to_fit();
                     has_emitted_seed = false;
                     last_dirty_hash = 0;
+                    still_since = None;
                     let mut parked = lock.lock().unwrap_or_else(|p| p.into_inner());
                     while !parked.active || parked.monitor.is_none() {
                         parked = cvar.wait(parked).unwrap_or_else(|p| p.into_inner());
@@ -3803,7 +4459,9 @@ fn linux_capture_worker_loop() {
                     g = parked;
                     continue;
                 }
-                let m = g.monitor.clone().unwrap();
+                let Some(m) = g.monitor.clone() else {
+                    continue;
+                };
                 let fs = g.force_seed_frame;
                 let ep = g.capture_epoch;
                 g.force_seed_frame = false;
@@ -3817,6 +4475,7 @@ fn linux_capture_worker_loop() {
             active_mon_key = mon_key;
             has_emitted_seed = false;
             last_dirty_hash = 0;
+            still_since = None;
             if mon.id != super::ALL_MONITORS_TARGET_ID && !x11_multi_sessions.is_empty() {
                 x11_multi_sessions.clear();
                 multi_bufs.clear();
@@ -3825,11 +4484,13 @@ fn linux_capture_worker_loop() {
 
         let tick_start = Instant::now();
         let slot_empty = LINUX_CAPTURE_SEQ.load(Ordering::Acquire) == 0;
+        let allow_x11_unchanged_skip = has_emitted_seed && !force_seed && !slot_empty;
         let mut frame_published = false;
         let mut captured_dims: Option<(u32, u32)> = None;
         let mut tried_helper_drm = false;
         let mut portal_arc_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)> = None;
         let mut portal_unchanged = false;
+        let mut x11_unchanged = false;
         let mut already_scaled = false;
         let mut using_wayland_grim = false;
         let wayland_sess = is_wayland_session();
@@ -3873,6 +4534,8 @@ fn linux_capture_worker_loop() {
                 last_prelogin_drm_warn_at = Some(Instant::now());
                 let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
                 let egl_in_cooldown = crate::linux::egl_detile::is_egl_detile_in_cooldown();
+                let last_err =
+                    crate::linux::drm_capture::last_drm_capture_error().unwrap_or_default();
                 tracing::warn!(
                     monitor_id = %mon.id,
                     cards_found = drm_status.cards_found,
@@ -3882,8 +4545,21 @@ fn linux_capture_worker_loop() {
                     egl_detile_cooldown = egl_in_cooldown,
                     nvidia_detected = drm_status.nvidia_detected,
                     nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
+                    last_err = %last_err,
                     "[video.prelogin_drm] capture_drm_monitor_into returned None"
                 );
+                if drm_status.cards_found > 0
+                    && (drm_status.active_crtcs == 0 || last_err.contains("no_primary_plane_fb"))
+                {
+                    if drm_status.active_crtcs == 0 {
+                        crate::linux::drm_capture::log_drm_zero_crtc_diagnostics();
+                    }
+                    maybe_wake_linux_dpms_display(if last_err.contains("no_primary_plane_fb") {
+                        "prelogin_drm_no_primary_fb"
+                    } else {
+                        "prelogin_drm_zero_crtc"
+                    });
+                }
             }
         } else if (prefer_drm || session_locked)
             && crate::linux::helper_ipc::is_helper_connected_or_available()
@@ -3907,22 +4583,38 @@ fn linux_capture_worker_loop() {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
             {
                 last_lock_drm_fallback_warn_at = Some(Instant::now());
+                let last_err =
+                    crate::linux::helper_ipc::last_helper_capture_error().unwrap_or_default();
                 let msg = format!(
-                    "helper_capture_drm_into returned None monitor_id={} session_locked={} prefer_drm={} wayland_sess={}; falling back",
-                    mon.id, session_locked, prefer_drm, wayland_sess
+                    "helper_capture_drm_into returned None monitor_id={} session_locked={} prefer_drm={} wayland_sess={} err={}; falling back",
+                    mon.id, session_locked, prefer_drm, wayland_sess, last_err
                 );
                 tracing::warn!(
                     monitor_id = %mon.id,
                     session_locked,
                     prefer_drm,
                     wayland_sess,
+                    last_err = %last_err,
                     "[video.linux] {msg}"
                 );
                 kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "video.capture", &msg);
+                if last_err.is_empty()
+                    || last_err.contains("no_active_crtcs")
+                    || last_err.contains("no_primary_plane_fb")
+                {
+                    maybe_wake_linux_dpms_display("helper_drm_none");
+                }
             }
         }
 
-        if !prelogin_mode && captured_dims.is_none() && wayland_sess {
+        let skip_silent_portal_while_locked = session_locked
+            && tried_helper_drm
+            && !crate::linux::pipewire_capture::is_portal_session_active();
+        if !prelogin_mode
+            && captured_dims.is_none()
+            && wayland_sess
+            && !skip_silent_portal_while_locked
+        {
             x11_sess = None;
             x11_multi_sessions.clear();
             match crate::linux::pipewire_capture::capture_portal_monitor_arc(
@@ -4044,11 +4736,14 @@ fn linux_capture_worker_loop() {
                                 x11_multi_sessions[idx] = X11CaptureSession::open();
                             }
                             let got = if let Some(ref mut sess) = x11_multi_sessions[idx] {
-                                let d = sess.capture_monitor_into(m, &mut multi_bufs[idx]);
-                                if d.is_none() {
-                                    x11_multi_sessions[idx] = None;
+                                match sess.capture_monitor_into(m, &mut multi_bufs[idx], false) {
+                                    X11CaptureOutcome::Changed(w, h) => Some((w, h)),
+                                    X11CaptureOutcome::Unchanged => None,
+                                    X11CaptureOutcome::Failed => {
+                                        x11_multi_sessions[idx] = None;
+                                        None
+                                    }
                                 }
-                                d
                             } else {
                                 None
                             };
@@ -4113,9 +4808,14 @@ fn linux_capture_worker_loop() {
                         x11_sess = X11CaptureSession::open();
                     }
                     if let Some(ref mut sess) = x11_sess {
-                        captured_dims = sess.capture_monitor_into(single, &mut scratch_rgba);
-                        if captured_dims.is_none() {
-                            x11_sess = None;
+                        match sess.capture_monitor_into(
+                            single,
+                            &mut scratch_rgba,
+                            allow_x11_unchanged_skip,
+                        ) {
+                            X11CaptureOutcome::Changed(w, h) => captured_dims = Some((w, h)),
+                            X11CaptureOutcome::Unchanged => x11_unchanged = true,
+                            X11CaptureOutcome::Failed => x11_sess = None,
                         }
                     }
                 }
@@ -4148,17 +4848,30 @@ fn linux_capture_worker_loop() {
                     x11_sess = X11CaptureSession::open();
                 }
                 if let Some(ref mut sess) = x11_sess {
-                    captured_dims = sess.capture_monitor_into(&mon, &mut scratch_rgba);
-                    if captured_dims.is_none() {
-                        // Display connection dropped or root reconfigured: reopen on next tick.
-                        x11_sess = None;
-                    } else {
-                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                    match sess.capture_monitor_into(
+                        &mon,
+                        &mut scratch_rgba,
+                        allow_x11_unchanged_skip,
+                    ) {
+                        X11CaptureOutcome::Changed(w, h) => {
+                            captured_dims = Some((w, h));
+                            ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                        }
+                        X11CaptureOutcome::Unchanged => {
+                            x11_unchanged = true;
+                            ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                        }
+                        X11CaptureOutcome::Failed => {
+                            // Display connection dropped or root reconfigured: reopen on next tick.
+                            x11_sess = None;
+                        }
                     }
                 }
             }
 
             if captured_dims.is_none()
+                && !x11_unchanged
+                && !tried_helper_drm
                 && crate::linux::helper_ipc::is_helper_connected_or_available()
                 && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
                     &mon,
@@ -4173,6 +4886,7 @@ fn linux_capture_worker_loop() {
             }
 
             if captured_dims.is_none()
+                && !x11_unchanged
                 && let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon)
             {
                 scratch_rgba = grgba;
@@ -4182,13 +4896,15 @@ fn linux_capture_worker_loop() {
             }
         }
 
-        if should_use_direct_root_drm_fallback(
-            captured_dims.is_some(),
-            portal_unchanged,
-            portal_arc_frame.is_some(),
-            prelogin_mode,
-            unsafe { libc::geteuid() == 0 },
-        ) && let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+        if !x11_unchanged
+            && should_use_direct_root_drm_fallback(
+                captured_dims.is_some(),
+                portal_unchanged,
+                portal_arc_frame.is_some(),
+                prelogin_mode,
+                unsafe { libc::geteuid() == 0 },
+            )
+            && let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
             &mon,
             max_short,
             include_cursor,
@@ -4312,21 +5028,39 @@ fn linux_capture_worker_loop() {
 
         let should_relatch_force_seed = force_seed && !frame_published;
         let no_frame_produced =
-            captured_dims.is_none() && !had_portal_arc_frame && !portal_unchanged;
+            captured_dims.is_none() && !had_portal_arc_frame && !portal_unchanged && !x11_unchanged;
         let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 144);
-        let eff_fps = if using_wayland_grim {
+        let base_eff_fps = if using_wayland_grim {
             req_fps.min(20)
         } else {
             req_fps
         };
+        let eff_fps =
+            if frame_published || force_seed || no_frame_produced || should_relatch_force_seed {
+                still_since = None;
+                base_eff_fps
+            } else {
+                let still_ms = u64::try_from(
+                    still_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                compute_still_capture_backoff_fps(base_eff_fps, still_ms)
+            };
         let budget = Duration::from_micros(1_000_000 / u64::from(eff_fps.max(1)));
         let elapsed = tick_start.elapsed();
         if let Some(wait_dur) = compute_capture_wait_duration(budget, elapsed, no_frame_produced) {
             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
             if g.active && !g.force_seed_frame && !g.pending_frame_wake {
-                let (mut waited, _) = cvar
+                let (mut waited, timeout_res) = cvar
                     .wait_timeout(g, wait_dur)
                     .unwrap_or_else(|p| p.into_inner());
+                if waited.pending_frame_wake || waited.force_seed_frame || !timeout_res.timed_out()
+                {
+                    still_since = None;
+                }
                 waited.pending_frame_wake = false;
                 if should_relatch_force_seed
                     && waited.active
@@ -4335,12 +5069,18 @@ fn linux_capture_worker_loop() {
                     waited.force_seed_frame = true;
                 }
             } else {
+                if g.pending_frame_wake || g.force_seed_frame {
+                    still_since = None;
+                }
                 g.pending_frame_wake = false;
                 if should_relatch_force_seed && g.active && g.capture_epoch == tick_epoch {
                     g.force_seed_frame = true;
                 }
             }
         } else if let Ok(mut g) = lock.lock() {
+            if g.pending_frame_wake || g.force_seed_frame {
+                still_since = None;
+            }
             g.pending_frame_wake = false;
             if should_relatch_force_seed && g.active && g.capture_epoch == tick_epoch {
                 g.force_seed_frame = true;
@@ -4723,10 +5463,57 @@ pub fn supports_host_cursor_cloak() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn recover_orphaned_x11_zero_crtc_on_startup() {
+    if is_wayland_session() || !has_x11_env() {
+        return;
+    }
+    let Some(stdout) = run_command_stdout_bounded(
+        "xrandr",
+        &["--query"],
+        Duration::from_millis(900),
+        256 * 1024,
+    ) else {
+        return;
+    };
+    let txt = String::from_utf8_lossy(&stdout);
+    let outputs = select_x11_outputs_needing_crtc_recovery(&txt);
+    if outputs.is_empty() {
+        return;
+    }
+    for name in outputs {
+        let ok = run_command_status_bounded(
+            "xrandr",
+            &["--output", &name, "--auto"],
+            Duration::from_millis(1500),
+        );
+        if ok {
+            let _ = run_command_status_bounded(
+                "xrandr",
+                &["--output", &name, "--brightness", "1.0"],
+                Duration::from_millis(1500),
+            );
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "display.linux",
+                &format!("recovered orphaned CRTC-less X11 output {name} via xrandr --auto"),
+            );
+        } else {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "display.linux",
+                &format!("failed to recover CRTC-less X11 output {name} via xrandr --auto"),
+            );
+        }
+    }
+    invalidate_monitor_cache();
+}
+
 pub fn startup_recover_host_cursor_cloak() {
     #[cfg(target_os = "linux")]
     if !cfg!(test) && !crate::linux_service::is_linux_prelogin_service_mode() {
         crate::linux::privacy_curtain::mutter_gamma::recover_orphaned_mutter_gamma_on_startup();
+        recover_orphaned_x11_zero_crtc_on_startup();
     }
     // XFixesHideCursor is automatically undone by the X server when the owning X11 Display*
     // connection closes on process exit/crash, so nothing lingers across restarts.
@@ -4826,6 +5613,30 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 hot_x: 0,
                 hot_y: 0,
             };
+        }
+        // On Wayland sessions (e.g. Ubuntu 24 GNOME/Mutter or KDE), XWayland `XFixesGetCursorImage`
+        // does not observe native Wayland windows and freezes on stale border cursors (`#100`).
+        // Prefer live PipeWire `SPA_META_Cursor` metadata and never fall through to XWayland XFixes.
+        if is_wayland_session() {
+            if crate::linux::pipewire_capture::portal_cursor_mode_is_embedded() {
+                return CursorShapeSync {
+                    shape: CursorShapeKind::EmbeddedInVideo,
+                    visible: true,
+                    hot_x: 0,
+                    hot_y: 0,
+                };
+            }
+            return crate::linux::pipewire_capture::latest_portal_cursor_shape().unwrap_or(
+                CursorShapeSync {
+                    shape: CursorShapeKind::Default,
+                    visible: true,
+                    hot_x: 0,
+                    hot_y: 0,
+                },
+            );
+        }
+        if let Some(pw_cursor) = crate::linux::pipewire_capture::latest_portal_cursor_shape() {
+            return pw_cursor;
         }
         if !has_x11_env() {
             return CursorShapeSync {
@@ -5342,9 +6153,10 @@ impl LinuxUinputInjector {
             }
             return None;
         }
-        // One-time 25ms settle window on initial device creation so `systemd-udevd` and the
-        // Wayland compositor (`libinput`) finish attaching the new `/dev/input/event*` node.
-        std::thread::sleep(Duration::from_millis(25));
+        // One-time 250ms settle window on initial device creation so `systemd-udevd`, `logind`,
+        // and GDM/Mutter (`libinput`) finish attaching the new `/dev/input/event*` node before the
+        // first wake input is injected.
+        std::thread::sleep(Duration::from_millis(250));
         Some(Self {
             fd,
             abs_fd: abs_companion.unwrap_or(-1),
@@ -5722,7 +6534,30 @@ fn spawn_fire_and_forget(bin: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+fn accumulate_pixel_wheel_axis(acc: &mut f32, delta: f32) -> i32 {
+    const PIXELS_PER_WHEEL_NOTCH: f32 = 120.0;
+    const MAX_WHEEL_CLICKS_PER_PACKET: i32 = 4;
+    const MAX_WHEEL_ACCUM: f32 = 480.0;
+    if delta.abs() < 0.01 {
+        return 0;
+    }
+    *acc = (*acc + delta).clamp(-MAX_WHEEL_ACCUM, MAX_WHEEL_ACCUM);
+    let raw_clicks = (*acc / PIXELS_PER_WHEEL_NOTCH).round() as i32;
+    if raw_clicks == 0 {
+        return 0;
+    }
+    let clicks = raw_clicks.clamp(-MAX_WHEEL_CLICKS_PER_PACKET, MAX_WHEEL_CLICKS_PER_PACKET);
+    *acc -= (clicks as f32) * PIXELS_PER_WHEEL_NOTCH;
+    clicks
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_wheel_clicks_with_acc(
+    acc: &mut (f32, f32),
+    line_units: bool,
+    dx: f32,
+    dy: f32,
+) -> (i32, i32) {
     if !dx.is_finite() || !dy.is_finite() {
         return (0, 0);
     }
@@ -5733,7 +6568,7 @@ pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
         let vx = if eff_dx.abs() < 0.05 {
             0
         } else {
-            let r = eff_dx.round().clamp(-12.0, 12.0) as i32;
+            let r = eff_dx.round().clamp(-4.0, 4.0) as i32;
             if r != 0 {
                 r
             } else if eff_dx > 0.0 {
@@ -5745,7 +6580,7 @@ pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
         let vy = if dy.abs() < 0.05 {
             0
         } else {
-            let r = dy.round().clamp(-12.0, 12.0) as i32;
+            let r = dy.round().clamp(-4.0, 4.0) as i32;
             if r != 0 {
                 r
             } else if dy > 0.0 {
@@ -5756,42 +6591,29 @@ pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
         };
         return (vx, vy);
     }
+    let step_x = accumulate_pixel_wheel_axis(&mut acc.0, eff_dx);
+    let step_y = accumulate_pixel_wheel_axis(&mut acc.1, dy);
+    (step_x, step_y)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return (0, 0);
+    }
     let acc_lk = LINUX_PIXEL_SCROLL_ACCUM.get_or_init(|| std::sync::Mutex::new((0.0, 0.0)));
     let Ok(mut acc) = acc_lk.lock() else {
+        let eff_dx = -dx;
+        if line_units {
+            let mut tmp = (0.0, 0.0);
+            return compute_wheel_clicks_with_acc(&mut tmp, true, dx, dy);
+        }
         return (
-            (eff_dx / 32.0).round().clamp(-12.0, 12.0) as i32,
-            (dy / 32.0).round().clamp(-12.0, 12.0) as i32,
+            (eff_dx / 120.0).round().clamp(-4.0, 4.0) as i32,
+            (dy / 120.0).round().clamp(-4.0, 4.0) as i32,
         );
     };
-    let step_x = if eff_dx.abs() >= 32.0 {
-        acc.0 = 0.0;
-        (eff_dx / 32.0).round().clamp(-12.0, 12.0) as i32
-    } else if eff_dx.abs() < 0.01 {
-        0
-    } else {
-        if acc.0 * eff_dx < 0.0 {
-            acc.0 = 0.0;
-        }
-        acc.0 = (acc.0 + eff_dx).clamp(-640.0, 640.0);
-        let s = (acc.0 / 32.0).trunc() as i32;
-        acc.0 -= (s as f32) * 32.0;
-        s.clamp(-12, 12)
-    };
-    let step_y = if dy.abs() >= 32.0 {
-        acc.1 = 0.0;
-        (dy / 32.0).round().clamp(-12.0, 12.0) as i32
-    } else if dy.abs() < 0.01 {
-        0
-    } else {
-        if acc.1 * dy < 0.0 {
-            acc.1 = 0.0;
-        }
-        acc.1 = (acc.1 + dy).clamp(-640.0, 640.0);
-        let s = (acc.1 / 32.0).trunc() as i32;
-        acc.1 -= (s as f32) * 32.0;
-        s.clamp(-12, 12)
-    };
-    (step_x, step_y)
+    compute_wheel_clicks_with_acc(&mut acc, line_units, dx, dy)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -6653,11 +7475,11 @@ pub fn dispatch_input(
             return Ok(());
         }
 
-        if let KrpInputPacket::HidKey {
+        let reconciled_packet: Option<KrpInputPacket> = if let KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
             modifiers,
-            ..
+            lock_flags,
         } = packet
         {
             let (stale_mods, effective_mods) = super::reconcile_held_modifier_mask(
@@ -6693,7 +7515,16 @@ pub fn dispatch_input(
                     let _ = try_dispatch_via_uinput(monitor, state, &release_pkt, (0, 0));
                 }
             }
-        }
+            Some(KrpInputPacket::HidKey {
+                usb_hid_usage: *usb_hid_usage,
+                pressed: *pressed,
+                modifiers: effective_mods,
+                lock_flags: *lock_flags,
+            })
+        } else {
+            None
+        };
+        let packet = reconciled_packet.as_ref().unwrap_or(packet);
 
         if let KrpInputPacket::TrackpadGesture {
             kind,
@@ -7071,6 +7902,17 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
     ))
 }
 
+/// Returns the `KEY_LEFTSHIFT` tap duration (ms) for Linux `wake_screen`.
+///
+/// Only tap `KEY_LEFTSHIFT` on pre-login or locked sessions (`prelogin || locked`),
+/// never inside an unlocked user desktop session (even when `prefer_drm` is enabled),
+/// so periodic DPMS wake nudges never toggle fcitx/fcitx5/ibus/Sogou IME state.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+const fn linux_wake_screen_shift_tap_ms(prelogin: bool, locked: bool) -> u64 {
+    if prelogin || locked { 80 } else { 0 }
+}
+
 #[cfg(target_os = "linux")]
 fn inject_linux_hid_chord(
     modifiers: u8,
@@ -7150,7 +7992,9 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
     {
         if !cfg!(test)
             && !crate::linux_service::is_linux_prelogin_service_mode()
-            && ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+            && (ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+                || (combo.eq_ignore_ascii_case("wake_screen")
+                    && (super::is_linux_prefer_drm_capture() || is_session_locked_fast())))
             && crate::linux::helper_ipc::is_helper_connected_or_available()
             && let Ok(msg) = crate::linux::helper_ipc::helper_send_key_combo(combo)
         {
@@ -7229,11 +8073,27 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 }
                 "wake_screen" => {
                     if !cfg!(test) {
+                        let mut xset_ok = false;
                         if has_x11_env() && command_exists("xset") {
-                            let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
-                            let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                            let dpms_ok = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
+                            let reset_ok = spawn_fire_and_forget("xset", &["s", "reset"]);
+                            xset_ok = dpms_ok || reset_ok;
                         }
-                        if is_wayland_session() || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire) {
+                        let wayland = is_wayland_session();
+                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let locked = is_session_locked_fast();
+                        let prefer_drm = super::is_linux_prefer_drm_capture();
+                        let escalate_wake = prelogin || locked || prefer_drm;
+                        let mut ok_steps = 0u32;
+                        let mut errs: Vec<String> = Vec::new();
+                        let mut attempted_input = false;
+                        let mut detail = format!("xset_ok={xset_ok}");
+                        if wayland
+                            || prelogin
+                            || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+                            || crate::linux::helper_ipc::is_helper_connected_or_available()
+                        {
+                            attempted_input = true;
                             let mon = list_monitors()
                                 .into_iter()
                                 .next()
@@ -7252,27 +8112,130 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                     native_id: 1,
                                 });
                             let mut tmp_state = DesktopInputState::default();
-                            let _ = dispatch_input(
+                            static WAKE_NUDGE_PARITY: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            let (dx1, dy1, dx2, dy2, sleep_ms): (i32, i32, i32, i32, u64) =
+                                if escalate_wake {
+                                    let sign = if WAKE_NUDGE_PARITY
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        .is_multiple_of(2)
+                                    {
+                                        1
+                                    } else {
+                                        -1
+                                    };
+                                    (16 * sign, 8 * sign, -12 * sign, -6 * sign, 45)
+                                } else {
+                                    (2, 0, -2, 0, 40)
+                                };
+                            match dispatch_input(
                                 &mon,
                                 &mut tmp_state,
                                 &KrpInputPacket::PointerMouse {
                                     relative: true,
                                     buttons: 0,
-                                    x_or_dx: 1,
-                                    y_or_dy: 0,
+                                    x_or_dx: dx1,
+                                    y_or_dy: dy1,
                                 },
-                            );
-                            let _ = dispatch_input(
+                            ) {
+                                Ok(()) => ok_steps += 1,
+                                Err(e) => errs.push(format!("ptr1({dx1},{dy1}): {e}")),
+                            }
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                            match dispatch_input(
                                 &mon,
                                 &mut tmp_state,
                                 &KrpInputPacket::PointerMouse {
                                     relative: true,
                                     buttons: 0,
-                                    x_or_dx: -1,
-                                    y_or_dy: 0,
+                                    x_or_dx: dx2,
+                                    y_or_dy: dy2,
                                 },
+                            ) {
+                                Ok(()) => ok_steps += 1,
+                                Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
+                            }
+                            // Tap harmless KEY_LEFTSHIFT (80ms) strictly on pre-login/lockscreen
+                            // sessions (`prelogin || locked`) so GDM/Mutter wakes reliably even if
+                            // it coalesces relative motion, without toggling fcitx/fcitx5/ibus/Sogou
+                            // IME inside unlocked user sessions (including `prefer_drm`).
+                            let shift_ms = linux_wake_screen_shift_tap_ms(prelogin, locked);
+                            if shift_ms > 0 {
+                                match dispatch_input(
+                                    &mon,
+                                    &mut tmp_state,
+                                    &KrpInputPacket::HidKey {
+                                        usb_hid_usage: 0x00E1,
+                                        pressed: true,
+                                        modifiers: kuku_proto::HID_MOD_LSHIFT,
+                                        lock_flags: 0,
+                                    },
+                                ) {
+                                    Ok(()) => {
+                                        ok_steps += 1;
+                                        std::thread::sleep(Duration::from_millis(shift_ms));
+                                        match dispatch_input(
+                                            &mon,
+                                            &mut tmp_state,
+                                            &KrpInputPacket::HidKey {
+                                                usb_hid_usage: 0x00E1,
+                                                pressed: false,
+                                                modifiers: 0,
+                                                lock_flags: 0,
+                                            },
+                                        ) {
+                                            Ok(()) => ok_steps += 1,
+                                            Err(e) => errs.push(format!("shift_up: {e}")),
+                                        }
+                                    }
+                                    Err(e) => errs.push(format!("shift_down: {e}")),
+                                }
+                            }
+                            detail = format!(
+                                "mode={} xset_ok={xset_ok} ok_steps={ok_steps} ptr=({dx1},{dy1})->({dx2},{dy2}) shift_ms={shift_ms} errs={}",
+                                if prelogin {
+                                    "prelogin"
+                                } else if locked {
+                                    "locked"
+                                } else if prefer_drm {
+                                    "drm_preferred"
+                                } else {
+                                    "session"
+                                },
+                                errs.len()
                             );
                         }
+                        if attempted_input && ok_steps == 0 && (wayland || !xset_ok) {
+                            let msg = format!("wake_screen failed ({detail}): {}", errs.join("; "));
+                            tracing::warn!("[video.linux] {msg}");
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.linux",
+                                &msg,
+                            );
+                            return Err(msg);
+                        }
+                        if !errs.is_empty() {
+                            let msg = format!(
+                                "wake_screen partial failure ({detail}): {}",
+                                errs.join("; ")
+                            );
+                            tracing::warn!("[video.linux] {msg}");
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.linux",
+                                &msg,
+                            );
+                        } else {
+                            let msg = if attempted_input {
+                                format!("woke Linux display ({detail})")
+                            } else {
+                                format!("woke Linux display (xset_ok={xset_ok})")
+                            };
+                            tracing::info!("[video.linux] {msg}");
+                            return Ok(msg);
+                        }
+                        return Ok(format!("woke Linux display ({detail})"));
                     }
                     Ok("woke Linux display".into())
                 }
@@ -7950,6 +8913,51 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
     (g.seq, g.updated_at_ms)
 }
 
+#[cfg(target_os = "linux")]
+fn read_cached_linux_clip_seq() -> (u64, u64) {
+    let Some(store) = LINUX_CLIPBOARD_SEQ_STATE.get() else {
+        return (0, 0);
+    };
+    let g = store.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.initialized {
+        (0, 0)
+    } else {
+        (g.seq, g.updated_at_ms)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WlPasteOfferedMimes {
+    has_gnome_copied_files: bool,
+    has_uri_list: bool,
+    has_text: bool,
+    has_image_png: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_wl_paste_mime_types(raw: &[u8]) -> WlPasteOfferedMimes {
+    let mut out = WlPasteOfferedMimes::default();
+    let s = String::from_utf8_lossy(raw);
+    for line in s.lines() {
+        let mime = line.trim().to_ascii_lowercase();
+        if mime == "x-special/gnome-copied-files" {
+            out.has_gnome_copied_files = true;
+        } else if mime == "text/uri-list" {
+            out.has_uri_list = true;
+        } else if mime == "text/plain"
+            || mime.starts_with("text/plain;")
+            || mime == "utf8_string"
+            || mime == "string"
+        {
+            out.has_text = true;
+        } else if mime == "image/png" {
+            out.has_image_png = true;
+        }
+    }
+    out
+}
+
 #[cfg(any(target_os = "linux", test))]
 enum LinuxUriProbeOutcome {
     Empty,
@@ -8016,6 +9024,18 @@ pub fn read_local_clipboard_bundle_ex(
         let has_xsel = command_exists("xsel");
         let wayland_env = has_wayland_env();
         let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
+        let wl_mimes = if use_wl_paste && has_wl_paste {
+            run_command_stdout_bounded(
+                "wl-paste",
+                &["--list-types"],
+                Duration::from_millis(350),
+                64 * 1024,
+            )
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| parse_wl_paste_mime_types(&raw))
+        } else {
+            None
+        };
         let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
             &[
                 ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
@@ -8027,7 +9047,20 @@ pub fn read_local_clipboard_bundle_ex(
                 ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
             ]
         };
+        let mut uri_probe_timed_out = false;
         for &(bin, args, is_gnome) in uri_candidates {
+            if use_wl_paste
+                && let Some(mimes) = wl_mimes
+            {
+                let offered = if is_gnome {
+                    mimes.has_gnome_copied_files
+                } else {
+                    mimes.has_uri_list
+                };
+                if !offered {
+                    continue;
+                }
+            }
             let exists = match bin {
                 "wl-paste" => has_wl_paste,
                 "xclip" => has_xclip,
@@ -8059,12 +9092,23 @@ pub fn read_local_clipboard_bundle_ex(
                         });
                     }
                 }
+            } else if use_wl_paste && wl_mimes.is_some() {
+                uri_probe_timed_out = true;
             }
         }
 
+        let should_probe_text = wl_mimes.is_none_or(|m| {
+            m.has_text || (!m.has_image_png && !m.has_gnome_copied_files && !m.has_uri_list)
+        });
+        let should_probe_image = wl_mimes.is_none_or(|m| m.has_image_png);
         let has_tool = has_wl_paste || has_xclip || has_xsel;
-        match get_clipboard() {
-            Ok(text) if !text.is_empty() => {
+        let clip_text_res = if should_probe_text {
+            get_clipboard()
+        } else {
+            Ok(String::new())
+        };
+        match clip_text_res {
+            Ok(text) if !text.is_empty() && !super::looks_like_binary_png_text(&text) => {
                 let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
                 let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
@@ -8080,7 +9124,9 @@ pub fn read_local_clipboard_bundle_ex(
                 })
             }
             Ok(_) => {
-                if let Some(png_bytes) = read_linux_clipboard_image_png() {
+                if should_probe_image
+                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+                {
                     let sha = super::sha256_hex_bytes(&png_bytes);
                     let fp = format!("image:{sha}");
                     let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
@@ -8096,7 +9142,13 @@ pub fn read_local_clipboard_bundle_ex(
                         image_sha256: Some(sha),
                     });
                 }
-                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
+                let (seq, updated_at_ms) = if uri_probe_timed_out
+                    && wl_mimes.is_some_and(|m| !m.has_text && !m.has_image_png)
+                {
+                    read_cached_linux_clip_seq()
+                } else {
+                    bump_or_read_linux_clip_seq("empty", false)
+                };
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "empty".into(),
@@ -8110,7 +9162,9 @@ pub fn read_local_clipboard_bundle_ex(
                 })
             }
             Err(_) if has_tool => {
-                if let Some(png_bytes) = read_linux_clipboard_image_png() {
+                if should_probe_image
+                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+                {
                     let sha = super::sha256_hex_bytes(&png_bytes);
                     let fp = format!("image:{sha}");
                     let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
@@ -8126,7 +9180,9 @@ pub fn read_local_clipboard_bundle_ex(
                         image_sha256: Some(sha),
                     });
                 }
-                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
+                // Transient `wl-paste`/`xclip` read failure: preserve cached `(seq, updated_at_ms)`
+                // instead of bumping `"empty"` so controller retries are never poisoned.
+                let (seq, updated_at_ms) = read_cached_linux_clip_seq();
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "empty".into(),
@@ -8228,7 +9284,7 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
+fn read_linux_clipboard_image_png(wl_mimes_hint: Option<&WlPasteOfferedMimes>) -> Option<Vec<u8>> {
     let has_wl_paste = command_exists("wl-paste");
     let has_xclip = command_exists("xclip");
     let wayland_env = has_wayland_env();
@@ -8257,23 +9313,35 @@ fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
         if !exists {
             continue;
         }
-        let Some(types_raw) =
-            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(350), 64 * 1024)
-        else {
-            continue;
+        let has_png_mime = if list_bin == "wl-paste"
+            && let Some(mimes) = wl_mimes_hint
+        {
+            mimes.has_image_png
+        } else {
+            let Some(types_raw) = run_command_stdout_bounded(
+                list_bin,
+                list_args,
+                Duration::from_millis(350),
+                64 * 1024,
+            ) else {
+                continue;
+            };
+            String::from_utf8_lossy(&types_raw)
+                .lines()
+                .any(|line| line.trim().eq_ignore_ascii_case("image/png"))
         };
-        let types_str = String::from_utf8_lossy(&types_raw);
-        if !types_str.lines().any(|line| line.trim().eq_ignore_ascii_case("image/png")) {
+        if !has_png_mime {
             continue;
         }
         if let Some(png_bytes) = run_command_stdout_strict_max(
             read_bin,
             read_args,
             Duration::from_millis(900),
-            kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
-        ) && super::is_valid_png_bytes(&png_bytes)
+            16 * 1024 * 1024,
+        ) && let Some(fitted) = super::fit_clipboard_png_bytes(png_bytes)
+            && super::is_valid_png_bytes(&fitted)
         {
-            return Some(png_bytes);
+            return Some(fitted);
         }
     }
     None
@@ -8966,34 +10034,49 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             );
         }
         let is_all = clean.is_empty() || clean.eq_ignore_ascii_case("all");
+        let tracked = LINUX_VIRTUAL_OUTPUTS
+            .get()
+            .and_then(|lk| lk.lock().ok())
+            .map(|g| g.clone())
+            .unwrap_or_default();
         if is_all {
-            let mut outputs = LINUX_VIRTUAL_OUTPUTS
-                .get()
-                .and_then(|lk| lk.lock().ok())
-                .map(|mut g| std::mem::take(&mut *g))
-                .unwrap_or_default();
-            if outputs.is_empty()
-                && let Some(stdout) =
-                    run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
-            {
-                let txt = String::from_utf8_lossy(&stdout);
-                for line in txt.lines() {
-                    if line.contains(" connected")
-                        && let Some(name) = line.split_whitespace().next()
-                        && is_virtual_connector_name(name)
-                        && !outputs.iter().any(|o| o == name)
-                    {
-                        outputs.push(name.to_owned());
-                    }
+            let Some(stdout) = run_command_stdout_bounded(
+                "xrandr",
+                &["--query"],
+                Duration::from_millis(900),
+                256 * 1024,
+            ) else {
+                // Never blindly run `xrandr --output ... --off` when we cannot verify active CRTCs.
+                return Ok(());
+            };
+            let txt = String::from_utf8_lossy(&stdout);
+            let to_disable = select_removable_linux_virtual_outputs(&txt, &tracked, None, None);
+            let mut disabled_ok: Vec<String> = Vec::new();
+            for name in &to_disable {
+                if run_command_status_bounded(
+                    "xrandr",
+                    &["--output", name, "--off"],
+                    Duration::from_millis(1500),
+                ) {
+                    disabled_ok.push(name.clone());
                 }
             }
-            for name in outputs {
-                let _ = Command::new("xrandr")
-                    .args(["--output", &name, "--off"])
-                    .status();
+            if !tracked.is_empty()
+                && let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
+                && let Ok(mut g) = lk.lock()
+            {
+                let summaries = parse_xrandr_output_summaries(&txt);
+                g.retain(|n| {
+                    !disabled_ok.iter().any(|d| d.eq_ignore_ascii_case(n))
+                        && summaries
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(n) && s.has_active_crtc)
+                });
             }
-            invalidate_monitor_cache();
-            invalidate_linux_vdd_ready_cache();
+            if !disabled_ok.is_empty() {
+                invalidate_monitor_cache();
+                invalidate_linux_vdd_ready_cache();
+            }
             return Ok(());
         }
 
@@ -9009,51 +10092,43 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             .find(|m| m.id == clean && m.is_virtual)
             .map(|m| m.native_id);
 
-        let mut removed_output: Option<String> = None;
-        if let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
-            && let Ok(mut g) = lk.lock()
-            && let Some(pos) = g.iter().position(|out_name| {
-                out_name.eq_ignore_ascii_case(clean)
-                    || target_native.is_some_and(|nid| fnv1a_str_id(out_name) == nid)
-                    || clean
-                        .rsplit([':', '/'])
-                        .next()
-                        .is_some_and(|suf| !suf.is_empty() && out_name.eq_ignore_ascii_case(suf))
-            })
-        {
-            removed_output = Some(g.remove(pos));
-        }
-
-        if removed_output.is_none()
-            && let Some(stdout) =
-                run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
-        {
-            let txt = String::from_utf8_lossy(&stdout);
-            for line in txt.lines() {
-                if line.contains(" connected")
-                    && let Some(name) = line.split_whitespace().next()
-                    && is_virtual_connector_name(name)
-                    && (name.eq_ignore_ascii_case(clean)
-                        || target_native.is_some_and(|nid| fnv1a_str_id(name) == nid)
-                        || clean
-                            .rsplit([':', '/'])
-                            .next()
-                            .is_some_and(|suf| !suf.is_empty() && name.eq_ignore_ascii_case(suf)))
-                {
-                    removed_output = Some(name.to_owned());
-                    break;
-                }
+        let Some(stdout) = run_command_stdout_bounded(
+            "xrandr",
+            &["--query"],
+            Duration::from_millis(900),
+            256 * 1024,
+        ) else {
+            return Err("VIRTUAL_DISPLAY_NOT_FOUND: xrandr unavailable".into());
+        };
+        let txt = String::from_utf8_lossy(&stdout);
+        let candidates =
+            select_removable_linux_virtual_outputs(&txt, &tracked, Some(clean), target_native);
+        let Some(out_name) = candidates.into_iter().next() else {
+            if mons
+                .iter()
+                .any(|m| m.id == clean && (m.is_primary || mons.len() <= 1))
+            {
+                return Err(
+                    "VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: primary or sole display cannot be removed"
+                        .into(),
+                );
             }
-        }
-
-        let Some(out_name) = removed_output else {
             return Err("VIRTUAL_DISPLAY_NOT_FOUND: no matching virtual display found".into());
         };
-        let _ = Command::new("xrandr")
-            .args(["--output", &out_name, "--off"])
-            .status();
-        invalidate_monitor_cache();
-        invalidate_linux_vdd_ready_cache();
+        let off_ok = run_command_status_bounded(
+            "xrandr",
+            &["--output", &out_name, "--off"],
+            Duration::from_millis(1500),
+        );
+        if off_ok {
+            if let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
+                && let Ok(mut g) = lk.lock()
+            {
+                g.retain(|n| !n.eq_ignore_ascii_case(&out_name));
+            }
+            invalidate_monitor_cache();
+            invalidate_linux_vdd_ready_cache();
+        }
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -9125,20 +10200,20 @@ async fn watch_screensaver_bus() -> bool {
             && let Ok(active) = reply.body().deserialize::<bool>()
         {
             LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
-            subscribed = true;
-        }
-        if let Ok(mut sigs) = proxy.receive_signal("ActiveChanged").await {
-            subscribed = true;
-            LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
-            tokio::spawn(async move {
-                let _proxy_keep = proxy;
-                while let Some(msg) = next_zbus_stream_item(&mut sigs).await {
-                    if let Ok(active) = msg.body().deserialize::<bool>() {
-                        LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
+            if let Ok(mut sigs) = proxy.receive_signal("ActiveChanged").await {
+                subscribed = true;
+                LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
+                tokio::spawn(async move {
+                    let _proxy_keep = proxy;
+                    while let Some(msg) = next_zbus_stream_item(&mut sigs).await {
+                        if let Ok(active) = msg.body().deserialize::<bool>() {
+                            LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
+                        }
                     }
-                }
-            });
-            break;
+                    LINUX_LOCK_WATCHER_HEALTHY.store(false, Ordering::Release);
+                });
+                break;
+            }
         }
     }
     subscribed
@@ -9305,6 +10380,203 @@ pub fn query_session_lock_state() -> (bool, bool) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn can_inject_ascii_password_cleanly(secret: &str) -> bool {
+    !secret.is_empty()
+        && secret.len() <= 1024
+        && secret
+            .chars()
+            .all(|ch| (' '..='~').contains(&ch) && ascii_char_to_linux_evdev(ch).is_some())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_linux_lock_or_prelogin_fresh() -> bool {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        let Some(list_out) = run_command_stdout_bounded(
+            "loginctl",
+            &["list-sessions", "--no-legend"],
+            Duration::from_millis(700),
+            8192,
+        ) else {
+            return false;
+        };
+        let listing = String::from_utf8_lossy(&list_out);
+        let mut saw_greeter_or_locked = false;
+        for line in listing.lines() {
+            let Some(sid) = line.split_whitespace().next() else {
+                continue;
+            };
+            let Some(info_out) = run_command_stdout_bounded(
+                "loginctl",
+                &[
+                    "show-session",
+                    sid,
+                    "-p",
+                    "Seat",
+                    "-p",
+                    "Active",
+                    "-p",
+                    "Class",
+                    "-p",
+                    "Type",
+                    "-p",
+                    "LockedHint",
+                ],
+                Duration::from_millis(500),
+                4096,
+            ) else {
+                return false;
+            };
+            let info = String::from_utf8_lossy(&info_out);
+            let mut seat = "";
+            let mut active = false;
+            let mut class = "";
+            let mut stype = "";
+            let mut locked_hint = false;
+            for kv in info.lines() {
+                if let Some(v) = kv.strip_prefix("Seat=") {
+                    seat = v.trim();
+                } else if let Some(v) = kv.strip_prefix("Active=") {
+                    active = v.trim().eq_ignore_ascii_case("yes");
+                } else if let Some(v) = kv.strip_prefix("Class=") {
+                    class = v.trim();
+                } else if let Some(v) = kv.strip_prefix("Type=") {
+                    stype = v.trim();
+                } else if let Some(v) = kv.strip_prefix("LockedHint=") {
+                    locked_hint = v.trim().eq_ignore_ascii_case("yes");
+                }
+            }
+            if !seat.eq_ignore_ascii_case("seat0") || !active {
+                continue;
+            }
+            if class.eq_ignore_ascii_case("greeter") || locked_hint {
+                saw_greeter_or_locked = true;
+            } else if matches!(stype, "x11" | "wayland") && class.eq_ignore_ascii_case("user") {
+                return false;
+            }
+        }
+        return saw_greeter_or_locked;
+    }
+
+    if let Some(out) = run_command_stdout_bounded(
+        "loginctl",
+        &["show-session", "auto", "-p", "LockedHint", "--value"],
+        Duration::from_millis(700),
+        4096,
+    ) && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
+    {
+        return locked;
+    }
+    if let Some(sid) = non_empty_env("XDG_SESSION_ID")
+        && let Some(out) = run_command_stdout_bounded(
+            "loginctl",
+            &["show-session", &sid, "-p", "LockedHint"],
+            Duration::from_millis(700),
+            4096,
+        )
+        && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
+    {
+        return locked;
+    }
+    // Fail closed when lock state cannot be freshly confirmed via logind; never rely on stale cache.
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unlock_password_field_root_uinput(password: Option<&str>) -> bool {
+    if !verify_linux_lock_or_prelogin_fresh() {
+        return false;
+    }
+    let Some(secret) = password else {
+        let _ = send_key_combo_root_uinput("wake_screen");
+        std::thread::sleep(Duration::from_millis(250));
+        return verify_linux_lock_or_prelogin_fresh();
+    };
+    if !can_inject_ascii_password_cleanly(secret) || !verify_linux_lock_or_prelogin_fresh() {
+        return false;
+    }
+    // Inject strictly in-process through `/dev/uinput`: never clipboard, never CLI args (`wtype`/`xdotool`).
+    let typed = with_uinput_injector(|inj| {
+        if inj.inject_ascii_text(secret) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .is_some();
+    if !typed || !verify_linux_lock_or_prelogin_fresh() {
+        return false;
+    }
+    with_uinput_injector(|inj| {
+        if inj.inject_key(28, true) && inj.inject_key(28, false) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .is_some()
+}
+
+pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_service::is_linux_prelogin_service_mode() {
+            return unlock_password_field_root_uinput(password);
+        }
+        if crate::linux::helper_ipc::is_helper_connected_or_available() {
+            if !verify_linux_lock_or_prelogin_fresh() {
+                return false;
+            }
+            return crate::linux::helper_ipc::helper_desktop_unlock(password).unwrap_or(false);
+        }
+        // X11-only in-process XTest fallback (never spawns `xdotool` CLI with secret args).
+        if !has_x11_env() || is_wayland_session() || !verify_linux_lock_or_prelogin_fresh() {
+            return false;
+        }
+        let Some(secret) = password else {
+            let _ = send_key_combo("wake_screen");
+            std::thread::sleep(Duration::from_millis(250));
+            return verify_linux_lock_or_prelogin_fresh();
+        };
+        if !can_inject_ascii_password_cleanly(secret)
+            || !secret.chars().all(|c| ascii_char_to_x11_keysym(c).is_some())
+            || !verify_linux_lock_or_prelogin_fresh()
+        {
+            return false;
+        }
+        with_xtest_conn(|conn| {
+            let shift_kc = conn.resolve_keycode(0xFFE1);
+            let ret_kc = conn.resolve_keycode(0xFF0D).ok_or(())?;
+            let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                for ch in secret.chars() {
+                    if let Some((ks, need_shift)) = ascii_char_to_x11_keysym(ch)
+                        && let Some(kc) = conn.resolve_keycode(ks)
+                    {
+                        if need_shift && let Some(skc) = shift_kc {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, skc, 1, 0);
+                        }
+                        let _ = (conn.xtst.fake_key)(conn.dpy, kc, 1, 0);
+                        let _ = (conn.xtst.fake_key)(conn.dpy, kc, 0, 0);
+                        if need_shift && let Some(skc) = shift_kc {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, skc, 0, 0);
+                        }
+                    }
+                }
+                let _ = (conn.xtst.fake_key)(conn.dpy, ret_kc, 1, 0);
+                let _ = (conn.xtst.fake_key)(conn.dpy, ret_kc, 0, 0);
+                let _ = (conn.x11.flush)(conn.dpy);
+            });
+            if had_err { Err(()) } else { Ok(()) }
+        })
+        .is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = password;
+        false
+    }
+}
+
 pub fn inspect_ui_tree(
     _monitor: &DesktopMonitorInfo,
     _max_depth: u8,
@@ -9403,32 +10675,29 @@ fn fire_privacy_emergency_exit_callback() {
 }
 
 #[cfg(target_os = "linux")]
+static LINUX_X11_DIMMED_EVER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 fn restore_x11_outputs(prev: Vec<String>) {
     if !has_x11_env() {
         return;
     }
-    if !prev.is_empty() {
-        for name in prev {
-            let _ = Command::new("xrandr")
-                .args(["--output", &name, "--brightness", "1.0"])
-                .status();
-        }
-    } else if let Some(stdout) = run_command_stdout_bounded(
+    let Some(stdout) = run_command_stdout_bounded(
         "xrandr",
         &["--query"],
         Duration::from_millis(900),
         256 * 1024,
-    ) {
-        let txt = String::from_utf8_lossy(&stdout);
-        for line in txt.lines() {
-            if line.contains(" connected")
-                && let Some(name) = line.split_whitespace().next()
-            {
-                let _ = Command::new("xrandr")
-                    .args(["--output", name, "--brightness", "1.0"])
-                    .status();
-            }
-        }
+    ) else {
+        return;
+    };
+    let txt = String::from_utf8_lossy(&stdout);
+    let targets = select_x11_brightness_restore_outputs(&txt, &prev);
+    for name in targets {
+        let _ = run_command_status_bounded(
+            "xrandr",
+            &["--output", &name, "--brightness", "1.0"],
+            Duration::from_millis(1500),
+        );
     }
 }
 
@@ -9445,17 +10714,20 @@ fn dim_x11_outputs() -> Vec<String> {
         256 * 1024,
     ) {
         let txt = String::from_utf8_lossy(&stdout);
-        for line in txt.lines() {
-            if line.contains(" connected")
-                && let Some(name) = line.split_whitespace().next()
-                && Command::new("xrandr")
-                    .args(["--output", name, "--brightness", "0.0"])
-                    .status()
-                    .is_ok_and(|s| s.success())
+        for out in parse_xrandr_output_summaries(&txt) {
+            if out.has_active_crtc
+                && run_command_status_bounded(
+                    "xrandr",
+                    &["--output", &out.name, "--brightness", "0.0"],
+                    Duration::from_millis(1500),
+                )
             {
-                dimmed.push(name.to_owned());
+                dimmed.push(out.name);
             }
         }
+    }
+    if !dimmed.is_empty() {
+        LINUX_X11_DIMMED_EVER.store(true, Ordering::Release);
     }
     dimmed
 }
@@ -9482,11 +10754,15 @@ fn teardown_linux_privacy_session(restore_x11_when_empty: bool) {
             let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
         }
         if !sess.is_wayland && !had_prelogin_guard {
-            restore_x11_outputs(sess.dimmed_x11_outputs);
+            if !sess.dimmed_x11_outputs.is_empty() {
+                restore_x11_outputs(sess.dimmed_x11_outputs);
+            }
+            LINUX_X11_DIMMED_EVER.store(false, Ordering::Release);
         }
     } else if restore_x11_when_empty
         && !is_wayland_session()
         && !crate::linux_service::is_linux_prelogin_service_mode()
+        && LINUX_X11_DIMMED_EVER.swap(false, Ordering::AcqRel)
     {
         restore_x11_outputs(Vec::new());
     }
@@ -9687,35 +10963,56 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
                     let mut emergency_triggered = false;
                     let mut consecutive_hb_failures: u32 = 0;
                     let mut layer2_lost = false;
+                    let mut last_layer2_retry: Option<Instant> = None;
+                    const LAYER2_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
                     while !sleep_interruptible(
                         &thread_stop,
                         crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
                     ) {
-                        if helper_engaged && !layer2_lost {
+                        let should_probe_helper = helper_engaged
+                            && (!layer2_lost
+                                || last_layer2_retry
+                                    .is_none_or(|t| t.elapsed() >= LAYER2_RETRY_COOLDOWN));
+                        if should_probe_helper {
                             match crate::linux::helper_ipc::helper_privacy_heartbeat() {
                                 Some(hb) if hb.emergency_exited => {
                                     emergency_triggered = true;
                                     break;
                                 }
                                 Some(hb) if hb.ok => {
+                                    if layer2_lost {
+                                        tracing::info!(
+                                            "Privacy helper Layer 2 heartbeat recovered; resuming normal heartbeat"
+                                        );
+                                    }
+                                    layer2_lost = false;
+                                    last_layer2_retry = None;
                                     consecutive_hb_failures = 0;
                                 }
                                 _ => {
-                                    consecutive_hb_failures += 1;
-                                    if consecutive_hb_failures >= 2 {
-                                        if !mutter_guard.has_saved() {
+                                    if layer2_lost {
+                                        last_layer2_retry = Some(Instant::now());
+                                        tracing::debug!(
+                                            "Privacy helper Layer 2 still unavailable during cooldown re-probe; keeping Mutter Layer 1 active"
+                                        );
+                                    } else {
+                                        consecutive_hb_failures += 1;
+                                        if consecutive_hb_failures >= 2 {
+                                            if !mutter_guard.has_saved() {
+                                                tracing::warn!(
+                                                    consecutive_hb_failures,
+                                                    "Privacy helper heartbeat failed twice in Wayland backlight-only mode; exiting privacy curtain"
+                                                );
+                                                emergency_triggered = true;
+                                                break;
+                                            }
+                                            layer2_lost = true;
+                                            last_layer2_retry = Some(Instant::now());
                                             tracing::warn!(
                                                 consecutive_hb_failures,
-                                                "Privacy helper heartbeat failed twice in Wayland backlight-only mode; exiting privacy curtain"
+                                                "Privacy helper Layer 2 lost; keeping Mutter Layer 1 gamma curtain active and re-probing every 15s"
                                             );
-                                            emergency_triggered = true;
-                                            break;
                                         }
-                                        layer2_lost = true;
-                                        tracing::warn!(
-                                            consecutive_hb_failures,
-                                            "Privacy helper Layer 2 lost; keeping Mutter Layer 1 gamma curtain active"
-                                        );
                                     }
                                 }
                             }
@@ -9826,6 +11123,7 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
                             false, false, false,
                         );
                         restore_x11_outputs(outputs_for_escape);
+                        LINUX_X11_DIMMED_EVER.store(false, Ordering::Release);
                         clear_linux_privacy_runtime_if_session_matches(session_id);
                         PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
                         super::set_blackout_cursor_cloak(false);
@@ -9837,6 +11135,7 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
                     let _ =
                         crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
                     restore_x11_outputs(dimmed);
+                    LINUX_X11_DIMMED_EVER.store(false, Ordering::Release);
                     super::set_blackout_cursor_cloak(false);
                     return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
                 }
@@ -9872,9 +11171,74 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
 // Unit Tests (Cross-Platform Pure Parsers, Swizzle, PPM & KeySym Coverage)
 // ============================================================================
 
+/// Triggers a rate-limited (4s cooldown) non-destructive wake nudge for DPMS-blanked
+/// Linux displays on GDM pre-login or GNOME/Mutter lockscreen.
+#[cfg(target_os = "linux")]
+pub fn maybe_wake_linux_dpms_display(reason: &str) {
+    static LAST_DPMS_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_DPMS_WAKE_MS.load(Ordering::Relaxed);
+    if now_ms > 0 && now_ms.saturating_sub(prev) < 4_000 {
+        return;
+    }
+    if LAST_DPMS_WAKE_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let reason_owned = reason.to_owned();
+    let spawn_res = std::thread::Builder::new()
+        .name("kuku-dpms-wake".to_owned())
+        .spawn(move || {
+            tracing::info!(
+                reason = %reason_owned,
+                "[video.linux] triggering DPMS display wake nudge"
+            );
+            match send_key_combo("wake_screen") {
+                Ok(detail) => {
+                    tracing::info!(
+                        reason = %reason_owned,
+                        detail = %detail,
+                        "[video.linux] DPMS display wake nudge succeeded"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        reason = %reason_owned,
+                        err = %err,
+                        "[video.linux] DPMS display wake nudge failed"
+                    );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "video.linux",
+                        &format!("DPMS wake nudge failed (reason={reason_owned}): {err}"),
+                    );
+                }
+            }
+            crate::linux::drm_capture::invalidate_drm_caches(None);
+            invalidate_monitor_cache();
+        });
+    if let Err(err) = spawn_res {
+        tracing::warn!(err = %err, "[video.linux] failed to spawn kuku-dpms-wake thread");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn can_inject_ascii_password_cleanly_checks_printable_ascii() {
+        assert!(can_inject_ascii_password_cleanly("S3cur3! p@ss-Word_99"));
+        assert!(!can_inject_ascii_password_cleanly(""));
+        assert!(!can_inject_ascii_password_cleanly("pass\nword"));
+        assert!(!can_inject_ascii_password_cleanly("密码123"));
+        assert!(!can_inject_ascii_password_cleanly(&"a".repeat(1025)));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -9959,6 +11323,85 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert_eq!((mons[2].width, mons[2].height), (1600, 900));
         assert_eq!((mons[2].origin_x, mons[2].origin_y), (4480, -120));
         assert_eq!(mons[2].refresh_rate, 90);
+    }
+
+    #[test]
+    fn vmware_primary_virtual1_is_protected_and_zero_crtc_recovers() {
+        let vmware_healthy = "\
+Screen 0: minimum 1 x 1, current 1920 x 1080, maximum 16384 x 16384
+Virtual1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 0mm x 0mm
+   1920x1080     60.00*+  60.00
+Virtual2 disconnected (normal left inverted right x axis y axis)
+";
+        let mons = parse_xrandr_monitors(vmware_healthy);
+        assert_eq!(mons.len(), 1);
+        assert!(mons[0].is_primary);
+        assert!(
+            !mons[0].is_virtual,
+            "VMware primary Virtual1 with standard mode must not be classified as virtual"
+        );
+        assert!(select_removable_linux_virtual_outputs(vmware_healthy, &[], None, None).is_empty());
+        assert!(
+            select_removable_linux_virtual_outputs(
+                vmware_healthy,
+                &["Virtual1".to_owned()],
+                None,
+                None
+            )
+            .is_empty()
+        );
+        assert!(select_x11_outputs_needing_crtc_recovery(vmware_healthy).is_empty());
+        assert_eq!(
+            select_x11_brightness_restore_outputs(vmware_healthy, &[]),
+            vec!["Virtual1".to_owned()]
+        );
+
+        let vmware_blackscreen = "\
+Screen 0: minimum 1 x 1, current 1920 x 1080, maximum 16384 x 16384
+Virtual1 connected primary (normal left inverted right x axis y axis)
+   1920x1080     60.00 +  60.00
+";
+        assert_eq!(
+            select_x11_outputs_needing_crtc_recovery(vmware_blackscreen),
+            vec!["Virtual1".to_owned()]
+        );
+        assert!(select_x11_brightness_restore_outputs(vmware_blackscreen, &[]).is_empty());
+        assert!(
+            select_x11_brightness_restore_outputs(vmware_blackscreen, &["Virtual1".to_owned()])
+                .is_empty()
+        );
+        assert!(
+            select_removable_linux_virtual_outputs(vmware_blackscreen, &[], None, None).is_empty()
+        );
+
+        let mixed_real_and_kuku = "\
+DP-0 connected primary 2560x1440+0+0 (normal)
+   2560x1440     144.00*+
+VIRTUAL1 connected 1600x900+2560+0 (normal)
+   KuKu_1600x900_90  89.98 *+
+";
+        assert_eq!(
+            select_removable_linux_virtual_outputs(mixed_real_and_kuku, &[], None, None),
+            vec!["VIRTUAL1".to_owned()]
+        );
+        assert_eq!(
+            select_removable_linux_virtual_outputs(
+                mixed_real_and_kuku,
+                &[],
+                Some("VIRTUAL1"),
+                None
+            ),
+            vec!["VIRTUAL1".to_owned()]
+        );
+        assert!(
+            select_removable_linux_virtual_outputs(
+                mixed_real_and_kuku,
+                &["DP-0".to_owned()],
+                Some("DP-0"),
+                None
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -10071,6 +11514,7 @@ DP-2 disconnected (normal left inverted right x axis y axis)
                 stride: 16,
                 bits_per_pixel: 32,
                 red_mask: 0x00FF_0000,
+                green_mask: 0x0000_FF00,
                 blue_mask: 0x0000_00FF,
             },
             &mut rgba,
@@ -10257,14 +11701,109 @@ DP-2 disconnected (normal left inverted right x axis y axis)
     }
 
     #[test]
+    fn wayland_permission_hint_surfaces_last_portal_error_and_omits_when_granted() {
+        let pure_with_err = format_linux_permission_hint_with_error(
+            true,
+            true,
+            false,
+            false,
+            true,
+            Some("PipeWire 动态库加载失败 (libpipewire-0.3.so.0: cannot open shared object file)"),
+        )
+        .expect("missing wayland screen hint with error");
+        assert!(pure_with_err.contains("最近授权失败: PipeWire 动态库加载失败"));
+
+        // Once screen capture is granted, the screen error must not appear even if input is missing.
+        let pure_screen_ok_input_missing = format_linux_permission_hint_with_error(
+            true,
+            true,
+            false,
+            true,
+            false,
+            Some("stale error"),
+        )
+        .expect("missing wayland input hint");
+        assert!(!pure_screen_ok_input_missing.contains("最近授权失败"));
+        assert!(!pure_screen_ok_input_missing.contains("stale error"));
+
+        // And when both screen and input are granted, hint is None.
+        assert!(
+            format_linux_permission_hint_with_error(
+                true,
+                true,
+                false,
+                true,
+                true,
+                Some("stale error"),
+            )
+            .is_none()
+        );
+
+        // Verify global LAST_WAYLAND_PORTAL_ERROR integration through `format_linux_permission_hint`.
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(
+            "PORTAL_START_DECLINED:2".to_owned(),
+        ));
+        let global_hint = format_linux_permission_hint(true, true, false, false, true)
+            .expect("global hint with last portal error");
+        assert!(global_hint.contains("最近授权失败: PORTAL_START_DECLINED:2"));
+        assert!(format_linux_permission_hint(true, true, false, true, true).is_none());
+
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
+        let cleared_hint = format_linux_permission_hint(true, true, false, false, true)
+            .expect("cleared hint");
+        assert!(!cleared_hint.contains("最近授权失败"));
+    }
+
+    #[test]
     fn linux_wheel_horizontal_direction_drift_and_power_preflight_are_exact() {
         // KRP `dx < 0` = scroll RIGHT -> `sx > 0` (`Button 7` / `REL_HWHEEL > 0`)
         assert_eq!(compute_wheel_clicks(true, -2.0, 0.0), (2, 0));
         assert_eq!(compute_wheel_clicks(true, 2.0, -3.0), (-2, -3));
+        // Line-unit bursts are capped to [-4, 4] per packet
+        assert_eq!(compute_wheel_clicks(true, -9.0, 12.0), (4, 4));
 
-        // Seed sub-step residual (`+20.0`), then verify `|dy| >= 32.0` has ZERO accumulator drift
-        let _ = compute_wheel_clicks(false, 0.0, 20.0);
-        assert_eq!(compute_wheel_clicks(false, -64.0, -128.0), (2, -4));
+        // Single Windows notch (115..138 pixel units) -> 1 discrete click with remainder carried
+        let mut acc = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut acc, false, 0.0, 115.0), (0, 1));
+        assert!((acc.1 - (-5.0)).abs() < 1e-4);
+
+        let mut acc2 = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut acc2, false, 0.0, 138.0), (0, 1));
+        assert!((acc2.1 - 18.0).abs() < 1e-4);
+
+        // Fractional accumulation carries remainder across ticks without resetting to 0.0 on emit
+        let mut frac = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut frac, false, 0.0, 40.0), (0, 0));
+        assert_eq!(compute_wheel_clicks_with_acc(&mut frac, false, 0.0, 40.0), (0, 1));
+        assert!((frac.1 - (-40.0)).abs() < 1e-4);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut frac, false, 0.0, 40.0), (0, 0));
+        assert!(frac.1.abs() < 1e-4);
+
+        // Carry-over remainder after 138.0 accumulates to an extra notch on the 4th 138.0 tick
+        let mut notch_acc = (0.0, 0.0);
+        let clicks: Vec<i32> = (0..4)
+            .map(|_| compute_wheel_clicks_with_acc(&mut notch_acc, false, 0.0, 138.0).1)
+            .collect();
+        assert_eq!(clicks, vec![1, 1, 1, 2]);
+        assert!((notch_acc.1 - (-48.0)).abs() < 1e-4);
+
+        // Seed sub-step residual (`+20.0`), verify 120px divisor and horizontal negation
+        let mut seeded = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut seeded, false, 0.0, 20.0), (0, 0));
+        assert_eq!(compute_wheel_clicks_with_acc(&mut seeded, false, -64.0, -128.0), (1, -1));
+        assert!((seeded.0 - (-56.0)).abs() < 1e-4);
+        assert!((seeded.1 - 12.0).abs() < 1e-4);
+
+        // Burst clamping caps pixel-mode discrete clicks per packet to [-4, 4]
+        let mut burst = (0.0, 0.0);
+        assert_eq!(
+            compute_wheel_clicks_with_acc(&mut burst, false, -1200.0, 1200.0),
+            (4, 4)
+        );
+        assert_eq!(
+            compute_wheel_clicks_with_acc(&mut burst, false, 960.0, -960.0),
+            (-4, -4)
+        );
 
         // Linux `/sys/power/state` preflight
         assert!(validate_linux_sys_power_state("freeze mem disk\n", Some("[platform] shutdown reboot\n"), true).is_ok());
@@ -10412,6 +11951,45 @@ DP-2 disconnected (normal left inverted right x axis y axis)
     }
 
     #[test]
+    fn drm_sysfs_dpms_fallback_uses_connected_disabled_when_all_blanked() {
+        let enabled = vec![(
+            "card0-DP-1".to_owned(),
+            "connected\n".to_owned(),
+            "2560x1440\n".to_owned(),
+        )];
+        let disabled = vec![(
+            "card0-HDMI-A-1".to_owned(),
+            "connected\n".to_owned(),
+            "1920x1080\n".to_owned(),
+        )];
+        let active = select_drm_sysfs_entries_with_dpms_fallback(&enabled, &disabled);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].name.contains("DP-1"));
+
+        let blanked = select_drm_sysfs_entries_with_dpms_fallback(&[], &disabled);
+        assert_eq!(blanked.len(), 1);
+        assert!(blanked[0].name.contains("HDMI-A-1"));
+        assert_eq!((blanked[0].width, blanked[0].height), (1920, 1080));
+
+        let disc = vec![(
+            "card0-DP-2".to_owned(),
+            "disconnected\n".to_owned(),
+            "1920x1080\n".to_owned(),
+        )];
+        assert!(select_drm_sysfs_entries_with_dpms_fallback(&[], &disc).is_empty());
+    }
+
+    #[test]
+    fn drm_capture_capable_helper_handles_dpms_blanked_crtcs() {
+        assert!(is_drm_capture_capable_even_if_dpms_off(0, 0, 1, true, true));
+        assert!(is_drm_capture_capable_even_if_dpms_off(1, 0, 0, false, false));
+        assert!(is_drm_capture_capable_even_if_dpms_off(0, 1, 0, false, false));
+        assert!(!is_drm_capture_capable_even_if_dpms_off(0, 0, 0, true, true));
+        assert!(!is_drm_capture_capable_even_if_dpms_off(0, 0, 1, false, true));
+        assert!(!is_drm_capture_capable_even_if_dpms_off(0, 0, 1, true, false));
+    }
+
+    #[test]
     fn capture_wait_duration_applies_backoff_only_when_no_frame_produced() {
         let budget = Duration::from_millis(7); // ~144Hz
         // Frame produced: normal pacing
@@ -10441,5 +12019,228 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             ),
             Some(Duration::from_millis(90))
         );
+    }
+
+    #[test]
+    fn wl_paste_mime_list_parser_detects_text_uri_and_image_types() {
+        let text_only = parse_wl_paste_mime_types(b"text/plain;charset=utf-8\nUTF8_STRING\n");
+        assert_eq!(
+            text_only,
+            WlPasteOfferedMimes {
+                has_gnome_copied_files: false,
+                has_uri_list: false,
+                has_text: true,
+                has_image_png: false,
+            }
+        );
+
+        let files_and_uri = parse_wl_paste_mime_types(
+            b" X-SPECIAL/GNOME-COPIED-FILES \ntext/uri-list\n",
+        );
+        assert_eq!(
+            files_and_uri,
+            WlPasteOfferedMimes {
+                has_gnome_copied_files: true,
+                has_uri_list: true,
+                has_text: false,
+                has_image_png: false,
+            }
+        );
+
+        let image_only = parse_wl_paste_mime_types(b"IMAGE/PNG\n");
+        assert_eq!(
+            image_only,
+            WlPasteOfferedMimes {
+                has_gnome_copied_files: false,
+                has_uri_list: false,
+                has_text: false,
+                has_image_png: true,
+            }
+        );
+
+        let string_alias = parse_wl_paste_mime_types(b"STRING\n");
+        assert!(string_alias.has_text);
+        assert!(!string_alias.has_image_png);
+        assert!(!string_alias.has_uri_list);
+        assert!(!string_alias.has_gnome_copied_files);
+
+        assert_eq!(parse_wl_paste_mime_types(b""), WlPasteOfferedMimes::default());
+        assert_eq!(
+            parse_wl_paste_mime_types(b"application/octet-stream\n"),
+            WlPasteOfferedMimes::default()
+        );
+        assert_eq!(
+            parse_wl_paste_mime_types(b"text/plain-custom\ntext/plainish\n"),
+            WlPasteOfferedMimes::default()
+        );
+        assert!(parse_wl_paste_mime_types(b"text/plain\n").has_text);
+    }
+
+    #[test]
+    fn x11_raw_raster_hash_ignores_bgrx_padding_and_detects_rgb_changes() {
+        let w = 8usize;
+        let h = 4usize;
+        let stride = w * 4 + 12;
+        let fmt = X11RasterFormat {
+            width: w,
+            height: h,
+            stride,
+            bits_per_pixel: 32,
+            red_mask: 0x00FF_0000,
+            green_mask: 0x0000_FF00,
+            blue_mask: 0x0000_00FF,
+        };
+        let mut a = vec![0u8; stride * h];
+        let mut b = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                a[off..off + 4].copy_from_slice(&[10, 20, 30, 0x00]);
+                b[off..off + 4].copy_from_slice(&[10, 20, 30, 0xFF]);
+            }
+            // Different stride tail padding bytes
+            for p in 0..12 {
+                a[y * stride + w * 4 + p] = 0xAA;
+                b[y * stride + w * 4 + p] = 0x55;
+            }
+        }
+        let ha = hash_x11_raw_raster_dirty(&a, fmt);
+        let hb = hash_x11_raw_raster_dirty(&b, fmt);
+        assert_eq!(ha, hb, "padding/alpha byte differences must not dirty frame");
+
+        // Changing green channel (middle byte) must change hash
+        b[stride + 4 + 1] = 21;
+        let hc = hash_x11_raw_raster_dirty(&b, fmt);
+        assert_ne!(ha, hc, "green channel change must dirty frame");
+
+        // Changing red channel must change hash
+        let mut d = a.clone();
+        d[2 * stride + 2] = 31;
+        assert_ne!(ha, hash_x11_raw_raster_dirty(&d, fmt));
+
+        // 24-bpp path hashes row bytes directly and detects change
+        let fmt24 = X11RasterFormat {
+            width: 4,
+            height: 2,
+            stride: 16,
+            bits_per_pixel: 24,
+            red_mask: 0x00FF_0000,
+            green_mask: 0x0000_FF00,
+            blue_mask: 0x0000_00FF,
+        };
+        let mut r24_a = vec![0x11u8; 32];
+        let mut r24_b = r24_a.clone();
+        r24_b[12..16].fill(0x99); // stride tail ignored
+        assert_eq!(
+            hash_x11_raw_raster_dirty(&r24_a, fmt24),
+            hash_x11_raw_raster_dirty(&r24_b, fmt24)
+        );
+        r24_a[5] = 0x22;
+        assert_ne!(
+            hash_x11_raw_raster_dirty(&r24_a, fmt24),
+            hash_x11_raw_raster_dirty(&r24_b, fmt24)
+        );
+
+        // RGBX1010102 path preserves green bits from green_mask and ignores unused top 2 bits
+        let fmt_10bit = X11RasterFormat {
+            width: 2,
+            height: 1,
+            stride: 8,
+            bits_per_pixel: 32,
+            red_mask: 0x3FF0_0000,
+            green_mask: 0x000F_FC00,
+            blue_mask: 0x0000_03FF,
+        };
+        let p0: u32 = 0x0000_0000;
+        let p0_pad: u32 = 0xC000_0000;
+        let p0_green: u32 = 0x0000_0400;
+        let mut r10_a = Vec::with_capacity(8);
+        r10_a.extend_from_slice(&p0.to_ne_bytes());
+        r10_a.extend_from_slice(&p0.to_ne_bytes());
+        let mut r10_pad = Vec::with_capacity(8);
+        r10_pad.extend_from_slice(&p0_pad.to_ne_bytes());
+        r10_pad.extend_from_slice(&p0.to_ne_bytes());
+        let mut r10_green = Vec::with_capacity(8);
+        r10_green.extend_from_slice(&p0_green.to_ne_bytes());
+        r10_green.extend_from_slice(&p0.to_ne_bytes());
+        assert_eq!(
+            hash_x11_raw_raster_dirty(&r10_a, fmt_10bit),
+            hash_x11_raw_raster_dirty(&r10_pad, fmt_10bit),
+            "unused top 2 bits in RGBX1010102 must not dirty frame"
+        );
+        assert_ne!(
+            hash_x11_raw_raster_dirty(&r10_a, fmt_10bit),
+            hash_x11_raw_raster_dirty(&r10_green, fmt_10bit),
+            "green-only change in RGBX1010102 must dirty frame"
+        );
+    }
+
+    #[test]
+    fn still_capture_backoff_fps_steps_down_and_preserves_low_target() {
+        assert_eq!(compute_still_capture_backoff_fps(60, 0), 60);
+        assert_eq!(compute_still_capture_backoff_fps(60, 299), 60);
+        assert_eq!(compute_still_capture_backoff_fps(60, 300), 30);
+        assert_eq!(compute_still_capture_backoff_fps(60, 999), 30);
+        assert_eq!(compute_still_capture_backoff_fps(60, 1_000), 15);
+        assert_eq!(compute_still_capture_backoff_fps(60, 1_999), 15);
+        assert_eq!(compute_still_capture_backoff_fps(60, 2_000), 8);
+        assert_eq!(compute_still_capture_backoff_fps(60, 3_999), 8);
+        assert_eq!(compute_still_capture_backoff_fps(60, 4_000), 4);
+        assert_eq!(compute_still_capture_backoff_fps(60, 60_000), 4);
+
+        // Preserves lower requested targets and clamps 0 -> 1
+        assert_eq!(compute_still_capture_backoff_fps(12, 500), 12);
+        assert_eq!(compute_still_capture_backoff_fps(12, 1_500), 12);
+        assert_eq!(compute_still_capture_backoff_fps(12, 2_500), 8);
+        assert_eq!(compute_still_capture_backoff_fps(3, 10_000), 3);
+        assert_eq!(compute_still_capture_backoff_fps(0, 0), 1);
+    }
+
+    #[test]
+    fn linux_wake_screen_only_taps_shift_on_prelogin_or_lockscreen() {
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, true), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true), 80);
+    }
+
+    #[test]
+    fn drm_dpms_off_fallback_uses_last_known_or_placeholder_only_for_drm_modes() {
+        let saved = vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1440,
+            pixel_width: 2560,
+            pixel_height: 1440,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 144,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 77,
+        }];
+
+        // Non-DRM unlocked user sessions (or prefer_drm without helper) do not synthesize fallback monitors.
+        assert!(resolve_drm_dpms_off_fallback_monitors(false, false, true, &saved).is_empty());
+        assert!(resolve_drm_dpms_off_fallback_monitors(false, true, false, &saved).is_empty());
+
+        // Pre-login and prefer_drm+helper restore last known DRM snapshot when available.
+        let from_prelogin = resolve_drm_dpms_off_fallback_monitors(true, false, false, &saved);
+        assert_eq!(from_prelogin.len(), 1);
+        assert_eq!(from_prelogin[0].width, 2560);
+        assert_eq!(from_prelogin[0].height, 1440);
+
+        let from_helper = resolve_drm_dpms_off_fallback_monitors(false, true, true, &saved);
+        assert_eq!(from_helper.len(), 1);
+        assert_eq!(from_helper[0].native_id, 77);
+
+        // When no prior DRM snapshot exists (e.g. cold boot with DPMS Off), synthesize 1920x1080 display-0.
+        let placeholder = resolve_drm_dpms_off_fallback_monitors(false, true, true, &[]);
+        assert_eq!(placeholder.len(), 1);
+        assert_eq!(placeholder[0].id, "display-0");
+        assert_eq!(placeholder[0].width, 1920);
+        assert_eq!(placeholder[0].height, 1080);
+        assert!(placeholder[0].is_primary);
     }
 }

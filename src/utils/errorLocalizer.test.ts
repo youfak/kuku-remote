@@ -458,3 +458,20 @@ describe("errorLocalizer MCP authorization errors", () => {
     );
   });
 });
+
+describe("errorLocalizer OTA storage errors", () => {
+  it("maps ENOSPC / os error 28 / INSUFFICIENT_STORAGE to errors.insufficientStorageOta", () => {
+    assert.equal(
+      localizeRemoteError("INSUFFICIENT_STORAGE: disk full", mockT),
+      "errors.insufficientStorageOta"
+    );
+    assert.equal(
+      localizeRemoteError("No space left on device (os error 28)", mockT),
+      "errors.insufficientStorageOta"
+    );
+    assert.equal(
+      localizeRemoteError("write error: os error 112", mockT),
+      "errors.insufficientStorageOta"
+    );
+  });
+});

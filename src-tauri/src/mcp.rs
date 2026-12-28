@@ -286,8 +286,8 @@ impl McpBackendHost for TauriMcpBackendHost {
                         "platform": cli.host_platform,
                         "online": true,
                         "connected": true,
-                        "transport_kind": cli.transport_kind,
-                        "rtt_ms": cli.handshake_rtt_ms,
+                        "transport_kind": cli.active_transport_kind(),
+                        "rtt_ms": cli.live_rtt_ms(),
                         "targets": cli.cached_targets(),
                     }));
                 }
@@ -1190,7 +1190,7 @@ async fn handle_mcp_http_conn(
         let err_body = serde_json::to_vec(&json!({ "error": "METHOD_NOT_ALLOWED" }))
             .unwrap_or_else(|_| b"{}".to_vec());
         let hdr = format!(
-            "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, OPTIONS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, OPTIONS\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             err_body.len()
         );
         w.write_all(hdr.as_bytes()).await?;
@@ -1312,7 +1312,7 @@ async fn write_http_json<W: AsyncWriteExt + Unpin>(
         .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
         .unwrap_or_default();
     let hdr = format!(
-        "HTTP/1.1 {status}\r\n{sid_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{sid_line}Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
     w.write_all(hdr.as_bytes()).await?;

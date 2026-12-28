@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "manifestHash": "d63a2f040f546dc83d75283e713da9d7e3a290e9b6b4a8b7310a57c5f8d32bd4",
+  "count": 4,
+  "contributors": [
+    {
+      "publicId": "ext_williamwang1721",
+      "accountBound": false,
+      "displayName": "WilliamWang1721",
+      "githubLogin": "WilliamWang1721",
+      "avatarUrl": "https://github.com/WilliamWang1721.png?size=128",
+      "pointsBpu": 8388608000,
+      "kindsCount": 1,
+      "firstContributionAtMs": 1704067200000,
+      "fallback": true
+    },
+    {
+      "publicId": "ext_jtao1395",
+      "accountBound": false,
+      "displayName": "jtao1395",
+      "githubLogin": "jtao1395",
+      "avatarUrl": "https://github.com/jtao1395.png?size=128",
+      "pointsBpu": 6291456000,
+      "kindsCount": 1,
+      "firstContributionAtMs": 1704153600000,
+      "fallback": true
+    },
+    {
+      "publicId": "ext_ultraypy",
+      "accountBound": false,
+      "displayName": "ultraypy",
+      "githubLogin": "ultraypy",
+      "avatarUrl": "https://github.com/ultraypy.png?size=128",
+      "pointsBpu": 5242880000,
+      "kindsCount": 1,
+      "firstContributionAtMs": 1704240000000,
+      "fallback": true
+    },
+    {
+      "publicId": "ext_montenegrox",
+      "accountBound": false,
+      "displayName": "MonteNegroX",
+      "githubLogin": "MonteNegroX",
+      "avatarUrl": "https://github.com/MonteNegroX.png?size=128",
+      "pointsBpu": 4194304000,
+      "kindsCount": 1,
+      "firstContributionAtMs": 1704326400000,
+      "fallback": true
+    }
+  ]
+}

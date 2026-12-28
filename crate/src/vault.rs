@@ -500,10 +500,18 @@ pub fn normalize_direct_endpoint_candidate(raw: &str) -> Option<String> {
     {
         return None;
     }
-    // Never strip `udp://` from a public WAN / ephemeral STUN-mapped (Custom-scope) UDP address
-    // and persist it as a bare TCP endpoint in `SavedHostBookmark.endpoints`.
-    if is_udp && classify_endpoint_scope(stripped) == SavedHostEndpointScope::Custom {
-        return None;
+    // S06: Never strip `udp://` from a public WAN / Custom-scope UDP address OR an ephemeral
+    // non-default UDP port (e.g. HostUdpMux fallback `bind(0)` port `:59664`) and persist it as
+    // a bare TCP endpoint in `SavedHostBookmark.endpoints`.
+    if is_udp {
+        if classify_endpoint_scope(stripped) == SavedHostEndpointScope::Custom {
+            return None;
+        }
+        if let Ok(sa) = stripped.parse::<std::net::SocketAddr>()
+            && sa.port() != kuku_proto::DEFAULT_KRP_PORT
+        {
+            return None;
+        }
     }
     if let Ok(sa) = stripped.parse::<std::net::SocketAddr>() {
         if sa.port() == 0 {

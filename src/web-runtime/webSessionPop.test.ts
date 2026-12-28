@@ -1,4 +1,3 @@
-export {};
 const testModule: string = "node:test";
 const assertModule: string = "node:assert/strict";
 const { test } = (await import(testModule)) as {
@@ -15,7 +14,7 @@ import {
   calibrateWebServerClockFromHttpDate,
   estimatedWebServerNowMs,
   resetWebSessionPopStateForTests,
-} from "./webSessionPop";
+} from "./webSessionPop.ts";
 
 function base64urlDecode(s: string): Uint8Array {
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));

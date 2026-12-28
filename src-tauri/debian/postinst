@@ -9,8 +9,44 @@ case "$1" in
         sed -i.bak -E 's|^After=network-online\.target systemd-logind\.service display-manager\.service$|After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service|' "$UNIT" 2>/dev/null || true
         rm -f "${UNIT}.bak" 2>/dev/null || true
       fi
+      if ! grep -q "^StartLimitIntervalSec=" "$UNIT" 2>/dev/null; then
+        sed -i.bak '/^\[Unit\]/a\
+StartLimitIntervalSec=0' "$UNIT" 2>/dev/null || true
+        rm -f "${UNIT}.bak" 2>/dev/null || true
+      fi
+      if [ -x "/usr/bin/kuku-remote-app" ]; then
+        EXEC_LINE=$(grep '^ExecStart=' "$UNIT" 2>/dev/null | head -n 1 || true)
+        REPAIR_EXEC=0
+        case "$EXEC_LINE" in
+          *" (deleted)"*)
+            REPAIR_EXEC=1
+            ;;
+          ExecStart=*)
+            RAW_CMD=${EXEC_LINE#ExecStart=}
+            case "$RAW_CMD" in
+              \"*)
+                EXEC_BIN=${RAW_CMD#\"}
+                EXEC_BIN=${EXEC_BIN%%\"*}
+                ;;
+              *)
+                EXEC_BIN=${RAW_CMD%% *}
+                ;;
+            esac
+            if [ -n "$EXEC_BIN" ] && [ ! -x "$EXEC_BIN" ]; then
+              REPAIR_EXEC=1
+            fi
+            ;;
+        esac
+        if [ "$REPAIR_EXEC" -eq 1 ]; then
+          sed -i.bak -E 's|^ExecStart=.*$|ExecStart="/usr/bin/kuku-remote-app" --linux-prelogin-service|' "$UNIT" 2>/dev/null || true
+          rm -f "${UNIT}.bak" 2>/dev/null || true
+        fi
+      fi
       systemctl daemon-reload >/dev/null 2>&1 || true
-      if systemctl is-active --quiet kuku-remote.service 2>/dev/null || systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
+      systemctl reset-failed kuku-remote.service >/dev/null 2>&1 || true
+      if systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
+        systemctl restart kuku-remote.service >/dev/null 2>&1 || true
+      elif systemctl is-active --quiet kuku-remote.service 2>/dev/null; then
         systemctl try-restart kuku-remote.service >/dev/null 2>&1 || true
       fi
     fi

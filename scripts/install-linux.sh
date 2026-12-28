@@ -608,8 +608,45 @@ refresh_kuku_prelogin_service_if_installed() {
     $SUDO sed -i.bak -E 's|^After=network-online\.target systemd-logind\.service display-manager\.service$|After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service|' "$unit" 2>/dev/null || true
     $SUDO rm -f "${unit}.bak" 2>/dev/null || true
   fi
+  if ! grep -q "^StartLimitIntervalSec=" "$unit" 2>/dev/null; then
+    $SUDO sed -i.bak '/^\[Unit\]/a\
+StartLimitIntervalSec=0' "$unit" 2>/dev/null || true
+    $SUDO rm -f "${unit}.bak" 2>/dev/null || true
+  fi
+  if [[ -x "/usr/bin/kuku-remote-app" ]]; then
+    local exec_line="" raw_cmd="" exec_bin="" repair_exec=0
+    exec_line=$(grep '^ExecStart=' "$unit" 2>/dev/null | head -n 1 || true)
+    case "$exec_line" in
+      *" (deleted)"*)
+        repair_exec=1
+        ;;
+      ExecStart=*)
+        raw_cmd=${exec_line#ExecStart=}
+        case "$raw_cmd" in
+          \"*)
+            exec_bin=${raw_cmd#\"}
+            exec_bin=${exec_bin%%\"*}
+            ;;
+          *)
+            exec_bin=${raw_cmd%% *}
+            ;;
+        esac
+        if [[ -n "$exec_bin" && ! -x "$exec_bin" ]]; then
+          repair_exec=1
+        fi
+        ;;
+    esac
+    if [[ "$repair_exec" -eq 1 ]]; then
+      $SUDO sed -i.bak -E 's|^ExecStart=.*$|ExecStart="/usr/bin/kuku-remote-app" --linux-prelogin-service|' "$unit" 2>/dev/null || true
+      $SUDO rm -f "${unit}.bak" 2>/dev/null || true
+    fi
+  fi
   $SUDO systemctl daemon-reload 2>/dev/null || true
-  if $SUDO systemctl is-active --quiet kuku-remote.service 2>/dev/null || $SUDO systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
+  $SUDO systemctl reset-failed kuku-remote.service >/dev/null 2>&1 || true
+  if $SUDO systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
+    $SUDO systemctl restart kuku-remote.service 2>/dev/null || true
+    log_ok "Refreshed and restarted systemd pre-login service: kuku-remote.service"
+  elif $SUDO systemctl is-active --quiet kuku-remote.service 2>/dev/null; then
     $SUDO systemctl try-restart kuku-remote.service 2>/dev/null || true
     log_ok "Refreshed and restarted systemd pre-login service: kuku-remote.service"
   fi
@@ -892,7 +929,18 @@ elif [[ -x "${BIN_DIR}/kuku-remote-agent" ]]; then
     printf '  • Scan QR to go online: sudo kuku-remote-agent login --name "%s"\n' "${DEVICE_NAME:-$(hostname 2>/dev/null || echo linux-host)}"
   fi
 fi
-if [[ -x "${BIN_DIR}/kuku-remote-agent" ]]; then
+if [[ "$MODE" == "deb" || "$MODE" == "appimage" || "$MODE" == "lite-deb" || "$MODE" == "lite-tarball" ]]; then
+  if [[ -f /etc/systemd/system/kuku-remote.service ]]; then
+    printf '  • Desktop Pre-Login:   systemctl status kuku-remote.service\n'
+  fi
+  if [[ -x "${BIN_DIR}/kuku-remote-agent" ]]; then
+    if [[ "$USER_MODE" -eq 1 ]]; then
+      printf '  • Headless Agent CLI:  kuku-remote-agent status (separate headless CLI daemon)\n'
+    else
+      printf '  • Headless Agent CLI:  sudo kuku-remote-agent status (separate headless CLI daemon)\n'
+    fi
+  fi
+elif [[ -x "${BIN_DIR}/kuku-remote-agent" ]]; then
   if [[ "$USER_MODE" -eq 1 ]]; then
     printf '  • Check agent status:   kuku-remote-agent status\n'
   else

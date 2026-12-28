@@ -23,6 +23,8 @@ import {
   evaluateSmartClipboardEntrySync,
   formatClipboardRelativeAge,
   MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+  shouldShowAutoClipSyncedToast,
+  shouldSkipDuplicateRemoteClipboardText,
   normalizeSmartClipboardWindowMinutes,
   resolveClipboardAgeMs,
 } from "./smartClipboard.ts";
@@ -509,5 +511,33 @@ await describe("Smart Clipboard Timestamp & Entry Reconciliation", async () => {
     if (res.action === "none") {
       assert.equal(res.reason, "local_files_preserved");
     }
+  });
+
+  await it("skips duplicate remote clipboard text across seq bumps while allowing A->B->A", () => {
+    const prev = { seq: 10, hash: "hash-a" };
+    // Same hash + same seq -> skip.
+    assert.equal(shouldSkipDuplicateRemoteClipboardText(prev, 10, "hash-a", false), true);
+    // Same hash + bumped seq while local clipboard still holds A (e.g. RustDesk echo) -> skip.
+    assert.equal(shouldSkipDuplicateRemoteClipboardText(prev, 11, "hash-a", true), true);
+    // Same hash + bumped seq after user copied something else locally (A->B->A) -> allow.
+    assert.equal(shouldSkipDuplicateRemoteClipboardText(prev, 11, "hash-a", false), false);
+    // Different content -> allow.
+    assert.equal(shouldSkipDuplicateRemoteClipboardText(prev, 11, "hash-b", true), false);
+    // No prior applied entry -> allow.
+    assert.equal(shouldSkipDuplicateRemoteClipboardText(undefined, 11, "hash-a", true), false);
+
+    // Toast cooldown suppresses identical content inside 3s window.
+    assert.equal(
+      shouldShowAutoClipSyncedToast({ sig: "text:hash-a", atMs: 1_000 }, "text:hash-a", 3_999),
+      false
+    );
+    assert.equal(
+      shouldShowAutoClipSyncedToast({ sig: "text:hash-a", atMs: 1_000 }, "text:hash-a", 4_000),
+      true
+    );
+    assert.equal(
+      shouldShowAutoClipSyncedToast({ sig: "text:hash-a", atMs: 1_000 }, "text:hash-b", 1_100),
+      true
+    );
   });
 });

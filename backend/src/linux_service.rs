@@ -65,6 +65,7 @@ pub fn format_linux_systemd_unit(exe_path: &str) -> String {
 Description=KuKu Remote Pre-Login DRM/KMS & Lockscreen Host Service\n\
 After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service\n\
 Wants=network-online.target\n\
+StartLimitIntervalSec=0\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -129,6 +130,17 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
+/// Strips trailing Linux `/proc/self/exe` `" (deleted)"` markers left behind after an in-place
+/// package/OTA upgrade unlinks the running executable inode so `ExecStart=` stays valid.
+pub fn sanitize_linux_exe_path_for_unit(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_suffix(" (deleted)")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_owned()
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_persistent_linux_exe_path() -> Result<String, String> {
     if let Ok(appimage) = std::env::var("APPIMAGE") {
@@ -138,8 +150,9 @@ fn resolve_persistent_linux_exe_path() -> Result<String, String> {
         }
     }
     let exe = std::env::current_exe().map_err(|e| format!("unable to locate executable: {e}"))?;
-    let resolved = fs::canonicalize(&exe).unwrap_or(exe);
-    let raw = resolved.to_string_lossy().into_owned();
+    let sanitized = PathBuf::from(sanitize_linux_exe_path_for_unit(&exe.to_string_lossy()));
+    let resolved = fs::canonicalize(&sanitized).unwrap_or(sanitized);
+    let raw = sanitize_linux_exe_path_for_unit(&resolved.to_string_lossy());
     if raw.starts_with("/tmp/.mount_") {
         return Err(
             "AppImage is mounted ephemerally; set $APPIMAGE or move the binary to a persistent path before installing the systemd service."
@@ -487,28 +500,26 @@ fn ensure_linux_prelogin_yield_keeper_with_initial(initial_yielded: bool) {
     if YIELD_KEEPER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("kuku-linux-yield-keeper".into())
-        .spawn(move || {
-            let mut yielded_on_conn = initial_yielded;
-            loop {
-                if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
-                    if !yielded_on_conn {
-                        if super::linux::helper_ipc::helper_yield_prelogin_host() {
-                            yielded_on_conn = true;
-                            crate::desktop_host::platform::invalidate_linux_capture_caches();
-                        }
-                    } else if !super::linux::helper_ipc::is_helper_connected_or_available() {
-                        yielded_on_conn = false;
-                        continue;
+    let _ = crate::thread_guard::spawn_guarded_once("kuku-linux-yield-keeper", move || {
+        let mut yielded_on_conn = initial_yielded;
+        loop {
+            if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
+                if !yielded_on_conn {
+                    if super::linux::helper_ipc::helper_yield_prelogin_host() {
+                        yielded_on_conn = true;
+                        crate::desktop_host::platform::invalidate_linux_capture_caches();
                     }
-                    std::thread::sleep(Duration::from_millis(2000));
-                } else {
+                } else if !super::linux::helper_ipc::is_helper_connected_or_available() {
                     yielded_on_conn = false;
-                    std::thread::sleep(Duration::from_millis(1500));
+                    continue;
                 }
+                std::thread::sleep(Duration::from_millis(2000));
+            } else {
+                yielded_on_conn = false;
+                std::thread::sleep(Duration::from_millis(1500));
             }
-        });
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -552,7 +563,7 @@ fn clear_system_dir_cloud_session_direct(sys_dir: &Path) -> bool {
     }
     let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
     let acc_path = sys_dir.join("account.json");
-    let ok = fs::write(&acc_path, b"{\"signed_in\":false}").is_ok();
+    let ok = kuku_remote::atomic_write_bytes(&acc_path, b"{\"signed_in\":false}").is_ok();
     if ok {
         let _ = fs::set_permissions(&acc_path, fs::Permissions::from_mode(0o600));
     }
@@ -604,7 +615,7 @@ fn ensure_prelogin_host_security_flags(dir: &Path) {
         obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&sec_json)
-        && fs::write(&sec_path, serialized).is_ok()
+        && kuku_remote::atomic_write_string(&sec_path, &serialized).is_ok()
     {
         let _ = fs::set_permissions(&sec_path, fs::Permissions::from_mode(0o600));
     }
@@ -1078,6 +1089,104 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
         st.guard.release_now();
         st.privacy_owner_conn_id = None;
     }
+
+    fn on_read_prelogin_diag_tail(&self) -> Option<String> {
+        crate::ops::read_diag_disk_tail_scrubbed(
+            &self.sys_dir,
+            super::linux::helper_ipc::PRELOGIN_DIAG_TAIL_MAX_BYTES,
+        )
+    }
+
+    fn on_desktop_unlock(&self, password: Option<&str>) -> bool {
+        crate::desktop_host::platform::unlock_password_field_root_uinput(password)
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn broadcast_prelogin_lan_beacon_once(state: &crate::RemoteAppState) {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        use kuku_remote::RemoteHostBackend as _;
+
+        let port = state.agent_backend.krp_port();
+        if port == 0 {
+            return;
+        }
+        let targets = state.agent_backend.list_targets();
+        let account_id_hint = state
+            .account
+            .read()
+            .ok()
+            .and_then(|a| {
+                a.lease
+                    .as_ref()
+                    .map(|l| kuku_proto::account_hint_for_user(&l.user_id))
+            });
+        let mut candidate_addrs = kuku_remote::detect_local_lan_ips(port);
+        if state.agent_backend.is_lan_only_mode()
+            && !state.agent_backend.is_lan_allow_overlay_mesh()
+        {
+            candidate_addrs.retain(|a| {
+                kuku_remote::parse_endpoint_ip(a).is_some_and(|ip| {
+                    kuku_remote::is_lan_only_allowed_ip_with_policy(ip, false)
+                })
+            });
+        }
+        candidate_addrs.truncate(8);
+        let beacon = kuku_proto::LanDiscoveryBeacon {
+            protocol_version: 1,
+            host_id: state.device_id.clone(),
+            host_name: state.agent_backend.current_host_name(),
+            platform: "linux".to_owned(),
+            krp_port: port,
+            requires_pin: state.agent_backend.requires_pin(),
+            target_count: targets.len(),
+            running_count: if state.agent_backend.is_shield_paused() {
+                0
+            } else {
+                targets.len()
+            },
+            account_id_hint,
+            candidate_addrs,
+        };
+        let Ok(json) = serde_json::to_vec(&beacon) else {
+            return;
+        };
+        let discovery_port = kuku_proto::DEFAULT_DISCOVERY_UDP_PORT;
+        let global_bcast = std::net::SocketAddr::from(([255, 255, 255, 255], discovery_port));
+        if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            let _ = sock.set_broadcast(true);
+            let _ = sock.send_to(&json, global_bcast).await;
+            if !state.agent_backend.is_lan_only_mode()
+                || state.agent_backend.is_lan_allow_overlay_mesh()
+            {
+                for v_bcast in kuku_remote::discovery::collect_virtual_lan_broadcast_targets_v4() {
+                    let _ = sock
+                        .send_to(&json, std::net::SocketAddr::from((v_bcast, discovery_port)))
+                        .await;
+                }
+            }
+        }
+        for iface in kuku_remote::discovery::collect_all_physical_lan_ifaces_v4() {
+            if let Some(ps) = kuku_remote::discovery::bind_physical_lan_udp_for_iface(&iface) {
+                let _ = ps.set_broadcast(true);
+                let _ = ps.send_to(&json, global_bcast).await;
+                for sub_bcast in kuku_remote::discovery::subnet_broadcasts_v4(iface.ip, iface.mask)
+                {
+                    let _ = ps
+                        .send_to(
+                            &json,
+                            std::net::SocketAddr::from((sub_bcast, discovery_port)),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 /// Entry point for `--linux-prelogin-service` (runs headless under `kuku-remote.service` with zero
@@ -1140,17 +1249,22 @@ pub fn run_linux_prelogin_service() {
         sync_from_registered_user_dir_to_system(&sys_dir);
 
         let state = crate::RemoteAppState::with_data_dir(sys_dir.clone());
-        let boot_cloud_url = state
-            .account
-            .read()
-            .ok()
-            .and_then(|a| a.cloud_url.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-        crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
+        if !state.is_lan_only_mode() {
+            let boot_cloud_url = state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.cloud_url.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+            tokio::spawn(async move {
+                crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
+            });
+        }
 
         let mut prelogin_hosting_active = false;
         let mut tick: u64 = 0;
+        let mut last_nic_hash = crate::ops::compute_local_nic_hash_uncached();
 
         loop {
             if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
@@ -1222,19 +1336,62 @@ pub fn run_linux_prelogin_service() {
             }
 
             if !prelogin_hosting_active {
-                refresh_linux_headless_session_if_needed(&state).await;
+                // Start KRP LAN listener immediately without blocking boot on slow WAN/Cloud HTTP.
                 crate::ops::force_start_loginwindow_hosting(&state);
                 prelogin_hosting_active = true;
                 prelogin_hosting_flag.store(true, Ordering::Release);
+                last_nic_hash = crate::ops::compute_local_nic_hash_uncached();
+                broadcast_prelogin_lan_beacon_once(&state).await;
+                if !state.is_lan_only_mode() {
+                    refresh_linux_headless_session_if_needed(&state).await;
+                    crate::ops::sync_cloud_mesh_registration_inner(&state);
+                }
                 tracing::info!("Linux pre-login KRP host active (DRM/KMS + uinput)");
-            } else if tick.is_multiple_of(125) {
-                // Every ~10s, ensure LAN listener / Cloud Mesh stays alive after DHCP/network up
+            } else {
+                let mut nic_changed = false;
+                if tick.is_multiple_of(25) {
+                    // Every ~2s, detect DHCP / NIC transitions after boot or link flap.
+                    let cur_nic_hash = crate::ops::compute_local_nic_hash_uncached();
+                    if cur_nic_hash != last_nic_hash {
+                        last_nic_hash = cur_nic_hash;
+                        nic_changed = true;
+                        kuku_remote::invalidate_local_lan_ip_cache();
+                        tracing::info!(
+                            nic_hash = cur_nic_hash,
+                            "Linux pre-login detected NIC change; rebroadcasting LAN beacon and resyncing Cloud Mesh"
+                        );
+                        broadcast_prelogin_lan_beacon_once(&state).await;
+                        if !state.is_lan_only_mode() {
+                            refresh_linux_headless_session_if_needed(&state).await;
+                            crate::ops::sync_cloud_mesh_registration_inner(&state);
+                        }
+                    }
+                }
                 #[cfg(feature = "role-agent")]
-                if state.agent_backend.krp_port() == 0 {
-                    refresh_linux_headless_session_if_needed(&state).await;
+                let restarted_krp = if tick.is_multiple_of(125)
+                    && state.agent_backend.krp_port() == 0
+                {
+                    // Every ~10s, ensure LAN listener stays alive after DHCP/network up.
                     crate::ops::force_start_loginwindow_hosting(&state);
-                } else if tick.is_multiple_of(375) {
-                    refresh_linux_headless_session_if_needed(&state).await;
+                    broadcast_prelogin_lan_beacon_once(&state).await;
+                    if !state.is_lan_only_mode() {
+                        refresh_linux_headless_session_if_needed(&state).await;
+                        crate::ops::sync_cloud_mesh_registration_inner(&state);
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "role-agent"))]
+                let restarted_krp = false;
+
+                if tick.is_multiple_of(375) && !nic_changed && !restarted_krp {
+                    // Every ~30s, proactively broadcast LAN discovery beacon and keep Cloud Mesh synced.
+                    broadcast_prelogin_lan_beacon_once(&state).await;
+                    if !state.is_lan_only_mode() {
+                        refresh_linux_headless_session_if_needed(&state).await;
+                        crate::ops::sync_cloud_mesh_registration_inner(&state);
+                    }
                 }
             }
         }
@@ -1258,6 +1415,23 @@ mod tests {
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("plymouth-quit.service plymouth-quit-wait.service"));
+        assert!(unit.contains("StartLimitIntervalSec=0"));
+    }
+
+    #[test]
+    fn sanitize_linux_exe_path_strips_deleted_suffix() {
+        assert_eq!(
+            sanitize_linux_exe_path_for_unit("/usr/bin/kuku-remote-app (deleted)"),
+            "/usr/bin/kuku-remote-app"
+        );
+        assert_eq!(
+            sanitize_linux_exe_path_for_unit("  /usr/bin/kuku-remote-lite (deleted)  "),
+            "/usr/bin/kuku-remote-lite"
+        );
+        assert_eq!(
+            sanitize_linux_exe_path_for_unit("/usr/bin/kuku-remote-app"),
+            "/usr/bin/kuku-remote-app"
+        );
     }
 
     #[test]

@@ -2113,6 +2113,59 @@ fn detect_systemd_unit_installed() -> Option<String> {
     None
 }
 
+const DESKTOP_PRELOGIN_SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/kuku-remote.service";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopPreloginServiceSummary {
+    unit_path: String,
+    active_state: Option<String>,
+    enabled_state: Option<String>,
+}
+
+fn format_desktop_prelogin_service_status(summary: &DesktopPreloginServiceSummary) -> String {
+    let active = summary
+        .active_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let enabled = summary
+        .enabled_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    format!(
+        "installed at {} (active={active}, enabled={enabled}; run 'systemctl status kuku-remote.service')",
+        summary.unit_path
+    )
+}
+
+fn detect_desktop_prelogin_service_at(
+    unit_path: &Path,
+    query_state: impl Fn(&str) -> Option<String>,
+) -> Option<DesktopPreloginServiceSummary> {
+    if !unit_path.is_file() {
+        return None;
+    }
+    Some(DesktopPreloginServiceSummary {
+        unit_path: unit_path.display().to_string(),
+        active_state: query_state("is-active"),
+        enabled_state: query_state("is-enabled"),
+    })
+}
+
+fn detect_desktop_prelogin_service() -> Option<DesktopPreloginServiceSummary> {
+    detect_desktop_prelogin_service_at(Path::new(DESKTOP_PRELOGIN_SYSTEMD_UNIT_PATH), |verb| {
+        let out = std::process::Command::new("systemctl")
+            .args([verb, "kuku-remote.service"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if text.is_empty() { None } else { Some(text) }
+    })
+}
+
 #[cfg(feature = "cloud")]
 fn ensure_bootstrap_pin_sealed(data_dir: &Path, cfg: &mut AgentDaemonConfig) -> Result<(), String> {
     if cfg.pin_argon2_hash.is_none() || cfg.sealed_pin_verifier_b64.is_none() {
@@ -2654,6 +2707,11 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             let pubkey_hex = host_key.pubkey_hex();
             let pubkey_fp = kuku_remote::ed25519_pubkey_fingerprint(&pubkey_hex);
             let systemd_unit = detect_systemd_unit_installed();
+            let desktop_service = if systemd_unit.is_none() {
+                detect_desktop_prelogin_service()
+            } else {
+                None
+            };
             let pin_ready =
                 cfg.pin_argon2_hash.is_some() && cfg.sealed_pin_verifier_b64.is_some();
 
@@ -2687,6 +2745,11 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 "cloud_bound_email": cloud_bound_email,
                 "private_relay_ws": sh.as_ref().map(|s| s.ws_url.clone()),
                 "systemd_unit_path": systemd_unit,
+                "desktop_prelogin_service": desktop_service.as_ref().map(|svc| serde_json::json!({
+                    "unit_path": svc.unit_path,
+                    "active": svc.active_state,
+                    "enabled": svc.enabled_state,
+                })),
                 "data_dir": data_dir.display().to_string(),
             });
             if rest.iter().any(|a| a == "--json") {
@@ -2761,6 +2824,12 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                     "  Systemd Unit   : {}",
                     systemd_unit.unwrap_or_else(|| "not installed (see 'systemd-install')".to_owned())
                 );
+                if let Some(svc) = desktop_service {
+                    println!(
+                        "  Desktop Service: {}",
+                        format_desktop_prelogin_service_status(&svc)
+                    );
+                }
                 println!("  Data Dir       : {}", data_dir.display());
             }
             Ok(())
@@ -4707,6 +4776,42 @@ mod tests {
         assert!(pm.supports_socks5_via_tcp);
         assert_eq!(pm.max_concurrent_streams, 128);
         assert!(!pm.guest_blocked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_prelogin_service_status_detection_and_formatting() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-agent-cli-desktop-svc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("kuku-remote.service");
+        assert!(detect_desktop_prelogin_service_at(&missing, |_| Some("active".to_owned())).is_none());
+
+        fs::write(&missing, b"[Unit]\nDescription=KuKu Remote\n").unwrap();
+        let found = detect_desktop_prelogin_service_at(&missing, |verb| match verb {
+            "is-active" => Some("active".to_owned()),
+            "is-enabled" => Some("enabled".to_owned()),
+            _ => None,
+        })
+        .expect("existing desktop unit file should be detected");
+        assert_eq!(found.unit_path, missing.display().to_string());
+        assert_eq!(found.active_state.as_deref(), Some("active"));
+        assert_eq!(found.enabled_state.as_deref(), Some("enabled"));
+
+        let line = format_desktop_prelogin_service_status(&found);
+        assert!(line.contains("active=active"));
+        assert!(line.contains("enabled=enabled"));
+        assert!(line.contains("systemctl status kuku-remote.service"));
+
+        let unknown_line = format_desktop_prelogin_service_status(&DesktopPreloginServiceSummary {
+            unit_path: DESKTOP_PRELOGIN_SYSTEMD_UNIT_PATH.to_owned(),
+            active_state: None,
+            enabled_state: Some("  ".to_owned()),
+        });
+        assert!(unknown_line.contains("active=unknown"));
+        assert!(unknown_line.contains("enabled=unknown"));
+        assert!(unknown_line.contains("systemctl status kuku-remote.service"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

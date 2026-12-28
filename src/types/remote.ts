@@ -186,6 +186,8 @@ export interface RemoteSessionLiveMeta {
   session_state?: "connected" | "degraded" | "still" | string;
   targets_hash?: number;
   latest_frame_seq?: number;
+  last_pong_age_ms?: number;
+  tcp_video_frames_rx?: number;
 }
 export type RemoteNodeKind =
   | "kuku_vm_instance"
@@ -324,6 +326,9 @@ export interface UiPreferencesView {
   clipboard_file_sync_enabled?: boolean;
   experimental_hybrid_gfx?: boolean;
   hybrid_gfx_max_patch_kbps?: number;
+  update_channel?: "stable" | "dev" | string;
+  update_prompt_mode?: "normal" | "quiet" | string;
+  auto_update_enabled?: boolean;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -910,6 +915,22 @@ export interface SavedHostBookmark {
   endpoints?: SavedHostEndpoint[];
 }
 
+export interface PortMappingDeviceOption {
+  id: string;
+  name: string;
+  online: boolean;
+  connected: boolean;
+  platformKind?: string;
+  supportsPortMapping?: boolean;
+  guestBlocked?: boolean;
+}
+
+export interface PortMappingPrefillRequest {
+  deviceId?: string;
+  targetPort?: number;
+  name?: string;
+}
+
 /**
  * Returns `true` ONLY for desktop hosts that support capture-excluded privacy blackout
  * (Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `sharingType = .none` / desktop virtual curtain).
@@ -1162,11 +1183,20 @@ export interface RemoteFilesListing {
   entries: RemoteFileEntry[];
 }
 
+export type FileTransferConflictPolicy = "overwrite" | "rename" | "skip";
+
+export type FileTransferSkippedReason = "existing_skipped" | "auth_required";
+
 export interface FileTransferJob {
   id: string;
   transferId?: string;
   hostId?: string;
+  hostName?: string;
   targetId?: string;
+  batchId?: string;
+  batchLabel?: string;
+  conflictPolicy?: FileTransferConflictPolicy;
+  skippedReason?: FileTransferSkippedReason;
   direction: "upload" | "download";
   fileName: string;
   sizeBytes: number;
@@ -1176,7 +1206,7 @@ export interface FileTransferJob {
   phase?: "preparing" | "transferring" | "reconnecting";
   fromPath: string;
   toPath: string;
-  status: "queued" | "running" | "reconnecting" | "done" | "error";
+  status: "queued" | "running" | "reconnecting" | "done" | "error" | "cancelled";
   detail?: string;
   dedupHit?: boolean;
   speedBps?: number;
@@ -1215,6 +1245,7 @@ export interface ActiveControllerSessionView {
   session_id: string;
   client_name: string;
   client_platform: string;
+  client_device_id?: string | null;
   peer_addr: string;
   is_relay: boolean;
   is_lan?: boolean;
@@ -1572,6 +1603,61 @@ export interface CloudFeedbackFollowUpResponse {
   reopen_count: number;
   updated_at_ms: number;
   item: CloudFeedbackStatusItem;
+}
+
+export interface CloudKeymapPlanSummary {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  game_tag: string;
+  target_os: string;
+  is_official: boolean;
+  is_recommended: boolean;
+  sort_order?: number;
+  control_count: number;
+  download_count: number;
+  updated_at_ms: number;
+}
+
+export interface CloudKeymapPlanDetail extends CloudKeymapPlanSummary {
+  plan_json: string;
+}
+
+export interface CloudKeymapPlanUpsertRequest {
+  id?: string | null;
+  name: string;
+  description: string;
+  category: string;
+  game_tag: string;
+  target_os: string;
+  control_count: number;
+  plan_json: string;
+}
+
+export interface CloudKeymapShareRequest {
+  plan_id?: string | null;
+  plan_json?: string | null;
+  name?: string | null;
+  category?: string | null;
+  description?: string | null;
+}
+
+export interface CloudKeymapShareResponse {
+  share_code: string;
+  plan_name: string;
+  control_count: number;
+  expires_at_ms?: number | null;
+}
+
+export interface CloudKeymapImportResponse {
+  share_code: string;
+  name: string;
+  description: string;
+  category: string;
+  plan_json: string;
+  author_hint: string;
+  import_count: number;
 }
 
 export interface DynamicNetworkProfile {
@@ -2080,4 +2166,23 @@ export interface KeepAwakeStatus {
   platform: string;
   method: string;
   detail: string;
+}
+
+export type HostVideoEncoderBackendPref = "auto" | "nvenc" | "mft" | "software";
+
+export interface HostVideoEncoderPreference {
+  backend: HostVideoEncoderBackendPref;
+  adapter_key: string | null;
+  fallback_on_failure: boolean;
+}
+
+export interface HostVideoAdapterInfo {
+  adapter_key: string;
+  friendly_name: string;
+  vendor_id: number;
+  dedicated_vram_mb: number;
+  has_display_output: boolean;
+  nvenc_codecs: string[];
+  mft_codecs: string[];
+  active_now: boolean;
 }

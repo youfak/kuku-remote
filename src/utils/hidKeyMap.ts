@@ -582,6 +582,44 @@ export function isPrimaryClipboardChord(params: {
   return (localMac && params.rawMeta && !params.rawCtrl) || (params.rawCtrl && !params.rawMeta);
 }
 
+/**
+ * Determines whether a keystroke should trigger a read-only remote clipboard poll after copy/cut.
+ * Keeps `isPrimaryClipboardChord` strictly unchanged so `Ctrl+Shift+V` is never rewritten as paste.
+ */
+export function isClipboardCopyPollChord(
+  params: Parameters<typeof isPrimaryClipboardChord>[0] & { code: string }
+): boolean {
+  if (isPrimaryClipboardChord(params) && (params.code === "KeyC" || params.code === "KeyX")) {
+    return true;
+  }
+  if (!params.isDesktopTarget) {
+    return false;
+  }
+  if (
+    (params.code === "KeyC" || params.code === "KeyX") &&
+    (params.adaptedModifiers & 0x11) !== 0 &&
+    (params.adaptedModifiers & 0x22) !== 0 &&
+    (params.adaptedModifiers & 0xcc) === 0
+  ) {
+    return true;
+  }
+  if (
+    params.code === "Insert" &&
+    (params.adaptedModifiers & 0x11) !== 0 &&
+    (params.adaptedModifiers & ~0x11) === 0
+  ) {
+    return true;
+  }
+  if (
+    params.code === "Delete" &&
+    (params.adaptedModifiers & 0x22) !== 0 &&
+    (params.adaptedModifiers & ~0x22) === 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface LiveModifierFlags {
   ctrl: boolean;
   shift: boolean;

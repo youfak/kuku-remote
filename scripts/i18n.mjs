@@ -147,7 +147,7 @@ function runCheck() {
   const usedStaticKeys = new Set();
   for (const file of walkSourceFiles(SRC_DIR)) {
     const content = fs.readFileSync(file, "utf8");
-    const rel = path.relative(SRC_DIR, file);
+    const rel = path.relative(SRC_DIR, file).split(path.sep).join("/");
     for (const m of content.matchAll(/\bt\(\s*"([A-Za-z0-9_.]+)"/g)) {
       usedStaticKeys.add(m[1]);
     }

@@ -45,6 +45,16 @@ fn main() {
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit"),
         Ok("ios") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit"),
+        Ok("windows") => {
+            // Raise Windows PE main-thread stack reserve from MSVC default 1 MiB to 8 MiB so
+            // `--windows-service`, `--loginwindow-agent`, `--uac-helper`, and GUI startup never
+            // hit `0xc00000fd STATUS_STACK_OVERFLOW` (`#99`).
+            if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+                println!("cargo:rustc-link-arg=/STACK:8388608");
+            } else {
+                println!("cargo:rustc-link-arg=-Wl,--stack,8388608");
+            }
+        }
         _ => {}
     }
     let attrs = tauri_build::Attributes::new().windows_attributes(
@@ -167,6 +177,11 @@ fn emit_native_build_version() {
 
 fn emit_derived_release_key(final_ver: &str) {
     println!("cargo:rerun-if-env-changed=KUKU_RELEASE_TAG_SEED");
+    println!("cargo:rerun-if-env-changed=KUKU_OFFICIAL_RELEASE");
+    let explicit_official = matches!(
+        env::var("KUKU_OFFICIAL_RELEASE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
     let derived = env::var("KUKU_RELEASE_TAG_SEED")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -178,6 +193,9 @@ fn emit_derived_release_key(final_ver: &str) {
             hmac_sha256_hex_const(seed.as_bytes(), msg.as_bytes())
         })
         .unwrap_or_default();
+    if explicit_official && derived.is_empty() {
+        panic!("KUKU_OFFICIAL_RELEASE=1 requires non-empty KUKU_RELEASE_TAG_SEED");
+    }
     println!("cargo:rustc-env=KUKU_DERIVED_RELEASE_KEY={derived}");
 }
 

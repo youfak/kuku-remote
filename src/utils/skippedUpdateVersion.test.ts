@@ -18,13 +18,17 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  clearLastStartupUpdatePrompt,
   clearSkippedUpdateVersion,
   isUpdateVersionSkipped,
+  loadLastStartupUpdatePromptAtMs,
   loadSkippedUpdateVersion,
   normalizeUpdateVersionTag,
+  recordStartupUpdatePromptShown,
   saveSkippedUpdateVersion,
   shouldSuppressStartupUpdatePrompt,
   SKIPPED_UPDATE_VERSION_STORAGE_KEY,
+  STABLE_UPDATE_PROMPT_COOLDOWN_MS,
   type StorageLike,
 } from "./skippedUpdateVersion.ts";
 
@@ -138,5 +142,90 @@ await describe("skippedUpdateVersion", async () => {
       }),
       false
     );
+  });
+
+  await it("enforces quiet mode and 7-day stable cooldown while allowing dev and major updates", () => {
+    const storage = createMemoryStorage();
+    const t0 = 1_700_000_000_000;
+    recordStartupUpdatePromptShown("0.1.9.039", t0, storage);
+    assert.equal(loadLastStartupUpdatePromptAtMs(storage), t0);
+
+    // Quiet mode suppresses non-forced startup prompts on both channels
+    assert.equal(
+      shouldSuppressStartupUpdatePrompt({
+        latestVersion: "0.1.9.040",
+        skippedVersion: null,
+        updateChannel: "dev",
+        updatePromptMode: "quiet",
+      }),
+      true
+    );
+    // Forced updates always break through quiet mode and cooldown
+    assert.equal(
+      shouldSuppressStartupUpdatePrompt({
+        latestVersion: "0.1.9.040",
+        skippedVersion: null,
+        updateChannel: "stable",
+        updatePromptMode: "quiet",
+        lastPromptShownAtMs: t0,
+        nowMs: t0 + 1000,
+        forcedOfficialUpdate: true,
+      }),
+      false
+    );
+    // Stable channel suppresses non-major prompts inside 7-day cooldown
+    assert.equal(
+      shouldSuppressStartupUpdatePrompt({
+        latestVersion: "0.1.9.040",
+        skippedVersion: null,
+        updateChannel: "stable",
+        updatePromptMode: "normal",
+        isMajorBaselineUpdate: false,
+        lastPromptShownAtMs: t0,
+        nowMs: t0 + STABLE_UPDATE_PROMPT_COOLDOWN_MS - 1000,
+      }),
+      true
+    );
+    // Stable channel prompts again after 7-day cooldown expires
+    assert.equal(
+      shouldSuppressStartupUpdatePrompt({
+        latestVersion: "0.1.9.040",
+        skippedVersion: null,
+        updateChannel: "stable",
+        updatePromptMode: "normal",
+        isMajorBaselineUpdate: false,
+        lastPromptShownAtMs: t0,
+        nowMs: t0 + STABLE_UPDATE_PROMPT_COOLDOWN_MS + 1000,
+      }),
+      false
+    );
+    // Major baseline update bypasses stable cooldown
+    assert.equal(
+      shouldSuppressStartupUpdatePrompt({
+        latestVersion: "0.2.0.001",
+        skippedVersion: null,
+        updateChannel: "stable",
+        updatePromptMode: "normal",
+        isMajorBaselineUpdate: true,
+        lastPromptShownAtMs: t0,
+        nowMs: t0 + 1000,
+      }),
+      false
+    );
+    // Dev channel prompts immediately without 7-day cooldown
+    assert.equal(
+      shouldSuppressStartupUpdatePrompt({
+        latestVersion: "0.1.9.040",
+        skippedVersion: null,
+        updateChannel: "dev",
+        updatePromptMode: "normal",
+        lastPromptShownAtMs: t0,
+        nowMs: t0 + 1000,
+      }),
+      false
+    );
+
+    clearLastStartupUpdatePrompt(storage);
+    assert.equal(loadLastStartupUpdatePromptAtMs(storage), null);
   });
 });

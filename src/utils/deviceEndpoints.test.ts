@@ -175,7 +175,27 @@ await describe("deviceEndpoints", async () => {
     assert.equal(isSwitchableConnectError("invalid_pin_or_token"), false);
     assert.equal(isSwitchableConnectError("AUTH_HOST_KEY_MISMATCH"), false);
     assert.equal(isSwitchableConnectError("self_connection_forbidden"), false);
+    assert.equal(isSwitchableConnectError("circular_control_forbidden"), false);
     assert.equal(isSwitchableConnectError("HOST_TOTP_REQUIRED"), false);
     assert.equal(isSwitchableConnectError("SELF_HOSTED_FALLBACK_CONSENT|my-relay|timeout"), false);
+    assert.equal(
+      isSwitchableConnectError("OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY"),
+      false
+    );
+    assert.equal(
+      isSwitchableConnectError(
+        "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: \u76ee\u6807\u88ab\u63a7\u7aef\u7248\u672c\u8fc7\u4f4e\u6216\u672a\u901a\u8fc7\u5b98\u65b9\u6784\u5efa\u6821\u9a8c\uff0c\u8bf7\u5c06\u76ee\u6807\u88ab\u63a7\u7aef\u66f4\u65b0\u81f3\u5b98\u65b9\u6700\u65b0\u7248\u672c"
+      ),
+      false
+    );
+    assert.equal(
+      isSwitchableConnectError(
+        "\u76ee\u6807\u88ab\u63a7\u7aef\u7248\u672c\u8fc7\u4f4e\u6216\u672a\u901a\u8fc7\u5b98\u65b9\u6784\u5efa\u6821\u9a8c\uff0c\u8bf7\u5c06\u76ee\u6807\u88ab\u63a7\u7aef\u66f4\u65b0\u81f3\u5b98\u65b9\u6700\u65b0\u7248\u672c"
+      ),
+      false
+    );
+    assert.equal(isSwitchableConnectError("mobile_version_too_old"), false);
+    assert.equal(isSwitchableConnectError("unofficial_mobile_blocked"), false);
+    assert.equal(isSwitchableConnectError("legacy_mobile_disabled"), false);
   });
 });

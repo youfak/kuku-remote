@@ -946,6 +946,7 @@ impl EglContextState {
                 .to_string_lossy()
                 .into_owned()
         };
+        set_last_egl_vendor(&vendor);
 
         let (program, attr_pos, attr_uv, u_keep_alpha, u_uv_rect) =
             Self::compile_quad_program(lib)?;
@@ -1328,6 +1329,8 @@ void main() {
         }
         attrs.push(EGL_NONE);
 
+        wait_dmabuf_implicit_read_fence(desc, DMABUF_IMPLICIT_FENCE_POLL_MS);
+
         let image = unsafe {
             create_img(
                 self.dpy,
@@ -1442,6 +1445,90 @@ void main() {
 
 #[cfg(any(target_os = "linux", test))]
 const EGL_DETILE_COOLDOWN_MS: u64 = 10_000;
+#[cfg(target_os = "linux")]
+const DMABUF_IMPLICIT_FENCE_POLL_MS: c_int = 16;
+
+#[cfg(target_os = "linux")]
+static LAST_EGL_VENDOR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn set_last_egl_vendor(vendor: &str) {
+    if let Ok(mut g) = LAST_EGL_VENDOR.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(vendor.to_owned());
+    }
+}
+
+/// Returns the most recently initialized headless EGL vendor string, if any.
+#[cfg(target_os = "linux")]
+pub fn last_egl_vendor() -> Option<String> {
+    LAST_EGL_VENDOR
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+/// Waits briefly for the implicit producer read fence on each unique DMA-BUF plane FD via
+/// bounded `poll(POLLIN, timeout_ms)`. Non-fatal on timeout, `ENOSYS`, `EINVAL`, or `EOPNOTSUPP`
+/// so drivers without implicit sync-poll support continue operating safely.
+#[cfg(target_os = "linux")]
+fn wait_dmabuf_implicit_read_fence(desc: &DmaBufDesc, timeout_ms: c_int) {
+    static TIMEOUT_COUNT: AtomicU64 = AtomicU64::new(0);
+    let planes = desc.num_planes.clamp(1, 4);
+    let mut pollfds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 4];
+    let mut count = 0usize;
+    for &fd in &desc.fds[..planes] {
+        if fd < 0 {
+            continue;
+        }
+        if pollfds[..count].iter().any(|p| p.fd == fd) {
+            continue;
+        }
+        pollfds[count].fd = fd;
+        pollfds[count].events = libc::POLLIN;
+        pollfds[count].revents = 0;
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    loop {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(c_int::MAX as u128) as c_int;
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), count as libc::nfds_t, rem_ms) };
+        if rc > 0 {
+            return;
+        }
+        if rc == 0 {
+            let n = TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(120) {
+                tracing::debug!(
+                    count = n,
+                    timeout_ms,
+                    width = desc.width,
+                    height = desc.height,
+                    "DMA-BUF implicit read fence poll timed out; proceeding non-fatally"
+                );
+            }
+            return;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR && Instant::now() < deadline {
+            continue;
+        }
+        if errno == libc::ENOSYS || errno == libc::EINVAL || errno == libc::EOPNOTSUPP {
+            return;
+        }
+        return;
+    }
+}
+
 #[cfg(target_os = "linux")]
 const EGL_DETILE_COLD_TIMEOUT_MS: u64 = 4_000;
 #[cfg(target_os = "linux")]
@@ -1879,9 +1966,11 @@ pub fn detile_dmabuf_to_rgba(
         keep_alpha && (!desc.has_modifiers || desc.modifiers[0] == DRM_FORMAT_MOD_INVALID);
     if (out_w, out_h) == (src_w, src_h)
         && (explicit_linear || implicit_linear)
-        && mmap_linear_dmabuf_to_rgba(desc, keep_alpha, out_rgba)
     {
-        return Some((src_w, src_h));
+        wait_dmabuf_implicit_read_fence(desc, DMABUF_IMPLICIT_FENCE_POLL_MS);
+        if mmap_linear_dmabuf_to_rgba(desc, keep_alpha, out_rgba) {
+            return Some((src_w, src_h));
+        }
     }
 
     if !is_egl_detile_in_cooldown()

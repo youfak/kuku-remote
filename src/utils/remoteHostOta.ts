@@ -46,12 +46,55 @@ export function isRemoteHostOtaIndeterminate(
   return !Number.isFinite(pct) || pct <= 0;
 }
 
+export function isExpectedHandoffDisconnectError(err: unknown): boolean {
+  const raw = String(err ?? "").trim().toLowerCase();
+  if (!raw) return false;
+  return (
+    raw.includes("remote connection closed") ||
+    raw.includes("awaiting rpc") ||
+    raw.includes("connection closed") ||
+    raw.includes("broken pipe") ||
+    raw.includes("reset by peer") ||
+    raw.includes("peer disconnected") ||
+    raw.includes("\u7b49\u5f85\u88ab\u63a7\u7aef\u54cd\u5e94\u65f6\u8fde\u63a5\u5df2\u65ad\u5f00")
+  );
+}
+
+export function buildCompletedRemoteHostOtaStatus(
+  prev: RemoteHostUpdateStatus | null | undefined,
+  hostId: string,
+  freshVersion: string
+): RemoteHostUpdateStatus {
+  return {
+    host_id: hostId,
+    current_version: freshVersion.trim() || prev?.current_version || "",
+    latest_version: null,
+    update_mode: "none",
+    stage: "done",
+    percent: 100,
+    file_size_bytes: 0,
+    changelog: prev?.changelog ?? null,
+    detail: "",
+  };
+}
+
 export function mergeRemoteHostUpdateStatus(
   prev: RemoteHostUpdateStatus | null | undefined,
   incoming: RemoteHostUpdateStatus
 ): RemoteHostUpdateStatus {
   if (!prev || prev.host_id !== incoming.host_id) {
     return incoming;
+  }
+  const prevStage = prev.stage.trim().toLowerCase();
+  const nextStage = incoming.stage.trim().toLowerCase();
+  const isStrictHandoff =
+    prevStage === "handoff_ready" || prevStage === "restarting" || prevStage === "handoff";
+  const isApplyStage = prevStage === "applying" || prevStage === "installing";
+  if (
+    (nextStage === "error" || nextStage === "failed") &&
+    (isStrictHandoff || (isApplyStage && isExpectedHandoffDisconnectError(incoming.detail)))
+  ) {
+    return prev;
   }
   return {
     ...incoming,

@@ -1497,14 +1497,25 @@ async fn silent_renew_piv_token_host(host: &dyn PivStateHost) -> Result<(), Stri
     let mut prep: Option<Result<RenewPrep, String>> = None;
     host.access(&mut |state| {
         prep = Some((|| {
-            let ram = state.piv.ram.read().map_err(|_| "ram lock".to_owned())?;
-            let acc = state.account.read().map_err(|_| "acc lock".to_owned())?;
+            let (cloud_url, key_id, auth_slot, pub_fp) = {
+                let ram = state.piv.ram.read().map_err(|_| "ram lock".to_owned())?;
+                (
+                    ram.cloud_base_url.clone().ok_or("no cloud_url")?,
+                    ram.unlocked_key_id.clone().ok_or("no key_id")?,
+                    ram.auth_slot.unwrap_or(PivSlot::Slot9A),
+                    ram.auth_pub_fp_hex.clone().unwrap_or_default(),
+                )
+            };
+            let access_token = {
+                let acc = state.account.read().map_err(|_| "acc lock".to_owned())?;
+                acc.access_token.clone().ok_or("no access_token")?
+            };
             Ok(RenewPrep {
-                cloud_url: ram.cloud_base_url.clone().ok_or("no cloud_url")?,
-                access_token: acc.access_token.clone().ok_or("no access_token")?,
-                key_id: ram.unlocked_key_id.clone().ok_or("no key_id")?,
-                auth_slot: ram.auth_slot.unwrap_or(PivSlot::Slot9A),
-                pub_fp: ram.auth_pub_fp_hex.clone().unwrap_or_default(),
+                cloud_url,
+                access_token,
+                key_id,
+                auth_slot,
+                pub_fp,
             })
         })());
     });
@@ -1947,19 +1958,22 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
     let mut auth_prep: Option<Result<(String, String, SyncPrefsV2Payload), String>> = None;
     host.access(&mut |state| {
         auth_prep = Some((|| {
-            let acc = state.account.read().map_err(|_| "account lock".to_owned())?;
-            if !acc.signed_in {
-                return Err("请先登录账号后再同步设置".into());
-            }
-            let cloud_url = acc
-                .cloud_url
-                .clone()
-                .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-            let token = acc
-                .access_token
-                .clone()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "缺少有效云端会话令牌".to_owned())?;
+            let (cloud_url, token) = {
+                let acc = state.account.read().map_err(|_| "account lock".to_owned())?;
+                if !acc.signed_in {
+                    return Err("请先登录账号后再同步设置".into());
+                }
+                let cloud_url = acc
+                    .cloud_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+                let token = acc
+                    .access_token
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "缺少有效云端会话令牌".to_owned())?;
+                (cloud_url, token)
+            };
             let local_prefs = state
                 .piv
                 .ram

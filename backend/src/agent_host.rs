@@ -197,7 +197,7 @@ pub struct PersistedHostSecuritySettings {
     pub external_wan_host: Option<String>,
     #[serde(default)]
     pub external_wan_port: u16,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enable_local_upnp: bool,
     #[serde(default)]
     pub require_piv_hardware_controller: bool,
@@ -238,6 +238,9 @@ pub struct PersistedHostSecuritySettings {
     /// Host policy toggle controlling whether controllers may enable experimental KuKu-GFX v1 (`docs/34` §2.1).
     #[serde(default = "default_true")]
     pub allow_host_hybrid_gfx: bool,
+    /// Preferred Windows host video encoder backend & stable GPU adapter fingerprint (`docs/37` §4.2).
+    #[serde(default)]
+    pub video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -352,7 +355,7 @@ impl Default for PersistedHostSecuritySettings {
             custom_p2p_port: 0,
             external_wan_host: None,
             external_wan_port: 0,
-            enable_local_upnp: false,
+            enable_local_upnp: true,
             require_piv_hardware_controller: false,
             wol_enabled: false,
             wol_selected_macs: Vec::new(),
@@ -369,6 +372,7 @@ impl Default for PersistedHostSecuritySettings {
             require_totp_even_with_piv: false,
             require_totp_for_same_account: false,
             allow_host_hybrid_gfx: true,
+            video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference::default(),
         }
     }
 }
@@ -581,6 +585,8 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 static LINUX_PORTAL_IDLE_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 #[cfg(test)]
 static HYBRID_GFX_POLICY_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+static WIN_ENCODER_PREF_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub struct LocalAgentHostBackend {
     host_id: String,
@@ -603,6 +609,7 @@ pub struct LocalAgentHostBackend {
     sensitive_app_privacy_shield: AtomicBool,
     allow_mic_uplink: AtomicBool,
     allow_host_hybrid_gfx: AtomicBool,
+    video_encoder_preference: RwLock<kuku_remote::win_enc::HostVideoEncoderPreference>,
     #[cfg(target_os = "macos")]
     #[allow(clippy::type_complexity)]
     lazy_idle_rgba_cache: Mutex<Option<(String, u32, u32, u32, Arc<Vec<u8>>)>>,
@@ -655,11 +662,14 @@ pub struct LocalAgentHostBackend {
     targeted_kicked_sessions: RwLock<HashMap<String, (String, String)>>,
     revoked_peer_devices: RwLock<HashMap<String, u64>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
+    #[allow(clippy::type_complexity)]
+    active_outbound_client_checker: RwLock<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     session_virtual_displays: RwLock<HashMap<String, Vec<String>>>,
     session_lock_on_disconnect: Mutex<HashSet<String>>,
     #[cfg(test)]
     test_disconnect_lock_count: AtomicU64,
     controller_connect_gen: AtomicU64,
+    safety_notice_session_max_rank: AtomicU8,
     last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
@@ -683,7 +693,6 @@ pub struct LocalAgentHostBackend {
     input_events_received: AtomicU64,
     h264_keyframe_requests: AtomicU64,
     last_auto_idr_req_ms: AtomicU64,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_auto_wake_ms: AtomicU64,
     last_disconnect_reason: RwLock<Option<String>>,
     last_frame_seq: AtomicU32,
@@ -722,6 +731,7 @@ pub struct LocalAgentHostBackend {
     #[cfg(target_os = "android")]
     last_mouse_right_down: AtomicBool,
     cached_desktop_caps: Mutex<(u64, bool, bool)>,
+    cached_desktop_caps_epoch: AtomicU64,
     /// Serializes `set_privacy_blackout` calls with `kuku-privacy-restore` disconnect teardown.
     privacy_op_lock: Mutex<()>,
 }
@@ -997,6 +1007,15 @@ impl LocalAgentHostBackend {
         kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
         #[cfg(test)]
         drop(_hybrid_gfx_read_guard);
+        #[cfg(test)]
+        let _win_enc_read_guard = WIN_ENCODER_PREF_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        kuku_remote::win_enc::set_active_win_encoder_preference(
+            saved_sec.video_encoder_preference.clone(),
+        );
+        #[cfg(test)]
+        drop(_win_enc_read_guard);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !cfg!(test) {
             let boot_headless = saved_sec.headless_virtual_display;
@@ -1044,6 +1063,7 @@ impl LocalAgentHostBackend {
             sensitive_app_privacy_shield: AtomicBool::new(saved_sec.sensitive_app_privacy_shield),
             allow_mic_uplink: AtomicBool::new(saved_sec.allow_mic_uplink),
             allow_host_hybrid_gfx: AtomicBool::new(saved_sec.allow_host_hybrid_gfx),
+            video_encoder_preference: RwLock::new(saved_sec.video_encoder_preference.clone()),
             #[cfg(target_os = "macos")]
             lazy_idle_rgba_cache: Mutex::new(None),
             mic_uplink: crate::mic_uplink::MicUplinkManager::new(saved_sec.allow_mic_uplink),
@@ -1109,11 +1129,13 @@ impl LocalAgentHostBackend {
             targeted_kicked_sessions: RwLock::new(HashMap::new()),
             revoked_peer_devices: RwLock::new(HashMap::new()),
             active_controllers: RwLock::new(Vec::new()),
+            active_outbound_client_checker: RwLock::new(None),
             session_virtual_displays: RwLock::new(HashMap::new()),
             session_lock_on_disconnect: Mutex::new(HashSet::new()),
             #[cfg(test)]
             test_disconnect_lock_count: AtomicU64::new(0),
             controller_connect_gen: AtomicU64::new(0),
+            safety_notice_session_max_rank: AtomicU8::new(0),
             last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
             // Local host mode is OFF by default until the user completes required OS permissions
@@ -1179,6 +1201,7 @@ impl LocalAgentHostBackend {
             #[cfg(target_os = "android")]
             last_mouse_right_down: AtomicBool::new(false),
             cached_desktop_caps: Mutex::new((0, false, false)),
+            cached_desktop_caps_epoch: AtomicU64::new(0),
             privacy_op_lock: Mutex::new(()),
         }
     }
@@ -1188,23 +1211,29 @@ impl LocalAgentHostBackend {
             return (false, false);
         }
         let now = now_epoch_ms();
-        if let Ok(mut g) = self.cached_desktop_caps.lock() {
-            if g.0 != 0 && now.saturating_sub(g.0) < 2_000 {
+        let epoch = {
+            if let Ok(g) = self.cached_desktop_caps.lock()
+                && g.0 != 0
+                && now.saturating_sub(g.0) < 2_000
+            {
                 return (g.1, g.2);
             }
-            let supports_hide = desktop_host::supports_host_cursor_cloak();
-            let vdd_ready = desktop_host::is_virtual_display_ready();
+            self.cached_desktop_caps_epoch.load(Ordering::Acquire)
+        };
+        let supports_hide = desktop_host::supports_host_cursor_cloak();
+        let vdd_ready = desktop_host::is_virtual_display_ready();
+        if let Ok(mut g) = self.cached_desktop_caps.lock()
+            && self.cached_desktop_caps_epoch.load(Ordering::Acquire) == epoch
+        {
             *g = (now.max(1), supports_hide, vdd_ready);
-            return (supports_hide, vdd_ready);
         }
-        (
-            desktop_host::supports_host_cursor_cloak(),
-            desktop_host::is_virtual_display_ready(),
-        )
+        (supports_hide, vdd_ready)
     }
 
     fn invalidate_desktop_caps_cache(&self) {
         if let Ok(mut g) = self.cached_desktop_caps.lock() {
+            self.cached_desktop_caps_epoch
+                .fetch_add(1, Ordering::Release);
             g.0 = 0;
         }
     }
@@ -1756,6 +1785,7 @@ impl LocalAgentHostBackend {
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             allow_mic_uplink: self.is_mic_uplink_allowed(),
             allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
+            video_encoder_preference: self.video_encoder_preference(),
             host_totp_mode: self.current_host_totp_mode(),
             require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
             require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
@@ -1884,6 +1914,18 @@ impl LocalAgentHostBackend {
             kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
             #[cfg(test)]
             drop(_hybrid_gfx_read_guard);
+            if let Ok(mut g) = self.video_encoder_preference.write() {
+                *g = saved_sec.video_encoder_preference.clone();
+            }
+            #[cfg(test)]
+            let _win_enc_read_guard = WIN_ENCODER_PREF_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            kuku_remote::win_enc::set_active_win_encoder_preference(
+                saved_sec.video_encoder_preference.clone(),
+            );
+            #[cfg(test)]
+            drop(_win_enc_read_guard);
             if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
                 *g = saved_sec
                     .mobile_antifraud_acked_user_id
@@ -2329,6 +2371,39 @@ impl LocalAgentHostBackend {
         allow
     }
 
+    pub fn video_encoder_preference(&self) -> kuku_remote::win_enc::HostVideoEncoderPreference {
+        self.video_encoder_preference
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_video_encoder_preference(
+        &self,
+        mut pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    ) -> Result<kuku_remote::win_enc::HostVideoEncoderPreference, String> {
+        pref.adapter_key = pref
+            .adapter_key
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut g) = self.video_encoder_preference.write() {
+            *g = pref.clone();
+        }
+        self.persist_security_settings();
+        kuku_remote::win_enc::set_active_win_encoder_preference(pref.clone());
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.encoder",
+            &format!(
+                "updated host video encoder preference: backend={:?} adapter_key={:?} fallback_on_failure={}",
+                pref.backend, pref.adapter_key, pref.fallback_on_failure
+            ),
+        );
+        self.notify_guard_ui_changed();
+        Ok(pref)
+    }
+
     pub fn set_allow_mic_uplink(&self, allow: bool) {
         let prev = self.allow_mic_uplink.swap(allow, Ordering::SeqCst);
         self.mic_uplink.set_allow_mic_uplink(allow);
@@ -2551,6 +2626,8 @@ impl LocalAgentHostBackend {
             }
         }
         if became_empty {
+            self.safety_notice_session_max_rank
+                .store(0, Ordering::Release);
             kuku_remote::rotate_host_reconnect_secret_epoch();
         }
         let now_ms = now_epoch_ms();
@@ -2717,6 +2794,31 @@ impl LocalAgentHostBackend {
             .read()
             .map(|g| g.len())
             .unwrap_or(0)
+    }
+
+    fn check_and_record_session_safety_notice(
+        &self,
+        notice: &kuku_remote::server::SessionSafetyNotice,
+    ) -> bool {
+        let active_count = self.active_controller_count();
+        let incoming_rank = safety_notice_severity_rank(&notice.level);
+        let prev_rank = self.safety_notice_session_max_rank.load(Ordering::Acquire);
+        if !should_dispatch_session_safety_notice(
+            active_count,
+            prev_rank,
+            incoming_rank,
+            notice.require_ack,
+        ) {
+            return false;
+        }
+        if active_count == 0 {
+            self.safety_notice_session_max_rank
+                .store(incoming_rank, Ordering::Release);
+        } else {
+            self.safety_notice_session_max_rank
+                .fetch_max(incoming_rank, Ordering::AcqRel);
+        }
+        true
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -3252,6 +3354,36 @@ impl LocalAgentHostBackend {
         }
     }
 
+    fn maybe_auto_wake_android_screen(&self) -> bool {
+        if self.os_platform != "android" || !self.android_screen_off.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now_ms = now_epoch_ms();
+        let prev_wake = self.last_auto_wake_ms.load(Ordering::Relaxed);
+        if prev_wake > 0 && now_ms.saturating_sub(prev_wake) < 2_500 {
+            return false;
+        }
+        if self
+            .last_auto_wake_ms
+            .compare_exchange(prev_wake, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let woke_via_a11y = matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true));
+            if !woke_via_a11y {
+                let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+            }
+            if !android_jni_bridge::try_request_keyframe_jni() && !woke_via_a11y {
+                let _ =
+                    self.call_android_agent_plugin("requestH264Keyframe", serde_json::json!({}));
+            }
+        }
+        true
+    }
+
     pub fn push_frame_video(
         &self,
         width: u32,
@@ -3646,6 +3778,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
@@ -3712,6 +3846,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
@@ -3775,6 +3911,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut pending) = self.pending_approvals.lock() {
             pending.clear();
         }
@@ -4379,11 +4517,7 @@ impl LocalAgentHostBackend {
             headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
             linux_prefer_drm_capture: self.linux_prefer_drm_capture.load(Ordering::SeqCst),
             linux_close_portal_on_idle: self.linux_close_portal_on_idle.load(Ordering::SeqCst),
-            active_controllers: self
-                .active_controllers
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default(),
+            active_controllers: self.resolve_active_controller_views(),
             requires_pin: if !expose_local_auth {
                 false
             } else {
@@ -4507,6 +4641,79 @@ impl LocalAgentHostBackend {
             .map(|g| g.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned())
+    }
+
+    /// Registers a weak callback checking whether this node currently has an active
+    /// outbound remote-control connection targeting a given device ID.
+    pub fn set_active_outbound_client_checker(
+        &self,
+        checker: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) {
+        if let Ok(mut g) = self.active_outbound_client_checker.write() {
+            *g = Some(checker);
+        }
+    }
+
+    fn resolve_active_controller_views(&self) -> Vec<ActiveControllerSessionView> {
+        let meta_map: HashMap<String, String> = self
+            .session_handoff_meta
+            .read()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(sid, meta)| {
+                        let cid = meta.client_id.trim();
+                        if cid.is_empty() || cid == sid.as_str() {
+                            None
+                        } else {
+                            Some((sid.clone(), cid.to_owned()))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut list = self
+            .active_controllers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for item in &mut list {
+            if item.client_device_id.is_none()
+                && let Some(cid) = meta_map.get(&item.session_id)
+            {
+                item.client_device_id = Some(cid.clone());
+            }
+        }
+        list
+    }
+
+    /// Returns the active incoming controller session matching `target_id_or_code`
+    /// by case-insensitive exact device ID or 9-digit `derive_peer_code`.
+    pub fn is_active_controller_device_id(
+        &self,
+        target_id_or_code: &str,
+    ) -> Option<ActiveControllerSessionView> {
+        let clean = target_id_or_code.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let norm_code = kuku_proto::normalize_peer_code(clean);
+        let has_nine_digit_code =
+            norm_code.len() == 9 && norm_code.chars().all(|c| c.is_ascii_digit());
+        self.resolve_active_controller_views()
+            .into_iter()
+            .find(|sess| {
+                let Some(cid) = sess
+                    .client_device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != sess.session_id)
+                else {
+                    return false;
+                };
+                cid.eq_ignore_ascii_case(clean)
+                    || (has_nine_digit_code && kuku_proto::derive_peer_code(cid) == norm_code)
+            })
     }
 
     /// Returns `true` when at least one remote controller session is currently active.
@@ -4831,6 +5038,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn on_session_safety_notice(&self, notice: kuku_remote::server::SessionSafetyNotice) {
+        if !self.check_and_record_session_safety_notice(&notice) {
+            tracing::debug!(
+                code = %notice.code,
+                level = %notice.level,
+                require_ack = notice.require_ack,
+                "suppressing duplicate in-session safety notice"
+            );
+            return;
+        }
         tracing::warn!(
             code = %notice.code,
             level = %notice.level,
@@ -4845,6 +5061,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 &notice.title,
                 &notice.body,
                 notice.require_ack,
+                notice.allow_dont_remind,
+                &notice.peer_key,
             );
         }
     }
@@ -4858,6 +5076,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             (true, self.android_screen_off.load(Ordering::Relaxed))
         } else {
             (true, false)
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn desktop_unlock(&self, password: Option<&str>) -> bool {
+        if self.is_shield_paused() || !self.is_desktop_host() || self.active_controller_count() != 1
+        {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            crate::win_service::try_desktop_unlock(password).unwrap_or(false)
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            desktop_host::desktop_unlock_password_field(password)
         }
     }
 
@@ -5671,6 +5905,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.revoke_peer_controller(revoked_device_id, revoked_pubkey_hex, reason, revoked_at_ms);
     }
 
+    fn is_actively_controlling_device(&self, client_device_id: &str) -> bool {
+        let clean = client_device_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let checker = self
+            .active_outbound_client_checker
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        checker.is_some_and(|f| f(clean))
+    }
+
     fn is_peer_lease_revoked(
         &self,
         client_id: &str,
@@ -6033,9 +6280,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.controller_connect_gen.fetch_add(1, Ordering::AcqRel);
         #[cfg(target_os = "linux")]
         if self.is_desktop_host() {
-            // Clear any stale 2.5s negative screen-capture/DRM cache so a newly
+            // Clear any stale negative screen-capture/DRM/monitor caches so a newly
             // awakened display or resumed session probes fresh immediately.
             desktop_host::platform::invalidate_negative_screen_capture_cache();
+            desktop_host::platform::invalidate_monitor_cache();
+            crate::linux::drm_capture::invalidate_drm_caches(None);
+            if crate::linux_service::is_linux_prelogin_service_mode()
+                || desktop_host::platform::is_session_locked_fast()
+            {
+                desktop_host::platform::maybe_wake_linux_dpms_display("controller_connected");
+            }
         }
         let now = now_epoch_ms();
         let allow_overlay = self.is_lan_allow_overlay_mesh();
@@ -6045,8 +6299,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     peer_desc,
                     allow_overlay,
                 ));
+        let initial_activity_kind = {
+            let screen_capture_granted = if self.is_desktop_host() {
+                desktop_host::permission_status().screen_capture_granted
+            } else {
+                true
+            };
+            initial_controller_activity_kind(self.is_desktop_host(), screen_capture_granted)
+        };
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
+            client_device_id: None,
             client_name: if client_name.trim().is_empty() {
                 "KuKu Controller".into()
             } else {
@@ -6057,7 +6320,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             is_relay,
             is_lan,
             connected_at_ms: now,
-            last_activity_kind: "stream_view".into(),
+            last_activity_kind: initial_activity_kind.into(),
             last_activity_detail: None,
             last_activity_at_ms: now,
         };
@@ -6176,6 +6439,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             pend.remove(session_id);
         }
         if became_empty && self.is_still_empty_for_gen(gen_snapshot) {
+            self.safety_notice_session_max_rank
+                .store(0, Ordering::Release);
             self.blackout_enabled.store(false, Ordering::SeqCst);
             self.mic_uplink.host_mute(Some("all_controllers_disconnected"));
             self.clear_queued_audio();
@@ -7437,8 +7702,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7484,8 +7749,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7602,6 +7867,68 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn set_gpu_direct_encode_hint(
+        &self,
+        target_id: &str,
+        d3d11_device_ptr: usize,
+        enabled: bool,
+    ) {
+        if !self.is_desktop_host() {
+            return;
+        }
+        if let Some(mon) = self.resolve_desktop_monitor(target_id) {
+            desktop_host::platform::set_gpu_direct_encode_hint(&mon.id, d3d11_device_ptr, enabled);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::type_complexity)]
+    fn latest_d3d11_bgra_frame(
+        &self,
+        target_id: &str,
+    ) -> Option<(u32, u32, u32, u16, kuku_remote::win_enc::SharedD3d11BgraTexture)> {
+        if self.is_shield_paused() || !self.is_desktop_host() {
+            return None;
+        }
+        let now = now_epoch_ms();
+        self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
+        let mon = self.resolve_desktop_monitor(target_id)?;
+        desktop_host::register_frame_notify(&self.frame_notify);
+        let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(8, 144);
+        let (w, h, seq, rot, gpu_tex) =
+            desktop_host::platform::latest_captured_d3d11_bgra(&mon, fps)?;
+        let prev_seq = self.last_frame_seq.swap(seq, Ordering::SeqCst);
+        if seq != prev_seq
+            && let Ok(mut vd) = self.video_dimensions.write()
+        {
+            *vd = (w, h);
+        }
+        Some((w, h, seq, rot, gpu_tex))
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::type_complexity)]
+    fn thumbnail_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+        if !self.is_desktop_host() {
+            return self.latest_rgba_frame(target_id);
+        }
+        if self.is_shield_paused() {
+            return None;
+        }
+        let mon = self.resolve_desktop_monitor(target_id)?;
+        let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(8, 144);
+        desktop_host::platform::thumbnail_rgba_arc(&mon, fps)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn wake_thumbnail_capture(&self, target_id: &str) {
+        // Desktop previews wake their own slot. A live wake also changes stream FPS.
+        if !self.is_desktop_host() {
+            self.wake_capture(target_id, 15);
+        }
+    }
+
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;
@@ -7623,8 +7950,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7677,8 +8004,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7905,21 +8232,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         if after_seq == 0 && self.android_screen_off.load(Ordering::Relaxed) {
-            let now_ms = now_epoch_ms();
-            let prev_wake = self.last_auto_wake_ms.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(prev_wake) >= 2_500
-                && self
-                    .last_auto_wake_ms
-                    .compare_exchange(prev_wake, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                #[cfg(target_os = "android")]
-                {
-                    if !matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
-                        let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
-                    }
-                }
-            }
+            self.maybe_auto_wake_android_screen();
         }
         // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other,
         // backed by `latest_idr_unit` so a reconnecting controller (`after_seq == 0`) ALWAYS receives a
@@ -8017,6 +8330,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn request_h264_keyframe(&self, _target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
+        if self.android_screen_off.load(Ordering::Relaxed) {
+            self.maybe_auto_wake_android_screen();
+        }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
@@ -8518,55 +8834,54 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return false;
         }
         let now_ms = now_epoch_ms();
-        let matched_lease = {
+        let (matched_lease, reject_reason) = {
             let Ok(mut armed) = self.armed_handoff_tokens.lock() else {
                 return false;
             };
             armed.retain(|l| now_ms <= l.expires_at_ms);
-            let pos = armed
+            if let Some(idx) = armed
                 .iter()
-                .position(|l| constant_time_str_eq(&l.handoff_token, clean_tok));
-            pos.map(|idx| armed.remove(idx))
+                .position(|l| constant_time_str_eq(&l.handoff_token, clean_tok))
+            {
+                let lease = &armed[idx];
+                let has_expected_pubkey = lease
+                    .controller_pubkey_hex
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let pubkey_ok = match lease.controller_pubkey_hex.as_deref() {
+                    Some(expected_pk) if !expected_pk.trim().is_empty() => controller_pubkey_hex
+                        .map(str::trim)
+                        .is_some_and(|actual| {
+                            constant_time_str_eq(
+                                &actual.to_ascii_lowercase(),
+                                &expected_pk.trim().to_ascii_lowercase(),
+                            )
+                        }),
+                    _ => true,
+                };
+                let client_ok = if lease.client_id.trim().is_empty() {
+                    true
+                } else {
+                    !clean_cid.is_empty() && constant_time_str_eq(clean_cid, lease.client_id.trim())
+                };
+                let has_binding = has_expected_pubkey || !lease.client_id.trim().is_empty();
+                // When an Ed25519 controller pubkey is bound and matches cryptographically, tolerate
+                // `client_id` differences between initial random UUIDs (`lan_only_mode`) and stable
+                // `device_id` on reconnect; never burn a valid token on an identity mismatch.
+                let identity_ok = has_binding && pubkey_ok && (has_expected_pubkey || client_ok);
+                if identity_ok {
+                    (Some(armed.remove(idx)), None)
+                } else {
+                    (None, Some("controller_identity_mismatch"))
+                }
+            } else {
+                (None, Some("unknown_or_expired_token"))
+            }
         };
         let Some(lease) = matched_lease else {
-            self.on_security_event(
-                "handoff_token_rejected",
-                clean_cid,
-                Some("unknown_or_expired_token"),
-            );
+            self.on_security_event("handoff_token_rejected", clean_cid, reject_reason);
             return false;
         };
-
-        let pubkey_ok = match lease.controller_pubkey_hex.as_deref() {
-            Some(expected_pk) if !expected_pk.trim().is_empty() => controller_pubkey_hex
-                .map(str::trim)
-                .is_some_and(|actual| {
-                    constant_time_str_eq(
-                        &actual.to_ascii_lowercase(),
-                        &expected_pk.trim().to_ascii_lowercase(),
-                    )
-                }),
-            _ => true,
-        };
-        let client_ok = if lease.client_id.trim().is_empty() {
-            true
-        } else {
-            !clean_cid.is_empty() && constant_time_str_eq(clean_cid, lease.client_id.trim())
-        };
-        let has_binding = lease
-            .controller_pubkey_hex
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || !lease.client_id.trim().is_empty();
-
-        if !has_binding || !pubkey_ok || !client_ok {
-            self.on_security_event(
-                "handoff_token_rejected",
-                clean_cid,
-                Some("controller_identity_mismatch"),
-            );
-            return false;
-        }
 
         self.on_security_event(
             "handoff_token_consumed",
@@ -8654,7 +8969,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             if matches!(packet, KrpInputPacket::ReleaseAll) {
-                self.release_all_held_desktop_inputs();
+                self.release_all_held_desktop_inputs_with_force(true);
                 self.input_events_received.fetch_add(1, Ordering::SeqCst);
                 return Ok(());
             }
@@ -8670,10 +8985,38 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         keys.remove(usb_hid_usage);
                     }
                 }
-            if let Some(mon) = self.resolve_desktop_monitor(target_id)
-                && let Ok(mut st) = self.desktop_input_state.lock() {
-                    desktop_host::dispatch_input(&mon, &mut st, &packet)?;
+            let resolved_mon = self.resolve_desktop_monitor(target_id);
+            #[cfg(target_os = "linux")]
+            let resolved_mon = resolved_mon.or_else(|| {
+                if matches!(
+                    packet,
+                    KrpInputPacket::PointerMouse { .. }
+                        | KrpInputPacket::HidKey { .. }
+                        | KrpInputPacket::WheelScroll { .. }
+                ) {
+                    Some(desktop_host::DesktopMonitorInfo {
+                        id: "display-0".into(),
+                        name: "Primary".into(),
+                        width: 1920,
+                        height: 1080,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                        origin_x: 0,
+                        origin_y: 0,
+                        refresh_rate: 60,
+                        is_primary: true,
+                        is_virtual: false,
+                        native_id: 1,
+                    })
+                } else {
+                    None
                 }
+            });
+            if let Some(mon) = resolved_mon
+                && let Ok(mut st) = self.desktop_input_state.lock()
+            {
+                desktop_host::dispatch_input(&mon, &mut st, &packet)?;
+            }
             self.input_events_received.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
@@ -8766,6 +9109,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         } else {
                             (slot.y as f32) / h
                         };
+                        if phase == "down" && self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
                         if slot.slot == 0
                             && phase != "up"
                             && let Ok(mut ptr) = self.last_pointer_norm.lock()
@@ -8775,40 +9121,48 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         send_touch(slot.slot as i32, phase, nx, ny);
                     }
                 }
-                KrpInputPacket::NavAction(nav) => match nav {
-                    NavActionCode::Home => send_nav("home", 1),
-                    NavActionCode::Recents => send_nav("recents", 2),
-                    NavActionCode::Back => send_nav("back", 0),
-                    NavActionCode::LockScreen => send_nav("lock", 3),
-                    NavActionCode::VolumeUp => {
-                        if matches!(android_jni_bridge::try_perform_nav_jni(4), Some(true)) {
-                            // Handled directly via AccessibilityService AudioManager JNI
-                        } else {
-                            let _ = self.call_android_agent_plugin(
-                                "adjustVolume",
-                                serde_json::json!({ "direction": 1 }),
-                            );
-                        }
+                KrpInputPacket::NavAction(nav) => {
+                    if !matches!(nav, NavActionCode::LockScreen)
+                        && self.android_screen_off.load(Ordering::Relaxed)
+                    {
+                        self.maybe_auto_wake_android_screen();
                     }
-                    NavActionCode::VolumeDown => {
-                        if matches!(android_jni_bridge::try_perform_nav_jni(5), Some(true)) {
-                            // Handled directly via AccessibilityService AudioManager JNI
-                        } else {
-                            let _ = self.call_android_agent_plugin(
-                                "adjustVolume",
-                                serde_json::json!({ "direction": -1 }),
-                            );
+                    match nav {
+                        NavActionCode::Home => send_nav("home", 1),
+                        NavActionCode::Recents => send_nav("recents", 2),
+                        NavActionCode::Back => send_nav("back", 0),
+                        NavActionCode::LockScreen => send_nav("lock", 3),
+                        NavActionCode::VolumeUp => {
+                            if matches!(android_jni_bridge::try_perform_nav_jni(4), Some(true)) {
+                                // Handled directly via AccessibilityService AudioManager JNI
+                            } else {
+                                let _ = self.call_android_agent_plugin(
+                                    "adjustVolume",
+                                    serde_json::json!({ "direction": 1 }),
+                                );
+                            }
                         }
-                    }
-                    NavActionCode::WakeScreen => {
-                        if matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
-                            // Handled directly via AccessibilityService PowerManager JNI
-                        } else {
-                            let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+                        NavActionCode::VolumeDown => {
+                            if matches!(android_jni_bridge::try_perform_nav_jni(5), Some(true)) {
+                                // Handled directly via AccessibilityService AudioManager JNI
+                            } else {
+                                let _ = self.call_android_agent_plugin(
+                                    "adjustVolume",
+                                    serde_json::json!({ "direction": -1 }),
+                                );
+                            }
                         }
+                        NavActionCode::WakeScreen => {
+                            if matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
+                                // Handled directly via AccessibilityService PowerManager JNI
+                            } else {
+                                let _ =
+                                    self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+                            }
+                        }
+                        NavActionCode::RotateScreen => {}
                     }
-                    NavActionCode::RotateScreen => {}
-                },
+                }
                 KrpInputPacket::TextCommit(text) => {
                     if let Ok(mut g) = self.clipboard.write() {
                         *g = text.clone();
@@ -8823,8 +9177,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     pressed,
                     ..
                 } if *pressed => match *usb_hid_usage {
-                    0x29 => send_nav("back", 0),
-                    0x4A => send_nav("home", 1),
+                    0x29 => {
+                        if self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
+                        send_nav("back", 0);
+                    }
+                    0x4A => {
+                        if self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
+                        send_nav("home", 1);
+                    }
                     _ => {}
                 },
                 KrpInputPacket::PointerMouse {
@@ -8849,10 +9213,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         .swap(right_down, Ordering::SeqCst);
                     if right_down {
                         if !prev_right_down {
+                            if self.android_screen_off.load(Ordering::Relaxed) {
+                                self.maybe_auto_wake_android_screen();
+                            }
                             send_nav("back", 0);
                         }
                     } else if (*buttons & 0x01) != 0 {
                         let phase = if prev_down { "move" } else { "down" };
+                        if phase == "down" && self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
                         if let Ok(mut m) = self.active_touch_slots.lock() {
                             m.insert(0, 99);
                         }
@@ -9104,11 +9474,32 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
         had_active
     }
+}
+
+pub(crate) fn safety_notice_severity_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "critical" | "high" | "block" => 2,
+        _ => 1,
+    }
+}
+
+fn should_dispatch_session_safety_notice(
+    active_session_count: usize,
+    prev_rank: u8,
+    incoming_rank: u8,
+    require_ack: bool,
+) -> bool {
+    if active_session_count == 0 {
+        return true;
+    }
+    !(incoming_rank <= prev_rank && (!require_ack || prev_rank >= 2))
 }
 
 pub fn register_desktop_host_backend(backend: &Arc<LocalAgentHostBackend>) {
@@ -9311,20 +9702,25 @@ mod android_jni_bridge {
         title: &str,
         body: &str,
         require_ack: bool,
+        allow_dont_remind: bool,
+        peer_key: &str,
     ) -> bool {
         with_bridge_env(|env, cls| {
             let j_level = env.new_string(level)?;
             let j_title = env.new_string(title)?;
             let j_body = env.new_string(body)?;
+            let j_peer_key = env.new_string(peer_key)?;
             env.call_static_method(
                 cls,
                 "showSessionSafetyNoticeFromNative",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;)V",
                 &[
                     JValue::Object(&j_level),
                     JValue::Object(&j_title),
                     JValue::Object(&j_body),
                     JValue::Bool(if require_ack { 1 } else { 0 }),
+                    JValue::Bool(if allow_dont_remind { 1 } else { 0 }),
+                    JValue::Object(&j_peer_key),
                 ],
             )?;
             Ok(())
@@ -11434,6 +11830,17 @@ fn resolve_host_file_path_with_env(
     Ok((fs_path, display, parent))
 }
 
+fn initial_controller_activity_kind(
+    is_desktop_host: bool,
+    screen_capture_granted: bool,
+) -> &'static str {
+    if is_desktop_host && !screen_capture_granted {
+        "terminal_only"
+    } else {
+        "stream_view"
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn handle_macos_screen_capture_denied(path: &str) {
     desktop_host::request_screen_capture_tcc_once();
@@ -11511,6 +11918,19 @@ fn build_missing_permissions_hint(
             (false, false) => None,
         },
         "linux" if !screen_ok || !input_ok => {
+            if crate::linux_service::is_linux_prelogin_service_mode() {
+                let mut missing = Vec::new();
+                if !screen_ok {
+                    missing.push("pre-login Root DRM waiting for active display scanout / DPMS wake");
+                }
+                if !input_ok {
+                    missing.push("pre-login /dev/uinput unavailable");
+                }
+                return Some(format!(
+                    "Linux pre-login service: {} (Remote Terminal & File Transfer remain available)",
+                    missing.join("; ")
+                ));
+            }
             let mut missing = Vec::new();
             if !screen_ok {
                 missing.push("screen capture inactive (authorize Wayland xdg-desktop-portal PipeWire, use X11 libX11, or install the optional isolated systemd Root DRM service)");
@@ -12038,6 +12458,7 @@ mod tests {
         if let Ok(mut list) = backend.active_controllers.write() {
             list.push(ActiveControllerSessionView {
                 session_id: "sess-1".into(),
+                client_device_id: None,
                 client_name: "Controller".into(),
                 client_platform: "windows".into(),
                 peer_addr: "127.0.0.1:50000".into(),
@@ -14330,6 +14751,45 @@ mod tests {
     }
 
     #[test]
+    fn android_auto_wake_throttles_across_video_and_keyframe_requests() {
+        let staging = temp_staging_dir("android-auto-wake-throttle");
+        let backend = LocalAgentHostBackend::new(
+            "android-wake-1".into(),
+            "MIUI Host".into(),
+            "android".into(),
+            staging.clone(),
+            Some("owner-wake".into()),
+        );
+        backend.shield_paused.store(false, Ordering::SeqCst);
+        backend.android_capturing.store(true, Ordering::Relaxed);
+
+        // Screen ON -> no auto-wake triggered
+        backend.android_screen_off.store(false, Ordering::Relaxed);
+        assert!(!backend.maybe_auto_wake_android_screen());
+        assert_eq!(backend.last_auto_wake_ms.load(Ordering::Relaxed), 0);
+
+        // Screen OFF -> request_h264_keyframe triggers auto-wake once, then throttles for 2,500ms
+        backend.android_screen_off.store(true, Ordering::Relaxed);
+        backend.request_h264_keyframe("display-0");
+        let first_wake_ms = backend.last_auto_wake_ms.load(Ordering::Relaxed);
+        assert!(first_wake_ms > 0);
+        assert!(!backend.maybe_auto_wake_android_screen());
+        assert_eq!(
+            backend.last_auto_wake_ms.load(Ordering::Relaxed),
+            first_wake_ms
+        );
+
+        // Rewinding last_auto_wake_ms by >= 2,500ms allows latest_video_frame(after_seq == 0) to wake again
+        backend
+            .last_auto_wake_ms
+            .store(first_wake_ms.saturating_sub(2_600), Ordering::Relaxed);
+        let _ = backend.latest_video_frame("display-0", 0);
+        assert!(backend.last_auto_wake_ms.load(Ordering::Relaxed) >= first_wake_ms);
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
     fn session_lock_on_disconnect_triggers_only_for_last_controller() {
         let dir = std::env::temp_dir().join(format!(
             "kuku-lock-on-disconnect-test-{}",
@@ -14616,6 +15076,85 @@ mod tests {
     }
 
     #[test]
+    fn host_video_encoder_preference_persists_and_syncs_runtime() {
+        use kuku_remote::win_enc::{HostVideoEncoderBackendPref, HostVideoEncoderPreference};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-win-enc-pref-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Legacy host_security.json omitting video_encoder_preference defaults safely.
+        let legacy: PersistedHostSecuritySettings =
+            serde_json::from_str("{}").expect("deserialize legacy security settings");
+        assert_eq!(legacy.video_encoder_preference, HostVideoEncoderPreference::default());
+        assert_eq!(
+            legacy.video_encoder_preference.backend,
+            HostVideoEncoderBackendPref::Auto
+        );
+        assert!(legacy.video_encoder_preference.fallback_on_failure);
+
+        let backend = LocalAgentHostBackend::new(
+            "host-enc-test".into(),
+            "Enc Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        let custom = HostVideoEncoderPreference {
+            backend: HostVideoEncoderBackendPref::Nvenc,
+            adapter_key: Some("  10de:1bb3:11d810de#0  ".into()),
+            fallback_on_failure: false,
+        };
+        let _win_enc_write_guard = WIN_ENCODER_PREF_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = backend
+            .set_video_encoder_preference(custom)
+            .expect("save pref");
+        assert_eq!(saved.adapter_key.as_deref(), Some("10de:1bb3:11d810de#0"));
+        assert_eq!(kuku_remote::win_enc::active_win_encoder_preference(), saved);
+        drop(_win_enc_write_guard);
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-enc-test".into(),
+            "Enc Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        assert_eq!(reloaded.video_encoder_preference(), saved);
+
+        let _win_enc_write_guard = WIN_ENCODER_PREF_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let restored = reloaded
+            .set_video_encoder_preference(HostVideoEncoderPreference::default())
+            .expect("restore pref");
+        assert_eq!(
+            kuku_remote::win_enc::active_win_encoder_preference(),
+            restored
+        );
+        drop(_win_enc_write_guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_local_upnp_defaults_to_true_and_preserves_explicit_opt_out() {
+        assert!(PersistedHostSecuritySettings::default().enable_local_upnp);
+
+        let unset: PersistedHostSecuritySettings =
+            serde_json::from_str("{}").expect("deserialize unset security settings");
+        assert!(unset.enable_local_upnp);
+
+        let opted_out: PersistedHostSecuritySettings =
+            serde_json::from_str(r#"{"enable_local_upnp": false}"#)
+                .expect("deserialize explicit upnp opt-out");
+        assert!(!opted_out.enable_local_upnp);
+    }
+
+    #[test]
     fn evict_sessions_for_host_power_updates_kick_notice_without_pausing_shield() {
         let dir = std::env::temp_dir().join(format!(
             "kuku-power-evict-test-{}-{}",
@@ -14722,6 +15261,7 @@ mod tests {
             .unwrap()
             .push(ActiveControllerSessionView {
                 session_id: "sess-2".into(),
+                client_device_id: None,
                 client_name: "Controller 2".into(),
                 client_platform: "linux".into(),
                 peer_addr: "127.0.0.1:0".into(),
@@ -14734,5 +15274,309 @@ mod tests {
             });
         assert!(!backend.is_still_empty_for_gen(gen1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_token_tolerates_lan_client_id_mismatch_when_pubkey_matches_and_does_not_burn_on_wrong_pubkey() {
+        let dir = std::env::temp_dir().join(format!("kuku-handoff-tok-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-tok-test".into(),
+            "TestHost".into(),
+            "linux".into(),
+            dir.join("staging"),
+            None,
+        );
+        let tok = "tok_test_abc123";
+        let now = now_epoch_ms();
+        {
+            let mut armed = backend.armed_handoff_tokens.lock().unwrap();
+            armed.push(ArmedHandoffLease {
+                handoff_token: tok.to_owned(),
+                session_id: "sess-1".to_owned(),
+                client_id: "random-uuid-session-1".to_owned(),
+                controller_pubkey_hex: Some("aa".repeat(32)),
+                account_user_id: None,
+                monitor_id: String::new(),
+                stream_quality: None,
+                max_fps: None,
+                cursor_capture: None,
+                issued_at_ms: now,
+                expires_at_ms: now + 60_000,
+            });
+        }
+        // Wrong pubkey must fail AND must NOT burn the token.
+        let wrong_pk = "bb".repeat(32);
+        let upper_pk = "AA".repeat(32);
+        let lower_pk = "aa".repeat(32);
+        assert!(!backend.verify_and_consume_handoff_token(
+            tok,
+            Some(wrong_pk.as_str()),
+            "stable-device-id",
+        ));
+        assert_eq!(backend.armed_handoff_tokens.lock().unwrap().len(), 1);
+        // Matching Ed25519 pubkey succeeds even when client_id switched from random UUID -> device_id.
+        assert!(backend.verify_and_consume_handoff_token(
+            tok,
+            Some(upper_pk.as_str()),
+            "stable-device-id",
+        ));
+        // Consumed after valid use (single-use replay rejected).
+        assert_eq!(backend.armed_handoff_tokens.lock().unwrap().len(), 0);
+        assert!(!backend.verify_and_consume_handoff_token(
+            tok,
+            Some(lower_pk.as_str()),
+            "stable-device-id",
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_controller_activity_kind_uses_terminal_only_when_desktop_screen_capture_ungranted() {
+        assert_eq!(initial_controller_activity_kind(true, false), "terminal_only");
+        assert_eq!(initial_controller_activity_kind(true, true), "stream_view");
+        assert_eq!(initial_controller_activity_kind(false, false), "stream_view");
+        assert_eq!(initial_controller_activity_kind(false, true), "stream_view");
+    }
+
+    #[test]
+    fn safety_notice_severity_rank_and_dispatch_decision_matrix() {
+        assert_eq!(safety_notice_severity_rank("critical"), 2);
+        assert_eq!(safety_notice_severity_rank("HIGH"), 2);
+        assert_eq!(safety_notice_severity_rank(" block "), 2);
+        assert_eq!(safety_notice_severity_rank("warning"), 1);
+        assert_eq!(safety_notice_severity_rank("info"), 1);
+        assert_eq!(safety_notice_severity_rank(""), 1);
+
+        // Pre-connect (active_session_count == 0) always dispatches.
+        assert!(should_dispatch_session_safety_notice(0, 0, 1, false));
+        assert!(should_dispatch_session_safety_notice(0, 2, 1, false));
+
+        // Active session: same/lower rank suppressed unless non-critical escalates to require_ack.
+        assert!(should_dispatch_session_safety_notice(1, 0, 1, false));
+        assert!(!should_dispatch_session_safety_notice(1, 1, 1, false));
+        assert!(should_dispatch_session_safety_notice(1, 1, 1, true));
+        assert!(should_dispatch_session_safety_notice(1, 1, 2, true));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 2, true));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 1, false));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 1, true));
+    }
+
+    #[test]
+    fn session_safety_notice_dedup_lifecycle_across_connect_escalation_and_disconnect() {
+        use kuku_remote::server::{RemoteHostBackend, SessionSafetyNotice};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-safety-notice-dedup-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-safety-test".into(),
+            "Safety Host".into(),
+            "android".into(),
+            dir.join("staging"),
+            None,
+        );
+
+        let warn_notice = SessionSafetyNotice {
+            level: "warning".into(),
+            code: "risk_warn".into(),
+            title: "安全提醒".into(),
+            body: "请确认对方身份".into(),
+            require_ack: false,
+            allow_dont_remind: false,
+            peer_key: String::new(),
+        };
+        let high_notice = SessionSafetyNotice {
+            level: "high".into(),
+            code: "cross_border_mobile_control".into(),
+            title: "高风险远控提醒".into(),
+            body: "检测到高风险跨区控制".into(),
+            require_ack: true,
+            allow_dont_remind: true,
+            peer_key: "u1:ctrl-1".into(),
+        };
+
+        // 1. Pre-connect RelayOpen delivers warning while active_controllers == 0:
+        //    dispatched and records rank = 1.
+        assert!(backend.check_and_record_session_safety_notice(&warn_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            1
+        );
+
+        // 2. 100ms later, KRP Hello completes -> on_controller_connected does NOT reset rank.
+        backend.on_controller_connected("sess-1", "Controller A", "windows", "1.2.3.4:443", true);
+        assert_eq!(backend.active_controller_count(), 1);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            1
+        );
+
+        // 3. Background PunchHoleOffer repeats warning 30s / 5m later -> suppressed!
+        assert!(!backend.check_and_record_session_safety_notice(&warn_notice));
+
+        // 4. Severity escalates warning (1) -> high (2) -> dispatched and latches rank = 2.
+        assert!(backend.check_and_record_session_safety_notice(&high_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+
+        // 5. Subsequent high (2, require_ack=true) or warning (1) repeats in same session -> suppressed!
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+        assert!(!backend.check_and_record_session_safety_notice(&warn_notice));
+
+        // 6. Second concurrent controller connects; first disconnects -> still 1 active, rank stays 2.
+        backend.on_controller_connected("sess-2", "Controller B", "macos", "1.2.3.5:443", true);
+        backend.on_controller_disconnected("sess-1");
+        assert_eq!(backend.active_controller_count(), 1);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+
+        // 7. Last controller disconnects -> resets rank to 0 so the next separate session reminds again.
+        backend.on_controller_disconnected("sess-2");
+        assert_eq!(backend.active_controller_count(), 0);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            0
+        );
+        assert!(backend.check_and_record_session_safety_notice(&high_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+
+        // 8. Emergency disconnect also resets rank to 0.
+        backend.on_controller_connected("sess-3", "Controller C", "android", "1.2.3.6:443", true);
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+        backend.disconnect_active_controllers("user_disconnect");
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_security_json_backward_compat_defaults_and_wol_readiness_gates() {
+        let minimal: PersistedHostSecuritySettings = serde_json::from_str("{}").unwrap();
+        assert!(minimal.dynamic_token_enabled);
+        assert!(minimal.manual_approval_enabled);
+        assert!(!minimal.require_verify_for_same_account);
+        assert!(!minimal.allow_guest_power_control);
+        assert!(!minimal.mcp_allowed);
+        assert!(!minimal.allow_mic_uplink);
+        assert_eq!(minimal.host_totp_mode, kuku_proto::HostTotpMode::Off);
+        assert!(!minimal.require_totp_for_trusted);
+        assert!(!minimal.require_totp_even_with_piv);
+        assert!(!minimal.require_totp_for_same_account);
+        assert!(minimal.allow_host_hybrid_gfx);
+        assert!(minimal.sensitive_app_privacy_shield);
+        assert_eq!(
+            minimal.video_encoder_preference,
+            kuku_remote::win_enc::HostVideoEncoderPreference::default()
+        );
+
+        assert_eq!(
+            normalize_host_filesystem_scope("user_home", "windows"),
+            "user_home"
+        );
+        assert_eq!(
+            normalize_host_filesystem_scope("sandbox_shared", "macos"),
+            "sandbox_shared"
+        );
+        assert_eq!(
+            normalize_host_filesystem_scope("unknown_value", "android"),
+            "sandbox_shared"
+        );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert_eq!(
+            normalize_host_filesystem_scope("", "linux"),
+            "full_filesystem"
+        );
+
+        let mut custom = PersistedHostSecuritySettings {
+            filesystem_scope: "user_home".to_owned(),
+            filesystem_scope_explicit: true,
+            allow_mic_uplink: true,
+            host_totp_mode: kuku_proto::HostTotpMode::PasswordAndTotp,
+            require_totp_for_trusted: true,
+            allow_host_hybrid_gfx: false,
+            video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference {
+                backend: kuku_remote::win_enc::HostVideoEncoderBackendPref::Nvenc,
+                adapter_key: Some("10de:2684:00000000#0".to_owned()),
+                fallback_on_failure: true,
+            },
+            wol_enabled: true,
+            wol_selected_macs: vec!["aa-bb-cc-dd-ee-01".to_owned()],
+            wol_broadcast_addrs: vec!["192.168.1.255".to_owned()],
+            wol_bios_confirmed: true,
+            wol_verified_at_ms: 1_700_000_000_000,
+            wol_verified_macs: vec!["AA:BB:CC:DD:EE:01".to_owned()],
+            wol_verified_os_ready: true,
+            ..PersistedHostSecuritySettings::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: PersistedHostSecuritySettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.filesystem_scope, "user_home");
+        assert!(decoded.filesystem_scope_explicit);
+        assert!(decoded.allow_mic_uplink);
+        assert_eq!(decoded.host_totp_mode, kuku_proto::HostTotpMode::PasswordAndTotp);
+        assert!(decoded.require_totp_for_trusted);
+        assert!(!decoded.allow_host_hybrid_gfx);
+        assert_eq!(
+            decoded.video_encoder_preference.adapter_key.as_deref(),
+            Some("10de:2684:00000000#0")
+        );
+
+        let wol_ready = HostWolConfigState::from_persisted(&decoded);
+        assert_eq!(
+            wol_ready.registration_tuple(),
+            (
+                true,
+                vec!["AA:BB:CC:DD:EE:01".to_owned()],
+                vec!["192.168.1.255".to_owned()],
+            )
+        );
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&[], true)
+                    .unwrap_err()
+                    .contains("wol_macs_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:99".to_owned()], true)
+                    .unwrap_err()
+                    .contains("wol_verification_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:01".to_owned()], false)
+                    .unwrap_err()
+                    .contains("wol_bios_confirm_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:01".to_owned()], true)
+                    .is_ok()
+            );
+        }
+
+        // Changing selected MACs without re-verifying must disarm WoL registration.
+        custom.wol_selected_macs = vec!["AA:BB:CC:DD:EE:02".to_owned()];
+        let wol_mismatch = HostWolConfigState::from_persisted(&custom);
+        assert!(!wol_mismatch.enabled);
+        assert_eq!(wol_mismatch.registration_tuple(), (false, Vec::new(), Vec::new()));
     }
 }

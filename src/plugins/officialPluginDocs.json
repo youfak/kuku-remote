@@ -1,0 +1,698 @@
+{
+  "kuku.app-launcher": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Browse, pin, and launch applications directly on connected remote hosts with cached icons and quick shortcuts.",
+        "zh-CN": "浏览、固定并一键启动远端主机应用，支持图标缓存与快捷启动入口。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable App Launcher in Plugin Center.\n2. Open the Apps workspace tab or use the device action button.\n3. Click any app tile to launch it on the selected host.",
+            "zh-CN": "1. 在插件中心启用应用启动器。\n2. 打开应用工作台标签或点击设备操作按钮。\n3. 点击任意应用图标即可在目标主机启动。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Icon caches are refreshed automatically on demand and stored locally per device. Disable auto-refresh in plugin settings on slow narrowband links.",
+            "zh-CN": "图标缓存按需在本地按设备存储。窄带网络下可在插件设置中调整缓存与刷新选项。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, device.list:read, krp.ext:send.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, device.list:read, krp.ext:send。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Extracted full Remote App Launcher grid, orientation selector, shortcut/WebClip actions, APK inspector/installer bar, and 10-locale bundles into standalone sandbox plugin (ABI 1.6.0).",
+              "zh-CN": "将完整远程应用启动器图标网格、横竖屏方向选择、桌面快捷方式/WebClip、APK 解析安装栏及 10 国语言包完全拆分为独立 隔离沙箱插件（ABI 1.6.0）。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with standalone ABI v1.3 UI, app launcher workspace, and icon sync.",
+              "zh-CN": "官方插件首个正式版本，提供独立 ABI v1.3 界面、应用工作台与图标同步。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.folder-mapping": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Map local directories to remote device paths and perform on-demand diff sync in bidirectional, push, pull, or read-only mirror mode.",
+        "zh-CN": "将本地目录映射至远端路径，支持双向、推送、拉取与只读镜像四种按需差异同步模式。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Folder Mapping & Sync in Plugin Center.\n2. Click Folder Sync on a device card or open its workspace tab.\n3. Pick local/remote paths, direction, and exclude patterns, then preview the diff plan before syncing.",
+            "zh-CN": "1. 在插件中心启用文件夹映射与同步。\n2. 在设备卡片或工作台打开映射面板。\n3. 选择本地/远端路径、同步方向与忽略规则，预览差异后再执行同步。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Keep Protect Read-only Mirror Targets enabled to prevent accidental overwrites. Default excludes skip .git, node_modules, .DS_Store, and *.tmp.",
+            "zh-CN": "建议保持“保护只读镜像目标”开启以防误覆盖。默认忽略 .git、node_modules、.DS_Store 与 *.tmp。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, device.list:read, fs.scoped:readwrite, krp.ext:send.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, device.list:read, fs.scoped:readwrite, krp.ext:send。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Extracted full Folder Mapping diff planner, glob exclude engine, 4-mode sync executor, and 10-locale bundles into standalone sandbox plugin (ABI 1.6.0).",
+              "zh-CN": "将完整文件夹映射差异规划器、Glob 忽略引擎、四模式同步执行器及 10 国语言包完全拆分为独立 隔离沙箱插件（ABI 1.6.0）。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with diff planner, exclude rules, and standalone ABI v1.3 UI.",
+              "zh-CN": "官方插件首个正式版本，提供差异规划器、忽略规则与独立 ABI v1.3 界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.mcp-gateway": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Expose a guarded local MCP gateway so approved AI agents can inspect devices and invoke safe automation tools without SSH.",
+        "zh-CN": "提供受控的本地 MCP 网关，允许授权 AI Agent 在免 SSH 情况下安全查询设备与调用自动化工具。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable AI MCP Gateway on a desktop host.\n2. Configure the listen port (default 17580) and allowed tool scopes in Settings.\n3. Connect your MCP client to the local endpoint with your issued token.",
+            "zh-CN": "1. 在桌面端启用 AI MCP 网关。\n2. 在设置中配置监听端口（默认 17580）与工具权限范围。\n3. 使用签发的令牌连接本地 MCP 客户端。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "This plugin only runs on desktop hosts and is disabled by default on mobile and web clients.",
+            "zh-CN": "此插件仅支持桌面端主机运行，移动端与网页端默认不可用。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Upgraded AI MCP Gateway to standalone v1.1.0 sandbox console with Claude Desktop & Cursor MCP JSON config generator and 10-locale bundles (ABI 1.6.0).",
+              "zh-CN": "将 AI MCP 控制网关升级为独立 v1.1.0 沙箱控制台，内置 Claude Desktop 与 Cursor MCP 配置生成器及 10 国语言包（ABI 1.6.0）。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with standalone MCP gateway configuration panel.",
+              "zh-CN": "官方插件首个正式版本，提供独立 MCP 网关配置面板。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.piv-security": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Authenticate and unlock E2EE portable vaults using hardware PIV smart cards or security keys (slots 9A/9D/9C).",
+        "zh-CN": "支持通过硬件 PIV 智能卡或安全密钥（槽位 9A/9D/9C）进行身份验证与便携版端到端密钥解锁。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Hardware PIV Security Key in Plugin Center.\n2. Insert your PIV-compatible token and open Settings.\n3. Verify slot detection and choose piv_or_passphrase or hardware_only protection mode.",
+            "zh-CN": "1. 在插件中心启用硬件 PIV 安全密钥插件。\n2. 插入兼容 PIV 的安全密钥并打开设置。\n3. 检测槽位后可选择双模或纯硬件解锁策略。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Keep a backup key or passphrase when using piv_or_passphrase mode to avoid permanent lockout.",
+            "zh-CN": "建议保留备用密钥或口令，避免硬件丢失导致无法解密配置。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Upgraded Hardware PIV Security Key plugin to zero-PIN v1.1.0 smart-card status & lock-on-removal policy console with 10-locale bundles (ABI 1.6.0).",
+              "zh-CN": "将 PIV 硬件安全密钥插件升级为零 PIN 泄露的独立 v1.1.0 智能卡状态与拔卡锁定策略面板，支持 10 国语言包（ABI 1.6.0）。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with hardware PIV status and slot policy UI.",
+              "zh-CN": "官方插件首个正式版本，提供硬件 PIV 状态检测与槽位策略界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.port-mapping": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Forward TCP ports and spin up local SOCKS5 tunnels over the encrypted KuKu session without opening firewall ports.",
+        "zh-CN": "基于加密 KuKu 会话建立 TCP 端口映射与本地 SOCKS5 代理隧道，无需暴露公网端口。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Port Mapping & SOCKS5 in Plugin Center.\n2. Click Port Mapping on a device card to add local/remote port rules.\n3. Toggle rules on or enable auto-reconnect to restore tunnels automatically.",
+            "zh-CN": "1. 在插件中心启用端口映射与 SOCKS5 插件。\n2. 在设备卡片点击端口映射添加转发规则。\n3. 启用规则或开启自动重连即可自动恢复隧道。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Desktop and mobile clients support port mapping rules; web runtime is excluded due to browser socket limits.",
+            "zh-CN": "桌面端与移动端支持端口映射，网页端受浏览器限制不支持本地端口监听。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read, krp.ext:send, ui.workspace.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read, krp.ext:send, ui.workspace。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Extracted full TCP & SOCKS5 Port Mapping console, 9 service presets, target probing, free-port picker, ephemeral tunnel manager, and 10-locale bundles into standalone sandbox plugin (ABI 1.6.0).",
+              "zh-CN": "将完整 TCP 与 SOCKS5 端口映射控制台、9 类服务预设模板、目标探测、空闲端口分配、临时隧道管理及 10 国语言包完全拆分为独立 隔离沙箱插件（ABI 1.6.0）。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with TCP/SOCKS5 rule UI and auto-reconnect option.",
+              "zh-CN": "官方插件首个正式版本，提供 TCP/SOCKS5 规则界面与自动重连选项。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.screen-wall": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Monitor multiple remote hosts and screens simultaneously in a configurable bento grid wall with custom folders, incremental dHash thumbnails, and one-click session jumps.",
+        "zh-CN": "在可定制的网格屏幕墙中同时监控多台远程主机画面，支持自定义文件夹分组、增量缩略图刷新与一键进入远控/终端/文件传输。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Multi-Screen Wall in Plugin Center.\n2. Open the Screen Wall workspace tab.\n3. Pin favorite devices, organize them into custom folders, adjust grid layout, and double-click any live tile to jump into full control.",
+            "zh-CN": "1. 在插件中心启用多机屏幕墙插件。\n2. 打开屏幕墙工作台标签。\n3. 置顶常用设备并创建自定义文件夹分类，调整网格列数，双击任意在线画面即可进入全屏控制。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "The plugin polls changed thumbnails using perceptual dHash diffing with bounded concurrency (4). Lowering refresh cadence or switching to All vs. folder view reduces bandwidth when monitoring many hosts.",
+            "zh-CN": "插件使用 dHash 感知哈希增量刷新缩略图并限制最大并发数（4），降低刷新频率或按文件夹分组查看可显著节省带宽。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, device.list:read, session.lifecycle:read, session.frame:snapshot, krp.ext:send.\nThis reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, device.list:read, session.lifecycle:read, session.frame:snapshot, krp.ext:send。\n本参考插件运行在 KuKu 零同源隔离沙箱与严格 CSP 中，可独立通过 .kpk 插件包更新升级。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Extracted full Screen Wall workspace into standalone Tier-2 sandbox plugin (ABI 1.5.0) with custom folders, dHash incremental live thumbnails, batch AMOLED blackout, VM lifecycle controls, fullscreen toggle, and 10-locale translations.",
+              "zh-CN": "将完整屏幕墙工作台完全拆分为独立 Tier-2 隔离沙箱插件（ABI 1.5.0），完整支持自定义文件夹、dHash 增量缩略图、AMOLED 批量熄屏、虚拟机开关机、全屏切换及 10 国语言包。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with multi-host grid layout and quick jump.",
+              "zh-CN": "官方插件首个正式版本，提供多主机网格布局与快速切换控制。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.terminal": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Open zero-SSH remote PTY shells across Windows, macOS, and Linux hosts with optional SSH fallback and customizable fonts.",
+        "zh-CN": "免 SSH 打开跨平台远程终端（Windows/macOS/Linux），支持 SSH 回退与字体设置。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Remote Terminal & SSH in Plugin Center.\n2. Open the Terminal workspace tab or click Terminal on any device card.\n3. Configure font size and preferred default shell inside plugin settings.",
+            "zh-CN": "1. 在插件中心启用远程终端与 SSH 插件。\n2. 打开终端工作台或在设备卡片点击终端入口。\n3. 可在插件设置中调整字号与默认 Shell。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Runs as a core-compatible Store-bundled plugin using declared session and extension scopes only.",
+            "zh-CN": "已适配商店合规要求，仅使用声明的会话与扩展消息权限。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.toolbar, ui.workspace, device.list:read, krp.ext:send.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.toolbar, ui.workspace, device.list:read, krp.ext:send。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Upgraded Remote Terminal & SSH plugin to standalone v1.1.0 sandbox launcher & host policy console (ABI 1.6.0) with 10-locale bundles.",
+              "zh-CN": "将远程终端与 SSH 插件升级为独立 v1.1.0 沙箱启动器与被控策略面板（ABI 1.6.0），内置 10 国语言包。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with PTY terminal launcher and shell preferences.",
+              "zh-CN": "官方插件首个正式版本，提供 PTY 终端启动器与 Shell 偏好设置。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.vm-kukuvm": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "es",
+        "de",
+        "pt-BR",
+        "ru",
+        "ko",
+        "fr"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Discover, inspect, and launch KuKuVM Android virtual machines and compatible emulators directly inside the device list.",
+        "zh-CN": "在设备列表中发现、查看并快速管理 KuKuVM Android 虚拟机及其他兼容模拟器实例。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable KuKuVM & Emulator Support in Plugin Center.\n2. Local and remote emulator groups will appear automatically in your device list.\n3. Use the device action menu to start, stop, or connect to individual VM instances.",
+            "zh-CN": "1. 在插件中心启用 KuKuVM 与模拟器支持插件。\n2. 设备列表中将自动展示虚拟机分组。\n3. 可通过设备操作菜单启停或直连单个实例。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Uses the extensible emulator provider registry so additional emulator integrations can be added cleanly.",
+            "zh-CN": "基于可扩展模拟器 Provider 注册表构建，便于后续接入更多模拟器。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read, krp.ext:send, ui.workspace, session.lifecycle:read.\nThis open-source reference plugin runs inside KuKu's zero-same-origin sandbox iframe with strict CSP (ABI 1.6.0) and can be updated independently via .kpk packages.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read, krp.ext:send, ui.workspace, session.lifecycle:read。\n本 开源示范沙箱插件运行在 KuKu 零同源隔离沙箱与严格 CSP（ABI 1.6.0）中，支持通过 .kpk 插件包独立热更新。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.1.0",
+        "date": "2026-12-25",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Extracted KuKuVM & EmulatorProvider manager, live VM instance start/stop/connect controls, and 10-locale bundles into standalone sandbox plugin (ABI 1.6.0).",
+              "zh-CN": "将 KuKuVM 与模拟器 Provider 管理器、虚拟机实例在线启停/直连控制及 10 国语言包完全拆分为独立 隔离沙箱插件（ABI 1.6.0）。"
+            }
+          }
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with emulator provider integration UI.",
+              "zh-CN": "官方插件首个正式版本，提供模拟器 Provider 集成管理界面。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

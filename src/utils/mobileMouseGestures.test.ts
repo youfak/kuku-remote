@@ -45,7 +45,7 @@ g.window = {
 
 function advanceTimersTo(targetMs: number) {
   nowMock = targetMs;
-  for (const [id, entry] of [...timers.entries()]) {
+  for (const [id, entry] of Array.from(timers.entries())) {
     if (entry.at <= targetMs) {
       timers.delete(id);
       entry.fn();
@@ -75,7 +75,31 @@ function makeHarness(
   const offsetCalls: Array<{ dx: number; dy: number; dt?: number; velocityPxPerMs?: number }> = [];
   const wheels: Array<{ dx: number; dy: number; phase?: string }> = [];
   const feedbacks: Array<string | null> = [];
-  const surface = {
+  const surface: {
+    mode: "touch" | "trackpad";
+    longPressAction?: "right_click" | "drag";
+    enableLeftClick?: boolean;
+    enableRightClick?: boolean;
+    enableWheel?: boolean;
+    rightLongPressMs?: number;
+    disableBuiltinLongPress?: boolean;
+    readOnly: boolean;
+    mainButton: number;
+    shortSide: number;
+    held: () => number;
+    cursor: () => { x: number; y: number };
+    project: (p: { x: number; y: number }) => { x: number; y: number };
+    offset: (dx: number, dy: number, dt?: number, velocityPxPerMs?: number) => { x: number; y: number };
+    pointer: (p: { x: number; y: number }, buttons: number, dragging: boolean) => void;
+    wheel: (dx: number, dy: number, phase?: string) => void;
+    canPan: boolean;
+    pan: () => void;
+    pinch: () => void;
+    reveal: () => void;
+    commit: () => void;
+    feedback: (s: "drag" | "scroll" | "right" | null) => void;
+    beforeRightClick: () => void;
+  } = {
     mode,
     longPressAction,
     readOnly: false,
@@ -154,6 +178,39 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
     assert.ok(events.some((e) => e.buttons === 1 && e.dragging));
 
     gestures.handle("up", { id: 2, x: 360, y: 310, time: 230 }, surface);
+    assert.equal(events[events.length - 1]?.buttons, 0);
+  });
+
+  it("keeps double-tap-and-drag anchored on narrow resize borders without pre-drag drift", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, events } = makeHarness("trackpad", "right_click");
+
+    gestures.handle("down", { id: 1, x: 300, y: 300, time: 0 }, surface);
+    gestures.handle("up", { id: 1, x: 300, y: 300, time: 40 }, surface);
+    advanceTimersTo(130);
+    const afterTapCount = events.length;
+    const tapPoint = events[0] ? { x: events[0].x, y: events[0].y } : undefined;
+    assert.ok(tapPoint);
+
+    // Small initial movement on Tap #2 (inside slop): must NOT emit buttons=0 hover drift
+    gestures.handle("down", { id: 2, x: 300, y: 300, time: 140 }, surface);
+    gestures.handle("move", { id: 2, x: 306, y: 300, time: 155 }, surface);
+    const midEvents = events.slice(afterTapCount);
+    assert.equal(
+      midEvents.some((e) => e.buttons === 0),
+      false,
+      "double-tap-and-drag must not drift cursor with buttons=0 before drag starts"
+    );
+
+    // Crossing halfSlop starts drag anchored at the exact Tap #1 point
+    gestures.handle("move", { id: 2, x: 312, y: 300, time: 170 }, surface);
+    const dragStart = events.slice(afterTapCount).find((e) => e.buttons === 1 && e.dragging);
+    assert.ok(dragStart, "drag must begin after moving past halfSlop");
+    assert.deepEqual({ x: dragStart.x, y: dragStart.y }, tapPoint);
+
+    gestures.handle("up", { id: 2, x: 340, y: 300, time: 220 }, surface);
     assert.equal(events[events.length - 1]?.buttons, 0);
   });
 
@@ -401,5 +458,88 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
       });
       assert.deepEqual(linear, computeTrackpadDelta(6, 0, 1000, 500, 1, 1));
     }
+  });
+
+  it("honors ABI v1.4 input.policy (enableLeftClick, enableRightClick, enableWheel, rightLongPressMs, disableBuiltinLongPress)", () => {
+    // 1. Disabling left/right clicks suppresses tap clicks while keeping wheel enabled
+    const g1 = new MobileMouseGestures();
+    const h1 = makeHarness("trackpad", "right_click");
+    h1.surface.enableLeftClick = false;
+    h1.surface.enableRightClick = false;
+    h1.surface.enableWheel = true;
+    g1.handle("down", { id: 1, x: 100, y: 100, time: 0 }, h1.surface);
+    g1.handle("up", { id: 1, x: 100, y: 100, time: 80 }, h1.surface);
+    assert.equal(h1.events.filter((p) => p.buttons !== 0).length, 0);
+
+    // 2. Two-finger scroll still emits wheel events
+    g1.handle("down", { id: 1, x: 100, y: 100, time: 200 }, h1.surface);
+    g1.handle("down", { id: 2, x: 140, y: 100, time: 210 }, h1.surface);
+    g1.handle("move", { id: 1, x: 100, y: 140, time: 250 }, h1.surface);
+    g1.handle("move", { id: 2, x: 140, y: 140, time: 250 }, h1.surface);
+    assert.ok(h1.wheels.length > 0);
+    g1.cancel();
+
+    // 3. disableBuiltinLongPress prevents automatic right-click after 500ms
+    const baseTime = nowMock;
+    const g2 = new MobileMouseGestures();
+    const h2 = makeHarness("trackpad", "right_click");
+    h2.surface.disableBuiltinLongPress = true;
+    g2.handle("down", { id: 1, x: 100, y: 100, time: baseTime }, h2.surface);
+    advanceTimersTo(baseTime + 500);
+    assert.equal(h2.events.filter((p) => p.buttons === 2).length, 0);
+    g2.cancel();
+
+    // 4. Custom rightLongPressMs=220 triggers at 220ms (before default 380ms)
+    const t3 = nowMock;
+    const g3 = new MobileMouseGestures();
+    const h3 = makeHarness("trackpad", "right_click");
+    h3.surface.rightLongPressMs = 220;
+    g3.handle("down", { id: 1, x: 100, y: 100, time: t3 }, h3.surface);
+    advanceTimersTo(t3 + 180);
+    assert.equal(h3.events.filter((p) => p.buttons === 2).length, 0);
+    advanceTimersTo(t3 + 230);
+    assert.ok(h3.events.some((p) => p.buttons === 2));
+    g3.cancel();
+  });
+
+  it("flushes in-flight tap pulse before double-tap drag starts within 40ms (#95)", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, events } = makeHarness("touch", "right_click");
+    // Tap 1: press & lift at t=100..120 (arms 40ms click pulseTimer).
+    nowMock = 100;
+    gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+    nowMock = 120;
+    gestures.handle("up", { id: 1, x: 200, y: 200, time: 120 }, surface);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].buttons, 1);
+    assert.equal(events[0].dragging, false);
+
+    // Tap 2 starts 15ms later (< CLICK_HOLD_MS=40ms) and drags past halfSlop, then continues moving.
+    nowMock = 135;
+    gestures.handle("down", { id: 2, x: 201, y: 200, time: 135 }, surface);
+    nowMock = 145;
+    gestures.handle("move", { id: 2, x: 225, y: 200, time: 145 }, surface);
+    nowMock = 152;
+    gestures.handle("move", { id: 2, x: 245, y: 200, time: 152 }, surface);
+    // Expected order: [0] Tap 1 click pulse, [1] flushed Tap 1 release (buttons=0),
+    //                 [2] drag press (buttons=1, dragging=true), [3] drag move (buttons=1, dragging=true).
+    assert.ok(events.length >= 4, `expected >= 4 pointer events, got ${events.length}`);
+    assert.equal(events[1].buttons, 0);
+    assert.equal(events[1].dragging, false);
+    assert.equal(events[2].buttons, 1);
+    assert.equal(events[2].dragging, true);
+    assert.equal(events[3].buttons, 1);
+    assert.equal(events[3].dragging, true);
+
+    // Firing timers past CLICK_HOLD_MS MUST NOT release the active drag.
+    advanceTimersTo(200);
+    assert.equal(gestures.buttons, 1);
+    assert.equal(events[events.length - 1].buttons, 1);
+    assert.equal(events[events.length - 1].dragging, true);
+
+    gestures.handle("up", { id: 2, x: 225, y: 200, time: 210 }, surface);
+    assert.equal(gestures.buttons, 0);
   });
 });

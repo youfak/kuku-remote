@@ -491,6 +491,36 @@ pub fn host_guard_title(locale: AppLocale) -> &'static str {
     }
 }
 
+pub fn guard_banner_toggle_show(locale: AppLocale) -> &'static str {
+    match locale {
+        AppLocale::En => "Show Floating Security Pill",
+        AppLocale::ZhCn => "显示远控悬浮提示",
+        AppLocale::ZhTw => "顯示遠控懸浮提示",
+        AppLocale::Ja => "リモート操作のフローティング表示を再表示",
+        AppLocale::Es => "Mostrar aviso flotante",
+        AppLocale::De => "Schwebenden Hinweis zeigen",
+        AppLocale::PtBr => "Mostrar aviso flutuante",
+        AppLocale::Ru => "Показать плавающую панель",
+        AppLocale::Ko => "원격 플로팅 알림 표시",
+        AppLocale::Fr => "Afficher la bannière flottante",
+    }
+}
+
+pub fn guard_banner_toggle_hide(locale: AppLocale) -> &'static str {
+    match locale {
+        AppLocale::En => "Hide Floating Security Pill",
+        AppLocale::ZhCn => "隐藏远控悬浮提示",
+        AppLocale::ZhTw => "隱藏遠控懸浮提示",
+        AppLocale::Ja => "リモート操作のフローティング表示を隠す",
+        AppLocale::Es => "Ocultar aviso flotante",
+        AppLocale::De => "Schwebenden Hinweis ausblenden",
+        AppLocale::PtBr => "Ocultar aviso flutuante",
+        AppLocale::Ru => "Скрыть плавающую панель",
+        AppLocale::Ko => "원격 플로팅 알림 숨기기",
+        AppLocale::Fr => "Masquer la bannière flottante",
+    }
+}
+
 pub fn crash_window_title(locale: AppLocale) -> &'static str {
     match locale {
         AppLocale::En => "KuKu Remote Crash Diagnostics",

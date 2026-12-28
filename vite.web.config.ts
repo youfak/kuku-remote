@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
+import { kukuBundledOfficialPluginsPlugin } from "./scripts/bundledOfficialPluginsVite";
 
 const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VERSION_PATH = [
@@ -16,6 +17,31 @@ const VERSION_RAW = VERSION_PATH
   : "0.1.8.0057";
 const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
 const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
+const rawBundleProfile = (process.env.KUKU_BUNDLE_PROFILE ?? "minimal").trim().toLowerCase();
+const bundleProfile =
+  rawBundleProfile === "store" || rawBundleProfile === "offline-full"
+    ? rawBundleProfile
+    : "minimal";
+const isStoreChannel = bundleProfile === "store";
+
+function readBundledPluginIds(profile: string): string[] | null {
+  try {
+    const metaPath = path.join(HERE_DIR, "src", "plugins", ".generated-bundled-plugins.json");
+    if (!fs.existsSync(metaPath)) return null;
+    const doc = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+      profile?: string;
+      bundledIds?: unknown;
+    };
+    if (doc.profile === profile && Array.isArray(doc.bundledIds)) {
+      return doc.bundledIds.filter((id): id is string => typeof id === "string");
+    }
+  } catch {
+    // Fallback to static profile catalog when generated metadata is absent.
+  }
+  return null;
+}
+
+const bundledPluginIds = readBundledPluginIds(bundleProfile);
 
 function kukuWebRemotePlugin(): Plugin {
   return {
@@ -58,9 +84,22 @@ export default defineConfig({
   define: {
     __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
     __KUKU_WEB_BUILD_VERSION__: JSON.stringify(VERSION_RAW),
+    __KUKU_BUNDLE_PROFILE__: JSON.stringify(bundleProfile),
+    __KUKU_STORE_CHANNEL__: JSON.stringify(isStoreChannel),
+    __KUKU_WEB_CONTROLLER__: JSON.stringify(true),
+    __KUKU_BUNDLED_PLUGIN_IDS__: JSON.stringify(bundledPluginIds),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuWebRemotePlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    kukuLegacyCssCompatPlugin(),
+    kukuWebRemotePlugin(),
+    kukuBundledOfficialPluginsPlugin({
+      rootDir: HERE_DIR,
+      profile: bundleProfile,
+    }),
+  ],
   clearScreen: false,
   worker: {
     format: "es",
@@ -83,7 +122,7 @@ export default defineConfig({
             id.includes("/src/components/DecisionDialog") ||
             id.includes("/src/components/KrSelect") ||
             id.includes("/src/components/Icons") ||
-            id.includes("/src/components/WirelessSecondDisplayModal") ||
+            id.includes("/src/utils/secondDisplayEligibility") ||
             id.includes("node_modules/lucide-react/") ||
             id.includes("node_modules/radix-ui/") ||
             id.includes("node_modules/@radix-ui/") ||
@@ -95,13 +134,16 @@ export default defineConfig({
           const normalizedId = id.replace(/\\/g, "/");
           const localeMatch = normalizedId.match(/\/src\/i18n\/locales\/([^/]+)\.json$/);
           if (localeMatch) {
-            return localeMatch[1] === "en" ? "i18n-catalog" : `i18n-locale-${localeMatch[1]}`;
+            return `i18n-locale-${localeMatch[1]}`;
           }
           if (normalizedId.includes("/src/i18n/")) {
             return "i18n-catalog";
           }
           if (id.includes("/src/web-runtime/")) {
             return "web-runtime";
+          }
+          if (id.includes("/src/plugins/PluginCenterView")) {
+            return "remote-plugins-ui";
           }
           if (
             id.includes("/src/components/SettingsCenterView") ||
@@ -110,12 +152,15 @@ export default defineConfig({
           ) {
             return "remote-modals";
           }
-          if (
-            id.includes("/src/components/ScreenWallGridView") ||
-            id.includes("/src/components/RemoteTerminalView") ||
-            id.includes("/src/components/TransferToolsView")
-          ) {
+          if (id.includes("/src/components/RemoteTerminalView")) {
             return "remote-workspace";
+          }
+          if (
+            id.includes("/src/components/TouchKeymapOverlay") ||
+            id.includes("/src/components/TouchKeymapEditor") ||
+            id.includes("/src/components/TouchKeymapPlanDrawer")
+          ) {
+            return "remote-touch-keymap";
           }
           if (
             id.includes("/src/components/MobileControlCenter") ||

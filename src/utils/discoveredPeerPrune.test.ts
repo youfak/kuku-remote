@@ -17,7 +17,11 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import type { DiscoveredPeer, MeshNodeSummary } from "../types/remote.ts";
-import { pruneDiscoveredPeersOnCloudOffline } from "./discoveredPeerPrune.ts";
+import {
+  computeEffectiveDeviceOnlineState,
+  mergeDeviceListPreservingTransientEmpty,
+  pruneDiscoveredPeersOnCloudOffline,
+} from "./discoveredPeerPrune.ts";
 
 function makeNode(
   device_id: string,
@@ -80,5 +84,36 @@ await describe("pruneDiscoveredPeersOnCloudOffline", async () => {
 
     const result = pruneDiscoveredPeersOnCloudOffline(prevNodes, nextNodes, peers);
     assert.equal(result, peers);
+  });
+
+  await it("tc_027_transient_empty_cloud_or_lan_poll_never_wipes_device_list_or_bookmarks", () => {
+    const existing = [makeNode("win-a", true), makeNode("win-b", true), makeNode("mac-c", true)];
+    // Transient empty response must NOT wipe rendered device list
+    assert.equal(mergeDeviceListPreservingTransientEmpty(existing, []), existing);
+    // Transient network error must NOT wipe rendered device list
+    assert.equal(
+      mergeDeviceListPreservingTransientEmpty(existing, [], { hadTransientError: true }),
+      existing
+    );
+    // Authoritative sign-out empty DOES clear list
+    assert.deepEqual(
+      mergeDeviceListPreservingTransientEmpty(existing, [], { authoritativeEmpty: true }),
+      []
+    );
+    // S11 single source of truth online state: krp_port <= 0 paused agent is NOT online
+    assert.equal(
+      computeEffectiveDeviceOnlineState({ cloudOnline: true, cloudKrpPort: 0 }),
+      false
+    );
+    // Verified direct KRP probe overrides stale cloud online=false
+    assert.equal(
+      computeEffectiveDeviceOnlineState({
+        cloudOnline: false,
+        verifiedDirectReachable: true,
+      }),
+      true
+    );
+    // Bare bookmark with no cloud/probe/beacon is NEVER unconditionally online
+    assert.equal(computeEffectiveDeviceOnlineState({ cloudOnline: false }), false);
   });
 });

@@ -230,9 +230,12 @@ fn save_lite_endpoint_prefs(
             .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
             .collect(),
     };
-    if let Ok(json) = serde_json::to_vec_pretty(&payload) {
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
         let _ = std::fs::create_dir_all(data_dir);
-        let _ = std::fs::write(data_dir.join(LITE_DEVICE_ENDPOINTS_FILE), json);
+        let _ = kuku_remote::vault::atomic_write_string(
+            &data_dir.join(LITE_DEVICE_ENDPOINTS_FILE),
+            &json,
+        );
     }
 }
 
@@ -254,6 +257,7 @@ pub fn is_switchable_lite_connect_error(err: &str) -> bool {
         "totp",
         "kicked_by_host_user",
         "self_connection_forbidden",
+        "circular_control_forbidden",
         "agent_shield_paused",
         "manual_approval",
         "manual_rejected",
@@ -296,6 +300,17 @@ pub enum DeviceFilter {
 pub struct PendingToast {
     pub message: String,
     pub is_error: bool,
+}
+
+pub struct DebugClientRef(pub Arc<kuku_remote::KrpRemoteClient>);
+
+impl std::fmt::Debug for DebugClientRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DebugClientRef")
+            .field("host_id", &self.0.host_id)
+            .field("addr", &self.0.active_addr())
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -353,6 +368,13 @@ pub enum LiteMsg {
         host_id: String,
         reason: String,
     },
+    RemoteUpgraded {
+        host_id: String,
+        session_uid: u64,
+        new_client: DebugClientRef,
+        transport_kind: kuku_proto::TransportPathKind,
+        probe_node: Option<MeshNodeSummary>,
+    },
     RemoteHybridGfxAck {
         host_id: String,
         target_id: String,
@@ -360,6 +382,10 @@ pub enum LiteMsg {
         fallback_reason: Option<kuku_proto::HybridGfxFallbackReason>,
     },
     RemoteClipboardPulled(Result<String, String>),
+    Toast {
+        message: String,
+        is_error: bool,
+    },
     RemoteDisplayModes {
         host_id: String,
         target_id: String,
@@ -708,6 +734,15 @@ pub struct LiteAppState {
     pub win_host_elevate_prompt_open: bool,
     pub mcp_allowed_toggle: bool,
     pub allow_host_hybrid_gfx_toggle: bool,
+    #[cfg(target_os = "windows")]
+    pub win_encoder_pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    #[cfg(target_os = "windows")]
+    pub win_video_adapters: Vec<kuku_remote::win_enc::HostVideoAdapterInfo>,
+    #[cfg(target_os = "windows")]
+    pub win_adapters_loaded: bool,
+    #[cfg(target_os = "windows")]
+    pub win_adapters_rx:
+        Option<std::sync::mpsc::Receiver<Vec<kuku_remote::win_enc::HostVideoAdapterInfo>>>,
     pub mcp_exec_toggle: bool,
     pub mcp_read_toggle: bool,
     pub mcp_write_toggle: bool,
@@ -956,6 +991,14 @@ impl LiteAppState {
             win_host_elevate_prompt_open: false,
             mcp_allowed_toggle: host_status.mcp_allowed,
             allow_host_hybrid_gfx_toggle: host_status.allow_host_hybrid_gfx,
+            #[cfg(target_os = "windows")]
+            win_encoder_pref: ops::get_host_video_encoder_preference(&backend),
+            #[cfg(target_os = "windows")]
+            win_video_adapters: Vec::new(),
+            #[cfg(target_os = "windows")]
+            win_adapters_loaded: false,
+            #[cfg(target_os = "windows")]
+            win_adapters_rx: None,
             mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
             mcp_read_toggle: host_status.mcp_allow_file_read,
             mcp_write_toggle: host_status.mcp_allow_file_write,

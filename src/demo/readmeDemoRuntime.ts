@@ -18,6 +18,7 @@ import type {
   DirectCipherMode,
   DiscoveredPeer,
   DynamicNetworkProfile,
+  KeepAwakeStatus,
   KeymapProfile,
   LinuxPreloginStatus,
   MacosPreloginStatus,
@@ -512,6 +513,17 @@ let vddStatusState: VirtualDisplayHostStatus = {
   detail: "Ready",
 };
 
+let keepAwakeState: KeepAwakeStatus = {
+  supported: true,
+  enabled: false,
+  active: false,
+  prevent_lid_sleep: false,
+  lid_sleep_supported: true,
+  platform: "macos",
+  method: "idle",
+  detail: "",
+};
+
 const BUILTIN_KEYMAPS: Array<{ summary: BuiltinKeymapSummary; profile: KeymapProfile }> = [
   {
     summary: { id: "fps_shooter", name: "FPS / Action Gamepad", binding_count: 10 },
@@ -703,17 +715,21 @@ export async function demoInvoke<T>(
   cmd: string,
   args: Record<string, unknown> = {}
 ): Promise<T> {
-  switch (cmd) {
-    case "get_hot_ui_boot_descriptor":
-      return {
-        active: false,
-        version: DEMO_APP_VERSION,
-        nativeVersion: DEMO_APP_VERSION,
-        baseUrl: "",
-        entryJs: "",
-        cssFiles: [],
-      } as unknown as T;
+  if (
+    !(typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) &&
+    cmd === "get_hot_ui_boot_descriptor"
+  ) {
+    return {
+      active: false,
+      version: DEMO_APP_VERSION,
+      nativeVersion: DEMO_APP_VERSION,
+      baseUrl: "",
+      entryJs: "",
+      cssFiles: [],
+    } as unknown as T;
+  }
 
+  switch (cmd) {
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
     case "confirm_app_boot_healthy":
@@ -1458,6 +1474,36 @@ export async function demoInvoke<T>(
     case "uninstall_macos_prelogin_service":
       macosPreloginState = { ...macosPreloginState, service_installed: false };
       return { ...macosPreloginState } as unknown as T;
+
+    case "get_keep_awake_status":
+      return { ...keepAwakeState } as unknown as T;
+
+    case "set_keep_awake_preferences": {
+      const enabled =
+        typeof args.enabled === "boolean" ? args.enabled : keepAwakeState.enabled;
+      const preventLidSleep =
+        typeof args.preventLidSleep === "boolean"
+          ? args.preventLidSleep
+          : keepAwakeState.prevent_lid_sleep;
+      const active = enabled || preventLidSleep;
+      keepAwakeState = {
+        ...keepAwakeState,
+        enabled,
+        prevent_lid_sleep: preventLidSleep,
+        active,
+        method: !active
+          ? "idle"
+          : preventLidSleep
+            ? "caffeinate+pmset_disablesleep"
+            : "caffeinate",
+        detail: !active
+          ? ""
+          : preventLidSleep
+            ? "caffeinate active with session closed-lid sleep disabled"
+            : "caffeinate preventing idle and system sleep",
+      };
+      return { ...keepAwakeState } as unknown as T;
+    }
 
     case "get_windows_prelogin_status":
       return {

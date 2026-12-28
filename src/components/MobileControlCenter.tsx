@@ -24,7 +24,10 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import type { StageScaleMode } from "../utils/stageViewportEngine";
-import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
+import type {
+  PreferredVideoCodec,
+  VideoDecoderMode,
+} from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   DEFAULT_DESKTOP_FALLBACK_MODES,
@@ -41,9 +44,13 @@ import {
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
 import {
+  type TouchKeymapPlan,
+  type TouchKeymapStoreState,
+} from "../utils/touchKeymapSchema";
+import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
-} from "./WirelessSecondDisplayModal";
+} from "../utils/secondDisplayEligibility";
 import type {
   DisplayResolutionRequestSpec,
   SavedDisplayResolutionPolicy,
@@ -59,6 +66,7 @@ import {
   getRemoteHostOtaStageLabel,
   getRemoteHostOtaTierLabel,
   hasRemoteHostOtaUpdate,
+  isExpectedHandoffDisconnectError,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
@@ -108,7 +116,8 @@ export type ControlCenterPage =
   | "more"
   | "network"
   | "shortcuts"
-  | "host_ota";
+  | "host_ota"
+  | "touch_keymap_settings";
 
 interface MobileControlCenterProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -147,6 +156,8 @@ interface MobileControlCenterProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
@@ -208,6 +219,21 @@ interface MobileControlCenterProps {
   activeKeymap: KeymapProfile | null;
   onToggleKeymapMaster: () => void;
   onSelectPreset: (p: BuiltinKeymapSummary) => void;
+  touchKeymapStore?: TouchKeymapStoreState;
+  activeTouchKeymapPlan?: TouchKeymapPlan;
+  onToggleTouchKeymap?: () => void;
+  onSelectTouchKeymapPlan?: (planId: string) => void;
+  onChangeTouchKeymapOpacity?: (opacity: number) => void;
+  onChangeTouchKeymapSettings?: (
+    patch: Partial<
+      Pick<
+        TouchKeymapStoreState,
+        "globalOpacity" | "globalScale" | "cameraSens" | "pinchZoomEnabled" | "hapticEnabled"
+      >
+    >
+  ) => void;
+  onOpenTouchKeymapEditor?: () => void;
+  onOpenTouchKeymapPlans?: () => void;
   autoClipboard: boolean;
   onToggleAutoClipboard?: () => void;
   onPushClipboard: () => void;
@@ -236,12 +262,13 @@ interface MobileControlCenterProps {
   onResetViewport?: () => void;
   onToggleFullscreen: () => void;
   onEnterMiniWindow: () => void;
-  onOpenFileTransfer: () => void;
+  onOpenFileTransfer?: () => void;
   onOpenPortMapping?: () => void;
   portMappingActiveCount?: number;
   onOpenGestureGuide: () => void;
   onExitKeepBackground: () => void;
   onDisconnectSession: () => void;
+  handoffHold?: { newVersion: string; reconnected: boolean } | null;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
   backHandlerRef?: { current: (() => boolean) | null };
@@ -471,6 +498,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
@@ -532,6 +561,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     activeKeymap,
     onToggleKeymapMaster,
     onSelectPreset,
+    touchKeymapStore,
+    activeTouchKeymapPlan,
+    onToggleTouchKeymap,
+    onSelectTouchKeymapPlan: _onSelectTouchKeymapPlan,
+    onChangeTouchKeymapOpacity,
+    onChangeTouchKeymapSettings,
+    onOpenTouchKeymapEditor,
+    onOpenTouchKeymapPlans,
     autoClipboard,
     onToggleAutoClipboard,
     onPushClipboard,
@@ -559,6 +596,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onOpenGestureGuide,
     onExitKeepBackground,
     onDisconnectSession,
+    handoffHold = null,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
     backHandlerRef,
@@ -571,6 +609,79 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [crcEditingItem, setCrcEditingItem] = useState<CustomRemoteComboItem | null>(null);
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
+  const observedHostOtaRef = useRef(false);
+  const autoCheckedHostOtaRef = useRef<string | null>(null);
+  const hostOtaCheckSeqRef = useRef(0);
+  const activeHostIdRef = useRef(activeHost?.host_id ?? "");
+  activeHostIdRef.current = activeHost?.host_id ?? "";
+  const checkingHostOtaRef = useRef(checkingHostOta);
+  checkingHostOtaRef.current = checkingHostOta;
+  const handoffHoldRef = useRef(handoffHold);
+  handoffHoldRef.current = handoffHold;
+  const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
+  remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (!open || page !== "host_ota") {
+      autoCheckedHostOtaRef.current = null;
+      return;
+    }
+    const hostId = activeHost?.host_id;
+    if (
+      !hostId ||
+      !activeHost?.supports_remote_ota ||
+      !activeHost?.connected ||
+      remoteHostUpdateStatus != null ||
+      checkingHostOtaRef.current ||
+      triggeringHostOta ||
+      handoffHold ||
+      autoCheckedHostOtaRef.current === hostId
+    ) {
+      return;
+    }
+    autoCheckedHostOtaRef.current = hostId;
+    const seq = ++hostOtaCheckSeqRef.current;
+    setCheckingHostOta(true);
+    void remoteApi
+      .checkRemoteHostUpdate(hostId)
+      .then((st) => {
+        if (activeHostIdRef.current === hostId) {
+          onUpdateRemoteHostUpdateStatus?.(st);
+        }
+      })
+      .catch(() => {
+        // Silent auto-check failure; user can still tap manual check for explicit feedback.
+      })
+      .finally(() => {
+        if (hostOtaCheckSeqRef.current === seq) {
+          setCheckingHostOta(false);
+        }
+      });
+  }, [
+    open,
+    page,
+    activeHost?.host_id,
+    activeHost?.supports_remote_ota,
+    activeHost?.connected,
+    remoteHostUpdateStatus,
+    triggeringHostOta,
+    handoffHold,
+    onUpdateRemoteHostUpdateStatus,
+  ]);
+  useEffect(() => {
+    if (!open || page !== "host_ota") {
+      observedHostOtaRef.current = false;
+      return;
+    }
+    if (isRemoteHostOtaActive(remoteHostUpdateStatus) || triggeringHostOta || handoffHold) {
+      observedHostOtaRef.current = true;
+      return;
+    }
+    if (observedHostOtaRef.current && isRemoteHostOtaDone(remoteHostUpdateStatus)) {
+      observedHostOtaRef.current = false;
+      setPage("main");
+      onClose();
+    }
+  }, [open, page, remoteHostUpdateStatus, triggeringHostOta, handoffHold, onClose]);
   const [exportingHostLogs, setExportingHostLogs] = useState(false);
   const handleExportHostLogs = () => {
     if (exportingHostLogs || !activeHost?.connected || !activeHost?.host_id) return;
@@ -634,14 +745,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const handleSelectRouteMode = (nextMode: DeviceRouteModeOverride) => {
     const hid = activeHost?.host_id;
     if (!hid) return;
-    setDeviceRouteModeOverride(hid, nextMode);
-    setRouteModeOverride(nextMode);
-    if (nextMode === "force_relay") {
-      setPreferredEndpoint(null);
-    }
     if (onReconnectWithRouteMode) {
       onReconnectWithRouteMode(hid, nextMode);
     } else {
+      setDeviceRouteModeOverride(hid, nextMode);
+      setRouteModeOverride(nextMode);
+      if (nextMode === "force_relay") {
+        setPreferredEndpoint(null);
+      }
       onShowToast?.(t("bento.routeModeSavedReconnectToast"));
     }
   };
@@ -1011,23 +1122,23 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   : undefined
               }
               onSelect={(payload) => {
-                if (payload.forceRelay) {
-                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                  setRouteModeOverride("force_relay");
-                  setPreferredEndpoint(null);
-                } else {
-                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                  setPreferredEndpoint(payload.addr);
-                  if (routeModeOverride === "force_relay") {
-                    setRouteModeOverride("inherit");
-                  }
-                }
                 if (onReconnectWithEndpoint) {
                   onReconnectWithEndpoint(activeHost.host_id, {
                     ...payload,
                     persist: true,
                   });
                 } else {
+                  if (payload.forceRelay) {
+                    setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                    setRouteModeOverride("force_relay");
+                    setPreferredEndpoint(null);
+                  } else {
+                    setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                    setPreferredEndpoint(payload.addr);
+                    if (routeModeOverride === "force_relay") {
+                      setRouteModeOverride("inherit");
+                    }
+                  }
                   onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                 }
               }}
@@ -1275,33 +1386,123 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               {t("kuku.sectionControls")}
             </div>
 
-            <div className="kr-kuku-card-group">
-              <div className="kr-kuku-row-item">
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span className="kr-kuku-keycap-badge">A</span>
-                  <span style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.enableKeymap")}</span>
+            {touchKeymapStore && onToggleTouchKeymap && (
+              <div className="kr-kuku-card-group">
+                <div className="kr-kuku-row-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span
+                      className="kr-kuku-keycap-badge"
+                      style={
+                        touchKeymapStore.enabled
+                          ? {
+                              background: "var(--accent-soft)",
+                              color: "var(--accent-text)",
+                              borderColor: "var(--accent-border)",
+                            }
+                          : undefined
+                      }
+                    >
+                      A
+                    </span>
+                    <span style={{ fontSize: 14, fontWeight: 600 }}>
+                      {t("touchKeymap.enableMapping")}
+                    </span>
+                  </div>
+                  <ToggleSwitch
+                    label={t("touchKeymap.enableMapping")}
+                    checked={touchKeymapStore.enabled}
+                    onChange={onToggleTouchKeymap}
+                  />
                 </div>
-                <ToggleSwitch label={t("kuku.enableKeymap")} checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
+                {touchKeymapStore.enabled && (
+                  <>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      onClick={() => {
+                        onClose();
+                        onOpenTouchKeymapPlans?.();
+                      }}
+                    >
+                      <span className="kr-kuku-nav-left" style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+                        <span>{t("touchKeymap.switchPlan")}</span>
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--muted-foreground)" }}>
+                          {t("touchKeymap.currentPlanLabel", {
+                            name: activeTouchKeymapPlan
+                              ? activeTouchKeymapPlan.nameKey
+                                ? t(activeTouchKeymapPlan.nameKey)
+                                : activeTouchKeymapPlan.name
+                              : t("touchKeymap.presetDefault"),
+                          })}
+                        </span>
+                      </span>
+                      <span className="kr-kuku-nav-right"><ChevronRight /></span>
+                    </Button>
+
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      onClick={() => {
+                        onClose();
+                        onOpenTouchKeymapEditor?.();
+                      }}
+                    >
+                      <span className="kr-kuku-nav-left">
+                        <span>{t("touchKeymap.editCurrentPlan")}</span>
+                      </span>
+                      <span className="kr-kuku-nav-right"><ChevronRight /></span>
+                    </Button>
+
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      onClick={() => setPage("touch_keymap_settings")}
+                    >
+                      <span className="kr-kuku-nav-left">
+                        <span>{t("touchKeymap.otherSettings")}</span>
+                      </span>
+                      <span className="kr-kuku-nav-right"><ChevronRight /></span>
+                    </Button>
+                  </>
+                )}
               </div>
-              {activeKeymap && presets.length > 0 && (
-                <div style={{ display: "flex", gap: 6, overflowX: "auto", padding: "0 12px 10px" }}>
-                  {presets.map((p) => {
-                    const selected = activeKeymap.package_name === `com.kukuvm.preset.${p.id}`;
-                    return (
-                      <Button variant="outline" size="sm"
-                        key={p.id}
-                        type="button"
-                        className={`kr-btn ${selected ? "primary" : ""}`}
-                        style={{ height: 28, minHeight: 28, fontSize: 11.5, flexShrink: 0 }}
-                        onClick={() => onSelectPreset(p)}
-                      >
-                        {p.name}
-                      </Button>
-                    );
-                  })}
+            )}
+
+            {!isDesktopTarget && (
+              <div className="kr-kuku-card-group">
+                <div className="kr-kuku-row-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span className="kr-kuku-keycap-badge">A</span>
+                    <span style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.enableKeymap")}</span>
+                  </div>
+                  <ToggleSwitch label={t("kuku.enableKeymap")} checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
                 </div>
-              )}
-            </div>
+                {activeKeymap && presets.length > 0 && (
+                  <div style={{ display: "flex", gap: 6, overflowX: "auto", padding: "0 12px 10px" }}>
+                    {presets.map((p) => {
+                      const selected = activeKeymap.package_name === `com.kukuvm.preset.${p.id}`;
+                      return (
+                        <Button variant="outline" size="sm"
+                          key={p.id}
+                          type="button"
+                          className={`kr-btn ${selected ? "primary" : ""}`}
+                          style={{ height: 28, minHeight: 28, fontSize: 11.5, flexShrink: 0 }}
+                          onClick={() => onSelectPreset(p)}
+                        >
+                          {p.name}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {isDesktopTarget && (
               <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
@@ -1500,10 +1701,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {hasRemoteHostOtaUpdate(remoteHostUpdateStatus) &&
                       remoteHostUpdateStatus?.latest_version
                         ? `v${remoteHostUpdateStatus.latest_version.replace(/^v/i, "")}`
-                        : (remoteHostUpdateStatus?.current_version || activeHost.host_app_version)
+                        : (activeHost.host_app_version || remoteHostUpdateStatus?.current_version)
                         ? `v${(
-                            remoteHostUpdateStatus?.current_version ||
                             activeHost.host_app_version ||
+                            remoteHostUpdateStatus?.current_version ||
                             ""
                           ).replace(/^v/i, "")}`
                         : ""}
@@ -2730,6 +2931,61 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   </div>
                 );
               })()}
+              {onChangeVideoDecoderMode && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    border: "1px solid var(--border)",
+                    background: "var(--background)",
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--foreground)",
+                    }}
+                  >
+                    {t("stage.videoDecoderLabel")}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoDecoderAutoShort") },
+                        { value: "hardware", label: t("stage.videoDecoderHardwareShort") },
+                        { value: "software", label: t("stage.videoDecoderSoftwareShort") },
+                      ] as Array<{ value: VideoDecoderMode; label: string }>
+                    ).map((opt) => {
+                      const selected = videoDecoderMode === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={selected ? "default" : "outline"}
+                          aria-pressed={selected}
+                          onClick={() => onChangeVideoDecoderMode(opt.value)}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--muted-foreground)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {t("stage.videoDecoderHint")}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
@@ -3443,6 +3699,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuMore"))}
 
             <div className="kr-kuku-card-group">
+              {onOpenFileTransfer && (
               <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
@@ -3457,6 +3714,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </span>
                 <span className="kr-kuku-nav-right"><ChevronRight /></span>
               </Button>
+              )}
 
               {onOpenPortMapping && (
                 <Button variant="ghost" size="sm"
@@ -3889,7 +4147,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
         {page === "host_ota" && activeHost.supports_remote_ota && (() => {
           const hostSt = remoteHostUpdateStatus;
-          const hostCurVer = hostSt?.current_version || activeHost.host_app_version || "";
+          const hostCurVer = activeHost.host_app_version || hostSt?.current_version || "";
           const otaActive = isRemoteHostOtaActive(hostSt) || triggeringHostOta;
           const otaDone = isRemoteHostOtaDone(hostSt);
           const otaError = isRemoteHostOtaError(hostSt);
@@ -4082,6 +4340,33 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           onUpdateRemoteHostUpdateStatus?.(st);
                         })
                         .catch((err) => {
+                          const effMode =
+                            remoteHostUpdateStatusRef.current?.update_mode ??
+                            hostSt?.update_mode;
+                          const isCoreRestart =
+                            Boolean(handoffHoldRef.current) ||
+                            remoteHostUpdateStatusRef.current?.stage === "handoff_ready" ||
+                            ((effMode === "core_silent" ||
+                              effMode === "full_installer") &&
+                              isExpectedHandoffDisconnectError(err));
+                          if (isCoreRestart) {
+                            observedHostOtaRef.current = true;
+                            onUpdateRemoteHostUpdateStatus?.({
+                              host_id: activeHost.host_id,
+                              current_version: hostCurVer,
+                              latest_version:
+                                handoffHoldRef.current?.newVersion ||
+                                hostSt?.latest_version ||
+                                null,
+                              update_mode: effMode ?? "core_silent",
+                              stage: "handoff_ready",
+                              percent: 100,
+                              file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                              changelog: hostSt?.changelog ?? null,
+                              detail: "",
+                            });
+                            return;
+                          }
                           const msg = localizeRemoteError(err, t);
                           onUpdateRemoteHostUpdateStatus?.({
                             host_id: activeHost.host_id,
@@ -4378,6 +4663,139 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 ))}
               </div>
             )}
+          </>
+        )}
+        {page === "touch_keymap_settings" && touchKeymapStore && (
+          <>
+            {renderBackHeader(t("touchKeymap.otherSettings"), "main")}
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted-foreground)" }}>
+              {t("touchKeymap.basicSettings")}
+            </div>
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item" style={{ gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", minWidth: 88 }}>
+                  {t("touchKeymap.opacity")}
+                </span>
+                <input
+                  type="range"
+                  className="kr-tkm-settings-slider"
+                  min={0.15}
+                  max={1}
+                  step={0.05}
+                  value={touchKeymapStore.globalOpacity}
+                  aria-label={t("touchKeymap.opacity")}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (onChangeTouchKeymapSettings) {
+                      onChangeTouchKeymapSettings({ globalOpacity: val });
+                    } else {
+                      onChangeTouchKeymapOpacity?.(val);
+                    }
+                  }}
+                />
+                <span style={{ fontSize: 12, color: "var(--muted-foreground)", minWidth: 38, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {Math.round(touchKeymapStore.globalOpacity * 100)}%
+                </span>
+              </div>
+
+              <div className="kr-kuku-row-item" style={{ gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", minWidth: 88 }}>
+                  {t("touchKeymap.keyScale")}
+                </span>
+                <input
+                  type="range"
+                  className="kr-tkm-settings-slider"
+                  min={0.7}
+                  max={1.5}
+                  step={0.05}
+                  value={touchKeymapStore.globalScale ?? 1}
+                  aria-label={t("touchKeymap.keyScale")}
+                  onChange={(e) =>
+                    onChangeTouchKeymapSettings?.({ globalScale: Number(e.target.value) })
+                  }
+                />
+                <span style={{ fontSize: 12, color: "var(--muted-foreground)", minWidth: 38, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {Math.round((touchKeymapStore.globalScale ?? 1) * 100)}%
+                </span>
+              </div>
+
+              <div className="kr-kuku-row-item" style={{ gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", minWidth: 88 }}>
+                  {t("touchKeymap.cameraSensitivity")}
+                </span>
+                <input
+                  type="range"
+                  className="kr-tkm-settings-slider"
+                  min={0.3}
+                  max={3}
+                  step={0.1}
+                  value={touchKeymapStore.cameraSens ?? 1}
+                  aria-label={t("touchKeymap.cameraSensitivity")}
+                  onChange={(e) =>
+                    onChangeTouchKeymapSettings?.({ cameraSens: Number(e.target.value) })
+                  }
+                />
+                <span style={{ fontSize: 12, color: "var(--muted-foreground)", minWidth: 38, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {(touchKeymapStore.cameraSens ?? 1).toFixed(1)}x
+                </span>
+              </div>
+
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>
+                  {t("touchKeymap.pinchZoom")}
+                </span>
+                <ToggleSwitch
+                  label={t("touchKeymap.pinchZoom")}
+                  checked={Boolean(touchKeymapStore.pinchZoomEnabled)}
+                  onChange={() =>
+                    onChangeTouchKeymapSettings?.({
+                      pinchZoomEnabled: !touchKeymapStore.pinchZoomEnabled,
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted-foreground)" }}>
+              {t("touchKeymap.feedbackSettings")}
+            </div>
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>
+                  {t("touchKeymap.vibrateOnTap")}
+                </span>
+                <ToggleSwitch
+                  label={t("touchKeymap.vibrateOnTap")}
+                  checked={touchKeymapStore.hapticEnabled !== false}
+                  onChange={() =>
+                    onChangeTouchKeymapSettings?.({
+                      hapticEnabled: touchKeymapStore.hapticEnabled === false,
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "center", paddingTop: 6 }}>
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                className="kr-btn"
+                style={{ fontSize: 12.5, color: "var(--muted-foreground)" }}
+                onClick={() =>
+                  onChangeTouchKeymapSettings?.({
+                    globalOpacity: 0.72,
+                    globalScale: 1.0,
+                    cameraSens: 1.0,
+                    pinchZoomEnabled: false,
+                    hapticEnabled: true,
+                  })
+                }
+              >
+                {t("touchKeymap.resetOtherSettings")}
+              </Button>
+            </div>
           </>
         )}
       </Card>

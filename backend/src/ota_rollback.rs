@@ -242,11 +242,8 @@ fn load_state_unlocked(root: &Path) -> OtaRollbackState {
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn save_state_unlocked(root: &Path, st: &OtaRollbackState) -> Result<(), String> {
-    fs::create_dir_all(root).map_err(|e| format!("failed creating ota_rollback dir: {e}"))?;
     let json = serde_json::to_vec_pretty(st).map_err(|e| e.to_string())?;
-    let tmp = root.join("state.json.tmp");
-    fs::write(&tmp, &json).map_err(|e| format!("failed writing ota_rollback state: {e}"))?;
-    fs::rename(&tmp, root.join(STATE_FILE_NAME))
+    kuku_remote::atomic_write_bytes(&root.join(STATE_FILE_NAME), &json)
         .map_err(|e| format!("failed committing ota_rollback state: {e}"))
 }
 
@@ -276,13 +273,9 @@ fn push_suppressed_locked(st: &mut OtaRollbackState, version: &str, reason: &str
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating dir: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(val).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| format!("failed writing tmp json: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("failed committing json: {e}"))
+    kuku_remote::atomic_write_bytes(path, &bytes)
+        .map_err(|e| format!("failed committing json: {e}"))
 }
 
 /// Captures a safe, strictly allowlisted snapshot of small non-credential UI preference JSON files.
@@ -1117,6 +1110,21 @@ pub fn spawn_known_good_boot_guardian(backup_exec: &Path, child_pid: u32, data_d
     let _ = cmd.spawn();
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn select_windows_rollback_elevated_helper_exe(
+    current_exe: Option<&Path>,
+    backup_path: &Path,
+) -> PathBuf {
+    if let Some(cur) = current_exe {
+        let norm = cur.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        let in_user_ota_dir = norm.contains("\\ota_rollback\\") || norm.contains("\\updates\\");
+        if !in_user_ota_dir && cur.is_file() {
+            return cur.to_path_buf();
+        }
+    }
+    backup_path.to_path_buf()
+}
+
 /// Verifies integrity (SHA-256 + executable header + macOS codesign) and atomically restores
 /// the archived N-1 core binary/app bundle.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1252,7 +1260,10 @@ pub fn restore_core_backup_for_tx(data_dir: &Path, tx: &OtaRollbackTx) -> Result
                         target_path.display(),
                         tx.from_version
                     );
-                    crate::ota_updater::run_elevated_windows_helper_and_wait(&backup_path, &params)?;
+                    let cur_exe = std::env::current_exe().ok();
+                    let helper_exe =
+                        select_windows_rollback_elevated_helper_exe(cur_exe.as_deref(), &backup_path);
+                    crate::ota_updater::run_elevated_windows_helper_and_wait(&helper_exe, &params)?;
                 }
             }
             Err(err) => return Err(format!("恢复 Windows 旧版核心失败: {err}")),
@@ -2196,5 +2207,34 @@ mod tests {
         assert!(is_version_suppressed(&dir, &disp_ver));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_rollback_elevated_helper_prefers_installed_exe_over_appdata_backup() {
+        let base = std::env::temp_dir().join(format!("kuku-rb-helper-{}", uuid::Uuid::new_v4()));
+        let installed_dir = base.join("program_files");
+        let rb_dir = base.join("ota_rollback").join("core").join("v0.1.9.031");
+        fs::create_dir_all(&installed_dir).unwrap();
+        fs::create_dir_all(&rb_dir).unwrap();
+
+        let installed_exe = installed_dir.join("kuku-remote-app.exe");
+        let backup_exe = rb_dir.join("kuku-remote-app.exe");
+        fs::write(&installed_exe, b"MZ-installed").unwrap();
+        fs::write(&backup_exe, b"MZ-backup").unwrap();
+
+        assert_eq!(
+            select_windows_rollback_elevated_helper_exe(Some(&installed_exe), &backup_exe),
+            installed_exe
+        );
+        assert_eq!(
+            select_windows_rollback_elevated_helper_exe(Some(&backup_exe), &backup_exe),
+            backup_exe
+        );
+        assert_eq!(
+            select_windows_rollback_elevated_helper_exe(None, &backup_exe),
+            backup_exe
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,12 +1,42 @@
+import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
+import { kukuBundledOfficialPluginsPlugin } from "./scripts/bundledOfficialPluginsVite";
 
 const host = process.env.TAURI_DEV_HOST;
 const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
 const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
+const rawBundleProfile = (process.env.KUKU_BUNDLE_PROFILE ?? "minimal").trim().toLowerCase();
+const bundleProfile =
+  rawBundleProfile === "store" || rawBundleProfile === "offline-full"
+    ? rawBundleProfile
+    : "minimal";
+const isStoreChannel = bundleProfile === "store";
+
+function readBundledPluginIds(profile: string): string[] | null {
+  try {
+    const metaPath = fileURLToPath(
+      new URL("./src/plugins/.generated-bundled-plugins.json", import.meta.url)
+    );
+    if (!fs.existsSync(metaPath)) return null;
+    const doc = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+      profile?: string;
+      bundledIds?: unknown;
+    };
+    if (doc.profile === profile && Array.isArray(doc.bundledIds)) {
+      return doc.bundledIds.filter((id): id is string => typeof id === "string");
+    }
+  } catch {
+    // Fallback to static profile catalog when generated metadata is absent.
+  }
+  return null;
+}
+
+const bundledPluginIds = readBundledPluginIds(bundleProfile);
 
 function kukuUiEntryManifestPlugin(): Plugin {
   return {
@@ -29,7 +59,11 @@ function kukuUiEntryManifestPlugin(): Plugin {
           ) {
             entryJs = fileName;
           }
-        } else if (item.type === "asset" && fileName.endsWith(".css")) {
+        } else if (
+          item.type === "asset" &&
+          fileName.startsWith("assets/") &&
+          fileName.endsWith(".css")
+        ) {
           cssSet.add(fileName);
         }
       }
@@ -58,9 +92,22 @@ export default defineConfig(async () => ({
   base: "./",
   define: {
     __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
+    __KUKU_BUNDLE_PROFILE__: JSON.stringify(bundleProfile),
+    __KUKU_STORE_CHANNEL__: JSON.stringify(isStoreChannel),
+    __KUKU_WEB_CONTROLLER__: JSON.stringify(false),
+    __KUKU_BUNDLED_PLUGIN_IDS__: JSON.stringify(bundledPluginIds),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuUiEntryManifestPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    kukuLegacyCssCompatPlugin(),
+    kukuUiEntryManifestPlugin(),
+    kukuBundledOfficialPluginsPlugin({
+      rootDir: fileURLToPath(new URL(".", import.meta.url)),
+      profile: bundleProfile,
+    }),
+  ],
   clearScreen: false,
   build: {
     target: ["es2020", "safari14", "chrome87"],
@@ -84,7 +131,7 @@ export default defineConfig(async () => ({
             id.includes("/src/components/DecisionDialog") ||
             id.includes("/src/components/KrSelect") ||
             id.includes("/src/components/Icons") ||
-            id.includes("/src/components/WirelessSecondDisplayModal") ||
+            id.includes("/src/utils/secondDisplayEligibility") ||
             id.includes("node_modules/lucide-react/") ||
             id.includes("node_modules/radix-ui/") ||
             id.includes("node_modules/@radix-ui/") ||
@@ -96,11 +143,13 @@ export default defineConfig(async () => ({
           const normalizedId = id.replace(/\\/g, "/");
           const localeMatch = normalizedId.match(/\/src\/i18n\/locales\/([^/]+)\.json$/);
           if (localeMatch) {
-            const stem = localeMatch[1];
-            return stem === "en" ? "i18n-catalog" : `i18n-locale-${stem}`;
+            return `i18n-locale-${localeMatch[1]}`;
           }
           if (normalizedId.includes("/src/i18n/")) {
             return "i18n-catalog";
+          }
+          if (id.includes("/src/plugins/PluginCenterView")) {
+            return "remote-plugins-ui";
           }
           if (
             id.includes("/src/components/SettingsCenterView") ||
@@ -109,12 +158,15 @@ export default defineConfig(async () => ({
           ) {
             return "remote-modals";
           }
-          if (
-            id.includes("/src/components/ScreenWallGridView") ||
-            id.includes("/src/components/RemoteTerminalView") ||
-            id.includes("/src/components/TransferToolsView")
-          ) {
+          if (id.includes("/src/components/RemoteTerminalView")) {
             return "remote-workspace";
+          }
+          if (
+            id.includes("/src/components/TouchKeymapOverlay") ||
+            id.includes("/src/components/TouchKeymapEditor") ||
+            id.includes("/src/components/TouchKeymapPlanDrawer")
+          ) {
+            return "remote-touch-keymap";
           }
           if (
             id.includes("/src/components/MobileControlCenter") ||

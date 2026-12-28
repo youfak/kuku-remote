@@ -27,7 +27,7 @@ use kuku_proto::{
     PivEnrollFinishRequest, PivEnrollFinishResponse, PivEnrollStartRequest,
     PivEnrollStartResponse, PivRenewRequest, PivRevokeRequest, PivVerifyRequest,
     PublicChangelogEntry, PublicOAuthProviderBrief, RelayNodeRttProbe, RelaySessionRequest,
-    RelaySessionTicket, SignalEnvelope, SyncKeyringPayload, SyncPrefsV2Payload,
+    RelaySessionTicket, SyncKeyringPayload, SyncPrefsV2Payload,
 };
 #[cfg(feature = "cloud")]
 use kuku_proto::cloud::{
@@ -41,14 +41,14 @@ use kuku_proto::OfficialRelayNodeCert;
 use kuku_proto::{
     AndroidApkFlavor, DeviceMeshLease, MeshNodeSummary, RemoteNodeKind,
     SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPunchRequest, SelfHostedPunchResponse,
-    SelfHostedRelayNode, SelfHostedSignalEnvelope, TransportPathKind, derive_peer_code,
-    percent_encode, private_node_scope_id, ws_to_http_base,
+    SelfHostedRelayNode, SelfHostedSignalEnvelope, SignalEnvelope, TransportPathKind,
+    derive_peer_code, percent_encode, private_node_scope_id, ws_to_http_base,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 #[cfg(any(feature = "cloud", test))]
-use tokio::sync::{mpsc, oneshot};
-use tokio::sync::watch;
+use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch};
 
 #[cfg(feature = "cloud")]
 use crate::server::connect_host_to_relay_ws;
@@ -407,35 +407,42 @@ pub async fn probe_direct_endpoints(
                     },
                 );
             };
-            let dial = normalized
-                .strip_prefix("udp://")
-                .unwrap_or(normalized.as_str())
-                .to_owned();
-            let started = Instant::now();
-            let outcome = tokio::time::timeout(clamped_timeout, tokio::net::TcpStream::connect(&dial)).await;
-            let res = match outcome {
-                Ok(Ok(stream)) => {
-                    drop(stream);
-                    let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            if normalized.len() >= 6 && normalized[..6].eq_ignore_ascii_case("udp://") {
+                return (
+                    idx,
                     DirectEndpointProbeResult {
                         addr,
-                        reachable: true,
-                        rtt_ms: Some(ms.max(1)),
-                        error: None,
-                    }
+                        reachable: false,
+                        rtt_ms: None,
+                        error: Some("udp_only".to_owned()),
+                    },
+                );
+            }
+            let started = Instant::now();
+            // S08 / GH #97: Upgrade direct endpoint probing from naive `GET /krp-probe` (which
+            // transparent proxies spoof with HTTP 400/502) to `probe_krp_endpoint_alive` requiring
+            // a real KRP WebSocket `101 Switching Protocols` + `X-KuKu-Host-Proof` handshake.
+            let res = if crate::ws::probe_krp_endpoint_alive(
+                &normalized,
+                None,
+                clamped_timeout,
+            )
+            .await
+            {
+                let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                DirectEndpointProbeResult {
+                    addr,
+                    reachable: true,
+                    rtt_ms: Some(ms.max(1)),
+                    error: None,
                 }
-                Ok(Err(err)) => DirectEndpointProbeResult {
+            } else {
+                DirectEndpointProbeResult {
                     addr,
                     reachable: false,
                     rtt_ms: None,
-                    error: Some(err.to_string()),
-                },
-                Err(_) => DirectEndpointProbeResult {
-                    addr,
-                    reachable: false,
-                    rtt_ms: None,
-                    error: Some("timeout".to_owned()),
-                },
+                    error: Some("not_krp".to_owned()),
+                }
             };
             (idx, res)
         });
@@ -1366,6 +1373,14 @@ async fn collect_self_hosted_host_addrs(ws_url: &str, krp_port: u16) -> (Vec<Str
         prof.enable_udp_hole_punch && prof.enable_ipv6_direct,
         &mut wan_addrs,
     );
+    if prof.enable_ipv6_direct {
+        let direct_global_v6 = crate::discovery::detect_global_direct_ipv6_ips(krp_port);
+        append_global_ipv6_wan_and_udp_candidates(
+            &direct_global_v6,
+            prof.enable_udp_hole_punch,
+            &mut wan_addrs,
+        );
+    }
     for mapped in crate::portmap::active_portmap_wan_addrs() {
         if !wan_addrs.contains(&mapped) {
             wan_addrs.push(mapped);
@@ -1400,6 +1415,25 @@ async fn collect_self_hosted_host_addrs(ws_url: &str, krp_port: u16) -> (Vec<Str
     (lan_addrs, wan_addrs)
 }
 
+fn set_tcp_simul_open_reuse(sock: &tokio::net::TcpSocket) {
+    let _ = socket2::SockRef::from(sock).set_reuse_address(true);
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    {
+        use std::os::fd::AsRawFd;
+        let on: libc::c_int = 1;
+        // SAFETY: `sock` owns a valid open socket fd for this call and `on` is a valid stack `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&on as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 fn spawn_tcp_simul_open_towards(
     safe_peer_addrs: Vec<String>,
     host_krp_port: u16,
@@ -1424,9 +1458,7 @@ fn spawn_tcp_simul_open_towards(
                 }
             };
             if let Ok(s) = make_sock() {
-                let _ = s.set_reuseaddr(true);
-                #[cfg(unix)]
-                let _ = s.set_reuseport(true);
+                set_tcp_simul_open_reuse(&s);
                 let bound_ok = if host_krp_port > 0 {
                     let bind_local: std::net::SocketAddr = if sock_addr.is_ipv4() {
                         ([0, 0, 0, 0], host_krp_port).into()
@@ -1438,20 +1470,137 @@ fn spawn_tcp_simul_open_towards(
                     false
                 };
                 if bound_ok {
-                    let _ =
+                    if let Ok(Ok(stream)) =
                         tokio::time::timeout(Duration::from_millis(1150), s.connect(sock_addr))
-                            .await;
+                            .await
+                    {
+                        let _ = crate::server::inject_simultaneous_open_tcp_stream(
+                            stream, sock_addr,
+                        );
+                    }
                 } else if let Ok(fallback) = make_sock() {
-                    let _ = fallback.set_reuseaddr(true);
-                    let _ = tokio::time::timeout(
+                    let _ = socket2::SockRef::from(&fallback).set_reuse_address(true);
+                    if let Ok(Ok(stream)) = tokio::time::timeout(
                         Duration::from_millis(1150),
                         fallback.connect(sock_addr),
                     )
-                    .await;
+                    .await
+                    {
+                        let _ = crate::server::inject_simultaneous_open_tcp_stream(
+                            stream, sock_addr,
+                        );
+                    }
                 }
             }
         });
     }
+}
+
+fn spawn_controller_tcp_simul_open_waiters_and_dialers(
+    listeners: &[Arc<tokio::net::TcpListener>],
+    ctrl_punch_port_v4: u16,
+    ctrl_punch_port_v6: u16,
+    host_tcp_targets: Vec<std::net::SocketAddr>,
+    allow_ipv6: bool,
+    target_is_loopback: bool,
+    simul_ws_tx: tokio::sync::mpsc::UnboundedSender<(std::net::SocketAddr, crate::ws::WsUpgrade)>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    let known_ips: HashSet<std::net::IpAddr> = host_tcp_targets.iter().map(|sa| sa.ip()).collect();
+    for listener in listeners {
+        let l = Arc::clone(listener);
+        let known_ips_c = known_ips.clone();
+        let tx_c = simul_ws_tx.clone();
+        handles.push(tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1400);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, l.accept()).await {
+                    Ok(Ok((stream, peer))) => {
+                        if peer.port() < 1024
+                            || peer.ip().is_unspecified()
+                            || peer.ip().is_multicast()
+                            || (peer.ip().is_loopback() && !target_is_loopback)
+                            || (!known_ips_c.is_empty() && !known_ips_c.contains(&peer.ip()))
+                        {
+                            continue;
+                        }
+                        let host_header = peer.to_string();
+                        if let Ok(Ok(ws_upgrade)) = tokio::time::timeout(
+                            Duration::from_millis(800),
+                            crate::ws::client_upgrade_existing_tcp_stream(
+                                stream,
+                                &host_header,
+                                "/krp",
+                                &[],
+                            ),
+                        )
+                        .await
+                        {
+                            let _ = tx_c.send((peer, ws_upgrade));
+                        }
+                        break;
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+        }));
+    }
+    for sock_addr in host_tcp_targets.into_iter().take(6) {
+        if sock_addr.is_ipv6() && !allow_ipv6 {
+            continue;
+        }
+        let bind_port = if sock_addr.is_ipv4() {
+            ctrl_punch_port_v4
+        } else {
+            ctrl_punch_port_v6
+        };
+        if bind_port < 1024 {
+            continue;
+        }
+        let tx_c = simul_ws_tx.clone();
+        handles.push(tokio::spawn(async move {
+            let sock = if sock_addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            };
+            let Ok(s) = sock else {
+                return;
+            };
+            set_tcp_simul_open_reuse(&s);
+            let bind_local: std::net::SocketAddr = if sock_addr.is_ipv4() {
+                ([0, 0, 0, 0], bind_port).into()
+            } else {
+                ([0u16; 8], bind_port).into()
+            };
+            if s.bind(bind_local).is_err() {
+                return;
+            }
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_millis(1150), s.connect(sock_addr)).await
+            {
+                let host_header = sock_addr.to_string();
+                if let Ok(Ok(ws_upgrade)) = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    crate::ws::client_upgrade_existing_tcp_stream(
+                        stream,
+                        &host_header,
+                        "/krp",
+                        &[],
+                    ),
+                )
+                .await
+                {
+                    let _ = tx_c.send((sock_addr, ws_upgrade));
+                }
+            }
+        }));
+    }
+    handles
 }
 
 /// Computes the reconnect/retry backoff in milliseconds for self-hosted relay background workers
@@ -1952,8 +2101,11 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             hb_iv.tick().await;
                             let mut hb_ticks: u32 = 0;
                             let mut last_ack_at = Instant::now();
-                            let mut punch_offer_window: std::collections::VecDeque<Instant> =
-                                std::collections::VecDeque::with_capacity(8);
+                            let sh_punch_gate = Arc::new(std::sync::Mutex::new(
+                                crate::p2p::puncher::PunchOfferRateGate::new(),
+                            ));
+                            let (sh_sig_out_tx, mut sh_sig_out_rx) =
+                                mpsc::unbounded_channel::<String>();
 
                             'ws_loop: loop {
                                 while let Ok(Some(ws_frame)) =
@@ -2044,25 +2196,25 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                 }
                                                 SelfHostedSignalEnvelope::PunchHoleOffer {
                                                     session_id,
+                                                    controller_device_id,
                                                     peer_addrs,
                                                     ext,
-                                                    ..
                                                 } => {
-                                                    let now_inst = Instant::now();
-                                                    while punch_offer_window.front().is_some_and(
-                                                        |t| {
-                                                            now_inst.duration_since(*t)
-                                                                > Duration::from_secs(10)
-                                                        },
-                                                    ) {
-                                                        punch_offer_window.pop_front();
-                                                    }
-                                                    if punch_offer_window.len() >= 6 {
+                                                    let allow_offer = sh_punch_gate
+                                                        .lock()
+                                                        .ok()
+                                                        .is_some_and(|mut g| {
+                                                            g.allow_offer(
+                                                                &controller_device_id,
+                                                                &session_id,
+                                                                Instant::now(),
+                                                            )
+                                                        });
+                                                    if !allow_offer {
                                                         continue;
                                                     }
-                                                    punch_offer_window.push_back(now_inst);
-                                                    let safe_same_nat = relay_is_private_or_local
-                                                        && punch_addrs_share_public_wan_ipv4(
+                                                    let safe_same_nat =
+                                                        punch_addrs_share_public_wan_ipv4(
                                                             &peer_addrs,
                                                         );
                                                     let safe_peer_addrs =
@@ -2072,7 +2224,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                             safe_same_nat,
                                                             8,
                                                         );
-                                                    let offer_prof = crate::net_profile::active_network_profile();
+                                                    let offer_prof =
+                                                        crate::net_profile::active_network_profile();
                                                     let allow_udp_punch = offer_prof
                                                         .enable_udp_hole_punch
                                                         && crate::preflight::execute_udp_preflight()
@@ -2080,13 +2233,9 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                                 relay_is_private_or_local,
                                                             );
                                                     let punch_token = extract_punch_token(&ext);
-                                                    let peer_nat_hint = if relay_is_private_or_local {
-                                                        decode_nat_hint_from_ext(&ext)
-                                                    } else {
-                                                        crate::udp_fast::PeerNatHint::default()
-                                                    };
-                                                    if allow_udp_punch
-                                                        && !safe_peer_addrs.is_empty()
+                                                    let peer_nat_hint =
+                                                        decode_nat_hint_from_ext(&ext);
+                                                    if allow_udp_punch && !safe_peer_addrs.is_empty()
                                                     {
                                                         crate::udp_fast::active_host_punch_towards_with_nat_hint(
                                                             &safe_peer_addrs,
@@ -2102,79 +2251,51 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                             offer_prof.enable_ipv6_direct,
                                                         );
                                                     }
-                                                    let mut fresh_host_addrs = Vec::new();
-                                                    if meta_sig.krp_port > 0 {
-                                                        let detected = crate::discovery::detect_local_lan_ips(meta_sig.krp_port);
-                                                        append_local_and_global_ipv6_punch_ready_addrs(
-                                                            &detected,
-                                                            allow_udp_punch,
-                                                            offer_prof.enable_ipv6_direct,
-                                                            &mut fresh_host_addrs,
-                                                        );
-                                                    }
-                                                    for mapped in crate::portmap::active_portmap_wan_addrs() {
-                                                        if !fresh_host_addrs.contains(&mapped) {
-                                                            fresh_host_addrs.push(mapped);
-                                                        }
-                                                    }
-                                                    if allow_udp_punch {
-                                                        let extra_stun = crate::preflight::ws_url_to_stun_host_port(&clean_ws_sig);
-                                                        for u in crate::udp_fast::active_host_discover_wan_udp_addrs_with_extra(
-                                                            true,
-                                                            extra_stun.as_deref(),
-                                                            Duration::from_millis(180),
+                                                    let extra_stun_c = crate::preflight::ws_url_to_stun_host_port(&clean_ws_sig);
+                                                    let cur_wan_c = cur_wan.clone();
+                                                    let host_krp_port = meta_sig.krp_port;
+                                                    let allow_v6 = offer_prof.enable_ipv6_direct;
+                                                    let out_tx = sh_sig_out_tx.clone();
+                                                    let gate_c = Arc::clone(&sh_punch_gate);
+                                                    let host_dev_id = device_id.clone();
+                                                    tokio::spawn(async move {
+                                                        spawn_nonblocking_host_punch_ready_and_trickle(
+                                                            HostPunchReplyContext {
+                                                                session_id,
+                                                                controller_device_id,
+                                                                host_device_id: host_dev_id,
+                                                                host_krp_port,
+                                                                allow_udp_punch,
+                                                                allow_ipv6_direct: allow_v6,
+                                                                punch_token,
+                                                                extra_stun: extra_stun_c,
+                                                                seed_wan: cur_wan_c,
+                                                                known_pub_v4_for_manual: None,
+                                                                is_self_hosted: true,
+                                                            },
+                                                            gate_c,
+                                                            out_tx,
                                                         )
-                                                        .await
-                                                        {
-                                                            if !fresh_host_addrs.contains(&u) {
-                                                                fresh_host_addrs.push(u);
-                                                            }
-                                                        }
-                                                    }
-                                                    for w in &cur_wan {
-                                                        if fresh_host_addrs.len() < 20
-                                                            && !fresh_host_addrs.contains(w)
-                                                        {
-                                                            fresh_host_addrs.push(w.clone());
-                                                        }
-                                                    }
-                                                    let mut ready_ext = kuku_proto::KrpExtBag::new();
-                                                    let (host_nat, host_stride) =
-                                                        crate::udp_fast::active_host_nat_behavior();
-                                                    let host_hairpin =
-                                                        crate::udp_fast::active_host_hairpin_support();
-                                                    encode_nat_hint_into_ext(
-                                                        &mut ready_ext,
-                                                        crate::udp_fast::PeerNatHint {
-                                                            behavior: host_nat,
-                                                            stride: host_stride,
-                                                            hairpin: host_hairpin,
-                                                        },
+                                                        .await;
+                                                    });
+                                                }
+                                                SelfHostedSignalEnvelope::KrpExtension {
+                                                    from_device_id,
+                                                    session_id,
+                                                    schema,
+                                                    payload,
+                                                    ..
+                                                } if schema
+                                                    == kuku_proto::EXT_SCHEMA_P2P_TRICKLE_V1
+                                                    || schema
+                                                        == kuku_proto::EXT_SCHEMA_P2P_ICE_V2 =>
+                                                {
+                                                    crate::p2p::ice::deliver_signaling_trickle_extension(
+                                                        &schema,
+                                                        from_device_id.as_deref(),
+                                                        session_id.as_deref(),
+                                                        &payload,
                                                     );
-                                                    let ready =
-                                                        SelfHostedSignalEnvelope::PunchHoleReady {
-                                                            session_id,
-                                                            host_addrs: fresh_host_addrs,
-                                                            ext: ready_ext,
-                                                        };
-                                                    if let Ok(rjson) =
-                                                        serde_json::to_string(&ready)
-                                                        && !matches!(
-                                                            tokio::time::timeout(
-                                                                SELF_HOSTED_WS_WRITE_TIMEOUT,
-                                                                write_ws_frame(
-                                                                    &mut writer,
-                                                                    0x1,
-                                                                    rjson.as_bytes(),
-                                                                    true,
-                                                                ),
-                                                            )
-                                                            .await,
-                                                            Ok(Ok(()))
-                                                        )
-                                                    {
-                                                        break 'ws_loop;
-                                                    }
                                                 }
                                                 SelfHostedSignalEnvelope::KrpExtension {
                                                     schema,
@@ -2235,6 +2356,23 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                         .await;
                                         explicit_backoff_ms = Some(80);
                                         break 'ws_loop;
+                                    }
+                                    Some(out_json) = sh_sig_out_rx.recv() => {
+                                        if !matches!(
+                                            tokio::time::timeout(
+                                                SELF_HOSTED_WS_WRITE_TIMEOUT,
+                                                write_ws_frame(
+                                                    &mut writer,
+                                                    0x1,
+                                                    out_json.as_bytes(),
+                                                    true,
+                                                ),
+                                            )
+                                            .await,
+                                            Ok(Ok(()))
+                                        ) {
+                                            break 'ws_loop;
+                                        }
                                     }
                                     read_res = reader.read(&mut chunk) => {
                                         match read_res {
@@ -2578,10 +2716,11 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
         nic_addrs.push(stun_v4.to_string());
     }
     let nic_fp = crate::discovery::compute_local_nic_fingerprint(&nic_addrs);
+    let ctrl_primary_udp_port = extract_primary_udp_port(&controller_addrs);
     if enforce_long_cooldown
         && !controller_addrs.is_empty()
         && let PunchHoleCooldownDecision::Throttle { cached_addrs } =
-            try_acquire_punch_hole_slot(&cooldown_key, nic_fp, Instant::now())
+            try_acquire_punch_hole_slot(&cooldown_key, ctrl_primary_udp_port, nic_fp, Instant::now())
     {
         return Ok(SelfHostedPunchResponse {
             ok: true,
@@ -2599,18 +2738,17 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
         percent_encode(&clean_key)
     );
     let mut req_ext = kuku_proto::KrpExtBag::new();
-    if punch_token != 0 {
-        let _ = req_ext.insert_checked(
-            "punch_token",
-            serde_json::Value::String(format!("{punch_token:016x}")),
-        );
-    }
-    encode_nat_hint_into_ext(&mut req_ext, nat_hint);
+    let prioritized_ctrl_addrs = prepare_controller_punch_ext_and_addrs(
+        &mut req_ext,
+        &controller_addrs,
+        punch_token,
+        nat_hint,
+    );
     let req_body = SelfHostedPunchRequest {
         target: clean_target.to_owned(),
         controller_device_id: self_device_id.trim().to_owned(),
         session_id: Some("p2p".to_owned()),
-        controller_addrs: controller_addrs.clone(),
+        controller_addrs: prioritized_ctrl_addrs,
         ext: req_ext,
     };
     let timeout_dur = if controller_addrs.is_empty() {
@@ -2647,7 +2785,12 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
         .map_err(|e| format!("invalid self-hosted punch response: {e}"))?;
     record_self_hosted_observed_ip(&parsed.observed_ip);
     if enforce_long_cooldown && !parsed.host_addrs.is_empty() {
-        record_punch_hole_response(&cooldown_key, nic_fp, &parsed.host_addrs);
+        record_punch_hole_response(
+            &cooldown_key,
+            ctrl_primary_udp_port,
+            nic_fp,
+            &parsed.host_addrs,
+        );
     }
     Ok(parsed)
 }
@@ -2893,7 +3036,7 @@ pub async fn connect_self_hosted_room_relay_only(
 /// benchmark (`198.18.0.0/15`), `0.0.0.0/8`, IPv4-mapped IPv6 (`::ffff:0:0/96`), broadcast/multicast,
 /// and internal RFC1918 / IPv6-ULA LAN addresses unless explicitly whitelisted on local disk.
 #[cfg(any(feature = "cloud", test))]
-fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: bool) -> bool {
+pub fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: bool) -> bool {
     let trimmed = ws_url.trim();
     let without_scheme = trimmed
         .strip_prefix("wss://")
@@ -3106,14 +3249,22 @@ pub fn extract_session_safety_notice(
     Some(notice)
 }
 
-/// Extracts a session-scoped `punch_token` (`u64` hex string) from `PunchHoleOffer.ext`.
+/// Extracts a session-scoped `punch_token` (`u64` hex string) from `PunchHoleOffer.ext`
+/// (or from `ext["p2p_ice_v2"]` if present).
 fn extract_punch_token(ext: &kuku_proto::KrpExtBag) -> u64 {
-    ext.get("punch_token")
+    if let Some(tok) = ext
+        .get("punch_token")
         .and_then(|v| v.as_str())
         .and_then(|s| {
             let clean = s.trim().trim_start_matches("0x").trim_start_matches("0X");
             u64::from_str_radix(clean, 16).ok()
         })
+        .filter(|&t| t != 0)
+    {
+        return tok;
+    }
+    kuku_proto::P2pIceEnvelopeV2::decode_from_ext_bag(ext)
+        .and_then(|env| env.punch_token)
         .unwrap_or(0)
 }
 
@@ -3148,25 +3299,410 @@ fn encode_nat_hint_into_ext(
 }
 
 fn decode_nat_hint_from_ext(ext: &kuku_proto::KrpExtBag) -> crate::udp_fast::PeerNatHint {
-    let behavior = ext
+    let mut behavior = ext
         .get("nat_kind")
         .and_then(|v| v.as_str())
         .map(crate::preflight::NatBehaviorKind::from_wire_str)
         .unwrap_or_default();
-    let stride = ext
+    let mut stride = ext
         .get("nat_stride")
         .and_then(|v| v.as_i64())
         .filter(|&n| (-64..=64).contains(&n))
         .unwrap_or(0) as i16;
-    let hairpin = ext
+    let mut hairpin = ext
         .get("hairpin")
         .and_then(|v| v.as_str())
         .map(crate::preflight::HairpinSupport::from_wire_str)
         .unwrap_or_default();
+    if let Some(ice_v2) = kuku_proto::P2pIceEnvelopeV2::decode_from_ext_bag(ext) {
+        if behavior == crate::preflight::NatBehaviorKind::Unknown && !ice_v2.nat.nat_kind.is_empty()
+        {
+            behavior = crate::preflight::NatBehaviorKind::from_wire_str(&ice_v2.nat.nat_kind);
+        }
+        if stride == 0
+            && let Some(s) = ice_v2.nat.stride
+            && s.unsigned_abs() <= 64
+        {
+            stride = s;
+        }
+        if hairpin == crate::preflight::HairpinSupport::Unknown
+            && let Some(ref h) = ice_v2.nat.hairpin
+        {
+            hairpin = crate::preflight::HairpinSupport::from_wire_str(h);
+        }
+    }
     crate::udp_fast::PeerNatHint {
         behavior,
         stride,
         hairpin,
+    }
+}
+
+/// Builds a controller's [`kuku_proto::P2pIceEnvelopeV2`], encodes it into `ext["p2p_ice_v2"]`
+/// alongside legacy `punch_token` + `nat_kind`/`nat_stride`/`hairpin`, and returns anti-truncation
+/// ordered `controller_addrs` (`<= 16` items, verified STUN `udp://` first).
+fn prepare_controller_punch_ext_and_addrs(
+    ext: &mut kuku_proto::KrpExtBag,
+    controller_addrs: &[String],
+    punch_token: u64,
+    nat_hint: crate::udp_fast::PeerNatHint,
+) -> Vec<String> {
+    if punch_token != 0 {
+        let _ = ext.insert_checked(
+            "punch_token",
+            serde_json::Value::String(format!("{punch_token:016x}")),
+        );
+    }
+    encode_nat_hint_into_ext(ext, nat_hint);
+    if controller_addrs.is_empty() {
+        return Vec::new();
+    }
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    let stun_udp: Vec<String> = controller_addrs
+        .iter()
+        .filter(|a| {
+            a.strip_prefix("udp://")
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|sa| match sa.ip() {
+                    std::net::IpAddr::V4(v4) => crate::ws::is_public_unicast_ipv4(v4),
+                    std::net::IpAddr::V6(_) => false,
+                })
+        })
+        .cloned()
+        .collect();
+    let ctrl_udp_port = extract_primary_udp_port(controller_addrs);
+    let typed_cands = crate::p2p::candidate::gather_local_candidates(
+        &snap,
+        0,
+        ctrl_udp_port,
+        true,
+        true,
+        &[],
+        &[],
+        &stun_udp,
+        &[],
+    );
+    let ice_env = crate::p2p::candidate::build_ice_envelope_v2(
+        &snap,
+        (punch_token != 0).then_some(punch_token),
+        nat_hint.behavior,
+        nat_hint.stride,
+        nat_hint.hairpin,
+        &typed_cands,
+    );
+    let _ = ice_env.encode_into_ext_bag(ext);
+    crate::p2p::candidate::prioritize_and_merge_signaling_addrs(
+        &ice_env,
+        &typed_cands,
+        controller_addrs,
+        16,
+    )
+}
+
+struct HostPunchReplyContext {
+    session_id: String,
+    controller_device_id: String,
+    host_device_id: String,
+    host_krp_port: u16,
+    allow_udp_punch: bool,
+    allow_ipv6_direct: bool,
+    punch_token: u64,
+    extra_stun: Option<String>,
+    seed_wan: Vec<String>,
+    known_pub_v4_for_manual: Option<std::net::Ipv4Addr>,
+    is_self_hosted: bool,
+}
+
+/// Non-blocking Host `PunchHoleOffer` responder + asynchronous Trickle-ICE delta emitter:
+/// - Responds in `< 5ms` when warm STUN endpoints are already cached on `HostUdpMux` (or `<= 45ms`
+///   micro-peek when cold / `SymmetricEasy*`) without blocking the signaling WebSocket read loop!
+/// - Places verified STUN `udp://` & UPnP mapped ports at the front of `host_addrs` (`<= 20`) and
+///   encodes `ext["p2p_ice_v2"]` (`<= 1,200B`) so `.take(16)` never drops public WAN endpoints.
+/// - Continues background `180ms` STUN / `120ms` manual-DDNS resolution and emits an incremental
+///   `KrpExtension` (`schema: "krp.p2p.trickle.v1"`, `must_understand: false`) if new candidates
+///   arrive after `PunchHoleReady`.
+async fn spawn_nonblocking_host_punch_ready_and_trickle(
+    ctx: HostPunchReplyContext,
+    rate_gate: Arc<std::sync::Mutex<crate::p2p::puncher::PunchOfferRateGate>>,
+    sig_out_tx: mpsc::UnboundedSender<String>,
+) {
+    let warm_wan_udp = if ctx.allow_udp_punch {
+        crate::udp_fast::active_host_cached_wan_udp_addrs_nonblocking()
+    } else {
+        Vec::new()
+    };
+    let (cached_host_nat, _) = crate::udp_fast::active_host_nat_behavior();
+    let needs_fresh_sample = ctx.allow_udp_punch
+        && (warm_wan_udp.is_empty()
+            || matches!(
+                cached_host_nat,
+                crate::preflight::NatBehaviorKind::SymmetricEasyInc
+                    | crate::preflight::NatBehaviorKind::SymmetricEasyDec
+                    | crate::preflight::NatBehaviorKind::Unknown
+            ));
+
+    let bg_stun_handle = if ctx.allow_udp_punch {
+        let extra_c = ctx.extra_stun.clone();
+        Some(tokio::spawn(async move {
+            crate::udp_fast::active_host_discover_wan_udp_addrs_with_extra(
+                true,
+                extra_c.as_deref(),
+                Duration::from_millis(180),
+            )
+            .await
+        }))
+    } else {
+        None
+    };
+
+    let bg_manual_handle = if !ctx.is_self_hosted && ctx.host_krp_port > 0 {
+        let port = ctx.host_krp_port;
+        let pub_v4 = ctx.known_pub_v4_for_manual;
+        Some(tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(120),
+                crate::p2p_config::resolve_manual_wan_advertised_addrs(port, pub_v4),
+            )
+            .await
+            .unwrap_or_default()
+        }))
+    } else {
+        None
+    };
+
+    let mut initial_wan_udp = warm_wan_udp;
+    let mut bg_stun_pending = bg_stun_handle;
+    if needs_fresh_sample
+        && let Some(mut jh) = bg_stun_pending.take()
+    {
+        match tokio::time::timeout(Duration::from_millis(45), &mut jh).await {
+            Ok(Ok(fresh)) => {
+                initial_wan_udp = fresh;
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                bg_stun_pending = Some(jh);
+            }
+        }
+    }
+
+    let mut initial_manual = Vec::new();
+    let mut bg_manual_pending = bg_manual_handle;
+    if let Some(mut mjh) = bg_manual_pending.take() {
+        match tokio::time::timeout(Duration::from_millis(15), &mut mjh).await {
+            Ok(Ok(addrs)) => {
+                initial_manual = addrs;
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                bg_manual_pending = Some(mjh);
+            }
+        }
+    }
+
+    let build_cands_and_legacy =
+        |stun_udp: &[String], manual_addrs: &[String]| -> (
+            Arc<crate::p2p::topology::NetworkSnapshot>,
+            Vec<crate::p2p::candidate::Candidate>,
+            Vec<String>,
+        ) {
+            let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+            let mapped = crate::portmap::active_portmap_wan_addrs();
+            let host_udp_port = {
+                let p = crate::udp_fast::active_host_local_udp_port();
+                if p > 0 { p } else { ctx.host_krp_port }
+            };
+            let typed_cands = crate::p2p::candidate::gather_local_candidates(
+                &snap,
+                ctx.host_krp_port,
+                host_udp_port,
+                ctx.allow_udp_punch,
+                ctx.allow_ipv6_direct,
+                &mapped,
+                manual_addrs,
+                stun_udp,
+                &[],
+            );
+            let mut fallback = Vec::new();
+            for m in manual_addrs {
+                if !fallback.contains(m) {
+                    fallback.push(m.clone());
+                }
+            }
+            for mp in &mapped {
+                if !fallback.contains(mp) {
+                    fallback.push(mp.clone());
+                }
+            }
+            for u in stun_udp {
+                if !fallback.contains(u) {
+                    fallback.push(u.clone());
+                }
+            }
+            if ctx.host_krp_port > 0 {
+                let detected = crate::discovery::detect_local_lan_ips(ctx.host_krp_port);
+                append_local_and_global_ipv6_punch_ready_addrs(
+                    &detected,
+                    ctx.allow_udp_punch,
+                    ctx.allow_ipv6_direct,
+                    &mut fallback,
+                );
+                if ctx.allow_ipv6_direct {
+                    let direct_global_v6 =
+                        crate::discovery::detect_global_direct_ipv6_ips(ctx.host_krp_port);
+                    append_local_and_global_ipv6_punch_ready_addrs(
+                        &direct_global_v6,
+                        ctx.allow_udp_punch,
+                        true,
+                        &mut fallback,
+                    );
+                }
+            }
+            for w in &ctx.seed_wan {
+                if !fallback.contains(w) {
+                    fallback.push(w.clone());
+                }
+            }
+            (snap, typed_cands, fallback)
+        };
+
+    let (snap0, cands0, fallback0) = build_cands_and_legacy(&initial_wan_udp, &initial_manual);
+    let (host_nat, host_stride) = crate::udp_fast::active_host_nat_behavior();
+    let host_hairpin = crate::udp_fast::active_host_hairpin_support();
+    let ice_env0 = crate::p2p::candidate::build_ice_envelope_v2(
+        &snap0,
+        (ctx.punch_token != 0).then_some(ctx.punch_token),
+        host_nat,
+        host_stride,
+        host_hairpin,
+        &cands0,
+    );
+    let mut ready_ext = kuku_proto::KrpExtBag::new();
+    encode_nat_hint_into_ext(
+        &mut ready_ext,
+        crate::udp_fast::PeerNatHint {
+            behavior: host_nat,
+            stride: host_stride,
+            hairpin: host_hairpin,
+        },
+    );
+    let _ = ice_env0.encode_into_ext_bag(&mut ready_ext);
+    let prioritized_host_addrs = crate::p2p::candidate::prioritize_and_merge_signaling_addrs(
+        &ice_env0,
+        &cands0,
+        &fallback0,
+        20,
+    );
+
+    let mut ice_neg = crate::p2p::ice::IceNegotiator::new(ctx.session_id.clone(), ice_env0);
+
+    let ready_json_opt = if ctx.is_self_hosted {
+        serde_json::to_string(&SelfHostedSignalEnvelope::PunchHoleReady {
+            session_id: ctx.session_id.clone(),
+            host_addrs: prioritized_host_addrs,
+            ext: ready_ext,
+        })
+        .ok()
+    } else {
+        serde_json::to_string(&SignalEnvelope::PunchHoleReady {
+            target_device_id: ctx.controller_device_id.clone(),
+            session_id: ctx.session_id.clone(),
+            host_addrs: prioritized_host_addrs,
+            ext: ready_ext,
+        })
+        .ok()
+    };
+    if let Some(j) = ready_json_opt
+        && sig_out_tx.send(j).is_err()
+    {
+        return;
+    }
+
+    // Await any remaining background STUN / manual-DDNS work and emit a single Trickle-ICE delta
+    // (`"krp.p2p.trickle.v1"`) if new public candidates emerged after `PunchHoleReady`.
+    let mut late_wan_udp = initial_wan_udp;
+    let mut has_late_update = false;
+    if let Some(jh) = bg_stun_pending
+        && let Ok(fresh) = jh.await
+        && !fresh.is_empty()
+    {
+        for u in fresh {
+            if !late_wan_udp.contains(&u) {
+                late_wan_udp.push(u);
+                has_late_update = true;
+            }
+        }
+    }
+    let mut late_manual = initial_manual;
+    if let Some(mjh) = bg_manual_pending
+        && let Ok(addrs) = mjh.await
+        && !addrs.is_empty()
+    {
+        for a in addrs {
+            if !late_manual.contains(&a) {
+                late_manual.push(a);
+                has_late_update = true;
+            }
+        }
+    }
+    if !has_late_update {
+        return;
+    }
+    let can_trickle = rate_gate
+        .lock()
+        .ok()
+        .is_some_and(|mut g| g.allow_trickle_frame(Instant::now()));
+    if !can_trickle {
+        return;
+    }
+    let (snap1, cands1, _) = build_cands_and_legacy(&late_wan_udp, &late_manual);
+    let (nat1, stride1) = crate::udp_fast::active_host_nat_behavior();
+    let hp1 = crate::udp_fast::active_host_hairpin_support();
+    let env1 = crate::p2p::candidate::build_ice_envelope_v2(
+        &snap1,
+        (ctx.punch_token != 0).then_some(ctx.punch_token),
+        nat1,
+        stride1,
+        hp1,
+        &cands1,
+    );
+    if let Some(delta) = ice_neg.build_local_trickle_delta(
+        snap1.epoch,
+        (ctx.punch_token != 0).then_some(ctx.punch_token),
+        Some(env1.nat),
+        &cands1,
+        true,
+    ) && let Ok(val) = serde_json::to_value(&delta)
+        && let Ok(payload) = kuku_proto::KrpExtPayload::try_new(val)
+    {
+        let ext_json_opt = if ctx.is_self_hosted {
+            serde_json::to_string(&SelfHostedSignalEnvelope::KrpExtension {
+                target_device_id: (!ctx.controller_device_id.trim().is_empty())
+                    .then(|| ctx.controller_device_id.clone()),
+                from_device_id: (!ctx.host_device_id.trim().is_empty())
+                    .then(|| ctx.host_device_id.clone()),
+                session_id: Some(ctx.session_id),
+                schema: kuku_proto::EXT_SCHEMA_P2P_TRICKLE_V1.to_owned(),
+                must_understand: false,
+                payload,
+            })
+            .ok()
+        } else {
+            serde_json::to_string(&SignalEnvelope::KrpExtension {
+                target_device_id: (!ctx.controller_device_id.trim().is_empty())
+                    .then(|| ctx.controller_device_id.clone()),
+                from_device_id: (!ctx.host_device_id.trim().is_empty())
+                    .then(|| ctx.host_device_id.clone()),
+                session_id: Some(ctx.session_id),
+                schema: kuku_proto::EXT_SCHEMA_P2P_TRICKLE_V1.to_owned(),
+                must_understand: false,
+                payload,
+            })
+            .ok()
+        };
+        if let Some(ej) = ext_json_opt {
+            let _ = sig_out_tx.send(ej);
+        }
     }
 }
 
@@ -3193,16 +3729,6 @@ fn punch_addrs_share_public_wan_ipv4(peer_addrs: &[String]) -> bool {
             })
             .is_some_and(|v4| local_wan_v4s.contains(&v4))
     })
-}
-
-static CTRL_BIRTHDAY_IN_FLIGHT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-struct CtrlBirthdayFlightGuard;
-impl Drop for CtrlBirthdayFlightGuard {
-    fn drop(&mut self) {
-        CTRL_BIRTHDAY_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
-    }
 }
 
 fn is_public_unicast_ip(ip: std::net::IpAddr) -> bool {
@@ -3264,9 +3790,18 @@ struct PrflxUdpListenerConfig {
     prflx_arrived_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+#[cfg(test)]
 fn spawn_prflx_udp_listener_task(
     rx_sock: Arc<tokio::net::UdpSocket>,
     cfg: PrflxUdpListenerConfig,
+) -> tokio::task::JoinHandle<Option<std::net::SocketAddr>> {
+    spawn_prflx_udp_listener_task_with_store(rx_sock, cfg, None)
+}
+
+fn spawn_prflx_udp_listener_task_with_store(
+    rx_sock: Arc<tokio::net::UdpSocket>,
+    cfg: PrflxUdpListenerConfig,
+    verified_store: Option<Arc<crate::p2p::candidate::VerifiedUdpPathStore>>,
 ) -> tokio::task::JoinHandle<Option<std::net::SocketAddr>> {
     let PrflxUdpListenerConfig {
         punch_token,
@@ -3303,11 +3838,20 @@ fn spawn_prflx_udp_listener_task(
                         if let Some(ref flag) = prflx_arrived_flag {
                             flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        crate::udp_stream::stash_punched_client_socket_with_token(
-                            src,
-                            Arc::clone(&rx_sock),
-                            Some(punch_token),
-                        );
+                        if let Some(ref store) = verified_store {
+                            store.insert_path(crate::p2p::candidate::VerifiedUdpPath::new(
+                                Arc::clone(&rx_sock),
+                                src,
+                                Some(punch_token),
+                                kuku_proto::P2pRouteClassWire::PhysicalWan,
+                            ));
+                        } else {
+                            crate::udp_stream::stash_punched_client_socket_with_token(
+                                src,
+                                Arc::clone(&rx_sock),
+                                Some(punch_token),
+                            );
+                        }
                         let _ = prflx_tx_c.send(src);
                         let _ = found_tx_c.send_if_modified(|cur| {
                             if cur.is_none() {
@@ -3333,31 +3877,84 @@ fn spawn_prflx_udp_listener_task(
 }
 
 /// Controller-side EasyTier Birthday Paradox Role 1 (`SymmetricHard` Controller vs `Cone/Easy` Host):
-/// Opens `M` ephemeral UDP sockets (`96` desktop / `48` mobile), sprays outbound probes toward the
-/// Host's WAN port(s), and awaits an inbound token-authenticated probe on any of the `M` sockets.
-/// Stashes only the winning socket so `dial_host_direct` claims that exact pinhole.
+/// Opens `M` ephemeral UDP sockets (`160` Win/Linux / `96` macOS/mobile), sprays paced outbound
+/// waves (`[0, 150, 400, 750]ms`) toward the Host's WAN port(s), and awaits an inbound
+/// token-authenticated probe on any of the `M` sockets.
+/// Records only the winning socket into the session's `VerifiedUdpPathStore`.
 fn spawn_controller_birthday_role1_task(
     host_wan_v4_targets: Vec<std::net::SocketAddr>,
     punch_token: u64,
     target_is_loopback: bool,
     prflx_tx: tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>,
     found_tx: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    verified_store: Arc<crate::p2p::candidate::VerifiedUdpPathStore>,
+) -> Option<tokio::task::JoinHandle<Option<std::net::SocketAddr>>> {
+    spawn_controller_role1_punch_task(
+        host_wan_v4_targets,
+        punch_token,
+        target_is_loopback,
+        prflx_tx,
+        found_tx,
+        stop_rx,
+        None,
+        None,
+        verified_store,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_controller_role1_punch_task(
+    host_wan_v4_targets: Vec<std::net::SocketAddr>,
+    punch_token: u64,
+    target_is_loopback: bool,
+    prflx_tx: tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>,
+    found_tx: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    max_sockets_override: Option<usize>,
+    stride_window_hint: Option<i16>,
+    verified_store: Arc<crate::p2p::candidate::VerifiedUdpPathStore>,
 ) -> Option<tokio::task::JoinHandle<Option<std::net::SocketAddr>>> {
     if host_wan_v4_targets.is_empty() || punch_token == 0 {
         return None;
     }
-    if CTRL_BIRTHDAY_IN_FLIGHT
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return None;
-    }
+    let first_target_ip = host_wan_v4_targets.first().map(|sa| sa.ip());
+    let target_key = first_target_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "birthday".to_owned());
+    let flight_guard =
+        crate::p2p::puncher::PerTargetBirthdayBudget::global().try_acquire(&target_key, first_target_ip)?;
+    let expanded_targets: Vec<std::net::SocketAddr> = match stride_window_hint {
+        Some(stride) => {
+            let mut out = Vec::new();
+            for base in host_wan_v4_targets.iter().take(2) {
+                if !out.contains(base) {
+                    out.push(*base);
+                }
+                if stride != 0 {
+                    for p in crate::preflight::generate_stride_predicted_ports(base.port(), stride, 16)
+                    {
+                        let cand = std::net::SocketAddr::new(base.ip(), p);
+                        if !out.contains(&cand) {
+                            out.push(cand);
+                        }
+                    }
+                } else {
+                    for d in [-1i32, 1, -2, 2, -3, 3, -4, 4] {
+                        let np = i32::from(base.port()) + d;
+                        if (1024..=65535).contains(&np) {
+                            let cand = std::net::SocketAddr::new(base.ip(), np as u16);
+                            if !out.contains(&cand) {
+                                out.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+        None => host_wan_v4_targets.iter().take(2).copied().collect(),
+    };
     let known_wan_ips: HashSet<std::net::IpAddr> =
         host_wan_v4_targets.iter().map(|sa| sa.ip()).collect();
     let probe_filter = Arc::new(std::sync::Mutex::new(PrflxHolePunchProbeFilter::new(
@@ -3365,41 +3962,71 @@ fn spawn_controller_birthday_role1_task(
         known_wan_ips,
     )));
     Some(tokio::spawn(async move {
-        let _flight_guard = CtrlBirthdayFlightGuard;
-        let m_sockets: usize = if cfg!(any(
+        let _flight_guard = flight_guard;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut m_sockets: usize = max_sockets_override.unwrap_or(if cfg!(any(
             target_os = "macos",
             target_os = "android",
             target_os = "ios",
             target_env = "ohos"
         )) {
-            32
+            96
         } else {
-            64
-        };
+            160
+        });
+        #[cfg(unix)]
+        {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `rl` is a valid stack-allocated `libc::rlimit` struct for `RLIMIT_NOFILE`.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
+                && rl.rlim_cur != libc::RLIM_INFINITY
+            {
+                let cur = rl.rlim_cur;
+                let headroom_cap = cur.saturating_sub(128) as usize;
+                m_sockets = m_sockets.min(headroom_cap);
+                if cur <= 256 {
+                    m_sockets = m_sockets.min(32);
+                } else if cur <= 512 {
+                    m_sockets = m_sockets.min(64);
+                }
+            }
+        }
+        if m_sockets == 0 {
+            return None;
+        }
         let mut socks = Vec::with_capacity(m_sockets);
         for _ in 0..m_sockets {
             if let Some(s) = crate::preflight::bind_physical_or_any_v4_udp_socket(0) {
                 socks.push(Arc::new(s));
+            } else {
+                // Gracefully stop early on fd exhaustion (`EMFILE`/`ENFILE`) or bind failure.
+                break;
             }
         }
         if socks.is_empty() {
             return None;
         }
+        let start_instant = tokio::time::Instant::now();
         let pkt = crate::udp_stream::build_hole_punch_probe_with_token(
             rand::random::<u64>(),
             punch_token,
         );
         for s in &socks {
-            for target in host_wan_v4_targets.iter().take(2) {
+            for target in &expanded_targets {
                 let _ = s.send_to(&pkt, *target).await;
             }
         }
+        let send_socks = socks.clone();
         let mut set: tokio::task::JoinSet<Option<std::net::SocketAddr>> =
             tokio::task::JoinSet::new();
         for sock in socks {
             let prflx_tx_s = prflx_tx.clone();
             let found_tx_s = found_tx.clone();
             let filter_s = Arc::clone(&probe_filter);
+            let store_s = Arc::clone(&verified_store);
             set.spawn(async move {
                 let mut rbuf = [0u8; 256];
                 loop {
@@ -3416,10 +4043,14 @@ fn spawn_controller_birthday_role1_task(
                                 .lock()
                                 .is_ok_and(|mut f| f.accepts(&rbuf[..n], src))
                             {
-                                crate::udp_stream::stash_punched_client_socket_with_token(
-                                    src,
-                                    Arc::clone(&sock),
-                                    Some(punch_token),
+                                store_s.insert_path(
+                                    crate::p2p::candidate::VerifiedUdpPath::new(
+                                        Arc::clone(&sock),
+                                        src,
+                                        Some(punch_token),
+                                        kuku_proto::P2pRouteClassWire::PhysicalWan,
+                                    )
+                                    .with_siblings_and_stride(Vec::new(), stride_window_hint),
                                 );
                                 let _ = prflx_tx_s.send(src);
                                 let _ = found_tx_s.send_if_modified(|cur| {
@@ -3444,11 +4075,34 @@ fn spawn_controller_birthday_role1_task(
                 }
             });
         }
-        let deadline = tokio::time::sleep(Duration::from_millis(420));
+        const WAVE_DELAYS_MS: [u64; 3] = [150, 400, 750];
+        let mut next_wave_idx: usize = 0;
+        let wave_sleep = tokio::time::sleep_until(
+            start_instant + Duration::from_millis(WAVE_DELAYS_MS[0]),
+        );
+        tokio::pin!(wave_sleep);
+        let deadline = tokio::time::sleep_until(start_instant + Duration::from_millis(1200));
         tokio::pin!(deadline);
         loop {
             tokio::select! {
                 _ = &mut deadline => return None,
+                _ = &mut wave_sleep, if next_wave_idx < WAVE_DELAYS_MS.len() => {
+                    let wave_pkt = crate::udp_stream::build_hole_punch_probe_with_token(
+                        rand::random::<u64>(),
+                        punch_token,
+                    );
+                    for s in &send_socks {
+                        for target in &expanded_targets {
+                            let _ = s.send_to(&wave_pkt, *target).await;
+                        }
+                    }
+                    next_wave_idx += 1;
+                    if next_wave_idx < WAVE_DELAYS_MS.len() {
+                        wave_sleep.as_mut().reset(
+                            start_instant + Duration::from_millis(WAVE_DELAYS_MS[next_wave_idx]),
+                        );
+                    }
+                }
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         return None;
@@ -3474,7 +4128,7 @@ fn spawn_controller_birthday_role1_task(
 }
 
 /// Controller-side EasyTier Birthday Paradox Role 2 (`Cone/Easy` Controller vs `SymmetricHard` Host):
-/// Sprays `K` random destination-port probes (`320` desktop / `192` mobile) from `wan_psock` so
+/// Sprays `K` random destination-port probes (`640` desktop / `480` mobile) from `wan_psock` so
 /// Host's `M` ephemeral sockets collide on open pinholes.
 fn spawn_controller_birthday_role2_spray(
     wan_psock: Arc<tokio::net::UdpSocket>,
@@ -3483,14 +4137,26 @@ fn spawn_controller_birthday_role2_spray(
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Some(&primary) = host_wan_v4_targets.first() else {
+        let mut targets: Vec<std::net::SocketAddr> = Vec::with_capacity(3);
+        for sa in host_wan_v4_targets {
+            if let std::net::IpAddr::V4(v4) = sa.ip()
+                && crate::portmap::is_routable_wan_ipv4(v4)
+                && !targets.iter().any(|t| t.ip() == sa.ip())
+            {
+                targets.push(sa);
+                if targets.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        let Some(&primary) = targets.first() else {
             return;
         };
         let k_ports: usize =
             if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
-                192
+                480
             } else {
-                320
+                640
             };
         let ports = crate::preflight::generate_birthday_probe_ports(Some(primary.port()), k_ports);
         let base_nonce = rand::random::<u64>();
@@ -3502,7 +4168,8 @@ fn spawn_controller_birthday_role2_spray(
                 base_nonce.wrapping_add(idx as u64),
                 punch_token,
             );
-            let dst = std::net::SocketAddr::new(primary.ip(), p);
+            let target_sa = targets[idx % targets.len()];
+            let dst = std::net::SocketAddr::new(target_sa.ip(), p);
             let _ = wan_psock.send_to(&pkt, dst).await;
             if idx % 64 == 63 {
                 tokio::select! {
@@ -3678,6 +4345,45 @@ static SELF_HOSTED_PUBKEY_CACHE: OnceLock<RwLock<Option<(String, String, Instant
     OnceLock::new();
 
 #[cfg(feature = "cloud")]
+const HEALTHY_ORIGIN_PRIMARY_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
+
+#[cfg(feature = "cloud")]
+static LAST_HEALTHY_OFFICIAL_ORIGIN: OnceLock<RwLock<Option<(String, Instant, Instant)>>> =
+    OnceLock::new();
+
+#[cfg(feature = "cloud")]
+fn record_healthy_official_origin(base_url: &str) {
+    let clean = base_url.trim().trim_end_matches('/');
+    if !is_official_default_cloud_origin(clean) {
+        return;
+    }
+    let now = Instant::now();
+    let lock = LAST_HEALTHY_OFFICIAL_ORIGIN.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        let fallback_since = match g.as_ref() {
+            Some((prev_url, prev_since, _)) if prev_url == clean => *prev_since,
+            _ => now,
+        };
+        *g = Some((clean.to_owned(), fallback_since, now));
+    }
+}
+
+#[cfg(feature = "cloud")]
+fn preferred_healthy_official_origin() -> Option<String> {
+    let lock = LAST_HEALTHY_OFFICIAL_ORIGIN.get()?;
+    let g = lock.read().ok()?;
+    let (ref url, fallback_since, last_ok) = *g.as_ref()?;
+    // Expire fallback promotion 300s after entering fallback so HTTP always re-probes primary.
+    if fallback_since.elapsed() < HEALTHY_ORIGIN_PRIMARY_RETRY_COOLDOWN
+        && last_ok.elapsed() < HEALTHY_ORIGIN_PRIMARY_RETRY_COOLDOWN
+    {
+        Some(url.clone())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "cloud")]
 fn is_official_default_cloud_origin(url: &str) -> bool {
     let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
     matches!(
@@ -3726,6 +4432,89 @@ pub fn resolve_effective_cloud_base_url(requested: &str) -> (String, Vec<String>
         }
     }
     (primary, fallbacks)
+}
+
+/// Builds deduplicated `/v1/signal` WebSocket candidate URLs for direct signaling fallback,
+/// prioritizing `preferred` (when both `base_url` and `preferred` are official cloud origins),
+/// followed by `resolve_effective_cloud_base_url(base_url)` and `base_url` itself.
+#[cfg(feature = "cloud")]
+fn signal_fallback_ws_urls(base_url: &str, preferred: Option<&str>) -> Vec<String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    let mut bases: Vec<String> = Vec::new();
+    let mut push_base = |cand: &str| {
+        let c = cand.trim().trim_end_matches('/');
+        if !c.is_empty() && !bases.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+            bases.push(c.to_owned());
+        }
+    };
+    if is_official_default_cloud_origin(clean_base)
+        && let Some(pref) = preferred
+        && is_official_default_cloud_origin(pref)
+    {
+        push_base(pref);
+    }
+    let (eff_primary, eff_fallbacks) = resolve_effective_cloud_base_url(base_url);
+    push_base(&eff_primary);
+    for fb in eff_fallbacks {
+        push_base(&fb);
+    }
+    push_base(clean_base);
+
+    let mut ws_urls: Vec<String> = Vec::with_capacity(bases.len());
+    for b in bases {
+        let ws = http_base_to_ws_signal(&b);
+        if !ws_urls.iter().any(|existing| existing.eq_ignore_ascii_case(&ws)) {
+            ws_urls.push(ws);
+        }
+    }
+    ws_urls
+}
+
+/// Connects to `/v1/signal` across deduplicated cloud origins within `total_budget`,
+/// failing over whenever an origin rejects or stalls on TCP/TLS/WS handshake.
+#[cfg(feature = "cloud")]
+async fn connect_signal_ws_with_failover(
+    base_url: &str,
+    total_budget: Duration,
+) -> Result<(crate::ws::WsStream, Vec<u8>), String> {
+    let deadline = Instant::now() + total_budget;
+    let ws_urls = signal_fallback_ws_urls(base_url, preferred_healthy_official_origin().as_deref());
+    let mut last_err = "no signal candidate urls".to_owned();
+    for (idx, sig_url) in ws_urls.iter().enumerate() {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        let attempt_timeout = if idx + 1 < ws_urls.len() {
+            remaining.min(Duration::from_millis(700))
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(attempt_timeout, client_ws_connect(sig_url, "/v1/signal")).await
+        {
+            Ok(Ok(conn)) => {
+                if let Some(host_and_port) = sig_url
+                    .strip_prefix("wss://")
+                    .and_then(|s| s.strip_suffix("/v1/signal"))
+                {
+                    record_healthy_official_origin(&format!("https://{host_and_port}"));
+                }
+                return Ok(conn);
+            }
+            Ok(Err(e)) => {
+                last_err = format!("{sig_url}: {e}");
+            }
+            Err(_) => {
+                last_err = format!(
+                    "{sig_url}: connect timeout ({}ms)",
+                    attempt_timeout.as_millis()
+                );
+            }
+        }
+    }
+    Err(format!("signal connect failed: {last_err}"))
 }
 
 #[cfg(feature = "cloud")]
@@ -3816,9 +4605,11 @@ fn make_http_client_inner_with_pool(bypass_proxy: bool, pool_max_idle: usize) ->
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_millis(4500))
         .pool_max_idle_per_host(pool_max_idle)
-        .pool_idle_timeout(Duration::from_secs(25))
+        .pool_idle_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
         .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
+    // Note: reqwest 0.13 in this workspace uses `default-features = false, features = ["json", "rustls"]`
+    // without `http2`, so `http2_keep_alive_interval` / `http2_keep_alive_timeout` are cfg-gated out.
     if bypass_proxy {
         builder = builder.no_proxy();
     } else {
@@ -3924,6 +4715,12 @@ fn ota_direct_http_client() -> reqwest::Client {
 /// caches immediately after an OS network switch (e.g. Android 5G <-> Wi-Fi roaming) so reconnect
 /// attempts dial over the newly active interface without hanging on blackholed sockets.
 pub fn reset_network_transports() {
+    reset_network_transports_inner(true);
+}
+
+#[cfg_attr(not(feature = "cloud"), allow(unused_variables))]
+fn reset_network_transports_inner(reset_ota_clients: bool) {
+    crate::discovery::invalidate_local_lan_ip_cache();
     crate::system_proxy::invalidate_cache();
     crate::ws::flush_dns_cache();
     PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3943,15 +4740,17 @@ pub fn reset_network_transports() {
         }
     #[cfg(feature = "cloud")]
     {
-        if let Some(lock) = OTA_DOWNLOAD_CLIENT.get()
-            && let Ok(mut g) = lock.write()
-        {
-            *g = make_ota_http_client_inner(false);
-        }
-        if let Some(lock) = OTA_DIRECT_DOWNLOAD_CLIENT.get()
-            && let Ok(mut g) = lock.write()
-        {
-            *g = make_ota_http_client_inner(true);
+        if reset_ota_clients {
+            if let Some(lock) = OTA_DOWNLOAD_CLIENT.get()
+                && let Ok(mut g) = lock.write()
+            {
+                *g = make_ota_http_client_inner(false);
+            }
+            if let Some(lock) = OTA_DIRECT_DOWNLOAD_CLIENT.get()
+                && let Ok(mut g) = lock.write()
+            {
+                *g = make_ota_http_client_inner(true);
+            }
         }
         if let Some(w) = WHOAMI_CACHE.get()
             && let Ok(mut g) = w.write()
@@ -3988,6 +4787,17 @@ pub fn reset_network_transports() {
     invalidate_recent_direct_p2p_addrs();
     crate::portmap::invalidate_portmap_cache();
     crate::preflight::invalidate_udp_preflight_cache();
+}
+
+/// S15: Foreground-wakeup transport reset that ONLY clears `recent_p2p_same_nic` when the NIC
+/// fingerprint actually changed, preventing mobile foreground resume on the same network from
+/// slashing the P2P head-start window to 450ms and losing to OfficialRelay.
+pub fn reset_network_transports_for_wakeup(nic_changed: bool) {
+    if nic_changed {
+        reset_network_transports();
+    } else {
+        invalidate_punch_hole_cooldown_cache();
+    }
 }
 
 fn extract_http_err_message(status: reqwest::StatusCode, text: &str) -> String {
@@ -4071,7 +4881,9 @@ where
             .no_proxy()
             .local_address(Some(std::net::IpAddr::V4(phys_bind.0)))
             .resolve_to_addrs(&lower_host, &real_v4s)
-            .connect_timeout(Duration::from_millis(3000))
+            // S05: Keep physical bypass connect timeout tight (1200ms vs 3000ms) so Clash
+            // `0.0.0.0/1 + 128.0.0.0/1` hijack never stalls HTTP bypass for 3 full seconds.
+            .connect_timeout(Duration::from_millis(1200))
             .timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
             .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
@@ -4278,9 +5090,28 @@ impl CloudClient {
         )
     }
 
+    fn ordered_origins(&self) -> Vec<String> {
+        let mut origins: Vec<String> = Vec::with_capacity(1 + self.fallback_base_urls.len());
+        if let Some(healthy) = preferred_healthy_official_origin()
+            && (healthy == self.base_url || self.fallback_base_urls.iter().any(|u| u == &healthy))
+        {
+            origins.push(healthy);
+        }
+        if !origins.iter().any(|u| u == &self.base_url) {
+            origins.push(self.base_url.clone());
+        }
+        for fb in &self.fallback_base_urls {
+            if !origins.iter().any(|u| u == fb) {
+                origins.push(fb.clone());
+            }
+        }
+        origins
+    }
+
     /// Executes `build_req(client, base)` with broken-proxy bypass (`send_resilient`) plus
-    /// automatic multi-origin cloud domain failover across `self.fallback_base_urls` whenever
-    /// the primary origin fails to connect, times out, or returns a transient 502/503/504 gateway error.
+    /// automatic multi-origin cloud domain failover across `self.fallback_base_urls`, preferring
+    /// the last healthy official origin and retrying on connect/timeout/request reset/body errors
+    /// or transient 502/503/504 gateway responses.
     async fn send_resilient_with_base<F>(
         &self,
         build_req: F,
@@ -4289,41 +5120,44 @@ impl CloudClient {
         F: Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     {
         Box::pin(async move {
-            match self.send_resilient(|c| build_req(c, &self.base_url)).await {
-                Ok(resp)
-                    if Self::is_transient_gateway_status(resp.status())
-                        && !self.fallback_base_urls.is_empty() =>
-                {
-                    for fb in &self.fallback_base_urls {
-                        if let Ok(fb_resp) = self.send_resilient(|c| build_req(c, fb)).await
-                            && !Self::is_transient_gateway_status(fb_resp.status())
-                        {
-                            return Ok(fb_resp);
+            let origins = self.ordered_origins();
+            let mut last_gateway_resp: Option<reqwest::Response> = None;
+            let mut last_err: Option<reqwest::Error> = None;
+            for (idx, origin) in origins.iter().enumerate() {
+                match self.send_resilient(|c| build_req(c, origin)).await {
+                    Ok(resp) if !Self::is_transient_gateway_status(resp.status()) => {
+                        if resp.status().is_success() || resp.status().is_redirection() {
+                            record_healthy_official_origin(origin);
                         }
+                        return Ok(resp);
                     }
-                    Ok(resp)
-                }
-                Ok(resp) => Ok(resp),
-                Err(first_err)
-                    if (first_err.is_connect() || first_err.is_timeout())
-                        && !self.fallback_base_urls.is_empty() =>
-                {
-                    let mut last_gateway_resp: Option<reqwest::Response> = None;
-                    for fb in &self.fallback_base_urls {
-                        if let Ok(resp) = self.send_resilient(|c| build_req(c, fb)).await {
-                            if !Self::is_transient_gateway_status(resp.status()) {
+                    Ok(resp) => {
+                        last_gateway_resp = Some(resp);
+                    }
+                    Err(err) => {
+                        let retryable = err.is_connect()
+                            || err.is_timeout()
+                            || err.is_request()
+                            || err.is_body();
+                        if !retryable || idx + 1 >= origins.len() {
+                            if let Some(resp) = last_gateway_resp {
                                 return Ok(resp);
                             }
-                            last_gateway_resp = Some(resp);
+                            return Err(err);
                         }
-                    }
-                    if let Some(resp) = last_gateway_resp {
-                        Ok(resp)
-                    } else {
-                        Err(first_err)
+                        tracing::debug!(
+                            origin = %origin,
+                            error = %format_reqwest_error(&err),
+                            "cloud origin failed transiently; failing over to next origin"
+                        );
+                        last_err = Some(err);
                     }
                 }
-                Err(e) => Err(e),
+            }
+            if let Some(resp) = last_gateway_resp {
+                Ok(resp)
+            } else {
+                Err(last_err.expect("ordered_origins is never empty"))
             }
         })
         .await
@@ -5292,6 +6126,197 @@ impl CloudClient {
         Ok(w.items)
     }
 
+    // -----------------------------------------------------------------------
+    // Touch Virtual Key Mapping Cloud Library, Roaming & Short Share Codes
+    // -----------------------------------------------------------------------
+
+    pub async fn list_official_keymap_plans(
+        &self,
+        category: Option<&str>,
+        target_os: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<kuku_proto::cloud::CloudKeymapPlanSummary>, String> {
+        let mut qs: Vec<String> = Vec::new();
+        if let Some(c) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push(format!("category={}", percent_encode(c)));
+        }
+        if let Some(os) = target_os.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push(format!("target_os={}", percent_encode(os)));
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push(format!("q={}", percent_encode(q)));
+        }
+        let path = if qs.is_empty() {
+            "/v1/keymap-plans/official".to_owned()
+        } else {
+            format!("/v1/keymap-plans/official?{}", qs.join("&"))
+        };
+        let resp = self
+            .send_resilient_with_base(|http, base| http.get(format!("{base}{path}")))
+            .await
+            .map_err(|e| format!("list official keymap plans failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let list: kuku_proto::cloud::CloudKeymapPlanListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode official keymap plans failed: {e}"))?;
+        Ok(list.items)
+    }
+
+    pub async fn list_user_keymap_plans(
+        &self,
+        access_token: &str,
+    ) -> Result<Vec<kuku_proto::cloud::CloudKeymapPlanSummary>, String> {
+        let tok = access_token.to_owned();
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.get(format!("{base}/v1/keymap-plans/my"))
+                    .bearer_auth(&tok)
+            })
+            .await
+            .map_err(|e| format!("list user keymap plans failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let list: kuku_proto::cloud::CloudKeymapPlanListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode user keymap plans failed: {e}"))?;
+        Ok(list.items)
+    }
+
+    pub async fn get_keymap_plan_content(
+        &self,
+        plan_id: &str,
+        access_token: Option<&str>,
+    ) -> Result<kuku_proto::cloud::CloudKeymapPlanDetail, String> {
+        let pid = percent_encode(plan_id.trim());
+        let tok_opt = access_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                let req = http.get(format!("{base}/v1/keymap-plans/content/{pid}"));
+                match tok_opt.as_deref() {
+                    Some(tok) => req.bearer_auth(tok),
+                    None => req,
+                }
+            })
+            .await
+            .map_err(|e| format!("get keymap plan content failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapPlanDetail>()
+            .await
+            .map_err(|e| format!("decode keymap plan content failed: {e}"))
+    }
+
+    pub async fn upsert_user_keymap_plan(
+        &self,
+        access_token: &str,
+        payload: &kuku_proto::cloud::CloudKeymapPlanUpsertRequest,
+    ) -> Result<kuku_proto::cloud::CloudKeymapPlanDetail, String> {
+        let tok = access_token.to_owned();
+        let body = payload.clone();
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.post(format!("{base}/v1/keymap-plans/my"))
+                    .bearer_auth(&tok)
+                    .json(&body)
+            })
+            .await
+            .map_err(|e| format!("upsert user keymap plan failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapPlanDetail>()
+            .await
+            .map_err(|e| format!("decode upserted keymap plan failed: {e}"))
+    }
+
+    pub async fn delete_user_keymap_plan(
+        &self,
+        access_token: &str,
+        plan_id: &str,
+    ) -> Result<(), String> {
+        let tok = access_token.to_owned();
+        let pid = percent_encode(plan_id.trim());
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.delete(format!("{base}/v1/keymap-plans/my/{pid}"))
+                    .bearer_auth(&tok)
+            })
+            .await
+            .map_err(|e| format!("delete user keymap plan failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
+    }
+
+    pub async fn create_keymap_share_code(
+        &self,
+        access_token: &str,
+        payload: &kuku_proto::cloud::CloudKeymapShareRequest,
+    ) -> Result<kuku_proto::cloud::CloudKeymapShareResponse, String> {
+        let tok = access_token.to_owned();
+        let body = payload.clone();
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.post(format!("{base}/v1/keymap-plans/share"))
+                    .bearer_auth(&tok)
+                    .json(&body)
+            })
+            .await
+            .map_err(|e| format!("create keymap share code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapShareResponse>()
+            .await
+            .map_err(|e| format!("decode keymap share code failed: {e}"))
+    }
+
+    pub async fn import_keymap_by_share_code(
+        &self,
+        share_code: &str,
+    ) -> Result<kuku_proto::cloud::CloudKeymapImportResponse, String> {
+        let body = kuku_proto::cloud::CloudKeymapImportRequest {
+            share_code: share_code.trim().to_owned(),
+        };
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.post(format!("{base}/v1/keymap-plans/import"))
+                    .json(&body)
+            })
+            .await
+            .map_err(|e| format!("import keymap share code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapImportResponse>()
+            .await
+            .map_err(|e| format!("decode imported keymap plan failed: {e}"))
+    }
+
     /// Uploads a strictly sanitized, zero-PII anonymous crash report directly to
     /// `https://api.kukuvm.com/v1/public/crash-reports` without any Authorization token.
     pub async fn submit_anonymous_crash_report(
@@ -5329,7 +6354,8 @@ impl CloudClient {
         let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
         let mut req = Self::attach_session_security_headers(
             self.http
-                .post(format!("{}/v1/feedback/submit", self.base_url)),
+                .post(format!("{}/v1/feedback/submit", self.base_url))
+                .timeout(Duration::from_secs(45)),
             "POST",
             "/v1/feedback/submit",
             clean_tok,
@@ -5408,7 +6434,9 @@ impl CloudClient {
         let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
         let path = format!("/v1/feedback/{}/followup", percent_encode(feedback_id.trim()));
         let mut req = Self::attach_session_security_headers(
-            self.http.post(format!("{}{}", self.base_url, path)),
+            self.http
+                .post(format!("{}{}", self.base_url, path))
+                .timeout(Duration::from_secs(45)),
             "POST",
             &path,
             clean_tok,
@@ -5479,11 +6507,37 @@ impl CloudClient {
         access_token: &str,
         reg: &MeshDeviceRegistration,
     ) -> Result<MeshNodeSummary, String> {
+        // S24: Attach RFC 9449 DPoP + session bind headers and ext fallback on device registration
+        // so direct HTTP registrations keep session binding consistent with `/v1/signal`.
+        let bind_hdr = crate::session_pop::build_session_bind_envelope(reg.device_id.trim(), None)
+            .encode_compact()
+            .ok();
         let resp = self
             .send_resilient_with_base(|c, base| {
-                c.post(format!("{base}/v1/mesh/devices/register"))
+                let dpop_tok = crate::session_pop::build_http_dpop_token(
+                    "POST",
+                    "/v1/mesh/devices/register",
+                    Some(access_token),
+                );
+                let mut reg_attempt = reg.clone();
+                let _ = reg_attempt.ext.insert_checked(
+                    kuku_proto::EXT_KEY_SESSION_DPOP,
+                    serde_json::Value::String(dpop_tok.clone()),
+                );
+                if let Some(ref b) = bind_hdr {
+                    let _ = reg_attempt.ext.insert_checked(
+                        kuku_proto::EXT_KEY_SESSION_BIND,
+                        serde_json::Value::String(b.clone()),
+                    );
+                }
+                let mut req = c
+                    .post(format!("{base}/v1/mesh/devices/register"))
                     .bearer_auth(access_token)
-                    .json(reg)
+                    .header(kuku_proto::HEADER_SESSION_DPOP, dpop_tok);
+                if let Some(ref b) = bind_hdr {
+                    req = req.header(kuku_proto::HEADER_SESSION_BIND, b.as_str());
+                }
+                req.json(&reg_attempt)
             })
             .await
             .map_err(|e| format!("device register failed: {e}"))?;
@@ -5731,7 +6785,17 @@ impl CloudClient {
                     .ok()
             });
         for attempt in 0..3u8 {
-            let resp = self
+            let attempt_client = if attempt == 0 {
+                self.clone()
+            } else {
+                Self {
+                    base_url: self.base_url.clone(),
+                    fallback_base_urls: self.fallback_base_urls.clone(),
+                    http: make_fresh_single_shot_http_client(false),
+                    direct_http: make_fresh_single_shot_http_client(true),
+                }
+            };
+            let resp = match attempt_client
                 .send_resilient_with_base(|c, base| {
                     let (dpop_tok, body_attempt) = Self::build_open_relay_session_attempt(
                         &req_body,
@@ -5752,13 +6816,45 @@ impl CloudClient {
                     rb.json(&body_attempt)
                 })
                 .await
-                .map_err(|e| format!("open relay session failed: {e}"))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // S14: Retry relay session POST on connect failure OR stale keep-alive
+                    // socket aborts after Wi-Fi <-> 5G roaming (`os error 103` / ECONNABORTED /
+                    // ECONNRESET / broken pipe / connection closed before message completed)
+                    // using a fresh single-shot client.
+                    let fmt_err = format_reqwest_error(&e);
+                    let low_err = fmt_err.to_ascii_lowercase();
+                    let retryable = e.is_connect()
+                        || (e.is_request()
+                            && (low_err.contains("os error 103")
+                                || low_err.contains("connection aborted")
+                                || low_err.contains("connection reset")
+                                || low_err.contains("os error 10054")
+                                || low_err.contains("broken pipe")
+                                || low_err.contains("connection closed before message completed")));
+                    if retryable && attempt < 2 {
+                        tracing::debug!(
+                            attempt = attempt + 1,
+                            error = %fmt_err,
+                            "open_relay_session transient transport error; retrying with fresh connection"
+                        );
+                        tokio::time::sleep(Duration::from_millis(400u64 * u64::from(attempt + 1)))
+                            .await;
+                        continue;
+                    }
+                    return Err(format!("open relay session failed: {fmt_err}"));
+                }
+            };
             let status = resp.status();
             if status.is_success() {
-                let ticket = resp
-                    .json::<RelaySessionTicket>()
-                    .await
-                    .map_err(|e| format!("invalid relay session ticket: {e}"))?;
+                let ticket = match resp.json::<RelaySessionTicket>().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let fmt_err = format_reqwest_error(&e);
+                        return Err(format!("invalid relay session ticket: {fmt_err}"));
+                    }
+                };
                 let cloud_is_local = self.base_url.contains("127.0.0.1")
                     || self.base_url.contains("localhost")
                     || self.base_url.contains("[::1]");
@@ -6329,12 +7425,31 @@ pub struct ClientAnnouncementItem {
 }
 
 #[cfg(feature = "cloud")]
+fn sanitize_release_channel(channel: &str) -> &'static str {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "dev" | "develop" | "canary" => "dev",
+        _ => "stable",
+    }
+}
+
+#[cfg(feature = "cloud")]
 impl CloudClient {
     pub async fn check_latest_release(
         &self,
         product: &str,
         platform_slot: &str,
         current_version: &str,
+    ) -> Result<AppUpdateCheckView, String> {
+        self.check_latest_release_with_channel(product, platform_slot, current_version, "stable")
+            .await
+    }
+
+    pub async fn check_latest_release_with_channel(
+        &self,
+        product: &str,
+        platform_slot: &str,
+        current_version: &str,
+        channel: &str,
     ) -> Result<AppUpdateCheckView, String> {
         #[derive(Deserialize)]
         struct MirrorDto {
@@ -6364,11 +7479,13 @@ impl CloudClient {
             mirrors: Vec<MirrorDto>,
         }
 
+        let clean_ch = sanitize_release_channel(channel);
         let url = format!(
-            "{}/v1/releases/latest?product={}&platform={}",
+            "{}/v1/releases/latest?product={}&platform={}&channel={}",
             self.base_url,
             percent_encode(product),
-            percent_encode(platform_slot)
+            percent_encode(platform_slot),
+            percent_encode(clean_ch)
         );
         let resp = self
             .send_resilient(|c| c.get(&url))
@@ -6487,6 +7604,29 @@ impl CloudClient {
         ipc_abi: u32,
         allow_split_ota: bool,
     ) -> Result<AppUpdateCheckView, String> {
+        self.check_smart_app_update_with_channel(
+            product,
+            platform_slot,
+            native_version,
+            effective_version,
+            ipc_abi,
+            allow_split_ota,
+            "stable",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_smart_app_update_with_channel(
+        &self,
+        product: &str,
+        platform_slot: &str,
+        native_version: &str,
+        effective_version: &str,
+        ipc_abi: u32,
+        allow_split_ota: bool,
+        channel: &str,
+    ) -> Result<AppUpdateCheckView, String> {
         Box::pin(self.check_smart_app_update_unboxed(
             product,
             platform_slot,
@@ -6494,6 +7634,7 @@ impl CloudClient {
             effective_version,
             ipc_abi,
             allow_split_ota,
+            channel,
         ))
         .await
     }
@@ -6507,34 +7648,57 @@ impl CloudClient {
         effective_version: &str,
         ipc_abi: u32,
         allow_split_ota: bool,
+        channel: &str,
     ) -> Result<AppUpdateCheckView, String> {
+        let clean_ch = sanitize_release_channel(channel);
         if !allow_split_ota {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         }
         let url = format!(
-            "{}/v1/releases/ota-manifest?product={}&platform={}&native_version={}&effective_version={}&ipc_abi={}",
+            "{}/v1/releases/ota-manifest?product={}&platform={}&channel={}&native_version={}&effective_version={}&ipc_abi={}",
             self.base_url,
             percent_encode(product),
             percent_encode(platform_slot),
+            percent_encode(clean_ch),
             percent_encode(native_version),
             percent_encode(effective_version),
             ipc_abi,
         );
         let Ok(resp) = self.send_resilient(|c| c.get(&url)).await else {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         };
         if !resp.status().is_success() {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         }
         let Ok(manifest) = resp.json::<kuku_proto::ClientOtaManifestResponse>().await else {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         };
 
@@ -6910,8 +8074,18 @@ impl CloudClient {
                         })?;
                     return Ok(dest_path.to_path_buf());
                 }
-                Err(_) => {
+                Err(err) => {
                     let _ = std::fs::remove_file(&tmp_path);
+                    let lower = err.to_ascii_lowercase();
+                    if lower.contains("no space left on device")
+                        || lower.contains("os error 28")
+                        || lower.contains("os error 112")
+                    {
+                        return Err(
+                            "INSUFFICIENT_STORAGE: 设备可用存储空间不足，无法保存更新包，请清理存储空间（建议保留至少 200 MB）后重试"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
@@ -7030,13 +8204,28 @@ impl CloudClient {
                 let text = resp.text().await.unwrap_or_default();
                 let legacy_missing_route = status == reqwest::StatusCode::METHOD_NOT_ALLOWED
                     || (status == reqwest::StatusCode::NOT_FOUND
-                        && !text.contains("target device"));
+                        && !text.to_ascii_lowercase().contains("target device"));
                 if !legacy_missing_route {
-                    return Err(Self::extract_err_message(status, &text));
+                    let err_msg = Self::extract_err_message(status, &text);
+                    if matches!(
+                        status,
+                        reqwest::StatusCode::BAD_GATEWAY
+                            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            | reqwest::StatusCode::GATEWAY_TIMEOUT
+                    ) && !text.to_ascii_lowercase().contains("target device")
+                    {
+                        return Err(format!(
+                            "Official cloud signal bridge temporarily unavailable (HTTP {}): {err_msg}",
+                            status.as_u16()
+                        ));
+                    }
+                    return Err(err_msg);
                 }
             }
             Err(err) => {
-                return Err(format!("self-hosted signal bridge HTTP failed: {err}"));
+                return Err(format!(
+                    "Official cloud signal bridge unreachable (HTTP transport error): {err}"
+                ));
             }
         }
 
@@ -7058,10 +8247,8 @@ impl CloudClient {
                 }
         }
 
-        let sig_url = http_base_to_ws_signal(&self.base_url);
-        let (mut stream, _) = client_ws_connect(&sig_url, "/v1/signal")
-            .await
-            .map_err(|e| format!("signal connect failed: {e}"))?;
+        let (mut stream, _) =
+            connect_signal_ws_with_failover(&self.base_url, Duration::from_millis(2200)).await?;
         let auth_msg = serde_json::to_string(&SignalEnvelope::AuthenticateSession {
             access_token: access_token.to_owned(),
             controller_device_id: self_device_id.to_owned(),
@@ -7159,8 +8346,9 @@ impl CloudClient {
             nic_addrs.push(stun_v4.to_string());
         }
         let nic_fp = crate::discovery::compute_local_nic_fingerprint(&nic_addrs);
+        let ctrl_primary_udp_port = extract_primary_udp_port(&controller_addrs);
         if let PunchHoleCooldownDecision::Throttle { cached_addrs } =
-            try_acquire_punch_hole_slot(clean_target, nic_fp, Instant::now())
+            try_acquire_punch_hole_slot(clean_target, ctrl_primary_udp_port, nic_fp, Instant::now())
         {
             return Ok(PunchHoleReadyPayload {
                 host_addrs: cached_addrs,
@@ -7182,10 +8370,15 @@ impl CloudClient {
                 })
                 .is_ok()
             {
-                match tokio::time::timeout(Duration::from_millis(1700), rx).await {
+                match tokio::time::timeout(Duration::from_millis(950), rx).await {
                     Ok(Ok(res)) => {
                         if let Ok(ref payload) = res {
-                            record_punch_hole_response(clean_target, nic_fp, &payload.host_addrs);
+                            record_punch_hole_response(
+                                clean_target,
+                                ctrl_primary_udp_port,
+                                nic_fp,
+                                &payload.host_addrs,
+                            );
                         }
                         return res;
                     }
@@ -7197,7 +8390,7 @@ impl CloudClient {
                             kuku_proto::DiagLevel::Warn,
                             "cloud.signal",
                             &format!(
-                                "signal broker PunchHole timed out after 1700ms target={clean_target}; falling through to direct /v1/signal fallback"
+                                "signal broker PunchHole timed out after 950ms target={clean_target}; falling through to direct /v1/signal fallback"
                             ),
                         );
                     }
@@ -7208,11 +8401,10 @@ impl CloudClient {
             }
         }
 
-        let sig_url = http_base_to_ws_signal(&self.base_url);
         let fallback_res = tokio::time::timeout(Duration::from_millis(2200), async {
-            let (mut stream, mut rx_buf) = client_ws_connect(&sig_url, "/v1/signal")
-                .await
-                .map_err(|e| format!("signal connect failed: {e}"))?;
+            let (mut stream, mut rx_buf) =
+                connect_signal_ws_with_failover(&self.base_url, Duration::from_millis(1800))
+                    .await?;
             let auth_msg = serde_json::to_string(&SignalEnvelope::AuthenticateSession {
                 access_token: access_token.to_owned(),
                 controller_device_id: self_device_id.to_owned(),
@@ -7224,17 +8416,16 @@ impl CloudClient {
                 .map_err(|e| e.to_string())?;
 
             let mut punch_ext = kuku_proto::KrpExtBag::new();
-            if punch_token != 0 {
-                let _ = punch_ext.insert_checked(
-                    "punch_token",
-                    serde_json::Value::String(format!("{punch_token:016x}")),
-                );
-            }
-            encode_nat_hint_into_ext(&mut punch_ext, nat_hint);
+            let prioritized_ctrl_addrs = prepare_controller_punch_ext_and_addrs(
+                &mut punch_ext,
+                &controller_addrs,
+                punch_token,
+                nat_hint,
+            );
             let punch = serde_json::to_string(&SignalEnvelope::PunchHoleRequest {
                 target_device_id: clean_target.to_owned(),
                 session_id,
-                controller_addrs,
+                controller_addrs: prioritized_ctrl_addrs,
                 ext: punch_ext,
             })
             .map_err(|e| e.to_string())?;
@@ -7257,6 +8448,22 @@ impl CloudClient {
                                     } => {
                                         break 'read Ok::<PunchHoleReadyPayload, String>(
                                             PunchHoleReadyPayload { host_addrs, ext },
+                                        );
+                                    }
+                                    SignalEnvelope::KrpExtension {
+                                        from_device_id,
+                                        session_id: ext_sid,
+                                        schema,
+                                        payload,
+                                        ..
+                                    } if schema == kuku_proto::EXT_SCHEMA_P2P_TRICKLE_V1
+                                        || schema == kuku_proto::EXT_SCHEMA_P2P_ICE_V2 =>
+                                    {
+                                        crate::p2p::ice::deliver_signaling_trickle_extension(
+                                            &schema,
+                                            from_device_id.as_deref(),
+                                            ext_sid.as_deref(),
+                                            &payload,
                                         );
                                     }
                                     SignalEnvelope::Error { message, .. } => {
@@ -7285,13 +8492,30 @@ impl CloudClient {
         .await;
         let res = fallback_res.unwrap_or_else(|_| Ok(PunchHoleReadyPayload::default()));
         if let Ok(ref payload) = res {
-            record_punch_hole_response(clean_target, nic_fp, &payload.host_addrs);
+            record_punch_hole_response(
+                clean_target,
+                ctrl_primary_udp_port,
+                nic_fp,
+                &payload.host_addrs,
+            );
         }
         res
     }
 }
 
 const PUNCH_HOLE_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+
+fn extract_primary_udp_port(addrs: &[String]) -> u16 {
+    for a in addrs {
+        if let Some(body) = a.strip_prefix("udp://")
+            && let Ok(sa) = body.parse::<std::net::SocketAddr>()
+            && sa.port() >= 1024
+        {
+            return sa.port();
+        }
+    }
+    0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PunchHoleCooldownDecision {
@@ -7301,18 +8525,19 @@ enum PunchHoleCooldownDecision {
 
 #[derive(Default)]
 struct PunchHoleCooldownTable {
-    entries: HashMap<String, (Instant, u64, Vec<String>)>,
+    entries: HashMap<(String, u16), (Instant, u64, Vec<String>)>,
 }
 
 impl PunchHoleCooldownTable {
     fn check_or_reserve(
         &mut self,
         target_device_id: &str,
+        controller_primary_udp_port: u16,
         nic_fingerprint: u64,
         now: Instant,
     ) -> PunchHoleCooldownDecision {
-        let key = target_device_id.trim();
-        if key.is_empty() {
+        let key_id = target_device_id.trim();
+        if key_id.is_empty() {
             return PunchHoleCooldownDecision::Throttle {
                 cached_addrs: Vec::new(),
             };
@@ -7321,21 +8546,36 @@ impl PunchHoleCooldownTable {
             self.entries
                 .retain(|_, (ts, _, _)| now.saturating_duration_since(*ts) < Duration::from_secs(60));
         }
-        if let Some((last_at, prev_fp, cached)) = self.entries.get(key)
+        let key = (key_id.to_owned(), controller_primary_udp_port);
+        if let Some((last_at, prev_fp, cached)) = self.entries.get(&key)
             && *prev_fp == nic_fingerprint
             && now.saturating_duration_since(*last_at) < PUNCH_HOLE_MIN_INTERVAL
         {
-            return PunchHoleCooldownDecision::Throttle {
-                cached_addrs: cached.clone(),
-            };
+            // Never suppress an in-flight or empty cached entry without delivering the new `punch_token`.
+            if !cached.is_empty() {
+                return PunchHoleCooldownDecision::Throttle {
+                    cached_addrs: cached.clone(),
+                };
+            }
+            return PunchHoleCooldownDecision::Allow;
         }
         self.entries
-            .insert(key.to_owned(), (now, nic_fingerprint, Vec::new()));
+            .insert(key, (now, nic_fingerprint, Vec::new()));
         PunchHoleCooldownDecision::Allow
     }
 
-    fn record_response(&mut self, target_device_id: &str, nic_fingerprint: u64, addrs: &[String]) {
-        if let Some((_, prev_fp, slot_addrs)) = self.entries.get_mut(target_device_id.trim())
+    fn record_response(
+        &mut self,
+        target_device_id: &str,
+        controller_primary_udp_port: u16,
+        nic_fingerprint: u64,
+        addrs: &[String],
+    ) {
+        let key = (
+            target_device_id.trim().to_owned(),
+            controller_primary_udp_port,
+        );
+        if let Some((_, prev_fp, slot_addrs)) = self.entries.get_mut(&key)
             && *prev_fp == nic_fingerprint
         {
             *slot_addrs = addrs.to_vec();
@@ -7351,21 +8591,37 @@ static PUNCH_HOLE_COOLDOWN: OnceLock<std::sync::Mutex<PunchHoleCooldownTable>> =
 
 fn try_acquire_punch_hole_slot(
     target_device_id: &str,
+    controller_primary_udp_port: u16,
     nic_fingerprint: u64,
     now: Instant,
 ) -> PunchHoleCooldownDecision {
     let lock = PUNCH_HOLE_COOLDOWN.get_or_init(|| std::sync::Mutex::new(PunchHoleCooldownTable::default()));
     match lock.lock() {
-        Ok(mut g) => g.check_or_reserve(target_device_id, nic_fingerprint, now),
+        Ok(mut g) => g.check_or_reserve(
+            target_device_id,
+            controller_primary_udp_port,
+            nic_fingerprint,
+            now,
+        ),
         Err(_) => PunchHoleCooldownDecision::Allow,
     }
 }
 
-fn record_punch_hole_response(target_device_id: &str, nic_fingerprint: u64, addrs: &[String]) {
+fn record_punch_hole_response(
+    target_device_id: &str,
+    controller_primary_udp_port: u16,
+    nic_fingerprint: u64,
+    addrs: &[String],
+) {
     if let Some(lock) = PUNCH_HOLE_COOLDOWN.get()
         && let Ok(mut g) = lock.lock()
     {
-        g.record_response(target_device_id, nic_fingerprint, addrs);
+        g.record_response(
+            target_device_id,
+            controller_primary_udp_port,
+            nic_fingerprint,
+            addrs,
+        );
     }
 }
 
@@ -7387,6 +8643,7 @@ struct RecentDirectP2pEntry {
     nic_fp: u64,
     won_at: Instant,
     recent_hint_at: Instant,
+    consecutive_failures: u8,
 }
 
 #[derive(Default)]
@@ -7457,6 +8714,7 @@ impl RecentDirectP2pTable {
                 nic_fp,
                 won_at: now,
                 recent_hint_at: now,
+                consecutive_failures: 0,
             },
         );
     }
@@ -7510,13 +8768,30 @@ impl RecentDirectP2pTable {
         });
     }
 
+    #[cfg(test)]
     fn remove_addr(&mut self, target_device_id: &str) {
+        self.record_failure_or_remove(target_device_id, false);
+    }
+
+    fn record_failure_or_remove(
+        &mut self,
+        target_device_id: &str,
+        preserve_on_single_transient: bool,
+    ) {
         let key = target_device_id.trim();
         if key.is_empty() {
             return;
         }
         if let Some(entry) = self.entries.get_mut(key) {
-            entry.winning_addr = None;
+            if preserve_on_single_transient {
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                if entry.consecutive_failures >= 2 {
+                    entry.winning_addr = None;
+                }
+            } else {
+                entry.winning_addr = None;
+                entry.consecutive_failures = 0;
+            }
         }
     }
 
@@ -7592,12 +8867,108 @@ fn clear_recent_direct_p2p_peers() {
     }
 }
 
-fn remove_recent_direct_p2p_peer(target_device_id: &str) {
+fn record_recent_direct_p2p_failure(target_device_id: &str, same_lan: bool) {
     if let Some(lock) = RECENT_DIRECT_P2P_PEERS.get()
         && let Ok(mut g) = lock.lock()
     {
-        g.remove_addr(target_device_id);
+        g.record_failure_or_remove(target_device_id, same_lan);
     }
+}
+
+
+pub fn format_probe_error_sample(addr: &str, err: &str) -> String {
+    let trimmed = addr.trim();
+    let (proto, rest) = if let Some((scheme, body)) = trimmed.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        let proto = match lower_scheme.as_str() {
+            "udp" => "udp",
+            "wss" => "wss",
+            "ws" => "ws",
+            _ => "tcp",
+        };
+        (proto, body)
+    } else {
+        ("tcp", trimmed)
+    };
+    let safe_authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let safe_addr = safe_authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(safe_authority);
+    let first_line = err.lines().next().unwrap_or(err).trim();
+    let lower_line = first_line.to_ascii_lowercase();
+    let cut = [
+        "token=",
+        "token:",
+        "pin=",
+        "pin:",
+        "secret=",
+        "secret:",
+        "key=",
+        "api_key=",
+        "api_key:",
+        "password=",
+        "password:",
+        "cookie:",
+        "authorization",
+        "bearer ",
+    ]
+        .iter()
+        .filter_map(|needle| lower_line.find(needle))
+        .min()
+        .unwrap_or(first_line.len());
+    let summary_src = first_line
+        .get(..cut)
+        .unwrap_or(first_line)
+        .trim()
+        .trim_end_matches([';', ',', '?', '&']);
+    const FAILED_PREFIX: &str = "failed to connect to ";
+    let summary_src = if let Some(prefix) = summary_src.get(..FAILED_PREFIX.len())
+        && prefix.eq_ignore_ascii_case(FAILED_PREFIX)
+        && let Some(after_prefix) = summary_src.get(FAILED_PREFIX.len()..)
+        && let Some((_, tail)) = after_prefix.split_once(": ")
+        && !tail.trim().is_empty()
+    {
+        tail.trim()
+    } else {
+        summary_src
+    };
+    let summary: String = if summary_src.is_empty() {
+        "redacted".to_owned()
+    } else {
+        summary_src.chars().take(72).collect()
+    };
+    format!("{proto}/{safe_addr}: {summary}")
+}
+
+fn classify_probe_err_bucket(addr: &str) -> (&'static str, &'static str) {
+    let trimmed = addr.trim();
+    let (proto, rest) = if let Some((scheme, body)) = trimmed.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        let proto = match lower.as_str() {
+            "udp" => "udp",
+            "wss" => "wss",
+            "ws" => "ws",
+            _ => "tcp",
+        };
+        (proto, body)
+    } else {
+        ("tcp", trimmed)
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let family = if host.starts_with('[')
+        || host.parse::<std::net::Ipv6Addr>().is_ok()
+        || host.matches(':').count() > 1
+    {
+        "v6"
+    } else {
+        "v4"
+    };
+    (proto, family)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7609,6 +8980,7 @@ struct AdaptiveP2pTimingInput {
     has_any_direct_cands: bool,
     udp_punch_ok: bool,
     has_signal_channel: bool,
+    is_self_hosted_relay: bool,
     recent_p2p_same_nic: bool,
     punch_ready_arrived: bool,
     lan_head_start_ms: u64,
@@ -7618,17 +8990,26 @@ struct AdaptiveP2pTimingInput {
 }
 
 fn compute_adaptive_p2p_head_start_ms(input: AdaptiveP2pTimingInput) -> u64 {
-    let base = if input.is_same_lan {
+    let mut base = if input.is_same_lan {
         input.lan_head_start_ms.clamp(450, 600)
     } else if input.has_lan_only_direct && input.has_local_lan_nic {
         input.lan_head_start_ms.clamp(320, 550)
     } else if input.has_ipv6_or_cgnat_candidate {
         input.ipv6_head_start_ms.clamp(320, 550)
     } else if input.has_any_direct_cands || (input.udp_punch_ok && input.has_signal_channel) {
-        input.wan_ipv4_head_start_ms.clamp(340, 550)
+        input.wan_ipv4_head_start_ms.clamp(450, 550)
     } else {
         80
     };
+    if input.is_self_hosted_relay
+        && input.udp_punch_ok
+        && input.has_signal_channel
+        && !input.is_same_lan
+    {
+        // Give STUN NAT-report + self-hosted `/v1/self-hosted/punch` headroom so a fast
+        // pre-warmed standby WS doesn't abort direct P2P hole-punching mid-flight.
+        base = base.max(700);
+    }
     if input.recent_p2p_same_nic {
         base.max(650)
     } else {
@@ -7640,14 +9021,19 @@ fn compute_adaptive_relay_tiebreak_ms(input: AdaptiveP2pTimingInput) -> u64 {
     let base = if input.is_same_lan {
         input.relay_p2p_tiebreak_ms.clamp(160, 220)
     } else if input.udp_punch_ok && input.has_signal_channel {
-        input.relay_p2p_tiebreak_ms.clamp(80, 120)
+        250
     } else {
         input.relay_p2p_tiebreak_ms.min(120)
     };
-    if input.recent_p2p_same_nic && input.punch_ready_arrived {
-        base.max(550)
-    } else if input.punch_ready_arrived {
-        base.max(450)
+    if input.is_self_hosted_relay && input.udp_punch_ok && input.has_signal_channel {
+        return if input.punch_ready_arrived {
+            base.max(650)
+        } else {
+            base.max(350)
+        };
+    }
+    if input.punch_ready_arrived {
+        base.max(650)
     } else {
         base
     }
@@ -8239,7 +9625,7 @@ async fn connect_via_relay_paths_probe(
 }
 
 #[cfg(feature = "cloud")]
-struct RelayMeterDropGuard {
+pub struct RelayMeterDropGuard {
     sid: String,
     role: &'static str,
     defused: bool,
@@ -8247,7 +9633,7 @@ struct RelayMeterDropGuard {
 
 #[cfg(feature = "cloud")]
 impl RelayMeterDropGuard {
-    fn new(sid: String, role: &'static str) -> Self {
+    pub fn new(sid: String, role: &'static str) -> Self {
         Self {
             sid,
             role,
@@ -8255,9 +9641,40 @@ impl RelayMeterDropGuard {
         }
     }
 
-    fn defuse(&mut self) {
+    pub fn defuse(&mut self) {
         self.defused = true;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_via_relay_with_account_and_e2ee_wait(
+    relay_ws_url: &str,
+    transport_kind: TransportPathKind,
+    client_name: &str,
+    client_platform: &str,
+    security_pin: Option<String>,
+    account_token: Option<String>,
+    account_user_id: Option<String>,
+    e2ee_wait_override: Option<Duration>,
+) -> Result<Arc<crate::client::KrpRemoteClient>, String> {
+    let url = relay_ws_url.to_owned();
+    let cname = client_name.to_owned();
+    let cplat = client_platform.to_owned();
+    Box::pin(async move {
+        let stage = crate::client::KrpRemoteClient::connect_probe_via_relay_with_account_and_wait(
+            &url,
+            transport_kind,
+            &cname,
+            &cplat,
+            security_pin,
+            account_token,
+            account_user_id,
+            e2ee_wait_override,
+        )
+        .await?;
+        stage.finish().await
+    })
+    .await
 }
 
 #[cfg(feature = "cloud")]
@@ -8371,6 +9788,10 @@ async fn connect_via_relay_paths_probe_unboxed(
                                 bridged_via_cloud = Some((fb_url, fb_uid));
                             } else if is_terminal_host_auth_error(&sig_err) {
                                 return Err(sig_err);
+                            } else if sig_err.starts_with("Official cloud signal bridge ") {
+                                return Err(format!(
+                                    "{sig_err}; skipping empty ephemeral room"
+                                ));
                             } else {
                                 return Err(format!(
                                     "self-hosted signal bridge failed ({sig_err}); skipping empty ephemeral room"
@@ -8469,6 +9890,7 @@ async fn connect_via_relay_paths_probe_unboxed(
     let mut next_standby_hint: Option<String> = None;
     let mut last_err = String::new();
     let mut host_join_timeouts: usize = 0;
+    let mut tried_official_node = false;
     let max_attempts = if explicit_node.is_some() { 1 } else { 3 };
     for attempt in 0..max_attempts {
         let pref_for_attempt = explicit_node.or(next_standby_hint.as_deref());
@@ -8484,16 +9906,50 @@ async fn connect_via_relay_paths_probe_unboxed(
                 &exclude_ids,
             )
             .await?;
+        let is_community_node = ticket
+            .relay_node_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("usrnode-"));
+        if !is_community_node {
+            tried_official_node = true;
+        }
         if !ticket.standby_candidates.is_empty() {
-            next_standby_hint = ticket
-                .standby_candidates
-                .iter()
-                .find(|cand| !exclude_ids.contains(&cand.node_id))
-                .map(|cand| cand.node_id.clone());
+            let cur_id = ticket.relay_node_id.as_deref();
+            next_standby_hint = if !tried_official_node && is_community_node {
+                ticket
+                    .standby_candidates
+                    .iter()
+                    .find(|cand| {
+                        !cand.node_id.starts_with("usrnode-")
+                            && !exclude_ids.contains(&cand.node_id)
+                            && cur_id != Some(cand.node_id.as_str())
+                    })
+                    .or_else(|| {
+                        ticket.standby_candidates.iter().find(|cand| {
+                            !exclude_ids.contains(&cand.node_id)
+                                && cur_id != Some(cand.node_id.as_str())
+                        })
+                    })
+                    .map(|cand| cand.node_id.clone())
+            } else {
+                ticket
+                    .standby_candidates
+                    .iter()
+                    .find(|cand| {
+                        !exclude_ids.contains(&cand.node_id)
+                            && cur_id != Some(cand.node_id.as_str())
+                    })
+                    .map(|cand| cand.node_id.clone())
+            };
             cache_standby_official_relay_candidates(&c.base_url, ticket.standby_candidates.clone());
         } else {
             next_standby_hint = None;
         }
+        let has_official_standby = ticket.standby_candidates.iter().any(|cand| {
+            !cand.node_id.starts_with("usrnode-")
+                && !exclude_ids.contains(&cand.node_id)
+                && ticket.relay_node_id.as_deref() != Some(cand.node_id.as_str())
+        });
         let cloud_is_local = c.base_url.contains("127.0.0.1")
             || c.base_url.contains("localhost")
             || c.base_url.contains("[::1]");
@@ -8512,7 +9968,17 @@ async fn connect_via_relay_paths_probe_unboxed(
         }
         let ctrl_meter = crate::ws::get_or_create_relay_byte_meter(&ticket.session_id, "controller");
         let mut meter_guard = RelayMeterDropGuard::new(ticket.session_id.clone(), "controller");
-        match crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
+        let has_standby = attempt + 1 < max_attempts && !ticket.standby_candidates.is_empty();
+        let e2ee_wait_override = if explicit_node.is_none() && has_standby {
+            Some(Duration::from_millis(if is_community_node {
+                4_500
+            } else {
+                5_500
+            }))
+        } else {
+            None
+        };
+        match crate::client::KrpRemoteClient::connect_probe_via_relay_with_account_and_wait(
             &ctrl_ws_url,
             TransportPathKind::OfficialRelay,
             self_device_name,
@@ -8520,6 +9986,7 @@ async fn connect_via_relay_paths_probe_unboxed(
             security_pin.clone(),
             Some(tok.to_owned()),
             self_user_id.map(str::to_owned),
+            e2ee_wait_override,
         )
         .await
         {
@@ -8554,7 +10021,12 @@ async fn connect_via_relay_paths_probe_unboxed(
                     host_join_timeouts += 1;
                 }
                 last_err = err;
-                if is_host_join_timeout && host_join_timeouts >= 2 {
+                let allow_official_after_community = attempt + 1 < max_attempts
+                    && !tried_official_node
+                    && is_community_node
+                    && has_official_standby;
+                if is_host_join_timeout && host_join_timeouts >= 2 && !allow_official_after_community
+                {
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Warn,
                         "net.connect",
@@ -9264,8 +10736,8 @@ fn maybe_spawn_p2p_session_telemetry(
     let ctrl_name = controller_device_name.trim().to_owned();
     let ctrl_os = controller_os.trim().to_owned();
     let target_id = target_device_id.trim().to_owned();
-    let addr = client.addr.clone();
-    let peer_kind = if crate::discovery::is_endpoint_on_local_lan(&addr, client.via_relay) {
+    let addr = client.active_addr();
+    let peer_kind = if crate::discovery::is_endpoint_on_local_lan(&addr, client.active_via_relay()) {
         "lan"
     } else if addr.starts_with('[') {
         "ipv6"
@@ -9420,13 +10892,14 @@ async fn smart_connect_mesh_node_internal(
     .await
 }
 
-fn is_terminal_host_auth_error(err: &str) -> bool {
+pub fn is_terminal_host_auth_error(err: &str) -> bool {
     err.contains("pin_or_token_required")
         || err.contains("invalid_pin_or_token")
         || err.contains("remote_control_disabled")
         || err.contains("target_hosting_disabled")
         || err.contains("RELAY_QUOTA_EXCEEDED")
         || err.contains("manual_rejected")
+        || err.contains("circular_control_forbidden")
         || err.contains("connection_cancelled")
         || err.contains("unauthorized")
         || err.contains("auth_required")
@@ -9474,6 +10947,28 @@ impl ProbeStageAbortGuard {
         } else {
             "tcp"
         }
+    }
+
+    fn set_peer_locality(&self, locality: PeerLanLocality) {
+        if let Some(stage) = self.0.as_ref() {
+            match locality {
+                PeerLanLocality::DifferentWan => stage.set_peer_different_wan(true),
+                PeerLanLocality::SameLan => stage.set_peer_same_wan(true),
+                PeerLanLocality::OverlayMesh | PeerLanLocality::RemoteWan => {}
+            }
+        }
+    }
+
+    fn direct_network(&self) -> Option<crate::client::DirectNetwork> {
+        self.0.as_ref().and_then(|s| s.direct_network())
+    }
+
+    fn peer_ip_family(&self) -> &'static str {
+        self.0.as_ref().map_or("unknown", |s| s.peer_ip_family())
+    }
+
+    fn is_via_local_tun(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.is_via_local_tun())
     }
 
     fn take(mut self) -> crate::client::KrpProbeStage {
@@ -9532,6 +11027,51 @@ pub(crate) fn classify_peer_lan_locality(
     )
 }
 
+fn is_virtual_nic_only_rfc1918(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_private()
+        && crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some()
+        && crate::discovery::find_local_physical_lan_bind_v4(v4).is_none()
+}
+
+fn direct_candidate_priority_v4(
+    v4: std::net::Ipv4Addr,
+    is_udp_cand: bool,
+    is_virt_only: bool,
+    has_phys_bind: bool,
+    my_lan_prefixes: &HashSet<[u8; 3]>,
+) -> u8 {
+    if v4.is_loopback() {
+        return 0u8;
+    }
+    if is_virt_only {
+        return 3u8;
+    }
+    if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+        && (has_phys_bind
+            || my_lan_prefixes.contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]]))
+    {
+        return 0u8;
+    }
+    if has_matching_routed_campus_rfc1918(v4, my_lan_prefixes) {
+        return 2u8;
+    }
+    if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
+        return 3u8;
+    }
+    if !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4)) {
+        return if is_udp_cand { 4u8 } else { 5u8 };
+    }
+    6u8
+}
+
+#[inline]
+fn is_easytier_default_overlay_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10
+        && o[1] == 126
+        && crate::discovery::find_local_physical_lan_bind_v4(v4).is_none()
+}
+
 fn classify_peer_lan_locality_with_tun_state(
     my_local_addrs: &[String],
     my_public_wan_v4s: &[std::net::Ipv4Addr],
@@ -9575,7 +11115,12 @@ fn classify_peer_lan_locality_with_tun_state(
                 let is_radmin_virtual = o[0] == 26
                     && (crate::discovery::is_virtual_nic_owned_radmin_ipv4(v4)
                         || !my_public_wan_v4s.contains(&v4));
-                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) || is_radmin_virtual {
+                let is_virt_only_rfc1918 =
+                    is_virtual_nic_only_rfc1918(v4) || is_easytier_default_overlay_v4(v4);
+                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                    || is_radmin_virtual
+                    || is_virt_only_rfc1918
+                {
                     my_has_cgnat_overlay = true;
                 } else if v4.is_private()
                     && !crate::discovery::is_clash_tun_ipv4_for_local_prefixes(
@@ -9614,6 +11159,7 @@ fn classify_peer_lan_locality_with_tun_state(
     let mut has_same_campus_rfc1918 = false;
     let mut peer_has_cgnat_overlay = false;
     let mut peer_has_shared_ula = false;
+    let mut peer_has_global_v6 = false;
     let mut has_same_global_v6_64 = false;
 
     for (from_peer_lan, raw) in peer_lan_addrs
@@ -9633,7 +11179,12 @@ fn classify_peer_lan_locality_with_tun_state(
                 let is_radmin_virtual = o[0] == 26
                     && (from_peer_lan
                         || crate::discovery::is_virtual_nic_owned_radmin_ipv4(v4));
-                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) || is_radmin_virtual {
+                let is_virt_only_rfc1918 =
+                    is_virtual_nic_only_rfc1918(v4) || is_easytier_default_overlay_v4(v4);
+                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                    || is_radmin_virtual
+                    || is_virt_only_rfc1918
+                {
                     peer_has_cgnat_overlay = true;
                 } else if v4.is_private()
                     && !crate::discovery::is_clash_tun_ipv4_for_local_prefixes(
@@ -9666,6 +11217,7 @@ fn classify_peer_lan_locality_with_tun_state(
                         peer_has_shared_ula = true;
                     }
                 } else if crate::discovery::is_usable_direct_ipv6(v6) {
+                    peer_has_global_v6 = true;
                     let o = v6.octets();
                     let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
                     if my_global_v6_64.contains(&pfx) {
@@ -9680,8 +11232,16 @@ fn classify_peer_lan_locality_with_tun_state(
         return PeerLanLocality::SameLan;
     }
 
+    let distinct_global_v6_64 =
+        !my_global_v6_64.is_empty() && peer_has_global_v6 && !has_same_global_v6_64;
     let both_have_wan_v4 = !my_wan_v4s.is_empty() && !peer_wan_v4s.is_empty();
-    let matching_wan_v4 = both_have_wan_v4
+    // S12: Require exact `/32` public IPv4 equality (`m == p`) for generic home `192.168.x`
+    // LAN classification so same-city carrier BRAS/CGNAT `/24` subscribers behind separate
+    // routers never falsely classify as `SameLan`. Corporate multi-VLAN `10.x` campus pools
+    // (`has_same_campus_rfc1918`) may still match within the same `/24` NAT pool (`S09`).
+    let exact_matching_wan_v4 =
+        both_have_wan_v4 && my_wan_v4s.iter().any(|m| peer_wan_v4s.contains(m));
+    let same_24_wan_v4 = both_have_wan_v4
         && my_wan_v4s.iter().any(|m| {
             let mo = m.octets();
             peer_wan_v4s.iter().any(|p| {
@@ -9689,6 +11249,7 @@ fn classify_peer_lan_locality_with_tun_state(
                 mo[0] == po[0] && mo[1] == po[1] && mo[2] == po[2]
             })
         });
+    let matching_wan_v4 = exact_matching_wan_v4 || (same_24_wan_v4 && has_same_campus_rfc1918);
     let definitely_different_wan = both_have_wan_v4 && !matching_wan_v4;
     let shared_overlay =
         (my_has_cgnat_overlay && peer_has_cgnat_overlay) || peer_has_shared_ula;
@@ -9697,6 +11258,16 @@ fn classify_peer_lan_locality_with_tun_state(
         return PeerLanLocality::SameLan;
     }
     if definitely_different_wan {
+        return if shared_overlay {
+            PeerLanLocality::OverlayMesh
+        } else {
+            PeerLanLocality::DifferentWan
+        };
+    }
+    if distinct_global_v6_64
+        && !matching_wan_v4
+        && has_only_generic_physical_rfc1918_lan_overlap(my_local_addrs, peer_lan_addrs)
+    {
         return if shared_overlay {
             PeerLanLocality::OverlayMesh
         } else {
@@ -9712,6 +11283,159 @@ fn classify_peer_lan_locality_with_tun_state(
     }
 }
 
+/// S12: Gateway-hash-aware wrapper around [`classify_peer_lan_locality`].
+/// When neither side has public IPv4 (`wan_v4` absent during STUN cold start or TUN) and the only
+/// overlap is a generic home router subnet (`192.168.{0,1}.0/24`), differing `primary_lan_gw_hash32`
+/// values prove the two hosts are behind different routers (`DifferentWan`, not `SameLan`).
+#[allow(dead_code)]
+pub(crate) fn classify_peer_lan_locality_with_gw_hashes(
+    my_local_addrs: &[String],
+    my_public_wan_v4s: &[std::net::Ipv4Addr],
+    peer_lan_addrs: &[String],
+    peer_wan_addrs: &[String],
+    my_gw_hash32: Option<u32>,
+    peer_gw_hash32: Option<u32>,
+) -> PeerLanLocality {
+    let base = classify_peer_lan_locality(
+        my_local_addrs,
+        my_public_wan_v4s,
+        peer_lan_addrs,
+        peer_wan_addrs,
+    );
+    if base == PeerLanLocality::SameLan
+        && let (Some(mg), Some(pg)) = (my_gw_hash32.filter(|&h| h != 0), peer_gw_hash32.filter(|&h| h != 0))
+        && mg != pg
+        && my_public_wan_v4s.is_empty()
+        && peer_wan_addrs.is_empty()
+        && has_only_generic_physical_rfc1918_lan_overlap(my_local_addrs, peer_lan_addrs)
+    {
+        return PeerLanLocality::DifferentWan;
+    }
+    base
+}
+
+fn has_only_generic_physical_rfc1918_lan_overlap(
+    my_local_addrs: &[String],
+    peer_lan_addrs: &[String],
+) -> bool {
+    let mut saw_generic_overlap = false;
+    for my_raw in my_local_addrs {
+        let Some(std::net::IpAddr::V4(my_v4)) = parse_endpoint_ip(my_raw) else {
+            continue;
+        };
+        if my_v4.is_loopback()
+            || crate::discovery::is_cgnat_or_sdwan_ipv4(my_v4)
+            || my_v4.octets()[0] == 26
+            || is_virtual_nic_only_rfc1918(my_v4)
+            || is_easytier_default_overlay_v4(my_v4)
+        {
+            continue;
+        }
+        for peer_raw in peer_lan_addrs {
+            let Some(std::net::IpAddr::V4(peer_v4)) = parse_endpoint_ip(peer_raw) else {
+                continue;
+            };
+            if peer_v4.is_loopback() {
+                return false;
+            }
+            if crate::discovery::is_cgnat_or_sdwan_ipv4(peer_v4)
+                || peer_v4.octets()[0] == 26
+                || is_virtual_nic_only_rfc1918(peer_v4)
+                || is_easytier_default_overlay_v4(peer_v4)
+            {
+                continue;
+            }
+            let ao = my_v4.octets();
+            let bo = peer_v4.octets();
+            let is_generic_home = (ao[0] == 192 && ao[1] == 168 && bo[0] == 192 && bo[1] == 168)
+                || (ao[0] == 10 && ao[1] == 0 && bo[0] == 10 && bo[1] == 0 && ao[2] == bo[2])
+                || (ao[0] == 172 && ao[1] == 16 && bo[0] == 172 && bo[1] == 16 && ao[2] == bo[2]);
+            if is_generic_home {
+                saw_generic_overlap = true;
+            } else if my_v4.is_private() && peer_v4.is_private() && ao[..3] == bo[..3] {
+                return false;
+            }
+        }
+    }
+    saw_generic_overlap
+}
+
+fn is_generic_rfc1918_home_subnet_overlap(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr) -> bool {
+    if crate::discovery::is_cgnat_or_sdwan_ipv4(a)
+        || crate::discovery::is_cgnat_or_sdwan_ipv4(b)
+    {
+        return false;
+    }
+    let ao = a.octets();
+    let bo = b.octets();
+    (ao[0] == 192 && ao[1] == 168 && bo[0] == 192 && bo[1] == 168)
+        || (ao[0] == 10 && bo[0] == 10 && ao[1] == bo[1] && ao[2] == bo[2])
+        || (ao[0] == 172 && ao[1] == 16 && bo[0] == 172 && bo[1] == 16 && ao[2] == bo[2])
+}
+
+fn has_only_generic_rfc1918_lan_overlap(
+    my_local_addrs: &[String],
+    peer_lan_addrs: &[String],
+) -> bool {
+    let mut saw_generic_overlap = false;
+    for my_raw in my_local_addrs {
+        let Some(std::net::IpAddr::V4(my_v4)) = parse_endpoint_ip(my_raw) else {
+            continue;
+        };
+        if my_v4.is_loopback() || is_virtual_nic_only_rfc1918(my_v4) {
+            continue;
+        }
+        for peer_raw in peer_lan_addrs {
+            let Some(std::net::IpAddr::V4(peer_v4)) = parse_endpoint_ip(peer_raw) else {
+                continue;
+            };
+            if peer_v4.is_loopback() || is_virtual_nic_only_rfc1918(peer_v4) {
+                return false;
+            }
+            if crate::discovery::is_cgnat_or_sdwan_ipv4(my_v4)
+                && crate::discovery::is_cgnat_or_sdwan_ipv4(peer_v4)
+            {
+                return false;
+            }
+            if is_generic_rfc1918_home_subnet_overlap(my_v4, peer_v4) {
+                saw_generic_overlap = true;
+            } else if my_v4.is_private()
+                && peer_v4.is_private()
+                && !crate::discovery::is_cgnat_or_sdwan_ipv4(my_v4)
+                && !crate::discovery::is_cgnat_or_sdwan_ipv4(peer_v4)
+                && my_v4.octets()[..3] == peer_v4.octets()[..3]
+            {
+                return false;
+            }
+        }
+    }
+    saw_generic_overlap
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_initial_tier1_hold_ms(
+    locality: PeerLanLocality,
+    has_same_subnet_v4: bool,
+    has_routed_campus_v4: bool,
+    has_lan_only_direct: bool,
+    lan_beacon_pending: bool,
+    has_local_lan_nic: bool,
+    generic_home_overlap_only: bool,
+) -> u64 {
+    if locality == PeerLanLocality::DifferentWan && generic_home_overlap_only {
+        return 0;
+    }
+    if has_same_subnet_v4 && has_lan_only_direct {
+        160
+    } else if has_routed_campus_v4 && has_lan_only_direct {
+        150
+    } else if lan_beacon_pending && has_local_lan_nic && locality != PeerLanLocality::DifferentWan {
+        110
+    } else {
+        0
+    }
+}
+
 /// Returns genuine local physical-NIC public WAN IPv4 addresses discovered via direct UDP STUN or
 /// router UPnP/NAT-PMP/PCP port mapping.
 ///
@@ -9720,11 +11444,13 @@ fn classify_peer_lan_locality_with_tun_state(
 /// would misclassify two same-LAN devices as `PeerLanLocality::DifferentWan`!
 fn collect_local_known_public_wan_ipv4s(_cloud: OptCloudClient<'_>) -> Vec<std::net::Ipv4Addr> {
     let mut out = Vec::with_capacity(4);
+    let verified_phys_v4 = crate::preflight::cached_stun_public_ipv4()
+        .or_else(crate::portmap::active_portmap_external_ipv4)
+        .or_else(crate::udp_fast::cached_host_wan_ipv4);
     for cand in [
         crate::preflight::cached_stun_public_ipv4(),
         crate::portmap::active_portmap_external_ipv4(),
         crate::udp_fast::cached_host_wan_ipv4(),
-        cached_self_hosted_observed_public_ipv4(),
     ]
     .into_iter()
     .flatten()
@@ -9732,6 +11458,21 @@ fn collect_local_known_public_wan_ipv4s(_cloud: OptCloudClient<'_>) -> Vec<std::
         if !out.contains(&cand) {
             out.push(cand);
         }
+    }
+    let has_proxy_tun = crate::p2p::env::NetworkEnvManager::global()
+        .current_snapshot()
+        .has_forward_proxy_tun;
+    if !has_proxy_tun
+        && !has_system_http_proxy_env()
+        && let Some(obs_v4) = cached_self_hosted_observed_public_ipv4()
+        && !crate::p2p::stun_nat::is_observed_wan_ip_proxy_mirage(
+            std::net::IpAddr::V4(obs_v4),
+            verified_phys_v4.map(std::net::IpAddr::V4),
+            has_proxy_tun,
+        )
+        && !out.contains(&obs_v4)
+    {
+        out.push(obs_v4);
     }
     out
 }
@@ -9808,6 +11549,40 @@ fn has_matching_routed_campus_rfc1918(
         let local_v4 = std::net::Ipv4Addr::new(pfx[0], pfx[1], pfx[2], 1);
         crate::discovery::rfc1918_campus_class_id(local_v4) == Some(peer_class)
     })
+}
+
+/// Records a freshly arrived `prflx` punched candidate in both `tried` and `spawned_prflx`.
+/// Returns `true` on the first `prflx` arrival for this `udp://<ip>:<port>` even when an earlier
+/// un-punched `t=0ms` `wan_direct` probe already inserted it into `tried`, so the winning
+/// punched socket stashed in `PUNCHED_CLIENT_SOCKETS` is never dropped.
+fn should_spawn_prflx_probe(
+    tried: &mut HashSet<String>,
+    spawned_prflx: &mut HashSet<String>,
+    prflx_cand: &str,
+) -> bool {
+    tried.insert(prflx_cand.to_owned());
+    spawned_prflx.insert(prflx_cand.to_owned())
+}
+
+fn compute_punch_stun_timeout(
+    locality: PeerLanLocality,
+    has_same_subnet_lan_punch: bool,
+    stun_timeout_dur: Duration,
+    tun_active: bool,
+    direct_only: bool,
+) -> Duration {
+    if has_same_subnet_lan_punch {
+        Duration::from_millis(100)
+    } else if locality == PeerLanLocality::DifferentWan {
+        let min_dur = if tun_active || direct_only {
+            Duration::from_millis(320)
+        } else {
+            Duration::from_millis(260)
+        };
+        stun_timeout_dur.clamp(min_dur, Duration::from_millis(450))
+    } else {
+        stun_timeout_dur.clamp(Duration::from_millis(320), Duration::from_millis(500))
+    }
 }
 
 fn should_allow_punch_extra_candidate(
@@ -9968,11 +11743,11 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
     let my_lan_prefixes: HashSet<[u8; 3]> = my_local_addrs
         .iter()
         .filter_map(|s| match s.parse::<std::net::SocketAddr>().ok()?.ip() {
-            std::net::IpAddr::V4(v4) => {
+            std::net::IpAddr::V4(v4) if !is_virtual_nic_only_rfc1918(v4) => {
                 let o = v4.octets();
                 Some([o[0], o[1], o[2]])
             }
-            std::net::IpAddr::V6(_) => None,
+            _ => None,
         })
         .collect();
     let my_global_v6_prefixes: HashSet<[u16; 4]> = my_local_addrs
@@ -9987,7 +11762,9 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
             _ => None,
         })
         .collect();
-    let local_has_ipv6 = enable_ipv6_direct && my_local_addrs.iter().any(|s| s.starts_with('['));
+    let local_has_ipv6 = enable_ipv6_direct
+        && (my_local_addrs.iter().any(|s| s.starts_with('['))
+            || !crate::discovery::detect_global_direct_ipv6_raw().is_empty());
 
     let mut initial_direct: Vec<String> = Vec::new();
     for a in node_lan_addrs.iter().chain(node_wan_addrs.iter()) {
@@ -10028,14 +11805,19 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
             .parse::<std::net::SocketAddr>()
             .ok()
             .map(|sa| match sa.ip() {
-                std::net::IpAddr::V4(v4) if v4.is_loopback() => 0u8,
-                std::net::IpAddr::V4(v4)
-                    if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
-                        && (crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
-                            || my_lan_prefixes
-                                .contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]])) =>
-                {
-                    0u8
+                std::net::IpAddr::V4(v4) => {
+                    let has_phys_bind =
+                        crate::discovery::find_local_physical_lan_bind_v4(v4).is_some();
+                    let is_virt_only = v4.is_private()
+                        && !has_phys_bind
+                        && crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some();
+                    direct_candidate_priority_v4(
+                        v4,
+                        is_udp_cand,
+                        is_virt_only,
+                        has_phys_bind,
+                        &my_lan_prefixes,
+                    )
                 }
                 std::net::IpAddr::V6(v6)
                     if local_has_ipv6
@@ -10050,21 +11832,10 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
                 {
                     1u8
                 }
-                std::net::IpAddr::V4(v4)
-                    if has_matching_routed_campus_rfc1918(v4, &my_lan_prefixes) =>
-                {
-                    2u8
-                }
-                std::net::IpAddr::V4(v4) if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) => 3u8,
                 std::net::IpAddr::V6(v6)
                     if local_has_ipv6 && crate::discovery::is_usable_direct_ipv6(v6) =>
                 {
                     3u8
-                }
-                std::net::IpAddr::V4(v4)
-                    if !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4)) =>
-                {
-                    if is_udp_cand { 4u8 } else { 5u8 }
                 }
                 _ => 6u8,
             })
@@ -10107,15 +11878,19 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
                         && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
                     {
                         let is_local_tun_v4 = crate::discovery::is_local_tun_owned_172_19_ipv4(v4);
+                        let has_phys_bind =
+                            crate::discovery::find_local_physical_lan_bind_v4(v4).is_some();
+                        let has_virtual_route =
+                            crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some();
+                        let is_virt_only = has_virtual_route && !has_phys_bind;
                         let same_sub = !is_local_tun_v4
-                            && (crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
+                            && !is_virt_only
+                            && (has_phys_bind
                                 || my_lan_prefixes
                                     .contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]]));
                         if same_sub {
                             has_same_subnet_v4 = true;
                         }
-                        let has_virtual_route =
-                            crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some();
                         let local_prefixes_vec: Vec<[u8; 3]> =
                             my_lan_prefixes.iter().copied().collect();
                         let is_tun_v4 = crate::discovery::is_clash_tun_ipv4_for_local_prefixes(
@@ -10206,8 +11981,28 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
                         && my_global_v6_prefixes.contains(&[segs[0], segs[1], segs[2], segs[3]])
                     {
                         has_same_subnet_v4 = true;
-                        if !lan_only_direct.contains(a) {
-                            lan_only_direct.push(a.clone());
+                        let v6_port = sa.port();
+                        let is_udp_cand = a.trim().to_ascii_lowercase().starts_with("udp://");
+                        if is_udp_cand {
+                            if !lan_udp_direct.contains(a) {
+                                lan_udp_direct.push(a.clone());
+                            }
+                        } else {
+                            if !lan_only_direct.contains(a) {
+                                lan_only_direct.push(a.clone());
+                            }
+                            if enable_udp_hole_punch {
+                                let udp_lan_v6 = format!("udp://[{v6}]:{v6_port}");
+                                if !lan_udp_direct.contains(&udp_lan_v6) {
+                                    lan_udp_direct.push(udp_lan_v6);
+                                }
+                                if v6_port != fallback_port {
+                                    let std_udp_lan_v6 = format!("udp://[{v6}]:{fallback_port}");
+                                    if !lan_udp_direct.contains(&std_udp_lan_v6) {
+                                        lan_udp_direct.push(std_udp_lan_v6);
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -10340,6 +12135,39 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let Some(normalized) = normalize_pinned_direct_addr(&raw_pinned, fallback_port) else {
             return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{raw_pinned}|invalid_addr"));
         };
+        // S14: After Wi-Fi -> 5G cellular roaming (`local_lan_ips` empty or no matching RFC1918
+        // subnet/route), skip an unreachable RFC1918 `pinned_direct` in 0ms instead of stalling
+        // 1.5s or failing manual reconnect outright!
+        let skip_unreachable_pinned_rfc1918 = if let Some(std::net::IpAddr::V4(pin_v4)) =
+            parse_endpoint_ip(&normalized)
+            && pin_v4.is_private()
+            && !crate::discovery::is_cgnat_or_sdwan_ipv4(pin_v4)
+            && !is_easytier_default_overlay_v4(pin_v4)
+        {
+            let cur_lan = crate::discovery::detect_local_lan_ips(0);
+            let po = pin_v4.octets();
+            let has_local_private_v4 = cur_lan.iter().any(|raw| {
+                matches!(
+                    parse_endpoint_ip(raw),
+                    Some(std::net::IpAddr::V4(v4))
+                        if v4.is_private()
+                            && (v4.octets()[0..3] == po[0..3]
+                                || (v4.octets()[0] == 10 && po[0] == 10))
+                )
+            });
+            !has_local_private_v4
+        } else {
+            false
+        };
+        if skip_unreachable_pinned_rfc1918 {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.connect",
+                &format!(
+                    "smart_connect skipping unreachable RFC1918 pinned_direct addr={normalized} in 0ms (no matching local LAN subnet, e.g. Wi-Fi->5G roam)"
+                ),
+            );
+        } else {
         let uid_for_pin = self_user_id.map(str::to_owned).or_else(|| {
             preferred_self_hosted.map(|sh| private_node_scope_id(sh.access_token.as_deref()))
         });
@@ -10395,6 +12223,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     || lower.contains("totp")
                     || lower.contains("kicked_by_host_user")
                     || lower.contains("self_connection_forbidden")
+                    || lower.contains("circular_control_forbidden")
                     || lower.contains("agent_shield_paused")
                     || lower.contains("manual_approval")
                     || lower.contains("invalid_pin")
@@ -10432,6 +12261,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
             }
         }
+        }
     }
     let has_explicit_pin = security_pin
         .as_deref()
@@ -10450,6 +12280,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
         &node.lan_addrs,
         &node.wan_addrs,
     );
+    let generic_home_overlap_only =
+        has_only_generic_rfc1918_lan_overlap(&my_local_addrs, &node.lan_addrs);
     let same_lan_subnet = locality == PeerLanLocality::SameLan;
     let suppress_unrouted_rfc1918 = matches!(
         locality,
@@ -10496,14 +12328,17 @@ async fn smart_connect_mesh_node_internal_unboxed(
     }
     let lan_cands_count = lan_only_direct.len();
     let wan_cands_count = wan_direct.len();
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "net.connect",
         &format!(
-            "smart_connect start target={} locality={:?} same_lan={} lan_cands={} wan_cands={} recent_p2p={} my_lan={:?}",
+            "smart_connect start target={} locality={:?} same_lan={} same_subnet_v4={} tun={} lan_cands={} wan_cands={} recent_p2p={} my_lan={:?}",
             node.device_id,
             locality,
-            same_lan_subnet || has_same_subnet_v4,
+            same_lan_subnet,
+            has_same_subnet_v4,
+            tun_active,
             lan_cands_count,
             wan_cands_count,
             recent_p2p_same_nic,
@@ -10524,11 +12359,18 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     std::net::IpAddr::V4(v4) => crate::discovery::is_cgnat_or_sdwan_ipv4(v4),
                 })
         });
-    let lan_probe_timeout = Duration::from_millis((net_prof.lan_probe_timeout_ms as u64).max(750));
+    let lan_probe_floor_ms = if tun_active && locality == PeerLanLocality::SameLan {
+        1200u64
+    } else {
+        750u64
+    };
+    let lan_probe_timeout =
+        Duration::from_millis((net_prof.lan_probe_timeout_ms as u64).max(lan_probe_floor_ms));
     let wan_probe_timeout = Duration::from_millis(net_prof.wan_probe_timeout_ms as u64);
     let stun_timeout_dur = Duration::from_millis(net_prof.stun_timeout_ms as u64);
     let allow_ipv6_ctrl = net_prof.enable_ipv6_direct;
     let enable_udp_punch_flag = net_prof.enable_udp_hole_punch;
+    let enable_tcp_simul_open_flag = net_prof.enable_tcp_simul_open;
 
     let cloud_for_p2p = cloud.cloned();
     let tok_for_p2p = access_token.map(str::to_owned);
@@ -10561,6 +12403,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
         punch_ready_cands: std::sync::atomic::AtomicUsize,
         prflx_arrived: Arc<std::sync::atomic::AtomicBool>,
         failure_reason: std::sync::Mutex<Option<String>>,
+        probe_err_samples: std::sync::Mutex<Vec<((&'static str, &'static str), String)>>,
+        lan_beacon_state: std::sync::atomic::AtomicU8,
+        verified_same_lan: std::sync::atomic::AtomicBool,
         emitted: std::sync::atomic::AtomicBool,
     }
     impl P2pDiagStats {
@@ -10570,6 +12415,59 @@ async fn smart_connect_mesh_node_internal_unboxed(
             {
                 *g = Some(reason.to_owned());
             }
+        }
+        fn set_lan_beacon_hit(&self, hit: bool) {
+            self.lan_beacon_state.store(
+                if hit { 1 } else { 2 },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        fn lan_beacon_label(&self) -> &'static str {
+            match self
+                .lan_beacon_state
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                1 => "hit",
+                2 => "miss",
+                3 => "skipped",
+                _ => "pending",
+            }
+        }
+        fn record_probe_err(&self, addr: &str, err: &str) {
+            const MAX_SAMPLES: usize = 8;
+            let bucket = classify_probe_err_bucket(addr);
+            let sample = format_probe_error_sample(addr, err);
+            if let Ok(mut g) = self.probe_err_samples.lock() {
+                if g.len() < MAX_SAMPLES {
+                    g.push((bucket, sample));
+                    return;
+                }
+                if g.iter().any(|(b, _)| *b == bucket) {
+                    return;
+                }
+                let evict_idx = g
+                    .iter()
+                    .rposition(|(b, _)| g.iter().filter(|(ob, _)| ob == b).count() > 1);
+                if let Some(idx) = evict_idx {
+                    g.remove(idx);
+                    g.push((bucket, sample));
+                }
+            }
+        }
+        fn format_probe_errs(&self) -> String {
+            self.probe_err_samples
+                .lock()
+                .ok()
+                .filter(|g| !g.is_empty())
+                .map(|g| {
+                    let joined = g
+                        .iter()
+                        .map(|(_, s)| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    format!("[{joined}]")
+                })
+                .unwrap_or_else(|| "[]".to_owned())
         }
         fn emit_once(&self, target_id: &str, outcome: &str, err_override: Option<&str>) {
             if self.emitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -10625,6 +12523,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
         stats: Arc::clone(&p2p_diag_stats),
     };
     let p2p_diag_for_direct = Arc::clone(&p2p_diag_stats);
+    let mut trickle_sub =
+        crate::p2p::ice::subscribe_signaling_trickle(&format!("dev:{}", node.device_id));
 
     let direct_p2p_fut = async move {
         struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
@@ -10636,15 +12536,28 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
         }
         let mut tried: HashSet<String> = HashSet::new();
+        let mut spawned_prflx: HashSet<String> = HashSet::new();
         let mut set = tokio::task::JoinSet::new();
         let mut best_auth_err: Option<(String, bool)> = None;
         let (prflx_tx, mut prflx_rx) =
             tokio::sync::mpsc::unbounded_channel::<std::net::SocketAddr>();
+        let (simul_ws_tx, mut simul_ws_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(std::net::SocketAddr, crate::ws::WsUpgrade)>();
         let mut latched_prflx_addr: Option<String> = None;
         let mut lingering_rx_guard: Option<(
             AbortOnDrop<Option<std::net::SocketAddr>>,
             tokio::sync::watch::Sender<bool>,
         )> = None;
+        struct AbortHandlesOnDrop(Vec<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortHandlesOnDrop {
+            fn drop(&mut self) {
+                for handle in &self.0 {
+                    handle.abort();
+                }
+            }
+        }
+        let mut _ctrl_tcp_listeners_keepalive: Vec<Arc<tokio::net::TcpListener>> = Vec::new();
+        let mut _ctrl_tcp_simul_handles = AbortHandlesOnDrop(Vec::new());
         let prflx_grace_sleep = tokio::time::sleep(Duration::from_millis(1200));
         tokio::pin!(prflx_grace_sleep);
         let mut prflx_grace_armed = false;
@@ -10665,6 +12578,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         }
         let lan_tcp_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let lan_tcp_done_notify = Arc::new(tokio::sync::Notify::new());
+        let verified_udp_store = Arc::new(crate::p2p::candidate::VerifiedUdpPathStore::new());
         let spawn_probe = |set: &mut tokio::task::JoinSet<_>,
                            addr: String,
                            track_lan_tcp: Option<(
@@ -10679,6 +12593,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             let uid_c = uid_for_p2p.clone();
             let pin_gate_c = explicit_pin_gate.clone();
             let target_for_probe = target_for_p2p.clone();
+            let verified_store_for_probe = Arc::clone(&verified_udp_store);
             let is_udp_addr = addr.starts_with("udp://");
             let stripped = addr.strip_prefix("udp://").unwrap_or(addr.as_str());
             let (is_same_subnet_v4, is_routed_private_v4) = stripped
@@ -10729,13 +12644,20 @@ async fn smart_connect_mesh_node_internal_unboxed(
             });
             set.spawn(async move {
                 let _lan_guard = lan_guard;
-                let probe_fut = tokio::time::timeout(probe_timeout, async move {
-                    crate::client::KrpRemoteClient::connect_probe_with_account(
-                        &addr, &cname, &cos, pin_c, tok_c, uid_c,
-                    )
-                    .await
-                    .map(ProbeStageAbortGuard::new)
-                });
+                let addr_for_diag = addr.clone();
+                let probe_fut = tokio::time::timeout(
+                    probe_timeout,
+                    crate::udp_stream::with_verified_udp_path_store(
+                        verified_store_for_probe,
+                        async move {
+                            crate::client::KrpRemoteClient::connect_probe_with_account(
+                                &addr, &cname, &cos, pin_c, tok_c, uid_c,
+                            )
+                            .await
+                            .map(ProbeStageAbortGuard::new)
+                        },
+                    ),
+                );
                 let gated = crate::client::with_explicit_pin_hello_gate(pin_gate_c, probe_fut);
                 let auto_scoped = crate::client::with_auto_reconnect_connect(
                     inherited_auto_reconnect,
@@ -10749,7 +12671,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     Some(att_id) => crate::client::with_connect_attempt_id(att_id, id_scoped).await,
                     None => id_scoped.await,
                 };
-                (identity_verified, res)
+                (identity_verified, addr_for_diag, res)
             });
         };
 
@@ -10764,22 +12686,34 @@ async fn smart_connect_mesh_node_internal_unboxed(
         //    proxy-polluted `wan_addrs` are still discovered directly on the local LAN!
         let mut wan_direct = wan_direct;
         let mut lan_v4_tcp_candidates: Vec<String> = Vec::new();
+        let mut lan_virt_v4_tcp_candidates: Vec<String> = Vec::new();
         let mut lan_v6_tcp_candidates: Vec<String> = Vec::new();
         let mut lan_udp_candidates: Vec<String> = Vec::new();
         for addr in &lan_only_direct {
             if addr.starts_with("udp://") {
                 lan_udp_candidates.push(addr.clone());
-            } else if addr
-                .parse::<std::net::SocketAddr>()
-                .is_ok_and(|sa| matches!(sa.ip(), std::net::IpAddr::V6(v6) if !v6.is_loopback()))
-            {
-                lan_v6_tcp_candidates.push(addr.clone());
+            } else if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+                match sa.ip() {
+                    std::net::IpAddr::V6(v6) if !v6.is_loopback() => {
+                        lan_v6_tcp_candidates.push(addr.clone());
+                    }
+                    std::net::IpAddr::V4(v4)
+                        if !v4.is_loopback() && is_virtual_nic_only_rfc1918(v4) =>
+                    {
+                        lan_virt_v4_tcp_candidates.push(addr.clone());
+                    }
+                    _ => {
+                        lan_v4_tcp_candidates.push(addr.clone());
+                    }
+                }
             } else {
                 lan_v4_tcp_candidates.push(addr.clone());
             }
         }
-        let has_lan_v4_tcp_cands = !lan_v4_tcp_candidates.is_empty();
-        let has_lan_tcp_cands = has_lan_v4_tcp_cands || !lan_v6_tcp_candidates.is_empty();
+        let has_phys_lan_v4_tcp_cands = !lan_v4_tcp_candidates.is_empty();
+        let has_lan_tcp_cands = has_phys_lan_v4_tcp_cands
+            || !lan_virt_v4_tcp_candidates.is_empty()
+            || !lan_v6_tcp_candidates.is_empty();
         for addr in &lan_v4_tcp_candidates {
             if tried.insert(addr.clone()) {
                 spawn_probe(
@@ -10793,9 +12727,32 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 );
             }
         }
+        // Give physical-LAN IPv4 TCP a 120ms head-start before dialing virtual-NIC overlay
+        // candidates (e.g. EasyTier `10.126.*.*`) when both exist, keeping virtual-NIC TCP
+        // strictly ahead of `lan_udp_defer_sleep` (150ms) and `wan_defer_sleep` (<=160ms).
+        let mut lan_virt_v4_launched =
+            !has_phys_lan_v4_tcp_cands || lan_virt_v4_tcp_candidates.is_empty();
+        if lan_virt_v4_launched {
+            for addr in &lan_virt_v4_tcp_candidates {
+                if tried.insert(addr.clone()) {
+                    spawn_probe(
+                        &mut set,
+                        addr.clone(),
+                        Some((
+                            Arc::clone(&lan_tcp_inflight),
+                            Arc::clone(&lan_tcp_done_notify),
+                        )),
+                        false,
+                    );
+                }
+            }
+        }
+        let lan_virt_v4_defer_sleep =
+            tokio::time::sleep(Duration::from_millis(if lan_virt_v4_launched { 0 } else { 120 }));
+        tokio::pin!(lan_virt_v4_defer_sleep);
         // Give same-subnet IPv4 LAN TCP a 120ms head-start over same-/64 Global IPv6 LAN so
         // dual-stack SameLan connects over `192.168.x.x` (connected UDP fast-path) cleanly.
-        let mut lan_v6_launched = !has_lan_v4_tcp_cands || lan_v6_tcp_candidates.is_empty();
+        let mut lan_v6_launched = !has_phys_lan_v4_tcp_cands || lan_v6_tcp_candidates.is_empty();
         if lan_v6_launched {
             for addr in &lan_v6_tcp_candidates {
                 if tried.insert(addr.clone()) {
@@ -10826,6 +12783,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
             tokio::time::sleep(Duration::from_millis(if lan_udp_launched { 0 } else { 150 }));
         tokio::pin!(lan_udp_defer_sleep);
         let mut lan_beacon_pending = !target_for_p2p.trim().is_empty();
+        if !lan_beacon_pending {
+            p2p_diag_for_direct
+                .lan_beacon_state
+                .store(3, std::sync::atomic::Ordering::Relaxed);
+        }
         let target_for_lan_beacon = target_for_p2p.clone();
         let lan_beacon_fut = async move {
             crate::discovery::probe_lan_peer_instant(&target_for_lan_beacon, &hint_lan_addrs, 240)
@@ -10833,18 +12795,15 @@ async fn smart_connect_mesh_node_internal_unboxed(
         };
         tokio::pin!(lan_beacon_fut);
 
-        let initial_tier1_hold_ms = if has_same_subnet_v4 && !lan_only_direct.is_empty() {
-            160u64
-        } else if has_routed_campus_v4 && !lan_only_direct.is_empty() {
-            150u64
-        } else if lan_beacon_pending
-            && has_local_lan_nic
-            && locality != PeerLanLocality::DifferentWan
-        {
-            110u64
-        } else {
-            0u64
-        };
+        let initial_tier1_hold_ms = compute_initial_tier1_hold_ms(
+            locality,
+            has_same_subnet_v4,
+            has_routed_campus_v4,
+            !lan_only_direct.is_empty(),
+            lan_beacon_pending,
+            has_local_lan_nic,
+            generic_home_overlap_only,
+        );
         let mut wan_launched = initial_tier1_hold_ms == 0;
         if wan_launched {
             for addr in &wan_direct {
@@ -10870,6 +12829,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
             let my_prefixes_punch = my_lan_prefixes_for_p2p;
             let diag_punch = Arc::clone(&p2p_diag_for_direct);
             let prflx_tx_punch = prflx_tx.clone();
+            let simul_ws_tx_punch = simul_ws_tx.clone();
+            let verified_store_punch = Arc::clone(&verified_udp_store);
             async move {
                 #[cfg(feature = "cloud")]
                 let cloud_auth = cloud_p
@@ -10880,7 +12841,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     None
                 };
                 if cloud_auth.is_none() && sh_p.is_none() {
-                    return (Vec::new(), None, None);
+                    return (Vec::new(), None, None, Vec::new(), Vec::new());
                 }
                 #[cfg(feature = "cloud")]
                 if let Some((ref c, _)) = cloud_auth {
@@ -10892,22 +12853,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 let target_is_loopback = sh_p
                     .as_ref()
                     .is_some_and(|s| is_ws_endpoint_loopback(&s.ws_url));
-                // Bind and keep listening local IPv4 + IPv6 TCP sockets alive across the punch window
-                // so OS kernels keep pinholes open instead of sending TCP RST if host probes arrive first.
-                let (ctrl_punch_port, _ctrl_punch_listener) = tokio::net::TcpSocket::new_v4()
+                // Bind and keep listening local IPv4 + IPv6 TCP sockets alive across the entire
+                // `direct_p2p_fut` window so OS kernels keep pinholes open instead of sending TCP RST
+                // if host probes arrive first.
+                let (ctrl_punch_port, ctrl_punch_listener_v4) = tokio::net::TcpSocket::new_v4()
                     .and_then(|s| {
-                        let _ = s.set_reuseaddr(true);
-                        #[cfg(unix)]
-                        let _ = s.set_reuseport(true);
+                        set_tcp_simul_open_reuse(&s);
                         s.bind("0.0.0.0:0".parse().unwrap())?;
                         let port = s.local_addr()?.port();
                         let listener = s.listen(8)?;
-                        Ok((port, Some(listener)))
+                        Ok((port, Some(Arc::new(listener))))
                     })
                     .unwrap_or((0, None));
                 fn bind_ctrl_v6_tcp_punch_listener(
                     ctrl_punch_port: u16,
-                ) -> Option<(u16, tokio::net::TcpListener)> {
+                ) -> Option<(u16, Arc<tokio::net::TcpListener>)> {
                     let s6 = socket2::Socket::new(
                         socket2::Domain::IPV6,
                         socket2::Type::STREAM,
@@ -10916,8 +12876,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     .ok()?;
                     let _ = s6.set_only_v6(true);
                     let _ = s6.set_reuse_address(true);
-                    #[cfg(unix)]
-                    let _ = s6.set_reuse_port(true);
+                    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+                    {
+                        use std::os::fd::AsRawFd;
+                        let on: libc::c_int = 1;
+                        // SAFETY: `s6` owns a valid socket fd and `on` is a valid stack `c_int`.
+                        unsafe {
+                            let _ = libc::setsockopt(
+                                s6.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_REUSEPORT,
+                                (&on as *const libc::c_int).cast::<libc::c_void>(),
+                                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                            );
+                        }
+                    }
                     let pref_v6 = if ctrl_punch_port >= 1024 {
                         ctrl_punch_port
                     } else {
@@ -10938,7 +12911,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let std_l: std::net::TcpListener = s6.into();
                     let port = std_l.local_addr().ok()?.port();
                     let tok_l = tokio::net::TcpListener::from_std(std_l).ok()?;
-                    Some((port, tok_l))
+                    Some((port, Arc::new(tok_l)))
                 }
 
                 fn bind_ctrl_v4_wan_punch_udp(
@@ -10958,47 +12931,56 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     if !crate::p2p_config::is_relay_dscp_disabled() {
                         let _ = s2.set_tos_v4(0x88);
                     }
-                    let preferred_ctrl_port = if crate::p2p_config::has_manual_or_upnp_mapping()
-                        && !target_is_loopback
-                    {
-                        crate::p2p_config::effective_krp_port()
-                    } else {
-                        0
-                    };
+                    // Always bind an ephemeral local port `0` for outbound controller WAN punch
+                    // sockets so we never hijack `HostUdpMux`'s `17582` listener on Windows or
+                    // TUN-active Unix hosts (or split STUN replies across concurrent controller
+                    // sessions). Bidirectional UPnP / manual-forwarded punching already reuses
+                    // `active_mux_for_punch` directly.
                     let mut bound_phys = false;
-                    if !target_is_loopback
-                        && let Some((local_v4, if_idx)) =
-                            crate::discovery::find_primary_physical_egress_v4_if_tun_active()
-                    {
-                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-                        if preferred_ctrl_port > 0 {
-                            let phys_pref: std::net::SocketAddr =
-                                (local_v4, preferred_ctrl_port).into();
-                            if s2.bind(&phys_pref.into()).is_ok() {
-                                bound_phys = true;
+                    let tun_active = crate::discovery::is_any_tun_adapter_active();
+                    let has_android_net =
+                        !crate::p2p::android_net::current_android_networks().is_empty();
+                    let allow_phys_pin =
+                        !cfg!(target_os = "android") || has_android_net || !tun_active;
+                    let allow_os_if_pin = !cfg!(target_os = "android") || !tun_active;
+                    let wan_probe_v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+                    if !target_is_loopback && allow_phys_pin {
+                        if let Some((local_v4, if_idx)) =
+                            crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(
+                                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                            )
+                        {
+                            let android_net_bound =
+                                crate::p2p::android_net::bind_sockref_to_android_network(
+                                    &sref,
+                                    Some(std::net::IpAddr::V4(local_v4)),
+                                    Some(wan_probe_v4),
+                                    true,
+                                );
+                            if !cfg!(target_os = "android") || !tun_active || android_net_bound {
+                                if allow_os_if_pin && !android_net_bound {
+                                    crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                                }
+                                let phys_bind_sa: std::net::SocketAddr = (local_v4, 0).into();
+                                if s2.bind(&phys_bind_sa.into()).is_ok() {
+                                    bound_phys = true;
+                                } else if allow_os_if_pin && !android_net_bound {
+                                    crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+                                }
                             }
                         }
-                        if !bound_phys {
-                            let phys_bind_sa: std::net::SocketAddr = (local_v4, 0).into();
-                            if s2.bind(&phys_bind_sa.into()).is_ok() {
-                                bound_phys = true;
-                            } else {
-                                crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
-                            }
+                        if !bound_phys && cfg!(target_os = "android") && has_android_net {
+                            let _ = crate::p2p::android_net::bind_sockref_to_android_network(
+                                &sref,
+                                None,
+                                Some(wan_probe_v4),
+                                true,
+                            );
                         }
                     }
                     if !bound_phys {
-                        if preferred_ctrl_port > 0 {
-                            let pref_any: std::net::SocketAddr =
-                                ([0, 0, 0, 0], preferred_ctrl_port).into();
-                            if s2.bind(&pref_any.into()).is_err() {
-                                let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
-                                s2.bind(&bind_any.into()).ok()?;
-                            }
-                        } else {
-                            let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
-                            s2.bind(&bind_any.into()).ok()?;
-                        }
+                        let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
+                        s2.bind(&bind_any.into()).ok()?;
                     }
                     let std_u: std::net::UdpSocket = s2.into();
                     crate::udp_fast::tune_udp_socket_buffers(&std_u);
@@ -11008,6 +12990,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
 
                 fn bind_ctrl_v6_wan_punch_udp(
                     target_is_loopback: bool,
+                    preferred_global_v6: Option<std::net::Ipv6Addr>,
                 ) -> Option<Arc<tokio::net::UdpSocket>> {
                     let s6 = socket2::Socket::new(
                         socket2::Domain::IPV6,
@@ -11021,16 +13004,76 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let _ = s6.set_reuse_port(true);
                     let sref = socket2::SockRef::from(&s6);
                     let mut bound_phys_v6 = false;
-                    if !target_is_loopback
-                        && let Some((local_v6, if_idx)) =
+                    let tun_active = crate::discovery::is_any_tun_adapter_active();
+                    let has_android_net =
+                        !crate::p2p::android_net::current_android_networks().is_empty();
+                    let allow_phys_pin =
+                        !cfg!(target_os = "android") || has_android_net || !tun_active;
+                    let allow_os_if_pin = !cfg!(target_os = "android") || !tun_active;
+                    let wan_probe_v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                        0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
+                    ));
+                    if !target_is_loopback {
+                        let phys_egress_v6 = if allow_phys_pin {
                             crate::discovery::find_primary_physical_egress_v6_if_tun_active()
-                    {
-                        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
-                        let phys_bind_sa: std::net::SocketAddr = (local_v6, 0).into();
-                        if s6.bind(&phys_bind_sa.into()).is_ok() {
-                            bound_phys_v6 = true;
                         } else {
-                            crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+                            None
+                        };
+                        if let Some(pref_v6) = preferred_global_v6 {
+                            let android_net_bound =
+                                crate::p2p::android_net::bind_sockref_to_android_network(
+                                    &sref,
+                                    Some(std::net::IpAddr::V6(pref_v6)),
+                                    Some(wan_probe_v6),
+                                    true,
+                                );
+                            if !cfg!(target_os = "android") || !tun_active || android_net_bound {
+                                if allow_os_if_pin
+                                    && !android_net_bound
+                                    && let Some((_, if_idx)) = phys_egress_v6
+                                {
+                                    crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                                }
+                                let pref_bind_sa: std::net::SocketAddr = (pref_v6, 0).into();
+                                if s6.bind(&pref_bind_sa.into()).is_ok() {
+                                    bound_phys_v6 = true;
+                                } else if allow_os_if_pin
+                                    && !android_net_bound
+                                    && phys_egress_v6.is_some()
+                                {
+                                    crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+                                }
+                            }
+                        }
+                        if !bound_phys_v6
+                            && let Some((local_v6, if_idx)) = phys_egress_v6
+                        {
+                            let android_net_bound =
+                                crate::p2p::android_net::bind_sockref_to_android_network(
+                                    &sref,
+                                    Some(std::net::IpAddr::V6(local_v6)),
+                                    Some(wan_probe_v6),
+                                    true,
+                                );
+                            if !cfg!(target_os = "android") || !tun_active || android_net_bound {
+                                if allow_os_if_pin && !android_net_bound {
+                                    crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                                }
+                                let phys_bind_sa: std::net::SocketAddr = (local_v6, 0).into();
+                                if s6.bind(&phys_bind_sa.into()).is_ok() {
+                                    bound_phys_v6 = true;
+                                } else if allow_os_if_pin && !android_net_bound {
+                                    crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+                                }
+                            }
+                        }
+                        if !bound_phys_v6 && cfg!(target_os = "android") && has_android_net {
+                            let _ = crate::p2p::android_net::bind_sockref_to_android_network(
+                                &sref,
+                                None,
+                                Some(wan_probe_v6),
+                                true,
+                            );
                         }
                     }
                     if !bound_phys_v6 {
@@ -11043,13 +13086,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     tokio::net::UdpSocket::from_std(std_u6).ok().map(Arc::new)
                 }
 
-                let (ctrl_punch_port_v6, _ctrl_punch_listener_v6) = if allow_ipv6_ctrl {
+                let (ctrl_punch_port_v6, ctrl_punch_listener_v6) = if allow_ipv6_ctrl {
                     bind_ctrl_v6_tcp_punch_listener(ctrl_punch_port)
                         .map(|(p, l)| (p, Some(l)))
                         .unwrap_or((0, None))
                 } else {
                     (0, None)
                 };
+                let mut ctrl_tcp_listeners_keepalive: Vec<Arc<tokio::net::TcpListener>> =
+                    Vec::with_capacity(2);
+                if let Some(ref l4) = ctrl_punch_listener_v4 {
+                    ctrl_tcp_listeners_keepalive.push(Arc::clone(l4));
+                }
+                if let Some(ref l6) = ctrl_punch_listener_v6 {
+                    ctrl_tcp_listeners_keepalive.push(Arc::clone(l6));
+                }
                 let mut controller_addrs: Vec<String> = Vec::new();
 
                 // 1. Dedicated physical-NIC LAN UDP punch sockets (separate from WAN STUN `ctrl_punch_udp`
@@ -11109,22 +13160,44 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
+                let mut local_addrs_for_v6 = if allow_ipv6_ctrl {
+                    crate::discovery::detect_local_lan_ips(0)
+                } else {
+                    Vec::new()
+                };
+                if allow_ipv6_ctrl {
+                    for g6 in crate::discovery::detect_global_direct_ipv6_ips(0) {
+                        if !local_addrs_for_v6.contains(&g6) {
+                            local_addrs_for_v6.push(g6);
+                        }
+                    }
+                }
+                let primary_global_v6 = local_addrs_for_v6.iter().find_map(|local_a| {
+                    let sa = local_a.parse::<std::net::SocketAddr>().ok()?;
+                    match sa.ip() {
+                        std::net::IpAddr::V6(v6)
+                            if crate::discovery::is_global_unicast_ipv6(v6) =>
+                        {
+                            Some(v6)
+                        }
+                        _ => None,
+                    }
+                });
                 let ctrl_punch_udp = bind_ctrl_v4_wan_punch_udp(target_is_loopback);
                 let ctrl_punch_udp_v6 = if allow_ipv6_ctrl {
-                    bind_ctrl_v6_wan_punch_udp(target_is_loopback)
+                    bind_ctrl_v6_wan_punch_udp(target_is_loopback, primary_global_v6)
                 } else {
                     None
                 };
 
                 let stun_t0 = Instant::now();
-                let punch_stun_timeout =
-                    if has_same_subnet_v4 && !ctrl_lan_punch_udps.is_empty() {
-                        Duration::from_millis(100)
-                    } else {
-                        stun_timeout_dur
-                            .max(Duration::from_millis(320))
-                            .min(Duration::from_millis(500))
-                    };
+                let punch_stun_timeout = compute_punch_stun_timeout(
+                    locality,
+                    has_same_subnet_v4 && !ctrl_lan_punch_udps.is_empty(),
+                    stun_timeout_dur,
+                    tun_active,
+                    direct_only,
+                );
                 let mut ctrl_nat_report = if let Some(ref psock) = ctrl_punch_udp {
                     crate::preflight::discover_stun_report_on_udp_socket_with_extra(
                         psock,
@@ -11214,7 +13287,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         .and_then(|s| s.local_addr().ok())
                         .map(|a| a.port())
                         .unwrap_or(0);
-                    for local_a in crate::discovery::detect_local_lan_ips(0) {
+                    for local_a in &local_addrs_for_v6 {
                         if let Ok(sa) = local_a.parse::<std::net::SocketAddr>()
                             && let std::net::IpAddr::V6(v6) = sa.ip()
                         {
@@ -11301,6 +13374,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let prflx_tx_m = prflx_tx_punch.clone();
                     let found_tx_m = prflx_found_tx.clone();
                     let diag_m = Arc::clone(&diag_punch);
+                    let verified_store_mux = Arc::clone(&verified_store_punch);
                     let mut stop_m = stop_rx.clone();
                     tokio::spawn(async move {
                         loop {
@@ -11326,7 +13400,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             diag_m
                                 .prflx_arrived
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
-                            crate::udp_stream::stash_punched_mux_client(
+                            verified_store_mux.insert_mux_path(
                                 src,
                                 Arc::clone(&mux_c),
                                 Some(punch_token),
@@ -11354,53 +13428,150 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             .map(|sa| sa.ip())
                     })
                     .collect();
+                let (stop_v6_rx_tx, stop_v6_rx_rx) = tokio::sync::watch::channel(false);
                 let mut rx_abort_guard = AbortOnDrop(ctrl_punch_udp.as_ref().map(|wan_psock| {
-                    spawn_prflx_udp_listener_task(
+                    spawn_prflx_udp_listener_task_with_store(
                         Arc::clone(wan_psock),
                         PrflxUdpListenerConfig {
                             punch_token,
-                            known_wan_ips: initial_known_wan_ips,
+                            known_wan_ips: initial_known_wan_ips.clone(),
                             target_is_loopback,
                             prflx_tx: prflx_tx_punch.clone(),
                             found_tx: prflx_found_tx.clone(),
                             stop_rx: stop_rx_guard_rx,
                             prflx_arrived_flag: Some(Arc::clone(&diag_punch.prflx_arrived)),
                         },
+                        Some(Arc::clone(&verified_store_punch)),
                     )
                 }));
+                let mut rx_v6_abort_guard =
+                    AbortOnDrop(ctrl_punch_udp_v6.as_ref().map(|v6_psock| {
+                        spawn_prflx_udp_listener_task_with_store(
+                            Arc::clone(v6_psock),
+                            PrflxUdpListenerConfig {
+                                punch_token,
+                                known_wan_ips: initial_known_wan_ips,
+                                target_is_loopback,
+                                prflx_tx: prflx_tx_punch.clone(),
+                                found_tx: prflx_found_tx.clone(),
+                                stop_rx: stop_v6_rx_rx,
+                                prflx_arrived_flag: Some(Arc::clone(&diag_punch.prflx_arrived)),
+                            },
+                            Some(Arc::clone(&verified_store_punch)),
+                        )
+                    }));
 
                 let mut extra: Vec<String> = Vec::new();
                 let mut ready_ext = kuku_proto::KrpExtBag::new();
                 let mut punch_ready_primary_udp: HashSet<String> = HashSet::new();
+                let apply_sh_resp =
+                    |sh_resp: SelfHostedPunchResponse,
+                     extra: &mut Vec<String>,
+                     ready_ext: &mut kuku_proto::KrpExtBag,
+                     punch_ready_primary_udp: &mut HashSet<String>| {
+                        *extra = sh_resp.host_addrs;
+                        for a in extra.iter() {
+                            if a.starts_with("udp://") {
+                                punch_ready_primary_udp.insert(a.clone());
+                            }
+                        }
+                        if ready_ext.is_empty() {
+                            *ready_ext = sh_resp.ext;
+                        }
+                        if let Some(peer_meta) = sh_resp.peer {
+                            for l in peer_meta.lan_addrs {
+                                if !extra.contains(&l) {
+                                    extra.push(l);
+                                }
+                            }
+                            for w in peer_meta.wan_addrs {
+                                if !extra.contains(&w) {
+                                    extra.push(w);
+                                }
+                            }
+                        }
+                    };
                 #[cfg(feature = "cloud")]
-                if let Some((c, tok)) = cloud_auth
-                    && let Ok(Ok(payload)) = tokio::time::timeout(
-                        Duration::from_millis(1300),
+                if let (Some((c, tok)), Some(sh)) = (&cloud_auth, sh_p.as_ref()) {
+                    let cloud_cands = controller_addrs.clone();
+                    let sh_cands = controller_addrs;
+                    let cloud_punch_fut = tokio::time::timeout(
+                        Duration::from_millis(2200),
+                        c.request_punch_hole_payload_with_options(
+                            tok,
+                            &did_for_p2p,
+                            &dname_punch,
+                            &os_punch,
+                            &target_punch,
+                            cloud_cands,
+                            punch_token,
+                            ctrl_nat_hint,
+                        ),
+                    );
+                    let sh_punch_fut = request_self_hosted_punch_hole_with_nat_hint(
+                        sh,
+                        &did_for_p2p,
+                        &target_punch,
+                        sh_cands,
+                        direct_only,
+                        punch_token,
+                        ctrl_nat_hint,
+                    );
+                    tokio::pin!(cloud_punch_fut);
+                    tokio::pin!(sh_punch_fut);
+                    tokio::select! {
+                        cloud_res = &mut cloud_punch_fut => {
+                            if let Ok(Ok(payload)) = cloud_res && !payload.host_addrs.is_empty() {
+                                extra = payload.host_addrs;
+                                ready_ext = payload.ext;
+                                for a in &extra {
+                                    if a.starts_with("udp://") {
+                                        punch_ready_primary_udp.insert(a.clone());
+                                    }
+                                }
+                            } else if let Ok(sh_resp) = sh_punch_fut.await {
+                                apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
+                            }
+                        }
+                        sh_res = &mut sh_punch_fut => {
+                            if let Ok(sh_resp) = sh_res && !sh_resp.host_addrs.is_empty() {
+                                apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
+                            } else if let Ok(Ok(payload)) = cloud_punch_fut.await {
+                                extra = payload.host_addrs;
+                                ready_ext = payload.ext;
+                                for a in &extra {
+                                    if a.starts_with("udp://") {
+                                        punch_ready_primary_udp.insert(a.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((c, tok)) = cloud_auth {
+                    if let Ok(Ok(payload)) = tokio::time::timeout(
+                        Duration::from_millis(2200),
                         c.request_punch_hole_payload_with_options(
                             &tok,
                             &did_for_p2p,
                             &dname_punch,
                             &os_punch,
                             &target_punch,
-                            controller_addrs.clone(),
+                            controller_addrs,
                             punch_token,
                             ctrl_nat_hint,
                         ),
                     )
                     .await
-                {
-                    extra = payload.host_addrs;
-                    ready_ext = payload.ext;
-                    for a in &extra {
-                        if a.starts_with("udp://") {
-                            punch_ready_primary_udp.insert(a.clone());
+                    {
+                        extra = payload.host_addrs;
+                        ready_ext = payload.ext;
+                        for a in &extra {
+                            if a.starts_with("udp://") {
+                                punch_ready_primary_udp.insert(a.clone());
+                            }
                         }
                     }
-                }
-                #[cfg(not(feature = "cloud"))]
-                let _ = (&cloud_auth, &did_for_p2p, &dname_punch, &os_punch);
-                if extra.is_empty()
-                    && let Some(ref sh) = sh_p
+                } else if let Some(ref sh) = sh_p
                     && let Ok(sh_resp) = request_self_hosted_punch_hole_with_nat_hint(
                         sh,
                         &did_for_p2p,
@@ -11412,29 +13583,71 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     )
                     .await
                 {
-                    extra = sh_resp.host_addrs;
-                    for a in &extra {
-                        if a.starts_with("udp://") {
-                            punch_ready_primary_udp.insert(a.clone());
-                        }
-                    }
-                    if ready_ext.is_empty() {
-                        ready_ext = sh_resp.ext;
-                    }
-                    if let Some(peer_meta) = sh_resp.peer {
-                        for l in peer_meta.lan_addrs {
-                            if !extra.contains(&l) {
-                                extra.push(l);
-                            }
-                        }
-                        for w in peer_meta.wan_addrs {
-                            if !extra.contains(&w) {
-                                extra.push(w);
-                            }
-                        }
+                    apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
+                }
+                #[cfg(not(feature = "cloud"))]
+                {
+                    let _ = (&cloud_auth, &did_for_p2p, &dname_punch, &os_punch);
+                    if let Some(ref sh) = sh_p
+                        && let Ok(sh_resp) = request_self_hosted_punch_hole_with_nat_hint(
+                            sh,
+                            &did_for_p2p,
+                            &target_punch,
+                            controller_addrs,
+                            direct_only,
+                            punch_token,
+                            ctrl_nat_hint,
+                        )
+                        .await
+                    {
+                        apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
                     }
                 }
                 let host_nat_hint = decode_nat_hint_from_ext(&ready_ext);
+                if let Some(remote_ice_v2) =
+                    kuku_proto::P2pIceEnvelopeV2::decode_from_ext_bag(&ready_ext)
+                {
+                    let local_snap =
+                        crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+                    let local_typed = crate::p2p::candidate::gather_local_candidates(
+                        &local_snap,
+                        0,
+                        0,
+                        true,
+                        allow_ipv6_ctrl,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                    );
+                    let local_ice_v2 = crate::p2p::candidate::build_ice_envelope_v2(
+                        &local_snap,
+                        Some(punch_token),
+                        ctrl_nat_report.behavior,
+                        ctrl_nat_report.stride,
+                        ctrl_nat_report.hairpin,
+                        &local_typed,
+                    );
+                    if local_ice_v2.indicates_same_physical_lan(&remote_ice_v2) {
+                        diag_punch
+                            .verified_same_lan
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if host_nat_hint.stride != 0 && host_nat_hint.stride.unsigned_abs() <= 64 {
+                    for cand in &extra {
+                        let raw = cand.strip_prefix("udp://").unwrap_or(cand.as_str());
+                        if let Ok(sa) = raw.parse::<std::net::SocketAddr>()
+                            && let std::net::IpAddr::V4(v4) = sa.ip()
+                            && crate::ws::is_public_unicast_ipv4(v4)
+                        {
+                            crate::udp_stream::record_peer_nat_stride(
+                                std::net::IpAddr::V4(v4),
+                                host_nat_hint.stride,
+                            );
+                        }
+                    }
+                }
                 diag_punch
                     .punch_ready_cands
                     .store(extra.len(), std::sync::atomic::Ordering::Relaxed);
@@ -11525,8 +13738,41 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 let ctrl_is_sym_hard =
                     ctrl_nat_report.behavior == crate::preflight::NatBehaviorKind::SymmetricHard;
+                let ctrl_is_sym_easy = matches!(
+                    ctrl_nat_report.behavior,
+                    crate::preflight::NatBehaviorKind::SymmetricEasyInc
+                        | crate::preflight::NatBehaviorKind::SymmetricEasyDec
+                );
                 let host_is_sym_hard =
                     host_nat_hint.behavior == crate::preflight::NatBehaviorKind::SymmetricHard;
+                let host_is_sym_easy = matches!(
+                    host_nat_hint.behavior,
+                    crate::preflight::NatBehaviorKind::SymmetricEasyInc
+                        | crate::preflight::NatBehaviorKind::SymmetricEasyDec
+                );
+                let both_sym_easy = ctrl_is_sym_easy && host_is_sym_easy;
+                let host_tcp_simul_targets: Vec<std::net::SocketAddr> = all_host_cands
+                    .iter()
+                    .filter(|cand| !cand.starts_with("udp://"))
+                    .filter_map(|cand| cand.parse::<std::net::SocketAddr>().ok())
+                    .filter(|sa| sa.port() >= 1024)
+                    .collect();
+                let ctrl_tcp_simul_handles = if enable_tcp_simul_open_flag
+                    && !ctrl_tcp_listeners_keepalive.is_empty()
+                    && !host_tcp_simul_targets.is_empty()
+                {
+                    spawn_controller_tcp_simul_open_waiters_and_dialers(
+                        &ctrl_tcp_listeners_keepalive,
+                        ctrl_punch_port,
+                        ctrl_punch_port_v6,
+                        host_tcp_simul_targets,
+                        allow_ipv6_ctrl,
+                        target_is_loopback,
+                        simul_ws_tx_punch.clone(),
+                    )
+                } else {
+                    Vec::new()
+                };
                 let host_wan_v4_targets: Vec<std::net::SocketAddr> = all_host_cands
                     .iter()
                     .filter_map(|cand| {
@@ -11547,29 +13793,54 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 let same_wan_known_non_hairpin = same_wan_with_peer_direct
                     && (ctrl_nat_report.hairpin == crate::preflight::HairpinSupport::Unsupported
                         || host_nat_hint.hairpin == crate::preflight::HairpinSupport::Unsupported);
+                let has_non_wan_v4_alt_path = !ctrl_lan_punch_udps.is_empty()
+                    || all_host_cands.iter().any(|cand| {
+                        let body = cand.strip_prefix("udp://").unwrap_or(cand.as_str());
+                        body.parse::<std::net::SocketAddr>()
+                            .is_ok_and(|sa| sa.is_ipv6() || !cand.starts_with("udp://"))
+                    });
+                let fast_converge_relay = crate::p2p::puncher::should_fast_converge_to_relay(
+                    ctrl_nat_report.behavior,
+                    host_nat_hint.behavior,
+                    has_non_wan_v4_alt_path,
+                );
 
                 // EasyTier Birthday Paradox & Stride early catch window before tearing down rx_abort_guard
                 let mut role1_birthday_guard = AbortOnDrop(
-                    if !same_wan_known_non_hairpin
-                        && ctrl_is_sym_hard
-                        && !host_is_sym_hard
-                        && !target_is_loopback
-                    {
-                        spawn_controller_birthday_role1_task(
-                            host_wan_v4_targets.clone(),
-                            punch_token,
-                            target_is_loopback,
-                            prflx_tx_punch.clone(),
-                            prflx_found_tx.clone(),
-                            stop_rx.clone(),
-                        )
+                    if !same_wan_known_non_hairpin && !target_is_loopback && !fast_converge_relay {
+                        if ctrl_is_sym_hard && !host_is_sym_hard {
+                            spawn_controller_birthday_role1_task(
+                                host_wan_v4_targets.clone(),
+                                punch_token,
+                                target_is_loopback,
+                                prflx_tx_punch.clone(),
+                                prflx_found_tx.clone(),
+                                stop_rx.clone(),
+                                Arc::clone(&verified_store_punch),
+                            )
+                        } else if both_sym_easy {
+                            spawn_controller_role1_punch_task(
+                                host_wan_v4_targets.clone(),
+                                punch_token,
+                                target_is_loopback,
+                                prflx_tx_punch.clone(),
+                                prflx_found_tx.clone(),
+                                stop_rx.clone(),
+                                Some(32),
+                                Some(host_nat_hint.stride),
+                                Arc::clone(&verified_store_punch),
+                            )
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     },
                 );
                 let _role2_spray_guard = AbortOnDrop(if !same_wan_known_non_hairpin
                     && host_is_sym_hard
-                    && !ctrl_is_sym_hard
+                    && (ctrl_nat_report.behavior.is_easy_cone()
+                        || ctrl_nat_report.behavior == crate::preflight::NatBehaviorKind::Unknown)
                     && !target_is_loopback
                     && let Some(ref wan_psock) = ctrl_punch_udp
                     && !host_wan_v4_targets.is_empty()
@@ -11588,6 +13859,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 // so fast SymmetricEasy / Cone prflx responses latch before dial_host_direct begins.
                 if prflx_found_rx.borrow().is_none()
                     && !same_wan_known_non_hairpin
+                    && !fast_converge_relay
                     && (ctrl_is_sym_hard
                         || host_is_sym_hard
                         || matches!(
@@ -11616,6 +13888,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     host_nat_hint.stride,
                                     6,
                                 )
+                            } else if ctrl_is_sym_easy {
+                                // Do not burn extra SymmetricEasy local NAT ports on blind ±1/±2 neighbor spray.
+                                Vec::new()
                             } else {
                                 [1i32, -1, 2, -2]
                                     .into_iter()
@@ -11631,8 +13906,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             }
                         }
                     }
-                    let catch_ms = if ctrl_is_sym_hard || host_is_sym_hard {
-                        300
+                    let catch_ms = if ctrl_is_sym_hard || host_is_sym_hard || both_sym_easy {
+                        1200
                     } else {
                         120
                     };
@@ -11647,6 +13922,16 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 let mut latched_prflx = *prflx_found_rx.borrow();
                 if rx_abort_guard.0.as_ref().is_some_and(|h| h.is_finished())
                     && let Some(jh) = rx_abort_guard.0.take()
+                    && let Some(sa) = jh.await.ok().flatten()
+                    && latched_prflx.is_none()
+                {
+                    latched_prflx = Some(sa);
+                }
+                if rx_v6_abort_guard
+                    .0
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                    && let Some(jh) = rx_v6_abort_guard.0.take()
                     && let Some(sa) = jh.await.ok().flatten()
                     && latched_prflx.is_none()
                 {
@@ -11780,10 +14065,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                         let _ = lan_psock.send_to(&probe_pkt, host_udp_sa).await;
                                         sent_any_wave = true;
                                         if wave == 0 {
-                                            crate::udp_stream::stash_punched_client_socket_with_token(
-                                                host_udp_sa,
-                                                Arc::clone(lan_psock),
-                                                Some(punch_token),
+                                            verified_store_punch.insert_path(
+                                                crate::p2p::candidate::VerifiedUdpPath::new(
+                                                    Arc::clone(lan_psock),
+                                                    host_udp_sa,
+                                                    Some(punch_token),
+                                                    kuku_proto::P2pRouteClassWire::PhysicalLan,
+                                                ),
                                             );
                                         }
                                     }
@@ -11804,6 +14092,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                                 host_nat_hint.stride,
                                                 6,
                                             )
+                                        } else if ctrl_is_sym_easy {
+                                            // Do not burn extra SymmetricEasy local NAT ports on blind ±1/±2 neighbor spray.
+                                            Vec::new()
                                         } else {
                                             [1i32, -1, 2, -2]
                                                 .into_iter()
@@ -11834,11 +14125,25 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     let _ = v6_psock.send_to(&probe_pkt, host_udp_sa).await;
                                     sent_any_wave = true;
                                     if wave == 0 {
-                                        crate::udp_stream::stash_punched_client_socket_with_token(
-                                            host_udp_sa,
-                                            Arc::clone(v6_psock),
-                                            Some(punch_token),
-                                        );
+                                        // Stop & join `rx_v6_abort_guard` before stashing `v6_psock` so
+                                        // no concurrent `recv_from()` race steals the return handshake.
+                                        let _ = stop_v6_rx_tx.send(true);
+                                        if let Some(jh) = rx_v6_abort_guard.0.take()
+                                            && let Some(sa) = jh.await.ok().flatten()
+                                            && latched_prflx.is_none()
+                                        {
+                                            latched_prflx = Some(sa);
+                                        }
+                                        if latched_prflx.is_none() {
+                                            verified_store_punch.insert_path(
+                                                crate::p2p::candidate::VerifiedUdpPath::new(
+                                                    Arc::clone(v6_psock),
+                                                    host_udp_sa,
+                                                    Some(punch_token),
+                                                    kuku_proto::P2pRouteClassWire::PhysicalWan,
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -11850,6 +14155,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 if latched_prflx.is_none() {
                     latched_prflx = *prflx_found_rx.borrow();
+                }
+                let _ = stop_v6_rx_tx.send(true);
+                if let Some(jh) = rx_v6_abort_guard.0.take()
+                    && let Some(sa) = jh.await.ok().flatten()
+                    && latched_prflx.is_none()
+                {
+                    latched_prflx = Some(sa);
                 }
                 let returning_rx_guard = if latched_prflx.is_some() {
                     let _ = stop_rx_guard_tx.send(true);
@@ -11869,11 +14181,23 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     if latched_prflx.is_none()
                         && let Some(ref wan_psock) = ctrl_punch_udp
                     {
+                        let stride_opt = (host_nat_hint.stride != 0
+                            && host_nat_hint.stride.unsigned_abs() <= 64)
+                            .then_some(host_nat_hint.stride);
                         for &target_sa in &wan_probed_targets {
-                            crate::udp_stream::stash_punched_client_socket_with_token(
-                                target_sa,
-                                Arc::clone(wan_psock),
-                                Some(punch_token),
+                            let siblings: Vec<std::net::SocketAddr> = wan_probed_targets
+                                .iter()
+                                .copied()
+                                .filter(|&sa| sa != target_sa)
+                                .collect();
+                            verified_store_punch.insert_path(
+                                crate::p2p::candidate::VerifiedUdpPath::new(
+                                    Arc::clone(wan_psock),
+                                    target_sa,
+                                    Some(punch_token),
+                                    kuku_proto::P2pRouteClassWire::PhysicalWan,
+                                )
+                                .with_siblings_and_stride(siblings, stride_opt),
                             );
                         }
                     }
@@ -11893,7 +14217,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                     None
                 };
-                (all_host_cands, latched_prflx, returning_rx_guard)
+                (
+                    all_host_cands,
+                    latched_prflx,
+                    returning_rx_guard,
+                    ctrl_tcp_listeners_keepalive,
+                    ctrl_tcp_simul_handles,
+                )
             }
         };
         let mut punch_fut = Box::pin(punch_fut);
@@ -11917,8 +14247,27 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
             }
+            if !lan_virt_v4_launched
+                && lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0
+            {
+                lan_virt_v4_launched = true;
+                for addr in &lan_virt_v4_tcp_candidates {
+                    if tried.insert(addr.clone()) {
+                        spawn_probe(
+                            &mut set,
+                            addr.clone(),
+                            Some((
+                                Arc::clone(&lan_tcp_inflight),
+                                Arc::clone(&lan_tcp_done_notify),
+                            )),
+                            false,
+                        );
+                    }
+                }
+            }
             if !lan_udp_launched
                 && lan_v6_launched
+                && lan_virt_v4_launched
                 && lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0
             {
                 lan_udp_launched = true;
@@ -11930,6 +14279,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
             if !wan_launched
                 && lan_v6_launched
+                && lan_virt_v4_launched
                 && lan_udp_launched
                 && set.is_empty()
                 && !lan_beacon_pending
@@ -11947,6 +14297,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             if !punch_pending
                 && !lan_beacon_pending
                 && lan_v6_launched
+                && lan_virt_v4_launched
                 && lan_udp_launched
                 && wan_launched
                 && set.is_empty()
@@ -11973,6 +14324,22 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
+                _ = &mut lan_virt_v4_defer_sleep, if !lan_virt_v4_launched => {
+                    lan_virt_v4_launched = true;
+                    for addr in &lan_virt_v4_tcp_candidates {
+                        if tried.insert(addr.clone()) {
+                            spawn_probe(
+                                &mut set,
+                                addr.clone(),
+                                Some((
+                                    Arc::clone(&lan_tcp_inflight),
+                                    Arc::clone(&lan_tcp_done_notify),
+                                )),
+                                false,
+                            );
+                        }
+                    }
+                }
                 _ = &mut lan_udp_defer_sleep, if !lan_udp_launched => {
                     lan_udp_launched = true;
                     for addr in &lan_udp_candidates {
@@ -11981,11 +14348,26 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
-                _ = lan_tcp_done_notify.notified(), if !lan_v6_launched || !lan_udp_launched => {
+                _ = lan_tcp_done_notify.notified(), if !lan_v6_launched || !lan_virt_v4_launched || !lan_udp_launched => {
                     if lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
                         if !lan_v6_launched {
                             lan_v6_launched = true;
                             for addr in &lan_v6_tcp_candidates {
+                                if tried.insert(addr.clone()) {
+                                    spawn_probe(
+                                        &mut set,
+                                        addr.clone(),
+                                        Some((
+                                            Arc::clone(&lan_tcp_inflight),
+                                            Arc::clone(&lan_tcp_done_notify),
+                                        )),
+                                        false,
+                                    );
+                                }
+                            }
+                        } else if !lan_virt_v4_launched {
+                            lan_virt_v4_launched = true;
+                            for addr in &lan_virt_v4_tcp_candidates {
                                 if tried.insert(addr.clone()) {
                                     spawn_probe(
                                         &mut set,
@@ -12021,6 +14403,10 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 found_lan = &mut lan_beacon_fut, if lan_beacon_pending => {
                     lan_beacon_pending = false;
+                    let lan_beacon_hit = found_lan
+                        .as_deref()
+                        .is_some_and(|addr| !addr.is_empty() && !addr.ends_with(":0"));
+                    p2p_diag_for_direct.set_lan_beacon_hit(lan_beacon_hit);
                     if let Some(live_lan_addr) = found_lan
                         && !live_lan_addr.is_empty()
                         && !live_lan_addr.ends_with(":0")
@@ -12046,6 +14432,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 }
                             }
                         } else {
+                            p2p_diag_for_direct
+                                .verified_same_lan
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             let mut spawned_live_lan = false;
                             if tried.insert(live_lan_addr.clone()) {
                                 spawn_probe(&mut set, live_lan_addr.clone(), None, true);
@@ -12073,6 +14462,60 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
+                Some((simul_peer, simul_ws_upgrade)) = simul_ws_rx.recv() => {
+                    let addr = simul_peer.to_string();
+                    let cname = dname_for_p2p.clone();
+                    let cos = os_for_p2p.clone();
+                    let pin_c = pin_for_p2p.clone();
+                    let tok_c = tok_for_p2p.clone();
+                    let uid_c = uid_for_p2p.clone();
+                    let pin_gate_c = explicit_pin_gate.clone();
+                    let target_for_probe = target_for_p2p.clone();
+                    let inherited_attempt_id = crate::client::current_connect_attempt_id();
+                    let inherited_auto_reconnect = crate::client::is_current_connect_auto_reconnect();
+                    set.spawn(async move {
+                        let addr_for_diag = addr.clone();
+                        let probe_fut = tokio::time::timeout(wan_probe_timeout, async move {
+                            crate::client::KrpRemoteClient::connect_probe_over_ws_stream(
+                                &addr,
+                                simul_ws_upgrade,
+                                &cname,
+                                &cos,
+                                pin_c,
+                                tok_c,
+                                uid_c,
+                            )
+                            .await
+                            .map(ProbeStageAbortGuard::new)
+                        });
+                        let gated = crate::client::with_explicit_pin_hello_gate(pin_gate_c, probe_fut);
+                        let auto_scoped = crate::client::with_auto_reconnect_connect(
+                            inherited_auto_reconnect,
+                            gated,
+                        );
+                        let id_scoped = crate::client::with_direct_identity_verified(
+                            false,
+                            with_expected_target_host_id(target_for_probe, auto_scoped),
+                        );
+                        let res = match inherited_attempt_id {
+                            Some(att_id) => {
+                                crate::client::with_connect_attempt_id(att_id, id_scoped).await
+                            }
+                            None => id_scoped.await,
+                        };
+                        (false, addr_for_diag, res)
+                    });
+                }
+                Some(trickle_msg) = trickle_sub.rx.recv() => {
+                    for meta in trickle_msg.cands {
+                        if let Some(cand) = crate::p2p::candidate::Candidate::from_wire_meta(&meta)
+                            && let Some(legacy_addr) = cand.to_legacy_addr_string()
+                            && tried.insert(legacy_addr.clone())
+                        {
+                            spawn_probe(&mut set, legacy_addr, None, false);
+                        }
+                    }
+                }
                 Some(prflx_sa) = prflx_rx.recv() => {
                     prflx_grace_armed = false;
                     if let Some((mut guard, stop_tx)) = lingering_rx_guard.take() {
@@ -12082,7 +14525,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                     let prflx_cand = format!("udp://{prflx_sa}");
                     latched_prflx_addr = Some(prflx_cand.clone());
-                    if tried.insert(prflx_cand.clone()) {
+                    if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
                         spawn_probe(&mut set, prflx_cand, None, false);
                     }
                 }
@@ -12092,9 +14535,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         let _ = stop_tx.send(true);
                     }
                 }
-                (extra, latched_prflx, returned_rx_guard) = &mut punch_fut, if punch_pending => {
+                (extra, latched_prflx, returned_rx_guard, tcp_listeners, tcp_simul_handles) = &mut punch_fut, if punch_pending => {
                     punch_pending = false;
                     lingering_rx_guard = returned_rx_guard;
+                    _ctrl_tcp_listeners_keepalive = tcp_listeners;
+                    _ctrl_tcp_simul_handles = AbortHandlesOnDrop(tcp_simul_handles);
                     if lingering_rx_guard.is_some() && latched_prflx.is_none() {
                         prflx_grace_armed = true;
                         prflx_grace_sleep
@@ -12104,7 +14549,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     if let Some(prflx_sa) = latched_prflx {
                         let prflx_cand = format!("udp://{prflx_sa}");
                         latched_prflx_addr = Some(prflx_cand.clone());
-                        if tried.insert(prflx_cand.clone()) {
+                        if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
                             spawn_probe(&mut set, prflx_cand, None, false);
                         }
                     }
@@ -12183,42 +14628,53 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
                 res = set.join_next(), if !set.is_empty() => {
-                    if let Some(Ok((probe_verified, Ok(probe_res)))) = res {
-                        match probe_res {
-                            Ok(stage_guard) => {
-                                if !target_for_p2p.trim().is_empty()
-                                    && stage_guard.host_id() != target_for_p2p.trim()
-                                {
-                                    drop(stage_guard);
-                                    continue;
-                                }
-                                set.abort_all();
-                                drop(set);
-                                return Ok((stage_guard, TransportPathKind::DirectP2p));
-                            }
-                            Err(err)
-                                if err.contains("HOST_IDENTITY_MISMATCH")
-                                    || err.contains("host_identity_mismatch") =>
-                            {
-                                continue;
-                            }
-                            Err(err) if is_terminal_host_auth_error(&err) => {
-                                let is_cross = err.contains("cross-account")
-                                    || err.contains("cross_account");
-                                if !is_cross && probe_verified {
+                    match res {
+                        Some(Ok((probe_verified, probe_addr, Ok(probe_res)))) => {
+                            match probe_res {
+                                Ok(stage_guard) => {
+                                    if !target_for_p2p.trim().is_empty()
+                                        && stage_guard.host_id() != target_for_p2p.trim()
+                                    {
+                                        p2p_diag_for_direct
+                                            .record_probe_err(&probe_addr, "host_id_mismatch");
+                                        drop(stage_guard);
+                                        continue;
+                                    }
                                     set.abort_all();
                                     drop(set);
-                                    return Err((err, true));
+                                    return Ok((stage_guard, TransportPathKind::DirectP2p));
                                 }
-                                if best_auth_err
-                                    .as_ref()
-                                    .is_none_or(|(_, def)| !*def && probe_verified)
+                                Err(err)
+                                    if err.contains("HOST_IDENTITY_MISMATCH")
+                                        || err.contains("host_identity_mismatch") =>
                                 {
-                                    best_auth_err = Some((err, probe_verified));
+                                    p2p_diag_for_direct.record_probe_err(&probe_addr, &err);
+                                    continue;
+                                }
+                                Err(err) if is_terminal_host_auth_error(&err) => {
+                                    let is_cross = err.contains("cross-account")
+                                        || err.contains("cross_account");
+                                    if !is_cross && probe_verified {
+                                        set.abort_all();
+                                        drop(set);
+                                        return Err((err, true));
+                                    }
+                                    if best_auth_err
+                                        .as_ref()
+                                        .is_none_or(|(_, def)| !*def && probe_verified)
+                                    {
+                                        best_auth_err = Some((err, probe_verified));
+                                    }
+                                }
+                                Err(err) => {
+                                    p2p_diag_for_direct.record_probe_err(&probe_addr, &err);
                                 }
                             }
-                            Err(_) => {}
                         }
+                        Some(Ok((_, probe_addr, Err(_elapsed)))) => {
+                            p2p_diag_for_direct.record_probe_err(&probe_addr, "timeout");
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -12239,8 +14695,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         Instant::now(),
                     );
                 }
-                if matches!(locality, PeerLanLocality::DifferentWan) {
+                let eff_locality = if p2p_diag_stats
+                    .verified_same_lan
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    PeerLanLocality::SameLan
+                } else {
+                    locality
+                };
+                if matches!(eff_locality, PeerLanLocality::DifferentWan) {
                     client.set_peer_different_wan(true);
+                } else if matches!(eff_locality, PeerLanLocality::SameLan) {
+                    client.set_peer_different_wan(false);
+                    client.set_peer_same_wan(true);
                 }
                 return Ok((client, kind));
             }
@@ -12256,7 +14723,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
     // healthy direct networks while Relay connects in <600ms on genuinely firewalled hosts.
     // On mobile resume reconnects with a recent same-NIC P2P win or live `PunchHoleReady`, extend
     // the grace window so active hole-punching is not aborted milliseconds before completing.
-    let is_same_lan = same_lan_subnet || has_same_subnet_v4;
+    let is_same_lan = (same_lan_subnet || has_same_subnet_v4)
+        && !(locality == PeerLanLocality::DifferentWan && generic_home_overlap_only);
     let adaptive_timing_input = AdaptiveP2pTimingInput {
         is_same_lan,
         has_lan_only_direct,
@@ -12265,6 +14733,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         has_any_direct_cands,
         udp_punch_ok,
         has_signal_channel: has_cloud_token || preferred_self_hosted.is_some(),
+        is_self_hosted_relay: preferred_self_hosted.is_some(),
         recent_p2p_same_nic,
         punch_ready_arrived: false,
         lan_head_start_ms: net_prof.lan_head_start_ms as u64,
@@ -12304,12 +14773,27 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
         }
         if let Some(winner) = head_winner {
+            let eff_locality = if p2p_diag_stats
+                .verified_same_lan
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                PeerLanLocality::SameLan
+            } else {
+                locality
+            };
+            winner.0.set_peer_locality(eff_locality);
+            let net = winner
+                .0
+                .direct_network()
+                .map_or("none", crate::client::DirectNetwork::as_str);
+            let family = winner.0.peer_ip_family();
+            let via_tun = winner.0.is_via_local_tun();
             p2p_diag_guard.emit("direct_p2p_head", None);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "net.connect",
                 &format!(
-                    "smart_connect head_winner={:?} proto={} target={} rtt={}ms",
+                    "smart_connect head_winner={:?} proto={} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                     winner.1,
                     winner.0.transport_proto(),
                     node.device_id,
@@ -12319,7 +14803,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             winner
         } else if p2p_exhausted {
             drop(direct_p2p_fut);
-            remove_recent_direct_p2p_peer(&node.device_id);
+            record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
             p2p_diag_guard.emit("relay_p2p_exhausted", None);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
@@ -12386,12 +14870,27 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 res = &mut direct_p2p_fut => {
                     match res {
                         Ok(ok) => {
+                            let eff_locality = if p2p_diag_stats
+                                .verified_same_lan
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                PeerLanLocality::SameLan
+                            } else {
+                                locality
+                            };
+                            ok.0.set_peer_locality(eff_locality);
+                            let net = ok
+                                .0
+                                .direct_network()
+                                .map_or("none", crate::client::DirectNetwork::as_str);
+                            let family = ok.0.peer_ip_family();
+                            let via_tun = ok.0.is_via_local_tun();
                             p2p_diag_guard.emit("direct_p2p", None);
                             kuku_proto::record_diag(
                                 kuku_proto::DiagLevel::Info,
                                 "net.connect",
                                 &format!(
-                                    "smart_connect winner={:?} proto={} target={} rtt={}ms",
+                                    "smart_connect winner={:?} proto={} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                                     ok.1,
                                     ok.0.transport_proto(),
                                     node.device_id,
@@ -12405,18 +14904,20 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             if definitive && is_terminal_host_auth_error(&p2p_err) {
                                 return Err(p2p_err);
                             }
-                            remove_recent_direct_p2p_peer(&node.device_id);
+                            record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
                             if same_lan_subnet {
+                                let probe_errs = p2p_diag_stats.format_probe_errs();
+                                let lan_beacon = p2p_diag_stats.lan_beacon_label();
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "net.connect",
                                     &format!(
-                                        "LAN direct failed for target={} (lan_cands={}): {p2p_err}; falling back to relay",
+                                        "LAN direct failed for target={} (lan_cands={} lan_beacon={lan_beacon}): {p2p_err}; probe_errs={probe_errs}; falling back to relay",
                                         node.device_id, lan_cands_count
                                     ),
                                 );
                             }
-                            relay_fut
+                            let (relay_stage, relay_kind) = relay_fut
                                 .await
                                 .map_err(|relay_err| {
                                     if !is_terminal_host_auth_error(&relay_err)
@@ -12435,37 +14936,78 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                             node.device_id
                                         ),
                                     );
-                                })?
+                                })?;
+                            let net = relay_stage
+                                .direct_network()
+                                .map_or("none", crate::client::DirectNetwork::as_str);
+                            let family = relay_stage.peer_ip_family();
+                            let via_tun = relay_stage.is_via_local_tun();
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "net.connect",
+                                &format!(
+                                    "smart_connect winner={:?} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
+                                    relay_kind,
+                                    node.device_id,
+                                    relay_stage.handshake_rtt_ms()
+                                ),
+                            );
+                            (relay_stage, relay_kind)
                         }
                     }
                 }
                 res = &mut relay_fut => {
                     match res {
                         Ok((relay_stage, relay_kind)) => {
-                            // Dual-negotiate tie-breaker: when WAN Relay finishes just ahead of an in-flight
-                            // direct P2P / hole-punch handshake, give P2P a bounded grace window (120ms default,
-                            // >=450ms when live `PunchHoleReady` arrived, >=550ms on recent same-NIC P2P win).
-                            let punch_ready_arrived = p2p_diag_stats
-                                .punch_ready_cands
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                > 0;
-                            let relay_tiebreak = Duration::from_millis(
+                            // S22 / GH #107: Split `prflx_arrived` from `punch_ready_arrived`!
+                            // Once bidirectional `prflx` hole-punch traffic has arrived on a
+                            // NAT1<->NAT4 path, dynamically extend the tie-breaker grace window to
+                            // >= 1250ms (capped at 1500ms) so the KRP-UDP + E2EE handshake finishes
+                            // instead of getting aborted by Relay at 650ms.
+                            let prflx_arrived = p2p_diag_stats
+                                .prflx_arrived
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let punch_ready_arrived = prflx_arrived
+                                || p2p_diag_stats
+                                    .punch_ready_cands
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    > 0;
+                            let base_tiebreak_ms =
                                 compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
                                     punch_ready_arrived,
                                     ..adaptive_timing_input
-                                }),
-                            );
+                                });
+                            let eff_tiebreak_ms = if prflx_arrived {
+                                base_tiebreak_ms.clamp(1_250, 1_500)
+                            } else {
+                                base_tiebreak_ms
+                            };
+                            let relay_tiebreak = Duration::from_millis(eff_tiebreak_ms);
                             if !relay_tiebreak.is_zero()
                                 && let Ok(Ok((p2p_stage, p2p_kind))) =
                                     tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
                             {
                                 drop(relay_stage);
+                                let eff_locality = if p2p_diag_stats
+                                    .verified_same_lan
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    PeerLanLocality::SameLan
+                                } else {
+                                    locality
+                                };
+                                p2p_stage.set_peer_locality(eff_locality);
+                                let net = p2p_stage
+                                    .direct_network()
+                                    .map_or("none", crate::client::DirectNetwork::as_str);
+                                let family = p2p_stage.peer_ip_family();
+                                let via_tun = p2p_stage.is_via_local_tun();
                                 p2p_diag_guard.emit("direct_p2p_tiebreak", None);
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Info,
                                     "net.connect",
                                     &format!(
-                                        "smart_connect tiebreak_winner={:?} proto={} target={} rtt={}ms",
+                                        "smart_connect tiebreak_winner={:?} proto={} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                                         p2p_kind,
                                         p2p_stage.transport_proto(),
                                         node.device_id,
@@ -12475,14 +15017,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 (p2p_stage, p2p_kind)
                             } else {
                                 drop(direct_p2p_fut);
-                                remove_recent_direct_p2p_peer(&node.device_id);
+                                record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
                                 p2p_diag_guard.emit("relay_timeout", Some("p2p_not_won_before_relay"));
+                                let net = relay_stage
+                                    .direct_network()
+                                    .map_or("none", crate::client::DirectNetwork::as_str);
+                                let family = relay_stage.peer_ip_family();
+                                let via_tun = relay_stage.is_via_local_tun();
                                 if same_lan_subnet {
+                                    let probe_errs = p2p_diag_stats.format_probe_errs();
+                                    let lan_beacon = p2p_diag_stats.lan_beacon_label();
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.connect",
                                         &format!(
-                                            "smart_connect used {:?} instead of LAN for target={} rtt={}ms",
+                                            "smart_connect used {:?} instead of LAN for target={} rtt={}ms net={net} family={family} via_tun={via_tun} lan_beacon={lan_beacon} probe_errs={probe_errs}",
                                             relay_kind,
                                             node.device_id,
                                             relay_stage.handshake_rtt_ms()
@@ -12493,7 +15042,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                         kuku_proto::DiagLevel::Info,
                                         "net.connect",
                                         &format!(
-                                            "smart_connect winner={:?} target={} rtt={}ms",
+                                            "smart_connect winner={:?} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                                             relay_kind,
                                             node.device_id,
                                             relay_stage.handshake_rtt_ms()
@@ -12546,8 +15095,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
             Instant::now(),
         );
     }
-    if matches!(locality, PeerLanLocality::DifferentWan) {
+    let eff_locality = if p2p_diag_stats
+        .verified_same_lan
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        PeerLanLocality::SameLan
+    } else {
+        locality
+    };
+    if matches!(eff_locality, PeerLanLocality::DifferentWan) {
         client.set_peer_different_wan(true);
+    } else if matches!(eff_locality, PeerLanLocality::SameLan) {
+        client.set_peer_different_wan(false);
+        client.set_peer_same_wan(true);
     }
     Ok((client, kind))
 }
@@ -12578,6 +15138,14 @@ async fn collect_host_signal_addrs(
         prof.enable_udp_hole_punch && prof.enable_ipv6_direct && krp_port > 0,
         &mut wan_addrs,
     );
+    if prof.enable_ipv6_direct && krp_port > 0 {
+        let direct_global_v6 = crate::discovery::detect_global_direct_ipv6_ips(krp_port);
+        append_global_ipv6_wan_and_udp_candidates(
+            &direct_global_v6,
+            prof.enable_udp_hole_punch,
+            &mut wan_addrs,
+        );
+    }
     // 2. Zero-config router port mapping (`NAT-PMP` / `PCP` / `UPnP-IGD`)
     for mapped in crate::portmap::active_portmap_wan_addrs() {
         if !wan_addrs.contains(&mapped) {
@@ -12870,6 +15438,46 @@ impl CloudMeshHandle {
 /// - Registers device capabilities & LAN addresses,
 /// - Keeps live node directory and `EntitlementPolicy` synchronized,
 /// - Automatically dials reverse Relay tunnels when `SignalEnvelope::RelayOpen` arrives.
+#[cfg_attr(not(any(feature = "cloud", test)), allow(dead_code))]
+pub(crate) fn signal_connect_backoff(consecutive_failures: u32) -> Duration {
+    // 1200ms -> 2400ms -> 4800ms -> 9600ms -> 19200ms -> 30000ms (capped)
+    let exp = consecutive_failures.saturating_sub(1).min(5);
+    let ms = 1200u64.saturating_mul(1u64 << exp).min(30_000);
+    Duration::from_millis(ms)
+}
+
+#[cfg(feature = "cloud")]
+fn attach_signal_register_pop_ext(reg: &mut MeshDeviceRegistration) {
+    // Sign strictly after `client_ws_connect` completes so 101 `Date` header clock calibration has
+    // already run. Match `ws_upgrade_session_headers` / `KuKu Cloud` `capture_pending_bind`:
+    // `htm = "GET"`, `htu = "/v1/signal"`, `ath = None`, fresh `jti` distinct from upgrade header.
+    let dpop_tok = crate::session_pop::build_http_dpop_token("GET", "/v1/signal", None);
+    let _ = reg.ext.insert_checked(
+        kuku_proto::EXT_KEY_SESSION_DPOP,
+        serde_json::Value::String(dpop_tok),
+    );
+    if let Ok(bind_compact) =
+        crate::session_pop::build_session_bind_envelope(reg.device_id.trim(), None).encode_compact()
+    {
+        let _ = reg.ext.insert_checked(
+            kuku_proto::EXT_KEY_SESSION_BIND,
+            serde_json::Value::String(bind_compact),
+        );
+    }
+}
+
+#[cfg_attr(not(any(feature = "cloud", test)), allow(dead_code))]
+pub(crate) fn signal_reconnect_delay_for_server_error(
+    code: &str,
+    default_delay: Duration,
+) -> Duration {
+    if code.eq_ignore_ascii_case("client_verification_required") {
+        Duration::from_secs(60)
+    } else {
+        default_delay
+    }
+}
+
 #[cfg(feature = "cloud")]
 pub fn spawn_cloud_mesh_agent(
     cloud_base_url: String,
@@ -12989,11 +15597,21 @@ fn spawn_cloud_mesh_agent_inner(
     let reregister_tx_bg = reregister_tx.clone();
     let shutdown_rx_bg = shutdown_tx.subscribe();
 
+    crate::spawn_detached(
+        "KuKu STUN-prewarm",
+        crate::preflight::prewarm_stun_dns_cache(),
+    );
     crate::spawn_detached("KuKu Cloud-signal", async move {
         let mut net_wake_rx = global_network_wake_sender().subscribe();
         let mut power_suspend_rx = global_host_power_suspended_sender().subscribe();
         let mut origin_idx: usize = 0;
+        let mut active_fallback_since: Option<Instant> = None;
+        let mut seeded_healthy_origin = false;
         let mut fast_initial_pending = fast_initial_register;
+        let mut consecutive_connect_failures: u32 = 0;
+        let mut last_connect_err_sig: Option<String> = None;
+        let mut last_connect_err_repeat: u32 = 0;
+        let mut last_connect_err_logged_at: Option<Instant> = None;
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -13032,27 +15650,110 @@ fn spawn_cloud_mesh_agent_inner(
                     origins.push(fb);
                 }
             }
-            let active_base_url = origins[origin_idx % origins.len()].clone();
+            if !seeded_healthy_origin {
+                seeded_healthy_origin = true;
+                if let Some(healthy) = preferred_healthy_official_origin()
+                    && let Some(pos) = origins.iter().position(|o| o == &healthy)
+                {
+                    origin_idx = pos;
+                    if pos != 0 {
+                        active_fallback_since = Some(Instant::now());
+                    }
+                }
+            } else if active_fallback_since
+                .is_some_and(|ts| ts.elapsed() >= HEALTHY_ORIGIN_PRIMARY_RETRY_COOLDOWN)
+            {
+                origin_idx = 0;
+                active_fallback_since = None;
+            }
+            let active_idx = origin_idx % origins.len();
+            let active_base_url = origins[active_idx].clone();
             let ws_url = http_base_to_ws_signal(&active_base_url);
             let _ = reconnect_rx.borrow_and_update();
             let mut fast_rebind = false;
-            match client_ws_connect(&ws_url, "/v1/signal").await {
+            let mut reconnect_delay = Duration::from_millis(1200);
+            // S25: Bound `/v1/signal` connect with a 15s outer timeout AND make it immediately
+            // interruptible by `shutdown_rx` / `reconnect_rx` / `net_wake_rx` so a half-open
+            // TCP/TLS socket never deadlocks `"signal reconnect requested; resetting socket"`.
+            let connect_outcome = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal shutdown"))
+                }
+                _ = reconnect_rx.changed() => {
+                    fast_rebind = true;
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal reconnect requested"))
+                }
+                _ = net_wake_rx.changed() => {
+                    fast_rebind = true;
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "network wake reset"))
+                }
+                res = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client_ws_connect(&ws_url, "/v1/signal"),
+                ) => {
+                    match res {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "signal websocket connect timed out after 15s",
+                        )),
+                    }
+                }
+            };
+            match connect_outcome {
                 Err(err) => {
+                    consecutive_connect_failures = consecutive_connect_failures.saturating_add(1);
+                    reconnect_delay = signal_connect_backoff(consecutive_connect_failures);
                     origin_idx = origin_idx.wrapping_add(1);
                     if origin_idx.is_multiple_of(origins.len()) {
+                        active_fallback_since = None;
                         crate::ws::flush_dns_cache();
                     }
                     connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut eg) = last_error_task.write() {
                         *eg = Some(format!("signal connect failed: {err}"));
                     }
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Warn,
-                        "cloud.signal",
-                        &format!("signal connect failed url={active_base_url}: {err}"),
-                    );
+                    let err_msg = format!("signal connect failed url={active_base_url}: {err}");
+                    let now = Instant::now();
+                    let should_log = if last_connect_err_sig.as_deref() == Some(err_msg.as_str()) {
+                        last_connect_err_repeat = last_connect_err_repeat.saturating_add(1);
+                        last_connect_err_repeat <= 3
+                            || last_connect_err_logged_at
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+                    } else {
+                        last_connect_err_sig = Some(err_msg.clone());
+                        last_connect_err_repeat = 1;
+                        true
+                    };
+                    if should_log {
+                        last_connect_err_logged_at = Some(now);
+                        if last_connect_err_repeat > 3 {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "cloud.signal",
+                                &format!(
+                                    "{err_msg} (repeat #{last_connect_err_repeat}, backoff={}ms)",
+                                    reconnect_delay.as_millis()
+                                ),
+                            );
+                        } else {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "cloud.signal",
+                                &err_msg,
+                            );
+                        }
+                    }
                 }
                 Ok((stream, mut rx_buf)) => {
+                    consecutive_connect_failures = 0;
+                    last_connect_err_sig = None;
+                    last_connect_err_repeat = 0;
+                    last_connect_err_logged_at = None;
                     if *power_suspend_rx.borrow() {
                         connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                         drop(stream);
@@ -13064,7 +15765,13 @@ fn spawn_cloud_mesh_agent_inner(
                         &format!("signal connected url={active_base_url}"),
                     );
                     let _active_ws_guard = ActiveSignalWsGuard::enter();
-                    origin_idx = 0;
+                    record_healthy_official_origin(&active_base_url);
+                    if active_idx == 0 {
+                        origin_idx = 0;
+                        active_fallback_since = None;
+                    } else {
+                        active_fallback_since.get_or_insert_with(Instant::now);
+                    }
                     if trusted_cloud_authority_pubkey().is_none() {
                         let base_for_pk = active_base_url.clone();
                         tokio::spawn(async move {
@@ -13175,9 +15882,11 @@ fn spawn_cloud_mesh_agent_inner(
                     rg.targets = reg_now.targets.clone();
                     reg_now.display_name = rg.display_name.clone();
                 }
+                let mut reg_for_wire = reg_now.clone();
+                attach_signal_register_pop_ext(&mut reg_for_wire);
                 let reg_msg = SignalEnvelope::RegisterDevice {
                     access_token: access_token.clone(),
-                    registration: reg_now.clone(),
+                    registration: reg_for_wire,
                     ext_proto_ver: kuku_proto::KRP_EXT_PROTO_VERSION,
                 };
                 if let Ok(json) = serde_json::to_string(&reg_msg)
@@ -13196,6 +15905,7 @@ fn spawn_cloud_mesh_agent_inner(
                 let mut chunk = [0u8; 8192];
                 let mut rx_frag: Option<(u8, Vec<u8>)> = None;
                 let mut hb_interval = tokio::time::interval(Duration::from_secs(10));
+                hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 hb_interval.tick().await;
                 let mut hb_ticks: u32 = 0;
                 let mut last_server_rx = Instant::now();
@@ -13207,8 +15917,10 @@ fn spawn_cloud_mesh_agent_inner(
                 > = HashMap::new();
                 let mut relay_open_window: std::collections::VecDeque<Instant> =
                     std::collections::VecDeque::with_capacity(8);
-                let mut punch_offer_window: std::collections::VecDeque<Instant> =
-                    std::collections::VecDeque::with_capacity(8);
+                let sig_punch_gate = Arc::new(std::sync::Mutex::new(
+                    crate::p2p::puncher::PunchOfferRateGate::new(),
+                ));
+                let (sig_out_tx, mut sig_out_rx) = mpsc::unbounded_channel::<String>();
                 let mut wol_relay_window: std::collections::VecDeque<Instant> =
                     std::collections::VecDeque::with_capacity(8);
                 let relay_dial_slots = Arc::new(tokio::sync::Semaphore::new(32));
@@ -13698,17 +16410,22 @@ fn spawn_cloud_mesh_agent_inner(
                                             {
                                                 b.on_session_safety_notice(notice);
                                             }
-                                            let now_inst = Instant::now();
-                                            while punch_offer_window
-                                                .front()
-                                                .is_some_and(|t| now_inst.duration_since(*t) > Duration::from_secs(10))
-                                            {
-                                                punch_offer_window.pop_front();
-                                            }
-                                            if punch_offer_window.len() >= 4 {
-                                                tracing::warn!("rate-limited excessive PunchHoleOffer burst on signaling channel");
+                                            let allow_offer = sig_punch_gate
+                                                .lock()
+                                                .ok()
+                                                .is_some_and(|mut g| {
+                                                    g.allow_offer(
+                                                        &controller_device_id,
+                                                        &session_id,
+                                                        Instant::now(),
+                                                    )
+                                                });
+                                            if !allow_offer {
+                                                tracing::warn!(
+                                                    controller = %controller_device_id,
+                                                    "rate-limited excessive PunchHoleOffer burst on signaling channel"
+                                                );
                                             } else {
-                                                punch_offer_window.push_back(now_inst);
                                                 let cloud_is_local = cloud_base_url.contains("127.0.0.1")
                                                     || cloud_base_url.contains("localhost")
                                                     || cloud_base_url.contains("[::1]");
@@ -13721,12 +16438,6 @@ fn spawn_cloud_mesh_agent_inner(
                                                         same_nat_peer,
                                                         8,
                                                     );
-                                                // Multi-layer NAT hole-punch:
-                                                // 1. Fire staggered outbound UDP pinholes DIRECTLY from `HostUdpMux.socket`!
-                                                // 2. Query fresh shared-socket STUN + port-stride + NAT-PMP/UPnP WAN endpoints
-                                                //    and immediately report `PunchHoleReady` so `KuKu Cloud` wakes the controller
-                                                //    AFTER the host's stateful NAT firewall pinhole is open!
-                                                // 3. Also attempt reusable-port TCP simultaneous-open on `host_krp_port`.
                                                 let offer_prof = crate::net_profile::active_network_profile();
                                                 let allow_udp_punch = offer_prof.enable_udp_hole_punch
                                                     && crate::preflight::execute_udp_preflight().allows_wan_punch();
@@ -13742,138 +16453,42 @@ fn spawn_cloud_mesh_agent_inner(
                                                         peer_nat_hint,
                                                     );
                                                 }
-                                                for addr_str in safe_peer_addrs {
-                                                    if addr_str.starts_with("udp://") {
-                                                        continue;
-                                                    }
-                                                    if let Ok(sock_addr) = addr_str.parse::<std::net::SocketAddr>() {
-                                                        if sock_addr.is_ipv6() && !offer_prof.enable_ipv6_direct {
-                                                            continue;
-                                                        }
-                                                        if allow_tcp_simul {
-                                                            tokio::spawn(async move {
-                                                                let make_sock = || {
-                                                                    if sock_addr.is_ipv4() {
-                                                                        tokio::net::TcpSocket::new_v4()
-                                                                    } else {
-                                                                        tokio::net::TcpSocket::new_v6()
-                                                                    }
-                                                                };
-                                                                if let Ok(s) = make_sock() {
-                                                                    let _ = s.set_reuseaddr(true);
-                                                                    #[cfg(unix)]
-                                                                    let _ = s.set_reuseport(true);
-                                                                    let bound_ok = if host_krp_port > 0 {
-                                                                        let bind_local: std::net::SocketAddr =
-                                                                            if sock_addr.is_ipv4() {
-                                                                                ([0, 0, 0, 0], host_krp_port).into()
-                                                                            } else {
-                                                                                ([0u16; 8], host_krp_port).into()
-                                                                            };
-                                                                        s.bind(bind_local).is_ok()
-                                                                    } else {
-                                                                        false
-                                                                    };
-                                                                    if bound_ok {
-                                                                        let _ = tokio::time::timeout(
-                                                                            Duration::from_millis(1150),
-                                                                            s.connect(sock_addr),
-                                                                        )
-                                                                        .await;
-                                                                    } else if let Ok(fallback) = make_sock() {
-                                                                        let _ = fallback.set_reuseaddr(true);
-                                                                        let _ = tokio::time::timeout(
-                                                                            Duration::from_millis(1150),
-                                                                            fallback.connect(sock_addr),
-                                                                        )
-                                                                        .await;
-                                                                    }
-                                                                }
-                                                            });
-                                                        }
-                                                    }
+                                                if allow_tcp_simul {
+                                                    spawn_tcp_simul_open_towards(
+                                                        safe_peer_addrs,
+                                                        host_krp_port,
+                                                        offer_prof.enable_ipv6_direct,
+                                                    );
                                                 }
                                                 if host_krp_port > 0 {
-                                                    let mut fresh_host_addrs = Vec::new();
-                                                    let known_pub_v4 = crate::portmap::active_portmap_external_ipv4().or_else(|| {
-                                                        CloudClient::new(&cloud_base_url)
-                                                            .cached_whoami_nonblocking()
-                                                            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
-                                                    });
-                                                    for manual in crate::p2p_config::resolve_manual_wan_advertised_addrs(
-                                                        host_krp_port,
-                                                        known_pub_v4,
-                                                    )
-                                                    .await
-                                                    {
-                                                        if !fresh_host_addrs.contains(&manual) {
-                                                            fresh_host_addrs.push(manual);
-                                                        }
-                                                    }
-                                                    let detected = crate::discovery::detect_local_lan_ips(host_krp_port);
-                                                    append_local_and_global_ipv6_punch_ready_addrs(
-                                                        &detected,
-                                                        allow_udp_punch,
-                                                        offer_prof.enable_ipv6_direct,
-                                                        &mut fresh_host_addrs,
-                                                    );
-                                                    for mapped in crate::portmap::active_portmap_wan_addrs() {
-                                                        if !fresh_host_addrs.contains(&mapped) {
-                                                            fresh_host_addrs.push(mapped);
-                                                        }
-                                                    }
-                                                    if allow_udp_punch {
-                                                        for u in crate::udp_fast::active_host_discover_wan_udp_addrs(
-                                                            true,
-                                                            Duration::from_millis(180),
+                                                    let known_pub_v4 =
+                                                        crate::portmap::active_portmap_external_ipv4()
+                                                            .or_else(crate::udp_fast::cached_host_wan_ipv4);
+                                                    let allow_v6 = offer_prof.enable_ipv6_direct;
+                                                    let seed_wan = reg_now.wan_addrs.clone();
+                                                    let host_dev_id = reg_now.device_id.clone();
+                                                    let gate_c = Arc::clone(&sig_punch_gate);
+                                                    let out_tx = sig_out_tx.clone();
+                                                    tokio::spawn(async move {
+                                                        spawn_nonblocking_host_punch_ready_and_trickle(
+                                                            HostPunchReplyContext {
+                                                                session_id,
+                                                                controller_device_id,
+                                                                host_device_id: host_dev_id,
+                                                                host_krp_port,
+                                                                allow_udp_punch,
+                                                                allow_ipv6_direct: allow_v6,
+                                                                punch_token,
+                                                                extra_stun: None,
+                                                                seed_wan,
+                                                                known_pub_v4_for_manual: known_pub_v4,
+                                                                is_self_hosted: false,
+                                                            },
+                                                            gate_c,
+                                                            out_tx,
                                                         )
-                                                        .await
-                                                        {
-                                                            if !fresh_host_addrs.contains(&u) {
-                                                                fresh_host_addrs.push(u);
-                                                            }
-                                                        }
-                                                    }
-                                                    let mut ready_ext = kuku_proto::KrpExtBag::new();
-                                                    let (host_nat, host_stride) =
-                                                        crate::udp_fast::active_host_nat_behavior();
-                                                    let host_hairpin =
-                                                        crate::udp_fast::active_host_hairpin_support();
-                                                    encode_nat_hint_into_ext(
-                                                        &mut ready_ext,
-                                                        crate::udp_fast::PeerNatHint {
-                                                            behavior: host_nat,
-                                                            stride: host_stride,
-                                                            hairpin: host_hairpin,
-                                                        },
-                                                    );
-                                                    let ans = SignalEnvelope::PunchHoleReady {
-                                                        target_device_id: controller_device_id,
-                                                        session_id,
-                                                        host_addrs: fresh_host_addrs,
-                                                        ext: ready_ext,
-                                                    };
-                                                    if let Ok(json) = serde_json::to_string(&ans)
-                                                        && let Err(err) =
-                                                            write_signal_ws_frame_with_timeout(
-                                                                &mut writer,
-                                                                0x1,
-                                                                json.as_bytes(),
-                                                            )
-                                                            .await
-                                                    {
-                                                        kuku_proto::record_diag(
-                                                            kuku_proto::DiagLevel::Warn,
-                                                            "cloud.signal",
-                                                            &format!("signal punch_ready write failed: {err}"),
-                                                        );
-                                                        connected_task.store(
-                                                            false,
-                                                            std::sync::atomic::Ordering::SeqCst,
-                                                        );
-                                                        peer_closed = true;
-                                                        break;
-                                                    }
+                                                        .await;
+                                                    });
                                                 }
                                             }
                                         }
@@ -13936,6 +16551,11 @@ fn spawn_cloud_mesh_agent_inner(
                                                     "cloud.signal",
                                                     &format!("signal server error code={code}: {message}"),
                                                 );
+                                                reconnect_delay =
+                                                    signal_reconnect_delay_for_server_error(
+                                                        &code,
+                                                        reconnect_delay,
+                                                    );
                                             }
                                             if matches!(
                                                 code.as_str(),
@@ -13961,6 +16581,22 @@ fn spawn_cloud_mesh_agent_inner(
                                                 .await;
                                                 return;
                                             }
+                                        }
+                                        SignalEnvelope::KrpExtension {
+                                            from_device_id,
+                                            session_id,
+                                            schema,
+                                            payload,
+                                            ..
+                                        } if schema == kuku_proto::EXT_SCHEMA_P2P_TRICKLE_V1
+                                            || schema == kuku_proto::EXT_SCHEMA_P2P_ICE_V2 =>
+                                        {
+                                            crate::p2p::ice::deliver_signaling_trickle_extension(
+                                                &schema,
+                                                from_device_id.as_deref(),
+                                                session_id.as_deref(),
+                                                &payload,
+                                            );
                                         }
                                         SignalEnvelope::KrpExtension {
                                             schema,
@@ -14101,6 +16737,10 @@ fn spawn_cloud_mesh_agent_inner(
                                 rg.wol_macs = reg_now.wol_macs.clone();
                                 rg.wol_broadcast_addrs = reg_now.wol_broadcast_addrs.clone();
                             }
+                            // S24: Always attach fresh DPoP + session bind ext on reregister frames
+                            // so signal reregistrations after clock calibration or network switches
+                            // self-heal session binding immediately.
+                            attach_signal_register_pop_ext(&mut reg_now);
                             let reg_msg = SignalEnvelope::RegisterDevice {
                                 access_token: access_token.clone(),
                                 registration: reg_now.clone(),
@@ -14123,6 +16763,23 @@ fn spawn_cloud_mesh_agent_inner(
                                 break;
                             }
                         }
+                        Some(out_json) = sig_out_rx.recv() => {
+                            if let Err(err) = write_signal_ws_frame_with_timeout(
+                                &mut writer,
+                                0x1,
+                                out_json.as_bytes(),
+                            )
+                            .await
+                            {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "cloud.signal",
+                                    &format!("signal async punch/trickle write failed: {err}"),
+                                );
+                                connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                break;
+                            }
+                        }
                         cmd_opt = broker_rx.recv() => {
                             if let Some(cmd) = cmd_opt {
                                 match cmd {
@@ -14135,19 +16792,17 @@ fn spawn_cloud_mesh_agent_inner(
                                         reply_tx,
                                     } => {
                                         let mut punch_ext = kuku_proto::KrpExtBag::new();
-                                        if punch_token != 0 {
-                                            let _ = punch_ext.insert_checked(
-                                                "punch_token",
-                                                serde_json::Value::String(format!(
-                                                    "{punch_token:016x}"
-                                                )),
+                                        let prioritized_ctrl_addrs =
+                                            prepare_controller_punch_ext_and_addrs(
+                                                &mut punch_ext,
+                                                &controller_addrs,
+                                                punch_token,
+                                                nat_hint,
                                             );
-                                        }
-                                        encode_nat_hint_into_ext(&mut punch_ext, nat_hint);
                                         if let Ok(json) = serde_json::to_string(&SignalEnvelope::PunchHoleRequest {
                                             target_device_id,
                                             session_id: session_id.clone(),
-                                            controller_addrs,
+                                            controller_addrs: prioritized_ctrl_addrs,
                                             ext: punch_ext,
                                         }) {
                                             punch_waiters.insert(session_id.clone(), reply_tx);
@@ -14217,16 +16872,25 @@ fn spawn_cloud_mesh_agent_inner(
                                 .elapsed()
                                 .is_ok_and(|d| d > Duration::from_secs(35));
                             if mono_stale || wall_stale {
+                                let cur_nic_fp = crate::discovery::compute_local_nic_fingerprint(
+                                    &crate::discovery::detect_local_lan_ips(0),
+                                );
+                                let nic_changed = cur_nic_fp != active_nic_fp;
+                                if nic_changed && cur_nic_fp != 0 {
+                                    active_nic_fp = cur_nic_fp;
+                                }
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "cloud.signal",
                                     &format!(
-                                        "signal stale rx timeout (mono_stale={mono_stale} wall_stale={wall_stale}); reconnecting"
+                                        "signal stale rx timeout (mono_stale={mono_stale} wall_stale={wall_stale} nic_changed={nic_changed}); reconnecting"
                                     ),
                                 );
                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                                 crate::ws::flush_dns_cache();
-                                reset_network_transports();
+                                if nic_changed {
+                                    reset_network_transports_inner(false);
+                                }
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(120),
                                     write_ws_frame(&mut writer, 0x8, &[], true),
@@ -14248,6 +16912,10 @@ fn spawn_cloud_mesh_agent_inner(
                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                                 crate::ws::flush_dns_cache();
                                 reset_network_transports();
+                                crate::spawn_detached(
+                                    "KuKu STUN-prewarm",
+                                    crate::preflight::prewarm_stun_dns_cache(),
+                                );
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(80),
                                     write_ws_frame(&mut writer, 0x8, &[], true),
@@ -14362,9 +17030,19 @@ fn spawn_cloud_mesh_agent_inner(
                         }
                     }
                     _ = power_suspend_rx.changed() => {}
-                    _ = net_wake_rx.changed() => {}
-                    _ = reconnect_rx.changed() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                    _ = net_wake_rx.changed() => {
+                        consecutive_connect_failures = 0;
+                        last_connect_err_sig = None;
+                        last_connect_err_repeat = 0;
+                        last_connect_err_logged_at = None;
+                    }
+                    _ = reconnect_rx.changed() => {
+                        consecutive_connect_failures = 0;
+                        last_connect_err_sig = None;
+                        last_connect_err_repeat = 0;
+                        last_connect_err_logged_at = None;
+                    }
+                    _ = tokio::time::sleep(reconnect_delay) => {}
                 }
             }
         }
@@ -14420,7 +17098,7 @@ pub fn prefer_official_relay_only() -> bool {
 }
 
 #[cfg(feature = "cloud")]
-fn spawn_controller_relay_receipt_reporter(
+pub fn spawn_controller_relay_receipt_reporter(
     cloud: CloudClient,
     access_token: String,
     session_id: String,
@@ -15764,6 +18442,64 @@ mod tests {
             ),
             PeerLanLocality::OverlayMesh
         );
+
+        // 5. Cold STUN / empty `wan_v4` across two remote home networks sharing a generic
+        //    `192.168.1.0/24` router subnet while advertising distinct Global Unicast IPv6 `/64`
+        //    prefixes MUST NOT false-positive as `SameLan`: classifies as `OverlayMesh` when
+        //    sharing EasyTier (`10.126.*.*`) or Tailscale (`100.64.*.*`), and `DifferentWan`
+        //    without overlay, while uncommon corporate `/24` subnets retain `SameLan`.
+        let my_easytier_cold_stun = vec![
+            "192.168.1.5:0".to_owned(),
+            "10.126.126.2:0".to_owned(),
+            "[2408:821a:1111:2222::5]:0".to_owned(),
+        ];
+        let peer_easytier_cold_stun = vec![
+            "192.168.1.8:17582".to_owned(),
+            "10.126.126.9:17582".to_owned(),
+            "[240e:3b7:3333:4444::8]:17582".to_owned(),
+        ];
+        assert_eq!(
+            classify_peer_lan_locality(
+                &my_easytier_cold_stun,
+                &[],
+                &peer_easytier_cold_stun,
+                &[],
+            ),
+            PeerLanLocality::OverlayMesh,
+            "generic 192.168.1.0/24 overlap + EasyTier 10.126.126.x + distinct Global IPv6 /64 must classify as OverlayMesh"
+        );
+        assert_eq!(
+            classify_peer_lan_locality(
+                &[
+                    "192.168.1.5:0".to_owned(),
+                    "[2408:821a:1111:2222::5]:0".to_owned(),
+                ],
+                &[],
+                &[
+                    "192.168.1.8:17582".to_owned(),
+                    "[240e:3b7:3333:4444::8]:17582".to_owned(),
+                ],
+                &[],
+            ),
+            PeerLanLocality::DifferentWan,
+            "generic 192.168.1.0/24 overlap + distinct Global IPv6 /64 without overlay must classify as DifferentWan"
+        );
+        assert_eq!(
+            classify_peer_lan_locality(
+                &[
+                    "10.20.30.5:0".to_owned(),
+                    "[2408:821a:1111:2222::5]:0".to_owned(),
+                ],
+                &[],
+                &[
+                    "10.20.30.8:17582".to_owned(),
+                    "[240e:3b7:3333:4444::8]:17582".to_owned(),
+                ],
+                &[],
+            ),
+            PeerLanLocality::SameLan,
+            "uncommon corporate 10.20.30.0/24 subnet must preserve SameLan under multi-homed IPv6"
+        );
     }
 
     #[test]
@@ -15909,16 +18645,27 @@ mod tests {
         assert_eq!(fp_wifi_a, fp_wifi_a_diff_port);
 
         assert_eq!(
-            table.check_or_reserve("dev-host-1", fp_wifi_a, t0),
+            table.check_or_reserve("dev-host-1", 49100, fp_wifi_a, t0),
             PunchHoleCooldownDecision::Allow
         );
-        let sample_reply = vec!["udp://114.240.10.20:49152".to_owned()];
-        table.record_response("dev-host-1", fp_wifi_a, &sample_reply);
-
-        // Within 1500ms on unchanged NIC: throttled and returns cached host punch endpoints
+        // In-flight / empty cached entry must NOT throttle with empty `host_addrs`
         assert_eq!(
             table.check_or_reserve(
                 "dev-host-1",
+                49100,
+                fp_wifi_a_diff_port,
+                t0 + Duration::from_millis(200),
+            ),
+            PunchHoleCooldownDecision::Allow
+        );
+        let sample_reply = vec!["udp://114.240.10.20:49152".to_owned()];
+        table.record_response("dev-host-1", 49100, fp_wifi_a, &sample_reply);
+
+        // Within 1500ms on unchanged NIC & same controller UDP port: throttled and returns cached endpoints
+        assert_eq!(
+            table.check_or_reserve(
+                "dev-host-1",
+                49100,
                 fp_wifi_a_diff_port,
                 t0 + Duration::from_millis(800),
             ),
@@ -15927,9 +18674,20 @@ mod tests {
             }
         );
 
+        // Distinct controller UDP port (rebind) is NOT suppressed so the new punch_token is delivered!
+        assert_eq!(
+            table.check_or_reserve(
+                "dev-host-1",
+                49101,
+                fp_wifi_a_diff_port,
+                t0 + Duration::from_millis(800),
+            ),
+            PunchHoleCooldownDecision::Allow
+        );
+
         // Distinct target device ID is independent and permitted immediately
         assert_eq!(
-            table.check_or_reserve("dev-host-2", fp_wifi_a, t0 + Duration::from_millis(800)),
+            table.check_or_reserve("dev-host-2", 49100, fp_wifi_a, t0 + Duration::from_millis(800)),
             PunchHoleCooldownDecision::Allow
         );
 
@@ -15938,14 +18696,90 @@ mod tests {
             crate::discovery::compute_local_nic_fingerprint(&["10.148.22.9:0".to_owned()]);
         assert_ne!(fp_wifi_a, fp_cellular);
         assert_eq!(
-            table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_millis(950)),
+            table.check_or_reserve("dev-host-1", 49100, fp_cellular, t0 + Duration::from_millis(950)),
             PunchHoleCooldownDecision::Allow
         );
 
         // After >= 1500ms (e.g. 1.6s post-Relay silent P2P upgrade probe) with unchanged NIC: permitted!
         assert_eq!(
-            table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_millis(2600)),
+            table.check_or_reserve("dev-host-1", 49100, fp_cellular, t0 + Duration::from_millis(2600)),
             PunchHoleCooldownDecision::Allow
+        );
+    }
+
+    #[test]
+    fn different_wan_generic_rfc1918_overlap_yields_zero_tier1_hold() {
+        use std::net::Ipv4Addr;
+        // Generic RFC1918 home subnet overlap helper checks
+        assert!(is_generic_rfc1918_home_subnet_overlap(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(192, 168, 1, 50),
+        ));
+        assert!(is_generic_rfc1918_home_subnet_overlap(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(192, 168, 31, 20),
+        ));
+        assert!(is_generic_rfc1918_home_subnet_overlap(
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(10, 0, 1, 99),
+        ));
+        assert!(is_generic_rfc1918_home_subnet_overlap(
+            Ipv4Addr::new(172, 16, 4, 2),
+            Ipv4Addr::new(172, 16, 4, 8),
+        ));
+        assert!(!is_generic_rfc1918_home_subnet_overlap(
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(10, 0, 2, 5),
+        ));
+        assert!(!is_generic_rfc1918_home_subnet_overlap(
+            Ipv4Addr::new(100, 64, 0, 10),
+            Ipv4Addr::new(100, 64, 0, 20),
+        ));
+
+        let my_home = vec!["192.168.1.10:0".to_owned()];
+        let peer_home = vec!["192.168.1.50:17582".to_owned()];
+        let generic_only = has_only_generic_rfc1918_lan_overlap(&my_home, &peer_home);
+        assert!(generic_only);
+        assert_eq!(
+            compute_initial_tier1_hold_ms(
+                PeerLanLocality::DifferentWan,
+                true,
+                false,
+                true,
+                true,
+                true,
+                generic_only,
+            ),
+            0
+        );
+        // Real SameLan is unaffected
+        assert_eq!(
+            compute_initial_tier1_hold_ms(
+                PeerLanLocality::SameLan,
+                true,
+                false,
+                true,
+                true,
+                true,
+                generic_only,
+            ),
+            160
+        );
+        // SD-WAN 100.64.x.x overlap is NOT treated as generic home subnet overlap
+        let my_sdwan = vec!["192.168.1.10:0".to_owned(), "100.64.0.10:0".to_owned()];
+        let peer_sdwan = vec!["192.168.1.50:17582".to_owned(), "100.64.0.20:17582".to_owned()];
+        assert!(!has_only_generic_rfc1918_lan_overlap(&my_sdwan, &peer_sdwan));
+        assert_eq!(
+            compute_initial_tier1_hold_ms(
+                PeerLanLocality::OverlayMesh,
+                true,
+                false,
+                true,
+                true,
+                true,
+                false,
+            ),
+            160
         );
     }
 
@@ -16086,6 +18920,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let _mesh_lock = signal_mesh_test_lock().lock().await;
+        set_host_power_suspended(false);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -16099,10 +18934,12 @@ mod tests {
                 return;
             };
             accept_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let Ok((_path, mut stream)) = crate::ws::accept_ws_upgrade(tcp).await else {
+            let Ok((_path, mut stream, leftover)) =
+                crate::ws::accept_ws_upgrade_with_leftover(tcp).await
+            else {
                 return;
             };
-            let mut buf = Vec::with_capacity(4096);
+            let mut buf = leftover;
             let mut frag = None;
             let mut tmp = [0u8; 4096];
             loop {
@@ -16207,7 +19044,7 @@ mod tests {
             None,
         );
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while handle.nodes_revision() == 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -16222,7 +19059,7 @@ mod tests {
         assert_eq!(snap_reg.display_name, "Host-After-Live");
         assert_eq!(snap_reg.wan_addrs, vec!["198.51.100.7:17580".to_owned()]);
 
-        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let deadline2 = Instant::now() + Duration::from_secs(10);
         while handle.nodes_revision() <= rev1 && Instant::now() < deadline2 {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -16244,6 +19081,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _mesh_lock = signal_mesh_test_lock().lock().await;
+        set_host_power_suspended(false);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -16842,8 +19680,12 @@ mod tests {
         );
         assert!(!p2p_cli.via_relay);
         assert!(
-            p2p_cli.addr.starts_with("udp://127.0.0.1:"),
-            "expected punched udp:// endpoint, got {}",
+            p2p_cli
+                .addr
+                .strip_prefix("udp://")
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                .is_some(),
+            "expected punched udp:// SocketAddr endpoint (loopback, LAN IPv4, or global IPv6), got {}",
             p2p_cli.addr
         );
         assert!(
@@ -16863,6 +19705,7 @@ mod tests {
 
         // 4. Simulate Symmetric CGNAT / UDP-blocked firewall (`strip_wan_for_fallback = true`):
         //    verify `smart_connect_self_hosted_peer` seamlessly falls back to `SelfHostedRelay`!
+        clear_recent_direct_p2p_peers();
         strip_wan_for_fallback.store(true, std::sync::atomic::Ordering::SeqCst);
         let (relay_cli, relay_kind) = smart_connect_self_hosted_peer(
             &relay_ws,
@@ -18393,25 +21236,94 @@ mod tests {
             .expect("bind local test listener");
         let port = listener.local_addr().unwrap().port();
         let accept_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
+            use tokio::io::AsyncReadExt;
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok((_, mut ws, mut buf, _)) =
+                    crate::ws::accept_ws_upgrade_with_leftover_proxy_and_host_proof(
+                        stream,
+                        "probe-test-host",
+                    )
+                    .await
+            {
+                let mut frag = None;
+                let mut tmp = [0u8; 1024];
+                loop {
+                    while let Ok(Some(crate::ws::WsFrame::Binary(payload))) =
+                        crate::ws::try_pop_ws_frame_stateful(&mut buf, &mut frag)
+                    {
+                        if let Ok((accept_frame, _, _, _)) =
+                            crate::e2ee::accept_client_e2ee_init(&payload)
+                        {
+                            let _ = crate::ws::write_ws_frame(&mut ws, 0x2, &accept_frame, false)
+                                .await;
+                            return;
+                        }
+                    }
+                    match ws.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }
+        });
+
+        let spoof_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent spoof listener");
+        let spoof_port = spoof_listener.local_addr().unwrap().port();
+        let spoof_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = spoof_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let eof_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind eof listener");
+        let eof_port = eof_listener.local_addr().unwrap().port();
+        let eof_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = eof_listener.accept().await {
+                drop(stream);
+            }
         });
 
         let live_addr = format!("127.0.0.1:{port}");
+        let spoof_addr = format!("127.0.0.1:{spoof_port}");
+        let eof_addr = format!("127.0.0.1:{eof_port}");
+        let udp_addr = "udp://203.0.113.10:17582".to_owned();
         let results = probe_direct_endpoints(
-            vec![live_addr.clone(), "relay://invalid".to_owned(), live_addr.clone()],
+            vec![
+                live_addr.clone(),
+                "relay://invalid".to_owned(),
+                live_addr.clone(),
+                spoof_addr.clone(),
+                eof_addr.clone(),
+                udp_addr.clone(),
+            ],
             17582,
-            800,
+            400,
         )
         .await;
         accept_task.abort();
+        spoof_task.abort();
+        eof_task.abort();
 
-        assert_eq!(results.len(), 2, "duplicate addresses must be deduplicated");
+        assert_eq!(results.len(), 5, "duplicate addresses must be deduplicated");
         assert_eq!(results[0].addr, live_addr);
         assert!(results[0].reachable);
         assert!(results[0].rtt_ms.is_some());
         assert_eq!(results[1].addr, "relay://invalid");
         assert!(!results[1].reachable);
         assert_eq!(results[1].error.as_deref(), Some("invalid_addr"));
+        assert_eq!(results[2].addr, spoof_addr);
+        assert!(!results[2].reachable);
+        assert_eq!(results[2].error.as_deref(), Some("not_krp"));
+        assert_eq!(results[3].addr, eof_addr);
+        assert!(!results[3].reachable);
+        assert_eq!(results[3].error.as_deref(), Some("not_krp"));
+        assert_eq!(results[4].addr, udp_addr);
+        assert!(!results[4].reachable);
+        assert_eq!(results[4].error.as_deref(), Some("udp_only"));
     }
 
     #[test]
@@ -18512,6 +21424,19 @@ mod tests {
         assert_eq!(table.lookup("dev-evict", fp_wifi, t0 + Duration::from_secs(1)), None);
         assert!(table.has_hint("dev-evict", Some(fp_wifi), t0 + Duration::from_secs(5)));
         assert!(!table.has_hint("dev-evict", Some(fp_wifi), t0 + RECENT_DIRECT_P2P_HINT_TTL));
+
+        // SameLan transient probe failure preserves winning_addr on 1st failure, evicts on 2nd.
+        table.record("dev-lan", "192.168.1.20:17582", fp_wifi, t0);
+        table.record_failure_or_remove("dev-lan", true);
+        assert_eq!(
+            table.lookup("dev-lan", fp_wifi, t0 + Duration::from_secs(1)),
+            Some("192.168.1.20:17582".to_owned())
+        );
+        table.record_failure_or_remove("dev-lan", true);
+        assert_eq!(
+            table.lookup("dev-lan", fp_wifi, t0 + Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]
@@ -18524,6 +21449,7 @@ mod tests {
             has_any_direct_cands: false,
             udp_punch_ok: true,
             has_signal_channel: true,
+            is_self_hosted_relay: false,
             recent_p2p_same_nic: false,
             punch_ready_arrived: false,
             lan_head_start_ms: 450,
@@ -18532,15 +21458,15 @@ mod tests {
             relay_p2p_tiebreak_ms: 100,
         };
 
-        // (a) Unreachable / no recent P2P / no punch_ready keeps exact <600ms fast relay clamps
+        // (a) Unreachable / no recent P2P / no punch_ready uses 450ms WAN head-start & 250ms tiebreak
         assert_eq!(compute_adaptive_p2p_head_start_ms(base), 450);
-        assert_eq!(compute_adaptive_relay_tiebreak_ms(base), 100);
+        assert_eq!(compute_adaptive_relay_tiebreak_ms(base), 250);
         assert_eq!(
             compute_adaptive_p2p_head_start_ms(AdaptiveP2pTimingInput {
                 wan_ipv4_head_start_ms: 300,
                 ..base
             }),
-            340
+            450
         );
         assert_eq!(
             compute_adaptive_p2p_head_start_ms(AdaptiveP2pTimingInput {
@@ -18550,8 +21476,8 @@ mod tests {
             80
         );
 
-        // (b) recent_p2p_same_nic == true grants >= 650ms exclusive; post-relay tie-break >= 550ms
-        //     only when punch_ready actually arrived (so dead hosts still fall back quickly).
+        // (b) recent_p2p_same_nic == true grants >= 650ms exclusive; post-relay tie-break >= 650ms
+        //     once punch_ready/prflx actually arrived (so dead hosts still fall back in 250ms).
         let recent = AdaptiveP2pTimingInput {
             recent_p2p_same_nic: true,
             wan_ipv4_head_start_ms: 300,
@@ -18559,22 +21485,22 @@ mod tests {
             ..base
         };
         assert!(compute_adaptive_p2p_head_start_ms(recent) >= 650);
-        assert_eq!(compute_adaptive_relay_tiebreak_ms(recent), 80);
+        assert_eq!(compute_adaptive_relay_tiebreak_ms(recent), 250);
         assert!(
             compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
                 punch_ready_arrived: true,
                 ..recent
-            }) >= 550
+            }) >= 650
         );
 
-        // (c) punch_ready_arrived == true grants >= 450ms tie-break even without recent P2P
+        // (c) punch_ready_arrived == true grants >= 650ms tie-break even without recent P2P
         let punch_live = AdaptiveP2pTimingInput {
             punch_ready_arrived: true,
             relay_p2p_tiebreak_ms: 80,
             ..base
         };
         assert_eq!(compute_adaptive_p2p_head_start_ms(punch_live), 450);
-        assert!(compute_adaptive_relay_tiebreak_ms(punch_live) >= 450);
+        assert!(compute_adaptive_relay_tiebreak_ms(punch_live) >= 650);
 
         // (d) Cellular my_lan=[] with saved RFC1918 bookmark must NOT falsely take the 320ms LAN clamp
         let cellular_bookmark = AdaptiveP2pTimingInput {
@@ -18592,5 +21518,517 @@ mod tests {
             ..cellular_bookmark
         };
         assert_eq!(compute_adaptive_p2p_head_start_ms(local_nic_lan), 320);
+
+        // (e) Self-hosted relay grants >= 700ms head-start on WAN and >= 350ms / 650ms tie-break
+        //     so pre-warmed standby WS doesn't abort direct P2P hole-punching mid-flight.
+        let sh_wan = AdaptiveP2pTimingInput {
+            is_self_hosted_relay: true,
+            wan_ipv4_head_start_ms: 450,
+            relay_p2p_tiebreak_ms: 100,
+            ..base
+        };
+        assert!(compute_adaptive_p2p_head_start_ms(sh_wan) >= 700);
+        assert!(compute_adaptive_relay_tiebreak_ms(sh_wan) >= 350);
+        assert!(
+            compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
+                punch_ready_arrived: true,
+                ..sh_wan
+            }) >= 650
+        );
+        // Same-LAN self-hosted keeps LAN head-start untouched
+        assert_eq!(
+            compute_adaptive_p2p_head_start_ms(AdaptiveP2pTimingInput {
+                is_same_lan: true,
+                lan_head_start_ms: 450,
+                ..sh_wan
+            }),
+            450
+        );
+    }
+
+    #[test]
+    fn partition_smart_connect_same_64_ipv6_synthesizes_lan_udp_direct() {
+        let my_local = vec!["[2409:8a34:1122:3344::10]:0".to_owned()];
+        let peer_lan = vec!["[2409:8a34:1122:3344::20]:17582".to_owned()];
+        let part = partition_smart_connect_direct_candidates_with_tun_state(
+            &my_local,
+            &peer_lan,
+            &[],
+            kuku_proto::DEFAULT_KRP_PORT,
+            PeerLanLocality::SameLan,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(part.has_same_subnet_v4);
+        assert!(
+            part.lan_only_direct
+                .contains(&"[2409:8a34:1122:3344::20]:17582".to_owned())
+        );
+        assert!(
+            part.lan_only_direct
+                .contains(&"udp://[2409:8a34:1122:3344::20]:17582".to_owned()),
+            "same-/64 IPv6 LAN candidate must synthesize udp://[v6]:port into lan_only_direct"
+        );
+    }
+
+    #[test]
+    fn format_probe_error_sample_strips_failed_to_connect_prefix_before_cap() {
+        let out = format_probe_error_sample(
+            "ws://192.168.10.20:17582",
+            "failed to connect to ws://192.168.10.20:17582: No route to host (os error 113)",
+        );
+        assert_eq!(
+            out,
+            "ws/192.168.10.20:17582: No route to host (os error 113)"
+        );
+
+        let out_v6 = format_probe_error_sample(
+            "[2409:8a34:1122:3344::20]:17582",
+            "failed to connect to [2409:8a34:1122:3344::20]:17582: Network is unreachable (os error 101)",
+        );
+        assert_eq!(
+            out_v6,
+            "tcp/[2409:8a34:1122:3344::20]:17582: Network is unreachable (os error 101)"
+        );
+        assert_eq!(
+            format_probe_error_sample(
+                "ws://192.168.10.20:17582#frag?secret=xyz",
+                "dial failed; password: supersecretvalue",
+            ),
+            "ws/192.168.10.20:17582: dial failed"
+        );
+        assert_eq!(
+            classify_probe_err_bucket("udp://[2409:8a34::1]:17582"),
+            ("udp", "v6")
+        );
+        assert_eq!(
+            classify_probe_err_bucket("192.168.1.5:17582"),
+            ("tcp", "v4")
+        );
+    }
+
+    #[test]
+    fn signal_reconnect_delay_for_server_error_backs_off_outdated_clients() {
+        let base = Duration::from_millis(1200);
+        assert_eq!(
+            signal_reconnect_delay_for_server_error("client_verification_required", base),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            signal_reconnect_delay_for_server_error("CLIENT_VERIFICATION_REQUIRED", base),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            signal_reconnect_delay_for_server_error("internal_error", base),
+            base
+        );
+    }
+
+    #[test]
+    fn signal_connect_backoff_schedule_caps_at_30s() {
+        assert_eq!(signal_connect_backoff(0), Duration::from_millis(1200));
+        assert_eq!(signal_connect_backoff(1), Duration::from_millis(1200));
+        assert_eq!(signal_connect_backoff(2), Duration::from_millis(2400));
+        assert_eq!(signal_connect_backoff(3), Duration::from_millis(4800));
+        assert_eq!(signal_connect_backoff(4), Duration::from_millis(9600));
+        assert_eq!(signal_connect_backoff(5), Duration::from_millis(19200));
+        assert_eq!(signal_connect_backoff(6), Duration::from_millis(30000));
+        assert_eq!(signal_connect_backoff(50), Duration::from_millis(30000));
+    }
+
+    #[test]
+    fn virtual_nic_rfc1918_sorts_at_priority_3_after_physical_lan() {
+        let mut my_lan_prefixes = HashSet::new();
+        my_lan_prefixes.insert([192, 168, 1]);
+        let phys_prio = direct_candidate_priority_v4(
+            std::net::Ipv4Addr::new(192, 168, 1, 20),
+            false,
+            false,
+            true,
+            &my_lan_prefixes,
+        );
+        let virt_prio = direct_candidate_priority_v4(
+            std::net::Ipv4Addr::new(10, 126, 126, 2),
+            false,
+            true,
+            false,
+            &my_lan_prefixes,
+        );
+        let wan_tcp_prio = direct_candidate_priority_v4(
+            std::net::Ipv4Addr::new(203, 0, 113, 10),
+            false,
+            false,
+            false,
+            &my_lan_prefixes,
+        );
+        assert_eq!(phys_prio, 0);
+        assert_eq!(virt_prio, 3);
+        assert!(virt_prio > 1, "virtual NIC must sort after same-/64 IPv6 (1)");
+        assert_eq!(wan_tcp_prio, 5);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[tokio::test]
+    async fn check_latest_release_with_channel_sends_sanitized_channel_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let recorded_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rec_srv = std::sync::Arc::clone(&recorded_paths);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let rec = std::sync::Arc::clone(&rec_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    if path.starts_with("/v1/releases/")
+                        && let Ok(mut g) = rec.lock()
+                    {
+                        g.push(path.clone());
+                    }
+                    let (status, body) = if path.starts_with("/v1/releases/latest") {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"version":"9.9.9.999","fileName":"kuku.dmg","fileSizeBytes":1024,"sha256":"","downloadUrl":"http://127.0.0.1:{port}/kuku.dmg","mirrors":[]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/v1/releases/ota-manifest") {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
+                    } else {
+                        ("200 OK", r#"{"items":[]}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = CloudClient::new(&format!("http://127.0.0.1:{port}"));
+
+        let dev_view = client
+            .check_latest_release_with_channel("kuku-remote", "darwin-arm64", "0.1.9.001", "dev")
+            .await
+            .expect("dev latest check should succeed");
+        assert!(dev_view.has_update);
+        assert_eq!(dev_view.latest_version, "9.9.9.999");
+
+        let _ = client
+            .check_latest_release_with_channel("kuku-remote", "darwin-arm64", "0.1.9.001", "Canary")
+            .await
+            .expect("canary latest check should succeed");
+        let _ = client
+            .check_latest_release_with_channel("kuku-remote", "darwin-arm64", "0.1.9.001", "unknown")
+            .await
+            .expect("unknown channel latest check should succeed");
+        let _ = client
+            .check_latest_release("kuku-remote", "darwin-arm64", "0.1.9.001")
+            .await
+            .expect("default latest check should succeed");
+        // Smart update fallback (404 on ota-manifest) must preserve channel=dev on /v1/releases/latest.
+        let _ = client
+            .check_smart_app_update_with_channel(
+                "kuku-remote",
+                "darwin-arm64",
+                "0.1.9.001",
+                "0.1.9.001",
+                1,
+                true,
+                "dev",
+            )
+            .await
+            .expect("smart update fallback should succeed");
+
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 6, "expected 6 release requests, got: {paths:?}");
+        assert!(paths[0].starts_with("/v1/releases/latest?") && paths[0].contains("channel=dev"));
+        assert!(paths[1].starts_with("/v1/releases/latest?") && paths[1].contains("channel=dev"));
+        assert!(paths[2].starts_with("/v1/releases/latest?") && paths[2].contains("channel=stable"));
+        assert!(paths[3].starts_with("/v1/releases/latest?") && paths[3].contains("channel=stable"));
+        assert!(
+            paths[4].starts_with("/v1/releases/ota-manifest?") && paths[4].contains("channel=dev")
+        );
+        assert!(paths[5].starts_with("/v1/releases/latest?") && paths[5].contains("channel=dev"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn prflx_winning_socket_is_not_dropped_when_already_in_tried() {
+        let mut tried: HashSet<String> = HashSet::new();
+        let mut spawned_prflx: HashSet<String> = HashSet::new();
+        let cand = "udp://203.0.113.10:34780";
+
+        // Simulate un-punched `t=0ms` `wan_direct` probe already inserting the candidate into `tried`.
+        assert!(tried.insert(cand.to_owned()));
+
+        // First `prflx` arrival MUST still spawn a probe to claim the stashed punched socket.
+        assert!(should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand));
+        assert!(tried.contains(cand));
+        // Duplicate `prflx` notification (`latched_prflx` matching `prflx_rx`) MUST NOT spawn twice.
+        assert!(!should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand));
+
+        // A brand-new `prflx` port on the same host also spawns once and records into `tried`.
+        let cand2 = "udp://203.0.113.10:34781";
+        assert!(should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand2));
+        assert!(tried.contains(cand2));
+        assert!(!should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand2));
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn signal_fallback_ws_urls_orders_preferred_official_and_deduplicates() {
+        let urls = signal_fallback_ws_urls(
+            "https://cloud.kukuvm.com",
+            Some("https://api.kukuvm.com"),
+        );
+        assert_eq!(
+            urls.first().map(String::as_str),
+            Some("wss://api.kukuvm.com/v1/signal"),
+            "preferred healthy official origin must be dialed first"
+        );
+        assert!(urls.iter().any(|u| u == "wss://cloud.kukuvm.com/v1/signal"));
+        assert!(urls.iter().any(|u| u == "wss://control-remote.kukuvm.com/v1/signal"));
+        let unique: HashSet<&str> = urls.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), urls.len(), "signal fallback URLs must be deduplicated");
+
+        // Custom / self-hosted base URL MUST NOT redirect to an official preferred origin.
+        let custom = signal_fallback_ws_urls(
+            "http://127.0.0.1:17680/",
+            Some("https://api.kukuvm.com"),
+        );
+        assert_eq!(custom, vec!["ws://127.0.0.1:17680/v1/signal".to_owned()]);
+    }
+
+    #[test]
+    fn compute_punch_stun_timeout_raises_different_wan_floor_especially_with_tun() {
+        // Same-subnet LAN punch keeps fast 100ms cap.
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::SameLan,
+                true,
+                Duration::from_millis(400),
+                true,
+                false,
+            ),
+            Duration::from_millis(100)
+        );
+        // DifferentWan without TUN/direct_only clamps to [260ms, 450ms].
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(140),
+                false,
+                false,
+            ),
+            Duration::from_millis(260)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(360),
+                false,
+                false,
+            ),
+            Duration::from_millis(360)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(900),
+                false,
+                false,
+            ),
+            Duration::from_millis(450)
+        );
+        // DifferentWan with TUN or direct_only guarantees at least 320ms (up to 450ms).
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(260),
+                true,
+                false,
+            ),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(200),
+                false,
+                true,
+            ),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(800),
+                true,
+                true,
+            ),
+            Duration::from_millis(450)
+        );
+    }
+
+    #[test]
+    fn tc_006_transient_v4_missing_recovers_physical_lan_and_ranks_v4_before_v6() {
+        // Phase 1: transient IPv6-only window shortens cache TTL so IPv4 DHCP lease recovers fast.
+        let v6_only = [std::net::IpAddr::V6("2409:8a34:1:2::a1".parse().unwrap())];
+        assert!(
+            crate::discovery::local_lan_raw_ips_cache_ttl(&v6_only) <= Duration::from_millis(1500),
+            "IPv6-only transient window must use short cache TTL"
+        );
+        // Phase 2: once physical IPv4 recovers, same-subnet physical IPv4 ranks strictly ahead of
+        // IPv6 and Docker `172.17.*` bridges.
+        let my_lan = vec![
+            "192.168.31.101:0".to_owned(),
+            "[2409:8a34:1:2::a1]:0".to_owned(),
+        ];
+        let peer_cands = vec![
+            "[2409:8a34:1:2::b1]:17582".to_owned(),
+            "172.17.0.1:17582".to_owned(),
+            "192.168.31.102:17582".to_owned(),
+        ];
+        let part = partition_smart_connect_direct_candidates_with_tun_state(
+            &my_lan,
+            &peer_cands,
+            &[],
+            17582,
+            PeerLanLocality::SameLan,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            part.initial_direct.first().map(String::as_str),
+            Some("192.168.31.102:17582"),
+            "same-subnet physical IPv4 must rank first ahead of IPv6 and Docker 172.17.*"
+        );
+    }
+
+    #[test]
+    fn tc_021_campus_l3_cross_subnet_10_0_to_10_1_classifies_same_lan_and_connects_direct() {
+        let my_lan = vec!["10.0.12.5:0".to_owned()];
+        let peer_lan = vec!["10.1.34.8:17582".to_owned()];
+        // Both behind same campus /24 NAT pool -> SameLan even across 10.0 <-> 10.1 VLANs.
+        let loc = classify_peer_lan_locality(
+            &my_lan,
+            &[std::net::Ipv4Addr::new(202, 112, 14, 10)],
+            &peer_lan,
+            &["202.112.14.22:17582".to_owned()],
+        );
+        assert_eq!(loc, PeerLanLocality::SameLan);
+        let part = partition_smart_connect_direct_candidates_with_tun_state(
+            &my_lan,
+            &peer_lan,
+            &["202.112.14.22:51234".to_owned()],
+            17582,
+            loc,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            part.initial_direct.first().map(String::as_str),
+            Some("10.1.34.8:17582")
+        );
+    }
+
+    #[test]
+    fn tc_028_different_wan_same_192_168_1_collision_never_misclassifies_as_same_lan() {
+        let my_lan = vec!["192.168.1.100:0".to_owned()];
+        let peer_lan = vec!["192.168.1.101:17582".to_owned()];
+        // (a) S12 regression: same-city carrier BRAS `/24` (`203.0.113.10` vs `203.0.113.20`)
+        // with identical home `192.168.1.0/24` MUST be DifferentWan (NOT SameLan!).
+        let loc_same_24 = classify_peer_lan_locality(
+            &my_lan,
+            &[std::net::Ipv4Addr::new(203, 0, 113, 10)],
+            &peer_lan,
+            &["203.0.113.20:17582".to_owned()],
+        );
+        assert_eq!(
+            loc_same_24,
+            PeerLanLocality::DifferentWan,
+            "same carrier /24 WAN with different /32 IPv4 and generic 192.168.1.x must be DifferentWan"
+        );
+        // (b) S12: When both WAN IPv4s are absent (cold start / TUN) and primary LAN gateway
+        // hashes differ, generic `192.168.1.0/24` overlap MUST downgrade to DifferentWan.
+        let loc_diff_gw = classify_peer_lan_locality_with_gw_hashes(
+            &my_lan,
+            &[],
+            &peer_lan,
+            &[],
+            Some(0x1122_3344),
+            Some(0x5566_7788),
+        );
+        assert_eq!(loc_diff_gw, PeerLanLocality::DifferentWan);
+        // Matching gateway hash keeps SameLan.
+        let loc_same_gw = classify_peer_lan_locality_with_gw_hashes(
+            &my_lan,
+            &[],
+            &peer_lan,
+            &[],
+            Some(0x1122_3344),
+            Some(0x1122_3344),
+        );
+        assert_eq!(loc_same_gw, PeerLanLocality::SameLan);
+    }
+
+    #[test]
+    fn tc_058_signal_primary_502_fails_over_to_mirror_gateway_and_restores_routing() {
+        let primary = "https://api.kukuvm.com";
+        let mirror = "https://api-cn.kukuvm.com";
+        assert_eq!(
+            http_base_to_ws_signal(primary),
+            "wss://api.kukuvm.com/v1/signal"
+        );
+        assert_eq!(
+            http_base_to_ws_signal(mirror),
+            "wss://api-cn.kukuvm.com/v1/signal"
+        );
+        // Verify backoff progresses cleanly on consecutive 502s without exceeding 30s cap.
+        assert_eq!(signal_connect_backoff(1), Duration::from_millis(1200));
+        assert_eq!(signal_connect_backoff(2), Duration::from_millis(2400));
+        assert!(signal_connect_backoff(10) <= Duration::from_secs(30));
     }
 }

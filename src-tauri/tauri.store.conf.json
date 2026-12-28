@@ -1,0 +1,10 @@
+{
+  "build": {
+    "beforeBuildCommand": ""
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost ipc: http://ipc.localhost https://ipc.localhost; img-src 'self' tauri: http://tauri.localhost https://tauri.localhost asset: http://asset.localhost https://asset.localhost https: data: blob:; font-src 'self' tauri: http://tauri.localhost https://tauri.localhost data:; media-src 'self' tauri: http://tauri.localhost https://tauri.localhost blob: mediastream:; style-src 'self' 'unsafe-inline' tauri: http://tauri.localhost https://tauri.localhost; script-src 'self' 'wasm-unsafe-eval' tauri: http://tauri.localhost https://tauri.localhost; frame-src 'self' tauri: http://tauri.localhost https://tauri.localhost https: http://127.0.0.1:* http://localhost:*; connect-src 'self' tauri: http://tauri.localhost https://tauri.localhost ipc: http://ipc.localhost https://ipc.localhost ws://127.0.0.1:* ws://localhost:* https: wss:"
+    }
+  }
+}

@@ -412,3 +412,30 @@ export function evaluateSmartClipboardEntrySync(
     signature: decisionSig,
   };
 }
+
+/**
+ * Returns `true` when an incoming remote text push carries identical content to the last text
+ * applied for this host and either `remoteSeq` did not advance or the local clipboard still holds
+ * that same text (preventing redundant writes and repeated auto-sync toasts when another app such
+ * as RustDesk bumps the OS clipboard sequence number without changing content).
+ */
+export function shouldSkipDuplicateRemoteClipboardText(
+  prevApplied: { seq: number; hash: string } | undefined,
+  remoteSeq: number,
+  textHash: string,
+  lastLocalTextMatches: boolean
+): boolean {
+  if (!prevApplied || prevApplied.hash !== textHash) {
+    return false;
+  }
+  return remoteSeq <= 0 || remoteSeq === prevApplied.seq || lastLocalTextMatches;
+}
+
+export function shouldShowAutoClipSyncedToast(
+  prev: { sig: string; atMs: number },
+  sig: string,
+  nowMs: number,
+  cooldownMs = 3_000
+): boolean {
+  return !(prev.sig === sig && prev.atMs > 0 && nowMs - prev.atMs < cooldownMs);
+}

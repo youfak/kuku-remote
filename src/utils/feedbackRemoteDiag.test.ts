@@ -192,3 +192,35 @@ test("extractRemoteDiagSummaryFromZipBytes parses deflate PKZIP and caps tail li
     /diag_export_invalid_zip/
   );
 });
+
+test("extractRemoteDiagSummaryFromZipBytes includes prelogin-diag-tail.log", async () => {
+  const enc = new TextEncoder();
+  const combinedZip = buildTestZip([
+    ["diagnostic.log", enc.encode("2026-12-24T10:00:00Z [INFO] main-line")],
+    [
+      "prelogin-diag-tail.log",
+      enc.encode("2026-12-24T10:00:01Z [WARN] active_crtcs=0 card0 driver=nvidia-drm"),
+    ],
+  ]);
+  const combined = await extractRemoteDiagSummaryFromZipBytes(
+    "host-prelogin",
+    { host_version: "0.1.9.040", host_os: "linux", host_arch: "x86_64" },
+    combinedZip,
+    20
+  );
+  assert.ok(combined.log_text.includes("main-line"));
+  assert.ok(combined.log_text.includes("=== prelogin-diag-tail.log ==="));
+  assert.ok(combined.log_text.includes("active_crtcs=0 card0 driver=nvidia-drm"));
+
+  const preloginOnlyZip = buildTestZip([
+    ["prelogin-diag-tail.log", enc.encode("2026-12-24T10:00:02Z [WARN] only-prelogin")],
+  ]);
+  const preloginOnly = await extractRemoteDiagSummaryFromZipBytes(
+    "host-prelogin-only",
+    { host_version: "0.1.9.040", host_os: "linux", host_arch: "x86_64" },
+    preloginOnlyZip,
+    20
+  );
+  assert.ok(preloginOnly.log_text.includes("only-prelogin"));
+  assert.ok(!preloginOnly.log_text.includes("=== prelogin-diag-tail.log ==="));
+});

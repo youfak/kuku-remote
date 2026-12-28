@@ -149,6 +149,7 @@ export class ImaAdpcmMonoEncoder {
 export interface MicUplinkCaptureOptions {
   sampleRateHz?: 16000 | 48000;
   mode?: MicUplinkMode;
+  echoCancellation?: boolean;
   onPacket: (packet: Uint8Array) => void;
   onError?: (err: Error) => void;
 }
@@ -195,7 +196,11 @@ export class MicUplinkCaptureSession {
   private processor: ScriptProcessorNode | null = null;
   private gain: GainNode | null = null;
   private encoder: ImaAdpcmMonoEncoder;
-  private accum: number[] = [];
+  private readonly ringBuf = new Int16Array(4096);
+  private ringHead = 0;
+  private ringTail = 0;
+  private ringLen = 0;
+  private readonly frameScratch: Int16Array;
   private resamplePhase = 0;
   private resampleLastSample = 0;
   private active = false;
@@ -203,13 +208,16 @@ export class MicUplinkCaptureSession {
   private readonly targetSampleRate: 16000 | 48000;
   private readonly frameSamples: number;
   private readonly mode: MicUplinkMode;
+  private readonly echoCancellation: boolean;
   private readonly onPacket: (packet: Uint8Array) => void;
   private readonly onError?: (err: Error) => void;
 
   constructor(opts: MicUplinkCaptureOptions) {
     this.targetSampleRate = opts.sampleRateHz === 48000 ? 48000 : 16000;
     this.frameSamples = this.targetSampleRate === 48000 ? 960 : 320;
+    this.frameScratch = new Int16Array(this.frameSamples);
     this.mode = opts.mode ?? "continuous";
+    this.echoCancellation = opts.echoCancellation !== false;
     this.encoder = new ImaAdpcmMonoEncoder(this.targetSampleRate);
     this.onPacket = opts.onPacket;
     this.onError = opts.onError;
@@ -274,7 +282,7 @@ export class MicUplinkCaptureSession {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: true,
+        echoCancellation: this.echoCancellation,
         noiseSuppression: true,
         autoGainControl: true,
       },
@@ -319,12 +327,23 @@ export class MicUplinkCaptureSession {
             captureCtx.sampleRate,
             this.targetSampleRate
           );
+          const cap = this.ringBuf.length;
           for (let i = 0; i < pcm.length; i++) {
-            this.accum.push(pcm[i]);
+            this.ringBuf[this.ringTail] = pcm[i];
+            this.ringTail = (this.ringTail + 1) & (cap - 1);
+            if (this.ringLen < cap) {
+              this.ringLen += 1;
+            } else {
+              this.ringHead = (this.ringHead + 1) & (cap - 1);
+            }
           }
-          while (this.accum.length >= this.frameSamples) {
-            const slice = Int16Array.from(this.accum.splice(0, this.frameSamples));
-            const pkt = this.encoder.encodeFrame(slice, flags);
+          while (this.ringLen >= this.frameSamples) {
+            for (let i = 0; i < this.frameSamples; i++) {
+              this.frameScratch[i] = this.ringBuf[this.ringHead];
+              this.ringHead = (this.ringHead + 1) & (cap - 1);
+            }
+            this.ringLen -= this.frameSamples;
+            const pkt = this.encoder.encodeFrame(this.frameScratch, flags);
             if (pkt) {
               this.onPacket(pkt);
             }
@@ -356,7 +375,9 @@ export class MicUplinkCaptureSession {
   public stop(): void {
     this.disposed = true;
     this.active = false;
-    this.accum = [];
+    this.ringHead = 0;
+    this.ringTail = 0;
+    this.ringLen = 0;
     this.resamplePhase = 0;
     this.resampleLastSample = 0;
     this.encoder.reset();

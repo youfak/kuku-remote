@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { copyTextSafe } from "../api/remote";
 import { useI18n } from "../i18n";
 import type {
   HostTotpConfirmView,
@@ -131,8 +132,13 @@ export function HostConnectionTotpPanel({
       if (onCopySecret) {
         await onCopySecret(setupData.secret_base32);
       } else {
-        await navigator.clipboard.writeText(setupData.secret_base32);
+        const ok = await copyTextSafe(setupData.secret_base32);
+        if (!ok) {
+          setErr(t("hostTotp.copyFailErr"));
+          return;
+        }
       }
+      setErr(null);
       setMsg(t("hostTotp.secretCopiedMsg"));
     } catch {
       setErr(t("hostTotp.copyFailErr"));
@@ -141,10 +147,11 @@ export function HostConnectionTotpPanel({
 
   const handleCopyRecoveryCodes = async () => {
     if (!recoveryCodes?.length) return;
-    try {
-      await navigator.clipboard.writeText(recoveryCodes.join("\n"));
+    const ok = await copyTextSafe(recoveryCodes.join("\n"));
+    if (ok) {
+      setErr(null);
       setMsg(t("hostTotp.copiedMsg"));
-    } catch {
+    } else {
       setErr(t("hostTotp.copyFailErr"));
     }
   };
@@ -332,12 +339,15 @@ export function HostConnectionTotpPanel({
             {recoveryCodes.map((code) => (
               <code
                 key={code}
+                className="select-text"
                 style={{
                   padding: "4px 8px",
                   borderRadius: 6,
                   background: "var(--bg-elevated)",
                   border: "1px solid var(--border-subtle)",
                   textAlign: "center",
+                  userSelect: "text",
+                  WebkitUserSelect: "text",
                 }}
               >
                 {code}
@@ -441,6 +451,7 @@ export function HostConnectionTotpPanel({
             </div>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
               <code
+                className="select-text"
                 style={{
                   fontFamily: "ui-monospace, SFMono-Regular, monospace",
                   fontSize: 12,
@@ -450,6 +461,8 @@ export function HostConnectionTotpPanel({
                   background: "rgba(148, 163, 184, 0.14)",
                   border: "1px solid var(--border-subtle)",
                   flex: "1 1 160px",
+                  userSelect: "text",
+                  WebkitUserSelect: "text",
                 }}
               >
                 {setupData.secret_base32}

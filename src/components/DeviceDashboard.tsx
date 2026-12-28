@@ -36,6 +36,7 @@ import type {
   TransportPathKind,
 } from "../types/remote";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
+import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   useCustomDeviceGroups,
   useDeviceLocalMeta,
@@ -71,6 +72,13 @@ import {
   type WakeOnLanInlineFeedback,
 } from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
+import { usePluginsSnapshot } from "../plugins/pluginRegistry";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "../plugins/emulatorProviders";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   hasActiveDevicePowerWebhook,
@@ -106,7 +114,7 @@ import {
   SearchIcon,
   WirelessSecondDisplayIcon,
 } from "./Icons";
-import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
+import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "../utils/secondDisplayEligibility";
 
 export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | string;
 
@@ -190,6 +198,8 @@ interface DeviceDashboardProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
   onOpenSshFallbackConfig?: (device: {
     deviceId: string;
@@ -392,6 +402,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     sshFallbackByDevice,
     onOpenSshFallbackConfig,
     onOpenSshFallbackTerminal,
@@ -401,6 +413,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenSecuritySettings,
   } = props;
   const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+  const pluginSnap = usePluginsSnapshot();
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   type MobileDeviceSheetTarget =
     | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
@@ -416,6 +430,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
   const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [batchOtaOpen, setBatchOtaOpen] = useState(false);
   const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
   const [wakeFeedbackByDeviceId, setWakeFeedbackByDeviceId] = useState<
     Record<string, WakeOnLanInlineFeedback>
@@ -763,7 +778,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     return "phone";
   };
 
-  const allHostEntries: UnifiedHostGroup[] = [
+  const allHostEntries: UnifiedHostGroup[] = ([
     ...liveHosts.map((host) => ({
       kind: "connected" as const,
       host,
@@ -789,7 +804,26 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         node,
         bucket: classifyBucket(node.targets, node.os_platform, node.node_kind, isNodeWolConfigured(node)),
       })),
-  ];
+  ] as UnifiedHostGroup[]).filter((entry) => {
+    const matchInput =
+      entry.kind === "connected"
+        ? {
+            targets: entry.host.targets,
+            osPlatform: entry.host.host_platform,
+            nodeKind: entry.host.targets[0]?.capabilities.node_kind,
+            hostName: entry.host.host_name,
+          }
+        : {
+            targets: entry.node.targets,
+            osPlatform: entry.node.os_platform,
+            nodeKind: entry.node.node_kind,
+            hostName: entry.node.display_name,
+          };
+    if (isKnownEmulatorHost(matchInput)) {
+      return isEmulatorHostEnabled(matchInput, pluginSnap);
+    }
+    return true;
+  });
 
   const vmHostEntries = allHostEntries.filter((e) => e.bucket === "vm");
   const desktopHostEntries = allHostEntries.filter((e) => e.bucket === "desktop");
@@ -903,7 +937,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   }, [allHostEntries, unconnectedDiscovered, unconnectedBookmarks]);
 
   const showVmSection =
-    effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter;
+    emulatorSupportEnabled &&
+    (effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter);
   const showDesktopSection =
     effectiveFilter === "all" || effectiveFilter === "desktop" || isCustomGroupFilter;
   const showPhoneSection =
@@ -972,7 +1007,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       id: group.id, name: group.name,
       count: assignableDevices.filter(device => isDeviceInGroup(device.id, group.id)).length,
     })),
-    { id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length },
+    ...(emulatorSupportEnabled
+      ? [{ id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length }]
+      : []),
     { id: "desktop", name: t("mobile.filterDesktop"), count: totalDesktops },
     { id: "phone", name: t("mobile.filterPhone"), count: totalPhones },
     { id: "history", name: t("mobile.filterHistory"), count: unconnectedDiscovered.length + unconnectedBookmarks.length },
@@ -1117,6 +1154,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             );
           })}
 
+          {emulatorSupportEnabled && (
           <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "vm" ? "active" : ""}`}
             onClick={() => setDeviceFilter("vm")}
@@ -1126,6 +1164,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               {t("mobile.filterVmSub", { hosts: vmHostEntries.length, vms: totalVms })}
             </span>
           </Button>
+          )}
 
           <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "desktop" ? "active" : ""}`}
@@ -1356,6 +1395,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             >
               <GroupFolderIcon size={14} />
               <span>{t("mobile.groupEditBtn")}</span>
+            </Button>
+            <Button variant="outline" size="sm"
+              type="button"
+              className="kr-btn"
+              onClick={() => setBatchOtaOpen(true)}
+              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+            >
+              <span>{t("batchOta.entryBtn")}</span>
             </Button>
             <Button variant="outline" size="sm" type="button" className="kr-btn" onClick={onRefreshSync} style={{ height: 36, padding: "0 10px", flexShrink: 0 }}>
               {t("mobile.batchControlsBtn")}
@@ -1823,46 +1870,58 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {targets.length > 1 ? tg.name : t("hosts.watchStream")}
                             </Button>
                           ))}
+                          {primaryTarget &&
+                            isDesktopTargetSecondDisplayEligible(primaryTarget) &&
+                            onOpenWirelessSecondDisplay && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="kr-btn"
+                                onClick={() => onOpenWirelessSecondDisplay(entry.host.host_id)}
+                              >
+                                <WirelessSecondDisplayIcon size={14} />
+                                {t("secondDisplay.shortBtn")}
+                              </Button>
+                            )}
                           {primaryTarget && (
                             <>
-                              {isDesktopTargetSecondDisplayEligible(primaryTarget) &&
-                                onOpenWirelessSecondDisplay && (
-                                  <Button variant="outline" size="sm"
-                                    className="kr-btn"
-                                    onClick={() => onOpenWirelessSecondDisplay(entry.host.host_id)}
-                                  >
-                                    {t("secondDisplay.shortBtn")}
-                                  </Button>
-                                )}
-                              {onOpenPortMapping && (
-                                <Button variant="outline" size="sm"
-                                  type="button"
-                                  className="kr-btn"
-                                  style={{ gap: 5 }}
-                                  onClick={() =>
-                                    onOpenPortMapping(entry.host.host_id, {
-                                      autoConnectIfOnline: true,
-                                    })
-                                  }
-                                >
-                                  <span>{t("portMapping.entryBtn")}</span>
-                                  {renderPortMappingBadge(
-                                    portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0
-                                  )}
-                                </Button>
-                              )}
-                              <Button variant="outline" size="sm"
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
                                 className="kr-btn"
-                                onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "terminal")}
-                              >
-                                {t("terminal.toolRemoteTerminal")}
-                              </Button>
-                              <Button variant="outline" size="sm"
-                                className="kr-btn"
-                                onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "transfer")}
+                                onClick={() =>
+                                  onSelectConnectedTarget(entry.host, primaryTarget, "transfer")
+                                }
                               >
                                 {t("mobile.tabTools")}
                               </Button>
+                              <PluginActionSlot
+                                slot="device.row.desktop"
+                                variant="dashboard-row"
+                                ctx={{
+                                  t,
+                                  deviceId: entry.host.host_id,
+                                  online: true,
+                                  connected: true,
+                                  isDesktop: true,
+                                  supportsSecondDisplay: isDesktopTargetSecondDisplayEligible(primaryTarget),
+                                  portMappingCount: portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0,
+                                  onOpenSecondDisplay: onOpenWirelessSecondDisplay
+                                    ? () => onOpenWirelessSecondDisplay(entry.host.host_id)
+                                    : undefined,
+                                  onOpenPortMapping: onOpenPortMapping
+                                    ? () =>
+                                        onOpenPortMapping(entry.host.host_id, {
+                                          autoConnectIfOnline: true,
+                                        })
+                                    : undefined,
+                                  onOpenTerminal: () =>
+                                    onSelectConnectedTarget(entry.host, primaryTarget, "terminal"),
+                                  onOpenTransfer: () =>
+                                    onSelectConnectedTarget(entry.host, primaryTarget, "transfer"),
+                                }}
+                              />
                             </>
                           )}
                           <Button variant="destructive" size="sm" className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
@@ -2160,12 +2219,29 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 >
                                   {isActive ? t("hosts.watching") : t("hosts.watchStream")}
                                 </Button>
-                                <Button variant="outline" size="sm"
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  type="button"
                                   className="kr-btn"
-                                  onClick={() => onSelectConnectedTarget(entry.host, tg, "transfer")}
+                                  onClick={() =>
+                                    onSelectConnectedTarget(entry.host, tg, "transfer")
+                                  }
                                 >
                                   {t("mobile.tabTools")}
                                 </Button>
+                                <PluginActionSlot
+                                  slot="device.row.mobile"
+                                  variant="dashboard-row"
+                                  ctx={{
+                                    t,
+                                    deviceId: entry.host.host_id,
+                                    online: true,
+                                    connected: true,
+                                    onOpenTransfer: () =>
+                                      onSelectConnectedTarget(entry.host, tg, "transfer"),
+                                  }}
+                                />
                               </>
                             )}
                             {canBlackout && tg && (
@@ -2620,6 +2696,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   (event.target as HTMLElement).querySelector<HTMLButtonElement>("[data-sheet-close]")?.focus();
                 }}
               >
+                <div className="ku-sheet-handle" aria-hidden="true" />
                 <header className="flex min-w-0 items-center gap-3 border-b px-5 py-4">
                   <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted" aria-hidden="true">
                     <DeviceGlyph marker={markerForDevice(d)} size={20} />
@@ -2765,303 +2842,382 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
                         </Button>
                       )}
-                      {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                          <Button variant="outline" size="default"
-                            type="button"
-                            onClick={() => {
-                              setMobileDetail(null);
-                              setSheetDeleteConfirm(false);
-                              if (d.kind === "connected") {
-                                if (d.isDesktop) {
-                                  onEnterVmControl(d.host.host_id, d.target, true);
-                                } else {
-                                  onSelectConnectedTarget(d.host, d.target, "stage", true);
+                      {(() => {
+                        const requestMobilePowerAction = (action: "reboot" | "shutdown") => {
+                          if (d.kind !== "connected" && d.kind !== "cloud") return;
+                          triggerHapticSafe("medium");
+                          if (
+                            d.kind === "connected" &&
+                            !d.target.capabilities.desktop?.supports_power_control
+                          ) {
+                            onShowToast?.(t("bento.powerUpgradeHostHint"));
+                            return;
+                          }
+                          if (
+                            d.kind === "cloud" &&
+                            liveConnectedForCloud?.targets[0] &&
+                            !liveConnectedForCloud.targets[0].capabilities.desktop
+                              ?.supports_power_control
+                          ) {
+                            onShowToast?.(t("bento.powerUpgradeHostHint"));
+                            return;
+                          }
+                          setMobileDetail(null);
+                          setSheetDeleteConfirm(false);
+                          setPowerConfirmAction({
+                            action,
+                            hostId:
+                              d.kind === "connected"
+                                ? d.host.host_id
+                                : liveConnectedForCloud?.host_id,
+                            targetId:
+                              d.kind === "connected"
+                                ? d.target.id
+                                : liveConnectedForCloud?.targets[0]?.id ??
+                                  (liveNode ?? d.node).targets[0]?.id ??
+                                  "display-0",
+                            node:
+                              d.kind === "cloud" && !liveConnectedForCloud?.connected
+                                ? (liveNode ?? d.node)
+                                : undefined,
+                            displayName: displayTitle,
+                          });
+                        };
+                        const canPowerHost =
+                          isOnline &&
+                          isDesktop &&
+                          canControl &&
+                          !isVmDevice &&
+                          (d.kind === "connected" || d.kind === "cloud");
+                        const mobileSheetActionCtx = {
+                          t,
+                          deviceId: devId,
+                          deviceName: displayTitle,
+                          online: isOnline,
+                          connected: d.kind === "connected",
+                          canControl,
+                          isDesktop,
+                          isVm: isVmDevice,
+                          supportsSecondDisplay:
+                            isDesktop &&
+                            (d.kind === "connected"
+                              ? isDesktopTargetSecondDisplayEligible(d.target)
+                              : d.kind === "cloud" && canControl
+                              ? isMeshNodeSecondDisplayEligible(d.node)
+                              : false),
+                          portMappingCount: portMappingActiveCountByDevice?.[devId] ?? 0,
+                          folderMappingCount: folderMappingRuleCountByDevice?.[devId] ?? 0,
+                          sshFallbackEnabled: Boolean(devId && sshFallbackByDevice?.[devId]?.enabled),
+                          hasPowerWebhook: Boolean(devId && hasActiveDevicePowerWebhook(devId)),
+                          onOpenTransfer:
+                            d.kind === "connected" || (d.kind === "cloud" && canControl)
+                              ? () => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  if (d.kind === "connected") {
+                                    onSelectConnectedTarget(d.host, d.target, "transfer");
+                                  } else {
+                                    onEnterCloudTarget(
+                                      d.node,
+                                      d.node.targets[0]?.id ?? "primary",
+                                      "transfer"
+                                    );
+                                  }
                                 }
-                              } else {
-                                onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
-                              }
-                            }}
-                          >
-                            {t("proHome.toolViewMode")}
-                          </Button>
-
-                          <Button variant="outline" size="default"
-                            type="button"
-                            onClick={() => {
-                              setMobileDetail(null);
-                              setSheetDeleteConfirm(false);
-                              if (d.kind === "connected") {
-                                onSelectConnectedTarget(d.host, d.target, "transfer");
-                              } else {
-                                onEnterCloudTarget(
-                                  d.node,
-                                  d.node.targets[0]?.id ?? "primary",
-                                  "transfer"
-                                );
-                              }
-                            }}
-                          >
-                            {t("proHome.toolFileTransfer")}
-                          </Button>
-                        </div>
-                      )}
-                      {isOnline &&
-                        isDesktop &&
-                        canControl &&
-                        !isVmDevice &&
-                        (d.kind === "connected" || d.kind === "cloud") &&
-                        (() => {
-                          const requestMobilePowerAction = (action: "reboot" | "shutdown") => {
-                            triggerHapticSafe("medium");
-                            if (
-                              d.kind === "connected" &&
-                              !d.target.capabilities.desktop?.supports_power_control
-                            ) {
-                              onShowToast?.(t("bento.powerUpgradeHostHint"));
-                              return;
-                            }
-                            if (
-                              d.kind === "cloud" &&
-                              liveConnectedForCloud?.targets[0] &&
-                              !liveConnectedForCloud.targets[0].capabilities.desktop
-                                ?.supports_power_control
-                            ) {
-                              onShowToast?.(t("bento.powerUpgradeHostHint"));
-                              return;
-                            }
-                            setMobileDetail(null);
-                            setSheetDeleteConfirm(false);
-                            setPowerConfirmAction({
-                              action,
-                              hostId:
-                                d.kind === "connected"
-                                  ? d.host.host_id
-                                  : liveConnectedForCloud?.host_id,
-                              targetId:
-                                d.kind === "connected"
-                                  ? d.target.id
-                                  : liveConnectedForCloud?.targets[0]?.id ??
-                                    (liveNode ?? d.node).targets[0]?.id ??
-                                    "display-0",
-                              node:
-                                d.kind === "cloud" && !liveConnectedForCloud?.connected
-                                  ? (liveNode ?? d.node)
-                                  : undefined,
-                              displayName: displayTitle,
-                            });
-                          };
-                          return (
-                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                              <Button
-                                variant="outline"
-                                size="default"
-                                type="button"
-                                className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
-                                onClick={() => requestMobilePowerAction("reboot")}
-                              >
-                                <RotateCcw aria-hidden="true" />
-                                <span>{t("bento.toolReboot")}</span>
-                              </Button>
-                              <Button
-                                variant="outline"
-                                size="default"
-                                type="button"
-                                className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
-                                onClick={() => requestMobilePowerAction("shutdown")}
-                              >
-                                <Power aria-hidden="true" />
-                                <span>{t("bento.toolShutdown")}</span>
-                              </Button>
-                            </div>
-                          );
-                        })()}
-                      {!isVmDevice && Boolean(devId) && (
-                        <Button
-                          variant="outline"
-                          size="default"
-                          type="button"
-                          onClick={() => {
-                            setMobileDetail(null);
-                            setSheetDeleteConfirm(false);
-                            setWebhookModalTarget({
-                              deviceId: devId,
-                              displayName: displayTitle,
-                            });
-                          }}
-                        >
-                          <Webhook aria-hidden="true" />
-                          <span>{t("powerWebhook.entryBtn")}</span>
-                          {hasActiveDevicePowerWebhook(devId) && (
-                            <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
-                              {t("powerWebhook.enabledBadge")}
-                            </Badge>
-                          )}
-                        </Button>
-                      )}
-                      <Collapsible className="border-t pt-2">
-                        <CollapsibleTrigger asChild>
-                          <Button type="button" variant="ghost" className="group w-full justify-between px-1">
-                            {t("desk.mobileTools")}
-                            <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
-                          </Button>
-                        </CollapsibleTrigger>
-                        <CollapsibleContent className="grid grid-cols-1 gap-2 py-2">
-                          {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
+                              : undefined,
+                          onRequestReboot: canPowerHost
+                            ? () => requestMobilePowerAction("reboot")
+                            : undefined,
+                          onRequestShutdown: canPowerHost
+                            ? () => requestMobilePowerAction("shutdown")
+                            : undefined,
+                          onOpenPowerWebhook: devId
+                            ? () => {
                                 setMobileDetail(null);
                                 setSheetDeleteConfirm(false);
-                                if (d.kind === "cloud") {
-                                  onPromptPasswordConnect({ label: displayTitle, meshNode: d.node });
-                                } else if (d.kind === "discovered") {
-                                  onPromptPasswordConnect({ label: displayTitle, addr: d.peer.addr });
-                                } else if (d.kind === "bookmark") {
-                                  const peerCode = extractBookmarkPeerCode(d.bookmark);
-                                  onPromptPasswordConnect({
-                                    label: displayTitle,
-                                    addr:
-                                      d.bookmark.addr ||
-                                      (peerCode ? `peer:${peerCode}` : ""),
-                                  });
-                                }
-                              }}
-                            >
-                              {t("hosts.connectWithPasswordAction")}
-                            </Button>
-                          )}
-                          {isDesktop &&
+                                setWebhookModalTarget({
+                                  deviceId: devId,
+                                  displayName: displayTitle,
+                                });
+                              }
+                            : undefined,
+                          onOpenSecondDisplay:
                             (d.kind === "connected" || (d.kind === "cloud" && canControl)) &&
-                            ((d.kind === "connected" && isDesktopTargetSecondDisplayEligible(d.target)) ||
-                              (d.kind === "cloud" && isMeshNodeSecondDisplayEligible(d.node))) &&
-                            onOpenWirelessSecondDisplay && (
-                              <Button variant="outline" size="default"
-                                type="button"
-                                onClick={() => {
+                            onOpenWirelessSecondDisplay
+                              ? () => {
                                   setMobileDetail(null);
                                   setSheetDeleteConfirm(false);
                                   onOpenWirelessSecondDisplay(
                                     d.kind === "connected" ? d.host.host_id : d.node.device_id
                                   );
-                                }}
-                              >
-                                <WirelessSecondDisplayIcon size={15} />
-                                <span>{t("secondDisplay.shortBtn")}</span>
-                              </Button>
-                            )}
-
-                          {(d.kind === "connected" || d.kind === "cloud") && onOpenPortMapping && (
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                setMobileDetail(null);
-                                setSheetDeleteConfirm(false);
-                                onOpenPortMapping(devId, { autoConnectIfOnline: true });
-                              }}
-                            >
-                              <PortMappingIcon size={15} />
-                              <span>{t("portMapping.entryBtn")}</span>
-                              {renderPortMappingBadge(portMappingActiveCountByDevice?.[devId] ?? 0)}
-                            </Button>
-                          )}
-
-                          {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                setMobileDetail(null);
-                                setSheetDeleteConfirm(false);
-                                if (d.kind === "connected") {
-                                  onSelectConnectedTarget(d.host, d.target, "terminal");
-                                } else {
-                                  onEnterCloudTarget(
-                                    d.node,
-                                    d.node.targets[0]?.id ?? "primary",
-                                    "terminal"
-                                  );
                                 }
-                              }}
-                            >
-                              {t("terminal.toolRemoteTerminal")}
-                            </Button>
-                          )}
-                          {isDesktop && Boolean(devId) && sshFallbackByDevice?.[devId]?.enabled && onOpenSshFallbackTerminal && (
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                setMobileDetail(null);
-                                setSheetDeleteConfirm(false);
-                                onOpenSshFallbackTerminal({
-                                  deviceId: devId,
-                                  displayName: displayTitle,
-                                  osPlatform:
-                                    d.kind === "connected"
-                                      ? d.host.host_platform
-                                      : d.kind === "cloud"
-                                      ? d.node.os_platform
-                                      : "linux",
-                                });
-                              }}
-                            >
-                              {t("sshFallback.openTerminalBtn")}
-                            </Button>
-                          )}
-                          {isDesktop && Boolean(devId) && onOpenSshFallbackConfig && (
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                setMobileDetail(null);
-                                setSheetDeleteConfirm(false);
-                                onOpenSshFallbackConfig({
-                                  deviceId: devId,
-                                  displayName: displayTitle,
-                                  defaultHostHint:
-                                    d.kind === "connected"
-                                      ? d.host.addr
-                                      : d.kind === "cloud"
-                                      ? d.node.lan_addrs?.[0] || d.node.wan_addrs?.[0] || ""
-                                      : d.kind === "discovered"
-                                      ? d.peer.addr
-                                      : d.kind === "bookmark"
-                                      ? d.bookmark.addr
-                                      : "",
-                                });
-                              }}
-                            >
-                              <span>{t("sshFallback.configBtn")}</span>
-                              {sshFallbackByDevice?.[devId]?.enabled && (
-                                <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
-                                  {t("powerWebhook.enabledBadge")}
-                                </Badge>
-                              )}
-                            </Button>
-                          )}
-                          <div style={{ display: "flex", gap: 8 }}>
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                void copyTextSafe(devId).then((ok) => {
-                                  if (ok) onShowToast?.(t("hosts.deviceIdCopiedToast"));
-                                });
-                              }}
-                            >
-                              {t("hosts.copyDeviceIdBtn")}
-                            </Button>
-                            {d.kind === "connected" && (
-                              <Button variant="outline" size="default"
-                                type="button"
-                                onClick={() => {
-                                  onRefreshHostTargets(d.host.host_id);
+                              : undefined,
+                          onOpenPortMapping:
+                            (d.kind === "connected" || d.kind === "cloud") && onOpenPortMapping
+                              ? () => {
                                   setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  onOpenPortMapping(devId, { autoConnectIfOnline: true });
+                                }
+                              : undefined,
+                          onOpenFolderMapping:
+                            (d.kind === "connected" || d.kind === "cloud") && onOpenFolderMapping
+                              ? () => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  onOpenFolderMapping(devId);
+                                }
+                              : undefined,
+                          onOpenTerminal:
+                            d.kind === "connected" || (d.kind === "cloud" && canControl)
+                              ? () => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  if (d.kind === "connected") {
+                                    onSelectConnectedTarget(d.host, d.target, "terminal");
+                                  } else {
+                                    onEnterCloudTarget(
+                                      d.node,
+                                      d.node.targets[0]?.id ?? "primary",
+                                      "terminal"
+                                    );
+                                  }
+                                }
+                              : undefined,
+                          onOpenSshFallbackTerminal:
+                            devId && onOpenSshFallbackTerminal
+                              ? () => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  onOpenSshFallbackTerminal({
+                                    deviceId: devId,
+                                    displayName: displayTitle,
+                                    osPlatform:
+                                      d.kind === "connected"
+                                        ? d.host.host_platform
+                                        : d.kind === "cloud"
+                                        ? d.node.os_platform
+                                        : "linux",
+                                  });
+                                }
+                              : undefined,
+                          onOpenSshFallbackConfig:
+                            devId && onOpenSshFallbackConfig
+                              ? () => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  onOpenSshFallbackConfig({
+                                    deviceId: devId,
+                                    displayName: displayTitle,
+                                    defaultHostHint:
+                                      d.kind === "connected"
+                                        ? d.host.addr
+                                        : d.kind === "cloud"
+                                        ? d.node.lan_addrs?.[0] || d.node.wan_addrs?.[0] || ""
+                                        : d.kind === "discovered"
+                                        ? d.peer.addr
+                                        : d.kind === "bookmark"
+                                        ? d.bookmark.addr
+                                        : "",
+                                  });
+                                }
+                              : undefined,
+                        };
+                        return (
+                          <>
+                            {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
+                              <>
+                                <div
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: mobileSheetActionCtx.onOpenTransfer
+                                      ? "1fr 1fr"
+                                      : "1fr",
+                                    gap: 8,
+                                  }}
+                                >
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    onClick={() => {
+                                      setMobileDetail(null);
+                                      setSheetDeleteConfirm(false);
+                                      if (d.kind === "connected") {
+                                        if (d.isDesktop) {
+                                          onEnterVmControl(d.host.host_id, d.target, true);
+                                        } else {
+                                          onSelectConnectedTarget(d.host, d.target, "stage", true);
+                                        }
+                                      } else {
+                                        onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
+                                      }
+                                    }}
+                                  >
+                                    {t("proHome.toolViewMode")}
+                                  </Button>
+                                  {mobileSheetActionCtx.onOpenTransfer && (
+                                    <Button
+                                      variant="outline"
+                                      size="default"
+                                      type="button"
+                                      onClick={() => mobileSheetActionCtx.onOpenTransfer?.()}
+                                    >
+                                      {t("proHome.toolFileTransfer")}
+                                    </Button>
+                                  )}
+                                </div>
+                                <PluginActionSlot
+                                  slot="device.mobile_sheet.quick"
+                                  variant="mobile-sheet-quick"
+                                  ctx={mobileSheetActionCtx}
+                                />
+                              </>
+                            )}
+                            {Boolean(
+                              mobileSheetActionCtx.online &&
+                                mobileSheetActionCtx.isDesktop &&
+                                mobileSheetActionCtx.canControl &&
+                                !mobileSheetActionCtx.isVm
+                            ) && (
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "1fr 1fr",
+                                  gap: 8,
                                 }}
                               >
-                                {t("proHome.toolRefresh")}
+                                {mobileSheetActionCtx.onRequestReboot && (
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
+                                    onClick={() => mobileSheetActionCtx.onRequestReboot?.()}
+                                  >
+                                    <RotateCcw aria-hidden="true" />
+                                    <span>{t("bento.toolReboot")}</span>
+                                  </Button>
+                                )}
+                                {mobileSheetActionCtx.onRequestShutdown && (
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
+                                    onClick={() => mobileSheetActionCtx.onRequestShutdown?.()}
+                                  >
+                                    <Power aria-hidden="true" />
+                                    <span>{t("bento.toolShutdown")}</span>
+                                  </Button>
+                                )}
+                              </div>
+                            )}
+                            {Boolean(
+                              !mobileSheetActionCtx.isVm &&
+                                mobileSheetActionCtx.deviceId &&
+                                mobileSheetActionCtx.onOpenPowerWebhook
+                            ) && (
+                              <Button
+                                variant="outline"
+                                size="default"
+                                type="button"
+                                onClick={() => mobileSheetActionCtx.onOpenPowerWebhook?.()}
+                              >
+                                <Webhook aria-hidden="true" />
+                                <span>{t("powerWebhook.entryBtn")}</span>
+                                {mobileSheetActionCtx.hasPowerWebhook && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="ml-auto px-1.5 py-0 text-[10px]"
+                                  >
+                                    {t("powerWebhook.enabledBadge")}
+                                  </Badge>
+                                )}
                               </Button>
                             )}
-                          </div>
-                        </CollapsibleContent>
-                      </Collapsible>
+                            <PluginActionSlot
+                              slot="device.mobile_sheet.power"
+                              variant="mobile-sheet-power"
+                              ctx={mobileSheetActionCtx}
+                            />
+                            <Collapsible className="border-t pt-2">
+                              <CollapsibleTrigger asChild>
+                                <Button type="button" variant="ghost" className="group w-full justify-between px-1">
+                                  {t("desk.mobileTools")}
+                                  <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                                </Button>
+                              </CollapsibleTrigger>
+                              <CollapsibleContent className="grid grid-cols-1 gap-2 py-2">
+                                {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
+                                  <Button variant="outline" size="default"
+                                    type="button"
+                                    onClick={() => {
+                                      setMobileDetail(null);
+                                      setSheetDeleteConfirm(false);
+                                      if (d.kind === "cloud") {
+                                        onPromptPasswordConnect({ label: displayTitle, meshNode: d.node });
+                                      } else if (d.kind === "discovered") {
+                                        onPromptPasswordConnect({ label: displayTitle, addr: d.peer.addr });
+                                      } else if (d.kind === "bookmark") {
+                                        const peerCode = extractBookmarkPeerCode(d.bookmark);
+                                        onPromptPasswordConnect({
+                                          label: displayTitle,
+                                          addr:
+                                            d.bookmark.addr ||
+                                            (peerCode ? `peer:${peerCode}` : ""),
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {t("hosts.connectWithPasswordAction")}
+                                  </Button>
+                                )}
+                                {mobileSheetActionCtx.supportsSecondDisplay &&
+                                  mobileSheetActionCtx.onOpenSecondDisplay && (
+                                    <Button
+                                      variant="outline"
+                                      size="default"
+                                      type="button"
+                                      onClick={() => mobileSheetActionCtx.onOpenSecondDisplay?.()}
+                                    >
+                                      <WirelessSecondDisplayIcon size={15} />
+                                      {t("secondDisplay.shortBtn")}
+                                    </Button>
+                                  )}
+                                <PluginActionSlot
+                                  slot="device.mobile_sheet.tool"
+                                  variant="mobile-sheet-tool"
+                                  ctx={mobileSheetActionCtx}
+                                />
+                                <div style={{ display: "flex", gap: 8 }}>
+                                  <Button variant="outline" size="default"
+                                    type="button"
+                                    onClick={() => {
+                                      void copyTextSafe(devId).then((ok) => {
+                                        if (ok) onShowToast?.(t("hosts.deviceIdCopiedToast"));
+                                      });
+                                    }}
+                                  >
+                                    {t("hosts.copyDeviceIdBtn")}
+                                  </Button>
+                                  {d.kind === "connected" && (
+                                    <Button variant="outline" size="default"
+                                      type="button"
+                                      onClick={() => {
+                                        onRefreshHostTargets(d.host.host_id);
+                                        setMobileDetail(null);
+                                      }}
+                                    >
+                                      {t("proHome.toolRefresh")}
+                                    </Button>
+                                  )}
+                                </div>
+                              </CollapsibleContent>
+                            </Collapsible>
+                          </>
+                        );
+                      })()}
                       {onUpdateHostEndpoints && Boolean(devId) && (
                         <Collapsible className="border-t pt-2" defaultOpen={d.kind === "bookmark" || !isOnline}>
                           <CollapsibleTrigger asChild>
@@ -3112,15 +3268,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                         : undefined
                                     }
                                     onSelect={(payload) => {
-                                      if (payload.forceRelay) {
-                                        setDeviceRouteModeOverride(devId, "force_relay");
-                                      } else {
-                                        setDevicePreferredEndpoint(devId, payload.addr);
-                                      }
                                       if (curHost?.connected && onReconnectWithEndpoint) {
                                         onReconnectWithEndpoint(devId, { ...payload, persist: true });
                                         setMobileDetail(null);
                                       } else {
+                                        if (payload.forceRelay) {
+                                          setDeviceRouteModeOverride(devId, "force_relay");
+                                        } else {
+                                          setDevicePreferredEndpoint(devId, payload.addr);
+                                        }
                                         onShowToast?.(
                                           payload.forceRelay
                                             ? t("bento.routeModeSavedToast")
@@ -3369,6 +3525,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+        <BatchHostOtaModal
+          open={batchOtaOpen}
+          onClose={() => setBatchOtaOpen(false)}
+          t={t}
+          connectedHosts={hosts}
+          cloudNodes={cloudNodes}
+          bookmarks={bookmarks}
+          localDeviceId={agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || ""}
+          onShowToast={onShowToast}
+        />
       </section>
     </div>
   );

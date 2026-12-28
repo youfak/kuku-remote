@@ -12,6 +12,7 @@ const ALLOWED_DIAG_ENTRIES = new Set([
   "warnings-errors.log",
   "environment.json",
   "diagnostic-disk-tail.log",
+  "prelogin-diag-tail.log",
 ]);
 
 function keepTailChars(text: string, maxChars: number): string {
@@ -266,15 +267,37 @@ export async function extractRemoteDiagSummaryFromZipBytes(
     if (diag && diag.trim()) return diag;
     const tail = entries.get("diagnostic-disk-tail.log");
     if (tail && tail.trim()) return tail;
+    const prelogin = entries.get("prelogin-diag-tail.log");
+    if (prelogin && prelogin.trim()) return prelogin;
     return entries.get("warnings-errors.log") ?? "";
   };
 
   const lineCap = Math.min(400, Math.max(20, Math.floor(maxLines || 250)));
-  const nonEmptyLines = pickPrimary()
+  const primaryRaw = pickPrimary();
+  const nonEmptyLines = primaryRaw
     .split(/\r?\n/)
     .filter((l) => l.trim().length > 0);
   const sliced = nonEmptyLines.slice(Math.max(0, nonEmptyLines.length - lineCap));
-  const logText = keepTailChars(sliced.join("\n").trim(), MAX_REMOTE_DIAG_SUMMARY_CHARS);
+  const preloginRaw = entries.get("prelogin-diag-tail.log");
+  const appendPrelogin =
+    Boolean(preloginRaw && preloginRaw.trim()) && preloginRaw !== primaryRaw;
+  let logText = keepTailChars(sliced.join("\n").trim(), MAX_REMOTE_DIAG_SUMMARY_CHARS);
+  if (appendPrelogin && preloginRaw) {
+    const preloginLines = preloginRaw
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    const preloginHeader = "=== prelogin-diag-tail.log ===";
+    const preloginBudget = Math.min(8_000, Math.floor(MAX_REMOTE_DIAG_SUMMARY_CHARS / 3));
+    const preloginTail = keepTailChars(
+      preloginLines.slice(Math.max(0, preloginLines.length - Math.min(lineCap, 120))).join("\n").trim(),
+      Math.max(256, preloginBudget - preloginHeader.length - 2)
+    );
+    const mainBudget = Math.max(
+      256,
+      MAX_REMOTE_DIAG_SUMMARY_CHARS - preloginHeader.length - preloginTail.length - 3
+    );
+    logText = `${keepTailChars(logText, mainBudget)}\n\n${preloginHeader}\n${preloginTail}`;
+  }
 
   const fallbackAlerts = nonEmptyLines.filter(
     (l) => l.includes("[WARN]") || l.includes("[ERROR]")

@@ -215,6 +215,11 @@ pub fn load_persisted_account(data_dir: &Path) -> AccountSessionView {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        #[cfg(test)]
+        if acc.lease.is_some() {
+            kuku_remote::set_active_cloud_lease(acc.lease.clone());
+        }
+        #[cfg(not(test))]
         kuku_remote::set_active_cloud_lease(acc.lease.clone());
         acc
     }
@@ -229,13 +234,32 @@ pub fn load_persisted_account(data_dir: &Path) -> AccountSessionView {
 pub fn save_persisted_account(data_dir: &Path, acc: &AccountSessionView) {
     #[cfg(feature = "cloud")]
     {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_ACCOUNT_JSON_HASH: AtomicU64 = AtomicU64::new(0);
         kuku_remote::init_cloud_authority_cache_dir(data_dir);
+        #[cfg(test)]
+        if acc.lease.is_some() {
+            kuku_remote::set_active_cloud_lease(acc.lease.clone());
+        }
+        #[cfg(not(test))]
         kuku_remote::set_active_cloud_lease(acc.lease.clone());
         if kuku_remote::portable::is_portable_mode() || acc.trust_mode == "piv_portable" {
             return;
         }
-        if let Ok(json) = serde_json::to_string_pretty(acc) {
-            let _ = std::fs::write(data_dir.join("account.json"), json);
+        if let Ok(json) = serde_json::to_vec_pretty(acc) {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in &json {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            let tag = h.max(1);
+            let target = data_dir.join("account.json");
+            if LAST_ACCOUNT_JSON_HASH.load(Ordering::Acquire) == tag && target.exists() {
+                return;
+            }
+            if kuku_remote::atomic_write_bytes(&target, &json).is_ok() {
+                LAST_ACCOUNT_JSON_HASH.store(tag, Ordering::Release);
+            }
         }
     }
     #[cfg(not(feature = "cloud"))]

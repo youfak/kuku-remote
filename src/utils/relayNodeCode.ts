@@ -543,6 +543,127 @@ export async function decodeSessionPrefsEncryptedBundle(
   }
 }
 
+export const POWER_WEBHOOK_ENCRYPTED_CODE_PREFIX = "kuku-webhook://enc1/";
+const POWER_WEBHOOK_ENC_AAD_STR = "kuku-power-webhook-enc1";
+
+export function isEncryptedPowerWebhookBundle(code: string): boolean {
+  if (typeof code !== "string") return false;
+  const compact = code.replace(/\s+/g, "");
+  return /^kuku-webhook:\/\/enc1\//i.test(compact);
+}
+
+/**
+ * Encrypts a UTF-8 JSON power-webhook sync bundle using PBKDF2-SHA256 (210k iters) + AES-256-GCM,
+ * domain-separated by prefix `kuku-webhook://enc1/` and `AAD = "kuku-power-webhook-enc1"`.
+ */
+export async function encodePowerWebhookEncryptedBundle(
+  jsonUtf8: string,
+  passphrase: string
+): Promise<string> {
+  const cleanPass = (passphrase ?? "").trim();
+  if (!cleanPass) {
+    throw new Error("POWER_WEBHOOK_PASSPHRASE_REQUIRED");
+  }
+  if ([...cleanPass].length < 6) {
+    throw new Error("POWER_WEBHOOK_PASSPHRASE_TOO_SHORT");
+  }
+  const plainBytes = textEncoder.encode(jsonUtf8);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = textEncoder.encode(POWER_WEBHOOK_ENC_AAD_STR);
+  const key = await deriveRelayBundleAesKey(cleanPass, salt, RELAY_BUNDLE_PBKDF2_ITERS, [
+    "encrypt",
+  ]);
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv,
+      additionalData: aad.buffer.slice(
+        aad.byteOffset,
+        aad.byteOffset + aad.byteLength
+      ) as ArrayBuffer,
+      tagLength: 128,
+    },
+    key,
+    plainBytes.buffer.slice(
+      plainBytes.byteOffset,
+      plainBytes.byteOffset + plainBytes.byteLength
+    ) as ArrayBuffer
+  );
+  const cipherAndTag = new Uint8Array(cipherBuf);
+  const envelope = new Uint8Array(33 + cipherAndTag.byteLength);
+  envelope[0] = RELAY_BUNDLE_VERSION_BYTE;
+  new DataView(envelope.buffer).setUint32(1, RELAY_BUNDLE_PBKDF2_ITERS, false);
+  envelope.set(salt, 5);
+  envelope.set(iv, 21);
+  envelope.set(cipherAndTag, 33);
+  return `${POWER_WEBHOOK_ENCRYPTED_CODE_PREFIX}${bytesToBase64UrlNoPad(envelope)}`;
+}
+
+/**
+ * Decrypts a `kuku-webhook://enc1/...` power-webhook bundle back into its UTF-8 JSON string.
+ * Rejects bundles encrypted for other domains (`kuku-relay://enc1/`, `kuku-prefs://enc1/`) via AAD.
+ */
+export async function decodePowerWebhookEncryptedBundle(
+  code: string,
+  passphrase: string
+): Promise<string> {
+  const compact = (code ?? "").replace(/\s+/g, "");
+  if (!compact.toLowerCase().startsWith(POWER_WEBHOOK_ENCRYPTED_CODE_PREFIX)) {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  const cleanPass = (passphrase ?? "").trim();
+  if (!cleanPass) {
+    throw new Error("POWER_WEBHOOK_PASSPHRASE_REQUIRED");
+  }
+  const b64Payload = compact.slice(POWER_WEBHOOK_ENCRYPTED_CODE_PREFIX.length);
+  let envelope: Uint8Array;
+  try {
+    envelope = base64UrlToBytes(b64Payload);
+  } catch {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  if (envelope.byteLength < 49 || envelope[0] !== RELAY_BUNDLE_VERSION_BYTE) {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  const dv = new DataView(envelope.buffer, envelope.byteOffset, envelope.byteLength);
+  const iters = dv.getUint32(1, false);
+  if (iters < RELAY_BUNDLE_MIN_ITERS || iters > RELAY_BUNDLE_MAX_ITERS) {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  const salt = envelope.slice(5, 21);
+  const iv = envelope.slice(21, 33);
+  const cipherAndTag = envelope.slice(33);
+  const aad = textEncoder.encode(POWER_WEBHOOK_ENC_AAD_STR);
+  const key = await deriveRelayBundleAesKey(cleanPass, salt, iters, ["decrypt"]);
+  let plainBuf: ArrayBuffer;
+  try {
+    plainBuf = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: aad.buffer.slice(
+          aad.byteOffset,
+          aad.byteOffset + aad.byteLength
+        ) as ArrayBuffer,
+        tagLength: 128,
+      },
+      key,
+      cipherAndTag.buffer.slice(
+        cipherAndTag.byteOffset,
+        cipherAndTag.byteOffset + cipherAndTag.byteLength
+      ) as ArrayBuffer
+    );
+  } catch {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+  try {
+    return textDecoder.decode(new Uint8Array(plainBuf));
+  } catch {
+    throw new Error("POWER_WEBHOOK_DECRYPT_FAILED");
+  }
+}
+
 export function upsertImportedRelayNodes(
   existing: SelfHostedRelayNode[],
   imported: SelfHostedRelayNode[]

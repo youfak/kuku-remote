@@ -21,6 +21,8 @@ flavor-controller = ["role-controller"]
 flavor-agent = ["role-agent"]
 # 3. Website Flagship All-in-One flavor (`com.kukuvm.remote.full`)
 flavor-full = ["role-controller", "role-agent"]
+# App-Store stable compliance channel (0 dynamic downloads, 0 OTA, static bundled lazy chunks)
+store-channel = ["kuku-remote-backend/store-channel", "kuku-remote/store-channel"]
 # 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
 #    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
 community-build = ["kuku-remote-backend/community-build"]

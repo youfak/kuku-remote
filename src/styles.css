@@ -284,6 +284,16 @@ select {
   background: var(--bg-canvas);
 }
 
+/* iOS WKWebView full-bleed: track exact WKWebView.bounds (100%) instead of 100dvh (~81pt inset shrink, fb_3f482f2a) or stale 100vh across programmatic rotation / suspend-resume (#111) */
+@supports (-webkit-touch-callout: none) {
+  html,
+  body,
+  #root,
+  .kr-shell {
+    height: 100%;
+  }
+}
+
 .kr-nav-rail {
   width: 204px;
   flex-shrink: 0;
@@ -590,7 +600,7 @@ select {
   padding: calc(max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) + 16px)
     16px
     calc(max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 16px);
-  z-index: 60;
+  z-index: 130;
   overflow-y: auto;
 }
 
@@ -660,6 +670,7 @@ select {
 :root[data-system-pip="1"] .kr-kuku-top-hud,
 :root[data-system-pip="1"] .kr-kuku-bottom-dock,
 :root[data-system-pip="1"] .kr-kuku-floating-ctl,
+:root[data-system-pip="1"] .kr-tkm-overlay-root,
 :root[data-system-pip="1"] .kr-kuku-sheet-backdrop,
 :root[data-system-pip="1"] .kr-mobile-header,
 :root[data-system-pip="1"] .kr-mobile-tabs,
@@ -849,7 +860,9 @@ select {
 }
 :where(.kr-shell.kr-is-mobile) .kr-mobile-tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   align-items: end;
   padding: 4px calc(6px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
     calc(6px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
@@ -950,7 +963,9 @@ select {
   }
   .kr-mobile-tabs {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     align-items: end;
     padding: 4px calc(6px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
       calc(6px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
@@ -1238,6 +1253,15 @@ canvas[data-crisp-webkit="1"] {
   }
 }
 
+/* iOS WKWebView immersive stage: pin to exact full-bleed WKWebView.bounds (100%) instead of stale 100lvh/100vw across rotation or resume (#111) */
+@supports (-webkit-touch-callout: none) {
+  .kr-shell.kr-is-mobile.kr-mobile-immersive-stage,
+  .kr-shell.kr-mobile-immersive-stage {
+    width: 100%;
+    height: 100%;
+  }
+}
+
 /* Viewport-independent JSX-only Mobile/iPad Stage HUD, Sheets, Keyboard Dock & Gesture Guide */
 .kr-kuku-hud-pill {
   pointer-events: auto;
@@ -1369,15 +1393,14 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-rail-reveal-tab {
     position: absolute;
-    right: 0;
+    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     top: 50%;
     transform: translateY(-50%);
     z-index: 23;
     width: 24px;
     height: 52px;
-    border-radius: 999px 0 0 999px;
+    border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-right: none;
     background: rgba(15, 19, 28, 0.78);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
@@ -1415,14 +1438,13 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-top-hud-reveal-tab {
     position: absolute;
-    left: 0;
+    left: var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
     transform: translateY(-50%);
     z-index: 23;
     width: 24px;
     height: 48px;
-    border-radius: 0 999px 999px 0;
+    border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-left: none;
     background: rgba(15, 19, 28, 0.76);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
@@ -1442,16 +1464,15 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-edge-display-switcher {
     position: absolute;
-    right: 0;
+    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     top: 42%;
     transform: translateY(-50%);
     z-index: 23;
     width: 26px;
     height: auto;
     min-height: 66px;
-    border-radius: 999px 0 0 999px;
+    border-radius: 999px;
     border: 1px solid rgba(56, 189, 248, 0.36);
-    border-right: none;
     background: rgba(15, 23, 42, 0.78);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
@@ -1498,7 +1519,7 @@ canvas[data-crisp-webkit="1"] {
     left: auto;
     top: 50%;
     bottom: auto;
-    right: 0;
+    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     width: 46px;
     min-height: 0;
     max-height: calc(100% - 16px - var(--kr-stage-safe-top, 0px) - var(--kr-stage-safe-bottom, 0px));
@@ -1509,9 +1530,8 @@ canvas[data-crisp-webkit="1"] {
     justify-content: safe center;
     gap: 4px;
     padding: 6px 4px;
-    border-radius: 16px 0 0 16px;
+    border-radius: 16px;
     border: 1px solid rgba(255, 255, 255, 0.14) !important;
-    border-right: none !important;
     background: rgba(15, 19, 28, 0.84) !important;
     backdrop-filter: blur(18px) !important;
     -webkit-backdrop-filter: blur(18px) !important;
@@ -1552,13 +1572,13 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-top-hud {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 6px);
-    left: 8px;
-    right: 54px;
+    left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 8px);
+    right: calc(var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))) + 54px);
   }
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-edge-display-switcher {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 8px);
-    right: 0;
+    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     transform: none;
     min-height: 54px;
     padding: 4px 0;
@@ -1605,8 +1625,8 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 .kr-kuku-top-hud,
   .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 .kr-kuku-top-hud {
-    left: 8px;
-    right: 54px;
+    left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 8px);
+    right: calc(var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))) + 54px);
   }
 
   .kr-kuku-bar-btn {
@@ -2348,7 +2368,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-edge-zones {
     position: absolute;
-    left: 0;
+    left: var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
     top: 50%;
     transform: translateY(-50%);
     z-index: 17;
@@ -2366,9 +2386,8 @@ canvas[data-crisp-webkit="1"] {
     width: 32px;
     height: 28px;
     padding: 0;
-    border-radius: 0 999px 999px 0;
+    border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-left: none;
     background: rgba(15, 19, 28, 0.56);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
@@ -2384,9 +2403,8 @@ canvas[data-crisp-webkit="1"] {
     width: 28px;
     height: 56px;
     padding: 0;
-    border-radius: 0 999px 999px 0;
+    border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-left: none;
     background: rgba(15, 19, 28, 0.56);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -2402,10 +2420,9 @@ canvas[data-crisp-webkit="1"] {
     pointer-events: auto;
     min-width: 44px;
     height: 36px;
-    padding: 0 8px 0 6px;
-    border-radius: 0 11px 11px 0;
+    padding: 0 8px;
+    border-radius: 11px;
     border: 1px dashed rgba(255, 255, 255, 0.24);
-    border-left: none;
     background: rgba(15, 19, 28, 0.56);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
@@ -2419,7 +2436,6 @@ canvas[data-crisp-webkit="1"] {
     background: rgba(99, 102, 241, 0.62);
     border-style: solid;
     border-color: rgba(103, 232, 249, 0.8);
-    border-left: none;
     color: #ffffff;
   }
 
@@ -2432,9 +2448,8 @@ canvas[data-crisp-webkit="1"] {
     height: 36px;
     min-width: 44px;
     font-size: 10.5px;
-    padding: 0 8px 0 6px;
-    border-radius: 0 11px 11px 0;
-    border-left: none;
+    padding: 0 8px;
+    border-radius: 11px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-wheel-strip {
     height: 92px;
@@ -6648,7 +6663,7 @@ canvas[data-crisp-webkit="1"] {
     left: auto;
     top: 50%;
     bottom: auto;
-    right: 0;
+    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     width: 46px;
     min-height: 0;
     max-height: calc(100% - 16px - var(--kr-stage-safe-top, 0px) - var(--kr-stage-safe-bottom, 0px));
@@ -6659,9 +6674,8 @@ canvas[data-crisp-webkit="1"] {
     justify-content: safe center;
     gap: 4px;
     padding: 6px 4px;
-    border-radius: 16px 0 0 16px;
+    border-radius: 16px;
     border: 1px solid rgba(255, 255, 255, 0.14) !important;
-    border-right: none !important;
     background: rgba(15, 19, 28, 0.84) !important;
     backdrop-filter: blur(18px) !important;
     -webkit-backdrop-filter: blur(18px) !important;
@@ -6701,7 +6715,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main .kr-kuku-edge-display-switcher {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 8px);
-    right: 0;
+    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     transform: none;
     min-height: 54px;
     padding: 4px 0;

@@ -1,17 +1,18 @@
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ArrowUpRight, Folder, FolderCog, List, Plus, Search } from "lucide-react";
+import { ArrowUpCircle, ArrowUpRight, Download, Folder, FolderCog, FolderOpen, List, Plus, Search, Upload } from "lucide-react";
 import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { copyTextSafe, remoteApi } from "../api/remote";
+import { copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { useCopiedFlag } from "../utils/useCopiedFlag";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
-  BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
-  FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
-  MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
-  SquareTerminal, Star, Trash2, Unplug, Upload, Video, Webhook,
+  BookOpen, Camera, Check, ChevronRight, CircleHelp, Copy, Ellipsis, Eye, EyeOff,
+  History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
+  MonitorUp, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
+  SquareTerminal, Star, Trash2, Unplug, Video, Webhook,
 } from "lucide-react";
 import { DevicePicture } from "./DevicePicture";
 import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
@@ -53,6 +54,9 @@ import {
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
 import { KukuLogo } from "./Icons";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
+import { usePluginActionContributions } from "../plugins/pluginActionContributions";
 import {
   formatCleanPeerAddr,
   isHostOnLan,
@@ -88,7 +92,7 @@ import {
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
-} from "./WirelessSecondDisplayModal";
+} from "../utils/secondDisplayEligibility";
 import {
   isTerminalOnlyConnected,
   isTransferOnlyConnected,
@@ -555,6 +559,8 @@ export interface BentoDeviceHomeViewProps {
     options?: { autoConnectIfOnline?: boolean }
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelogModal: () => void;
@@ -615,6 +621,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onOpenWirelessSecondDisplay,
     onOpenPortMapping,
     portMappingActiveCountByDevice,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     onSetDeviceRemark,
     onToggleDeviceFavorite,
     onOpenChangelogModal,
@@ -633,6 +641,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     effectiveSelfHostedRelayId = null,
     selectedOfficialNodeId = null,
   } = props;
+
+  const appLauncherEnabled = usePluginEnabled("kuku.app-launcher");
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   const routeDeviceId =
     selectedItem.kind === "connected"
@@ -1354,6 +1365,25 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       (wakeFeedback.localPacketsSent ?? 0) === 0
   );
   const sendDisabled = !selectedItem.online || Boolean(quickBusyLabel);
+  const { copiedKey: copiedAddrKey, markCopied: markAddrCopied } = useCopiedFlag(1800);
+  const [starPop, setStarPop] = useState(false);
+  const starPopTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (starPopTimerRef.current !== null) window.clearTimeout(starPopTimerRef.current);
+    };
+  }, []);
+
+  const copyAddrWithMorph = (addrKey: string, addrValue: string) => {
+    void copyTextSafe(addrValue).then(
+      (ok) => {
+        if (ok) markAddrCopied(addrKey);
+        onShowToast(ok ? t("desk.copied") : t("desk.copyFailed"));
+      },
+      () => onShowToast(t("desk.copyFailed"))
+    );
+  };
 
   return (
     <div className="ku-device ku-page">
@@ -1371,14 +1401,38 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
           <h2 className="truncate" title={selectedItem.displayTitle}>{selectedItem.displayTitle}</h2>
           <span role="status" className="ku-status">
-            <span className={unavailable ? "bg-muted-foreground/65" : "bg-emerald-600 dark:bg-emerald-400"} />
+            <span
+              className={
+                unavailable
+                  ? "bg-muted-foreground/65"
+                  : isDeviceConnected
+                  ? "ku-live-dot bg-emerald-600 dark:bg-emerald-400"
+                  : "bg-emerald-600 dark:bg-emerald-400"
+              }
+            />
             {status}{!selectedItem.online && offlineAgoText && " · " + offlineAgoText}
           </span>
         </div>
         <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon-sm" title={favoriteLabel} aria-label={favoriteLabel}
-            aria-pressed={selectedItem.favorite} onClick={() => onToggleDeviceFavorite(selectedItem.deviceId)}>
-            <Star fill={selectedItem.favorite?"currentColor":"none"} />
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className={`ku-star-btn${selectedItem.favorite ? " is-starred" : ""}${starPop ? " is-pop" : ""}`}
+            title={favoriteLabel}
+            aria-label={favoriteLabel}
+            aria-pressed={selectedItem.favorite}
+            onClick={() => {
+              setStarPop(false);
+              window.requestAnimationFrame(() => setStarPop(true));
+              if (starPopTimerRef.current !== null) window.clearTimeout(starPopTimerRef.current);
+              starPopTimerRef.current = window.setTimeout(() => {
+                starPopTimerRef.current = null;
+                setStarPop(false);
+              }, 420);
+              onToggleDeviceFavorite(selectedItem.deviceId);
+            }}
+          >
+            <Star fill={selectedItem.favorite ? "currentColor" : "none"} />
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -1543,7 +1597,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
         <div className="ku-device-actions">
           <Button
-            className="h-11 w-full"
+            className="ku-cta-primary h-11 w-full"
             size="lg"
             disabled={disabled}
             title={
@@ -1581,8 +1635,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 type="button"
                 className="shrink-0 text-primary hover:underline cursor-pointer"
                 onClick={() => {
-                  setDevicePreferredEndpoint(routeDeviceId, null);
-                  setPreferredEndpoint(null);
                   if (selectedItem.kind === "connected" && onReconnectWithEndpoint) {
                     onReconnectWithEndpoint(routeDeviceId, {
                       addr: null,
@@ -1590,6 +1642,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       persist: true,
                     });
                   } else {
+                    setDevicePreferredEndpoint(routeDeviceId, null);
+                    setPreferredEndpoint(null);
                     onShowToast(t("endpointSwitch.resetAutoToast"));
                   }
                 }}
@@ -1610,26 +1664,57 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {!isHeadless && <Button variant="ghost" disabled={unavailable || connecting} onClick={() => handleHeroEnter(true)}>
             <Eye />{t("desk.homeView")}<ChevronRight />
           </Button>}
-          <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
-            <FolderOpen />{t("proHome.toolbarTransfer")}<ChevronRight />
-          </Button>
-          {supportsTerminal && !isHeadless && <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
-            <SquareTerminal />{t("bento.toolOpenTerminal")}<ChevronRight />
-          </Button>}
-          {onOpenPortMapping && <Button variant="ghost" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
-            <Network />{t("portMapping.entryBtn")}
-            {morePorts > 0 && <Badge variant="secondary">{morePorts}</Badge>}
+          <Button
+            variant="ghost"
+            disabled={!selectedItem.online || Boolean(connecting)}
+            onClick={() => onOpenTransfer(selectedItem)}
+          >
+            <FolderOpen />
+            {t("proHome.toolbarTransfer")}
             <ChevronRight />
-          </Button>}
-          {isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
-            <PackagePlus />{t("proHome.toolInstallApk")}<ChevronRight />
-          </Button>}
-          {!isHeadless && <Button variant="ghost" aria-pressed={onWall} onClick={onToggleWallPin}>
-            <LayoutGrid />{onWall?t("desk.removeWall"):t("proHome.toolMultiScreen")}<ChevronRight />
-          </Button>}
+          </Button>
+          <PluginActionSlot
+            slot="device.action"
+            variant="bento-action"
+            ctx={{
+              t,
+              deviceId: selectedItem.deviceId,
+              deviceName: selectedItem.displayTitle,
+              online: selectedItem.online,
+              connected: selectedItem.kind === "connected",
+              connecting,
+              isHeadless,
+              isAndroidOrVm,
+              supportsTerminal,
+              apkInstalling,
+              onWall,
+              portMappingCount: morePorts,
+              folderMappingCount: folderMappingRuleCountByDevice?.[selectedItem.deviceId] ?? 0,
+              onOpenTransfer: () => onOpenTransfer(selectedItem),
+              onOpenTerminal: () => onOpenTerminal(selectedItem),
+              onOpenPortMapping: onOpenPortMapping
+                ? () => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })
+                : undefined,
+              onOpenFolderMapping: onOpenFolderMapping
+                ? () => onOpenFolderMapping(selectedItem.deviceId)
+                : undefined,
+              onInstallApk: onInstallApkQuick,
+              onToggleWallPin,
+            }}
+          />
+          <PluginSlotMount
+            slotId="device.action"
+            variant="device-action"
+            t={t}
+            platform={isWebControllerRuntime() ? "web" : "desktop"}
+            connected={selectedItem.online}
+            deviceId={selectedItem.deviceId}
+            hostId={selectedItem.kind === "connected" ? selectedItem.host.host_id : selectedItem.node.device_id}
+            hostOs={selectedItem.platformKind}
+          />
         </div>
       </Card>
-      {isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
+      {appLauncherEnabled && isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
         <h3 className="font-medium">{t("desk.moreApps")}</h3>
         <div className="flex flex-wrap gap-3">
           {loadingApps && <span role="status">{t("drawer.loadingApps")}</span>}
@@ -1642,7 +1727,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
       </>}
       <Tabs defaultValue="info" className="ku-device-tabs">
-        <TabsList variant="line" className="ku-tabbar">
+        <TabsList sliding className="ku-tabbar ku-segmented-tabbar">
           <TabsTrigger value="info">{t("bento.deviceInfoTitle")}</TabsTrigger>
           <TabsTrigger value="tools">{t("desk.tools")}</TabsTrigger>
           <TabsTrigger value="stats">{t("desk.readerStatus")}</TabsTrigger>
@@ -1661,6 +1746,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               {networkAddressEntries.length >= 2 ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {networkAddressEntries.map((entry) => {
+                    const entryKey = `${entry.kind}:${entry.addr}`;
+                    const isCopied = copiedAddrKey === entryKey;
                     const routeLabel =
                       entry.kind === "overlay"
                         ? "Overlay"
@@ -1675,24 +1762,24 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                         : "WAN";
                     return (
                       <Button
-                        key={`${entry.kind}:${entry.addr}`}
+                        key={entryKey}
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="h-6 px-2 text-xs font-normal gap-1.5"
+                        data-copied={isCopied ? "true" : undefined}
+                        className="ku-ip-chip h-6 px-2 text-xs font-normal gap-1.5"
                         title={t("bento.copyDeviceAddr")}
-                        onClick={() => {
-                          void copyTextSafe(entry.addr).then(
-                            (ok) => onShowToast(ok ? t("desk.copied") : t("desk.copyFailed")),
-                            () => onShowToast(t("desk.copyFailed"))
-                          );
-                        }}
+                        onClick={() => copyAddrWithMorph(entryKey, entry.addr)}
                       >
                         <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                           {routeLabel}
                         </span>
                         <span className="tabular-nums">{formatMaskedIpAddr(entry.addr)}</span>
-                        <Copy className="size-3 opacity-60" />
+                        {isCopied ? (
+                          <Check className="ku-copy-check size-3 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="size-3 opacity-60" />
+                        )}
                       </Button>
                     );
                   })}
@@ -1710,16 +1797,44 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   </Button>
                 </div>
               ) : (
-                <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
-                  aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
+                <div className="inline-flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-copied={copiedAddrKey === "single" ? "true" : undefined}
+                    className="ku-ip-chip h-6 px-2 text-xs font-normal gap-1.5"
+                    title={t("bento.copyDeviceAddr")}
+                    onClick={() => copyAddrWithMorph("single", rawIpAddr)}
+                  >
+                    <span className="tabular-nums">{displayIpAddr}</span>
+                    {copiedAddrKey === "single" ? (
+                      <Check className="ku-copy-check size-3 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="size-3 opacity-60" />
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6"
+                    title={t("bento.toggleIpMaskTitle")}
+                    aria-label={t("bento.toggleIpMaskTitle")}
+                    aria-pressed={maskIp}
+                    onClick={() => setMaskIp((v) => !v)}
+                  >
+                    {maskIp ? <Eye /> : <EyeOff />}
+                  </Button>
+                </div>
               )}
             </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
             {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
               {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}
-            <div>
+            <div className="ku-spec-route">
               <dt>{t("bento.routeModeLabel")}</dt>
               <dd>
-                <div className="inline-flex flex-wrap items-center gap-1">
+                <div className="ku-route-chips inline-flex flex-wrap items-center justify-end gap-1">
                   {(
                     [
                       { mode: "inherit" as DeviceRouteModeOverride, label: t("bento.routeModeInherit") },
@@ -1735,14 +1850,14 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       className="h-6 px-2 text-xs"
                       aria-pressed={routeModeOverride === opt.mode}
                       onClick={() => {
-                        setDeviceRouteModeOverride(routeDeviceId, opt.mode);
-                        setRouteModeOverride(opt.mode);
-                        if (opt.mode === "force_relay") {
-                          setPreferredEndpoint(null);
-                        }
                         if (selectedItem.kind === "connected" && onReconnectWithRouteMode) {
                           onReconnectWithRouteMode(routeDeviceId, opt.mode);
                         } else {
+                          setDeviceRouteModeOverride(routeDeviceId, opt.mode);
+                          setRouteModeOverride(opt.mode);
+                          if (opt.mode === "force_relay") {
+                            setPreferredEndpoint(null);
+                          }
                           onShowToast(
                             selectedItem.kind === "connected"
                               ? t("bento.routeModeSavedReconnectToast")
@@ -1782,20 +1897,20 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       : undefined
                   }
                   onSelect={(payload) => {
-                    if (payload.forceRelay) {
-                      setDeviceRouteModeOverride(routeDeviceId, "force_relay");
-                      setRouteModeOverride("force_relay");
-                      setPreferredEndpoint(null);
-                    } else {
-                      setDevicePreferredEndpoint(routeDeviceId, payload.addr);
-                      setPreferredEndpoint(payload.addr);
-                      if (routeModeOverride === "force_relay") {
-                        setRouteModeOverride("inherit");
-                      }
-                    }
                     if (selectedItem.kind === "connected" && onReconnectWithEndpoint) {
                       onReconnectWithEndpoint(routeDeviceId, { ...payload, persist: true });
                     } else {
+                      if (payload.forceRelay) {
+                        setDeviceRouteModeOverride(routeDeviceId, "force_relay");
+                        setRouteModeOverride("force_relay");
+                        setPreferredEndpoint(null);
+                      } else {
+                        setDevicePreferredEndpoint(routeDeviceId, payload.addr);
+                        setPreferredEndpoint(payload.addr);
+                        if (routeModeOverride === "force_relay") {
+                          setRouteModeOverride("inherit");
+                        }
+                      }
                       onShowToast(
                         payload.forceRelay
                           ? t("bento.routeModeSavedToast")
@@ -1814,12 +1929,64 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </TabsContent>
         <TabsContent value="tools">
           <div className="ku-tool-actions">
-            {isHeadless && <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
-              <SquareTerminal />{t("bento.toolOpenTerminal")}</Button>}
-            <Button variant="outline" disabled={sendDisabled} onClick={() => quickSendFileRef.current?.click()}>
-              <Upload />{t("bento.toolSendFile")}</Button>
-            <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
-              <Download />{t("bento.toolReceiveFile")}</Button>
+            {supportsSecondDisplay && onOpenWirelessSecondDisplay && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!selectedItem.online}
+                onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}
+              >
+                <MonitorUp className="size-3.5" />
+                {t("secondDisplay.shortBtn")}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={Boolean(sendDisabled)}
+              onClick={() => quickSendFileRef.current?.click()}
+            >
+              <Upload />
+              {t("bento.toolSendFile")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!selectedItem.online || Boolean(connecting)}
+              onClick={() => onOpenTransfer(selectedItem)}
+            >
+              <Download />
+              {t("bento.toolReceiveFile")}
+            </Button>
+            <PluginActionSlot
+              slot="device.tools_tab"
+              variant="bento-tool"
+              ctx={{
+                t,
+                deviceId: selectedItem.deviceId,
+                online: selectedItem.online,
+                connected: selectedItem.kind === "connected",
+                connecting,
+                isHeadless,
+                supportsSecondDisplay,
+                sendDisabled,
+                portMappingCount: morePorts,
+                folderMappingCount: folderMappingRuleCountByDevice?.[selectedItem.deviceId] ?? 0,
+                onOpenTerminal: () => onOpenTerminal(selectedItem),
+                onQuickSendFile: () => quickSendFileRef.current?.click(),
+                onOpenTransfer: () => onOpenTransfer(selectedItem),
+                onOpenSecondDisplay: onOpenWirelessSecondDisplay
+                  ? () => onOpenWirelessSecondDisplay(selectedItem.deviceId)
+                  : undefined,
+                onOpenPortMapping: onOpenPortMapping
+                  ? () => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })
+                  : undefined,
+                onOpenFolderMapping: onOpenFolderMapping
+                  ? () => onOpenFolderMapping(selectedItem.deviceId)
+                  : undefined,
+              }}
+            />
             {!isHeadless && <>
               <Button variant="outline" disabled={sendDisabled} onClick={() => void handleQuickScreenshot()}>
                 <Camera />{quickBusyLabel==="screenshot"?"…":t("bento.toolScreenshot")}</Button>
@@ -1827,10 +1994,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 onClick={() => onStartControlWithRecording ? onStartControlWithRecording(selectedItem,preferredMonitorTarget) : handleHeroEnter(false)}>
                 <Video />{t("bento.toolRecordScreen")}</Button>
             </>}
-            {supportsSecondDisplay && onOpenWirelessSecondDisplay && <Button variant="outline" disabled={!selectedItem.online}
-              onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}><MonitorUp />{t("secondDisplay.shortBtn")}</Button>}
-            {onOpenPortMapping && <Button variant="outline" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
-              <Network />{t("portMapping.entryBtn")}{morePorts>0 && <Badge variant="secondary">{morePorts}</Badge>}</Button>}
           </div>
           <Separator className="my-4" />
           <div className="ku-tool-actions">
@@ -1851,11 +2014,51 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   onClick={() => {if (selectedItem.kind==="connected") onControlTarget(selectedItem.host.host_id,selectedItem.target.id,"blackout_on");}}>
                   <MonitorOff />{t("bento.toolBlackout")}</Button>
               ) : null
-            ) : <>
-              <Button variant="destructive" disabled={sendDisabled} title={!supportsPowerControl && !isVm ? t("bento.powerUpgradeHostHint") : t("bento.toolReboot")} onClick={requestReboot}><RotateCcw />{t("bento.toolReboot")}</Button>
-              <Button variant="destructive" disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)} onClick={requestShutdown}>
-                <Power />{t("bento.toolShutdown")}</Button>
-            </>}
+            ) : (
+              <>
+                {(!isVm || emulatorSupportEnabled) && (
+                  <>
+                    <Button
+                      variant="destructive"
+                      disabled={Boolean(sendDisabled)}
+                      title={
+                        !supportsPowerControl && !isVm
+                          ? t("bento.powerUpgradeHostHint")
+                          : t("bento.toolReboot")
+                      }
+                      onClick={requestReboot}
+                    >
+                      <RotateCcw />
+                      {t("bento.toolReboot")}
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)}
+                      onClick={requestShutdown}
+                    >
+                      <Power />
+                      {t("bento.toolShutdown")}
+                    </Button>
+                  </>
+                )}
+                <PluginActionSlot
+                  slot="device.tools_tab.power"
+                  variant="bento-tool"
+                  ctx={{
+                    t,
+                    deviceId: selectedItem.deviceId,
+                    online: selectedItem.online,
+                    isVm,
+                    supportsPowerControl,
+                    emulatorSupportEnabled,
+                    sendDisabled,
+                    shutdownDisabled: (!selectedItem.online && !isVm) || Boolean(quickBusyLabel),
+                    onRequestReboot: requestReboot,
+                    onRequestShutdown: requestShutdown,
+                  }}
+                />
+              </>
+            )}
           </div>
         </TabsContent>
         <TabsContent value="stats">
@@ -1967,10 +2170,13 @@ export function WorkbenchDeviceManagerView({
   onOpenTransfer,
   onOpenAddModal,
   onOpenGroupModal,
+  onOpenBatchOta,
   onToggleFavorite,
   onSetRemark,
   onOpenPortMapping,
   portMappingActiveCountByDevice,
+  onOpenFolderMapping,
+  folderMappingRuleCountByDevice,
   canDeleteDevice,
   onRequestDeleteDevice,
   onWakeDevice,
@@ -1991,6 +2197,7 @@ export function WorkbenchDeviceManagerView({
   onOpenTransfer: (item: WorkbenchDeviceItem) => void;
   onOpenAddModal: () => void;
   onOpenGroupModal: () => void;
+  onOpenBatchOta?: () => void;
   onToggleFavorite: (deviceId: string) => void;
   onSetRemark: (deviceId: string, currentRemark: string, rawTitle: string) => void;
   onOpenPortMapping?: (
@@ -1998,6 +2205,8 @@ export function WorkbenchDeviceManagerView({
     options?: { autoConnectIfOnline?: boolean }
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
   onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
   onWakeDevice?: (item: WorkbenchDeviceItem) => void;
@@ -2252,23 +2461,35 @@ export function WorkbenchDeviceManagerView({
               <FolderCog />{t("desk.groups")}
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem disabled={!item.online || item.kind === "bookmark"} onSelect={()=>onOpenTransfer(item)}>
-            <FolderOpen />{t("proHome.toolbarTransfer")}</DropdownMenuItem>
-          {onOpenPortMapping && Boolean(item.deviceId) && (
-            <DropdownMenuItem
-              onSelect={() =>
-                onOpenPortMapping(item.deviceId, { autoConnectIfOnline: true })
-              }
-            >
-              <Network />
-              <span className="flex-1 truncate">{t("portMapping.entryBtn")}</span>
-              {(portMappingActiveCountByDevice?.[item.deviceId] ?? 0) > 0 && (
-                <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
-                  {portMappingActiveCountByDevice?.[item.deviceId]}
-                </Badge>
-              )}
-            </DropdownMenuItem>
-          )}
+          <DropdownMenuItem
+            disabled={!item.online || item.kind === "bookmark"}
+            onSelect={() => onOpenTransfer(item)}
+          >
+            <FolderOpen />
+            <span className="flex-1 truncate">{t("proHome.toolbarTransfer")}</span>
+          </DropdownMenuItem>
+          <PluginActionSlot
+            slot="device.row.menu"
+            variant="bento-dropdown"
+            ctx={{
+              t,
+              deviceId: item.deviceId,
+              online: item.online,
+              isBookmark: item.kind === "bookmark",
+              portMappingCount: portMappingActiveCountByDevice?.[item.deviceId] ?? 0,
+              folderMappingCount: folderMappingRuleCountByDevice?.[item.deviceId] ?? 0,
+              onOpenTransfer: () => onOpenTransfer(item),
+              onOpenPortMapping: onOpenPortMapping
+                ? () =>
+                    onOpenPortMapping(item.deviceId, {
+                      autoConnectIfOnline: true,
+                    })
+                : undefined,
+              onOpenFolderMapping: onOpenFolderMapping
+                ? () => onOpenFolderMapping(item.deviceId)
+                : undefined,
+            }}
+          />
           {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(item)) && <>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={()=>onRequestDeleteDevice(item)}>
@@ -2316,6 +2537,9 @@ export function WorkbenchDeviceManagerView({
             onChange={e=>setSearchQuery(e.target.value)} />
         </div>
         <Button variant="outline" onClick={onOpenGroupModal}><FolderCog />{t("desk.groups")}</Button>
+        {onOpenBatchOta && (
+          <Button variant="outline" onClick={onOpenBatchOta}><ArrowUpCircle />{t("batchOta.entryBtn")}</Button>
+        )}
         <Button onClick={onOpenAddModal}><Plus />{t("mobile.addDeviceBtn")}</Button>
         <Separator orientation="vertical" className="mx-1 data-vertical:h-6" />
         <ToggleGroup type="single" variant="outline" spacing={0} aria-label={t("desk.viewMode")} value={layout}
@@ -2325,7 +2549,7 @@ export function WorkbenchDeviceManagerView({
         </ToggleGroup>
       </div>
       <Tabs value={effectiveFilter} onValueChange={setFilter}>
-        <TabsList className="ku-tabbar" variant="line" aria-label={t("bento.navDeviceMgr")}>
+        <TabsList sliding className="ku-tabbar" variant="line" aria-label={t("bento.navDeviceMgr")}>
           {filters.map(([key,label,n]) => <TabsTrigger key={key} value={key}>{label}
             <span className="ml-0.5 text-xs font-normal tabular-nums text-muted-foreground">{n}</span>
           </TabsTrigger>)}
@@ -2448,6 +2672,9 @@ export function WorkbenchDeviceManagerView({
   );
 }
 
+import { isStorePluginChannel, usePluginEnabled } from "../plugins/pluginRegistry";
+import { useEmulatorSupportEnabled } from "../plugins/emulatorProviders";
+
 export function WorkbenchToolboxView({
   t,
   selectedItem,
@@ -2458,8 +2685,11 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay,
   onInstallApk,
   onOpenSettings,
+  onOpenPlugins,
   onOpenPortMapping,
   portMappingTotalActiveCount = 0,
+  onOpenFolderMapping,
+  folderMappingRuleCountByDevice,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   selectedItem: ActiveWorkbenchDeviceItem | null;
@@ -2470,80 +2700,224 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay: () => void;
   onInstallApk: () => void;
   onOpenSettings: () => void;
+  onOpenPlugins?: () => void;
   onOpenPortMapping?: (
     deviceId?: string,
     options?: { autoConnectIfOnline?: boolean }
   ) => void;
   portMappingTotalActiveCount?: number;
   portMappingActiveCountByDevice?: Record<string, number>;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
 }) {
+  const isStoreChannel = isStorePluginChannel();
   const apkReady = selectedItem?.kind === "connected"
     && (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm");
-  const groups = [
-    {
-      label: t("desk.deviceTools"),
-      target: selectedItem?.displayTitle,
-      tools: [
-        { id: "transfer", title: t("proHome.toolFileTransfer"), desc: t("desk.sendFile"),
-          icon: FolderOpen, onClick: onOpenTransfer, disabled: false },
-        { id: "terminal", title: t("terminal.toolRemoteTerminal"),
-          desc: selectedItem?.online ? t("desk.terminalIntro") : t("desk.needOnline"),
-          icon: SquareTerminal, onClick: onOpenTerminal, disabled: !selectedItem?.online },
-        { id: "apk", title: t("proHome.toolInstallApk"), desc: apkReady ? t("desk.apkIntro") : t("desk.apkSupport"),
-          icon: PackagePlus, onClick: onInstallApk, disabled: !apkReady },
-      ],
-    },
-    {
-      label: t("desk.displayTools"),
-      tools: [
-        { id: "wall", title: t("proHome.toolbarWall"), desc: t("desk.viewWall"),
-          icon: LayoutGrid, onClick: onOpenWall, disabled: false },
-        { id: "second-display", title: t("secondDisplay.title"),
-          desc: hasSecondDisplay ? t("desk.viewSecond") : t("desk.needScreen"),
-          icon: MonitorUp, onClick: onOpenSecondDisplay, disabled: !hasSecondDisplay },
-      ],
-    },
-    {
-      label: t("desk.moreTools"),
-      tools: [
-        { id: "security", title: t("desk.securityTools"), desc: t("desk.manageAccess"),
-          icon: ShieldCheck, onClick: onOpenSettings, disabled: false },
-        { id: "ports", title: t("portMapping.entryBtn"), desc: t("desk.mapPorts"),
-          icon: Network, onClick: () => onOpenPortMapping?.(selectedItem?.deviceId, { autoConnectIfOnline: Boolean(selectedItem?.deviceId) }), disabled: false },
-      ],
-    },
-  ];
+  const totalFolderRules = useMemo(
+    () =>
+      Object.values(folderMappingRuleCountByDevice ?? {}).reduce(
+        (acc, n) => acc + (Number.isFinite(n) ? n : 0),
+        0
+      ),
+    [folderMappingRuleCountByDevice]
+  );
+  const toolboxCtx = useMemo(
+    () => ({
+      t,
+      deviceId: selectedItem?.deviceId ?? null,
+      deviceName: selectedItem?.displayTitle ?? null,
+      online: Boolean(selectedItem?.online),
+      connected: selectedItem?.kind === "connected",
+      apkReady,
+      hasSecondDisplay,
+      portMappingTotalCount: portMappingTotalActiveCount,
+      folderMappingCount: selectedItem?.deviceId
+        ? folderMappingRuleCountByDevice?.[selectedItem.deviceId] ?? totalFolderRules
+        : totalFolderRules,
+      onOpenTransfer,
+      onInstallApk,
+      onOpenTerminal,
+      onOpenSecondDisplay,
+      onOpenPortMapping: onOpenPortMapping
+        ? () =>
+            onOpenPortMapping(selectedItem?.deviceId, {
+              autoConnectIfOnline: Boolean(selectedItem?.deviceId),
+            })
+        : undefined,
+      onOpenFolderMapping: onOpenFolderMapping
+        ? () => onOpenFolderMapping(selectedItem?.deviceId)
+        : undefined,
+      onOpenWorkspaceSection: (section: "apps" | "transfer" | "wall") => {
+        if (section === "wall") onOpenWall();
+        else if (section === "transfer") onOpenTransfer();
+      },
+    }),
+    [
+      t,
+      selectedItem,
+      apkReady,
+      hasSecondDisplay,
+      portMappingTotalActiveCount,
+      folderMappingRuleCountByDevice,
+      totalFolderRules,
+      onOpenTransfer,
+      onInstallApk,
+      onOpenTerminal,
+      onOpenSecondDisplay,
+      onOpenPortMapping,
+      onOpenFolderMapping,
+      onOpenWall,
+    ]
+  );
+  const deviceActions = usePluginActionContributions("nav.workspace.toolbox", toolboxCtx, {
+    group: "device",
+  });
+  const displayActions = usePluginActionContributions("nav.workspace.toolbox", toolboxCtx, {
+    group: "display",
+  });
+  const moreActions = usePluginActionContributions("nav.workspace.toolbox", toolboxCtx, {
+    group: "more",
+  });
 
   return (
     <section className="ku-page ku-toolbox">
-      {groups.map(group => (
-        <section key={group.label}>
+      <section>
+        <header className="mb-2 flex items-center justify-between gap-3">
+          <h3 className="shrink-0 text-sm font-semibold">{t("desk.deviceTools")}</h3>
+          {selectedItem?.displayTitle && (
+            <span className="truncate text-[13px] text-muted-foreground">
+              {t("desk.onDevice", { device: selectedItem.displayTitle })}
+            </span>
+          )}
+        </header>
+        <ItemGroup className="gap-0 rounded-xl border">
+          <Item role="listitem" className="ku-tool" data-tool="transfer">
+            <ItemMedia className="ku-tool-icon">
+              <FolderOpen className="size-[19px]" />
+            </ItemMedia>
+            <ItemContent>
+              <ItemTitle>{t("proHome.toolFileTransfer")}</ItemTitle>
+              <ItemDescription id="ku-tool-transfer" className="text-[13px]">
+                {t("desk.sendFile")}
+              </ItemDescription>
+            </ItemContent>
+            <ItemActions>
+              <ChevronRight className="size-4 text-muted-foreground" />
+            </ItemActions>
+            <Button
+              type="button"
+              variant="ghost"
+              className="absolute inset-0 size-full hover:bg-transparent"
+              aria-label={t("proHome.toolFileTransfer")}
+              aria-describedby="ku-tool-transfer"
+              onClick={onOpenTransfer}
+            />
+          </Item>
+          {deviceActions.length > 0 && (
+            <PluginActionSlot
+              slot="nav.workspace.toolbox"
+              variant="toolbox-items"
+              group="device"
+              ctx={toolboxCtx}
+            />
+          )}
+        </ItemGroup>
+      </section>
+      {(Boolean(onOpenSecondDisplay) || displayActions.length > 0) && (
+        <section>
           <header className="mb-2 flex items-center justify-between gap-3">
-            <h3 className="shrink-0 text-sm font-semibold">{group.label}</h3>
-            {group.target && <span className="truncate text-[13px] text-muted-foreground">
-              {t("desk.onDevice", {device:group.target})}
-            </span>}
+            <h3 className="shrink-0 text-sm font-semibold">{t("desk.displayTools")}</h3>
           </header>
           <ItemGroup className="gap-0 rounded-xl border">
-            {group.tools.map(({id, title, desc, icon: Icon, onClick, disabled}) => (
-              <Item key={id} role="listitem" className="ku-tool" data-tool={id}>
-                <ItemMedia className="ku-tool-icon"><Icon className="size-[19px]" /></ItemMedia>
+            {onOpenSecondDisplay && (
+              <Item
+                role="listitem"
+                className={`ku-tool${!toolboxCtx.hasSecondDisplay ? " opacity-60" : ""}`}
+                data-tool="second-display"
+              >
+                <ItemMedia className="ku-tool-icon">
+                  <MonitorUp className="size-[19px]" />
+                </ItemMedia>
                 <ItemContent>
-                  <ItemTitle>{title}</ItemTitle>
-                  <ItemDescription id={"ku-tool-" + id} className="text-[13px]">{desc}</ItemDescription>
+                  <ItemTitle>{t("secondDisplay.title")}</ItemTitle>
+                  <ItemDescription id="ku-tool-second-display" className="text-[13px]">
+                    {toolboxCtx.hasSecondDisplay ? t("desk.viewSecond") : t("desk.needScreen")}
+                  </ItemDescription>
                 </ItemContent>
                 <ItemActions>
-                  {id === "ports" && portMappingTotalActiveCount > 0 &&
-                    <Badge variant="secondary">{t("desk.activeMaps", {count: portMappingTotalActiveCount})}</Badge>}
-                  {!disabled && <ChevronRight className="size-4 text-muted-foreground" />}
+                  <ChevronRight className="size-4 text-muted-foreground" />
                 </ItemActions>
-                <Button type="button" variant="ghost" className="absolute inset-0 size-full hover:bg-transparent"
-                  aria-label={title} aria-describedby={"ku-tool-" + id} disabled={disabled} onClick={onClick} />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={!toolboxCtx.hasSecondDisplay}
+                  className="absolute inset-0 size-full hover:bg-transparent"
+                  aria-label={t("secondDisplay.title")}
+                  aria-describedby="ku-tool-second-display"
+                  onClick={onOpenSecondDisplay}
+                />
               </Item>
-            ))}
+            )}
+            {displayActions.length > 0 && (
+              <PluginActionSlot
+                slot="nav.workspace.toolbox"
+                variant="toolbox-items"
+                group="display"
+                ctx={toolboxCtx}
+              />
+            )}
           </ItemGroup>
         </section>
-      ))}
+      )}
+      <section>
+        <header className="mb-2 flex items-center justify-between gap-3">
+          <h3 className="shrink-0 text-sm font-semibold">{t("desk.moreTools")}</h3>
+        </header>
+        <ItemGroup className="gap-0 rounded-xl border">
+          <Item role="listitem" className="ku-tool" data-tool="security">
+            <ItemMedia className="ku-tool-icon"><ShieldCheck className="size-[19px]" /></ItemMedia>
+            <ItemContent>
+              <ItemTitle>{t("desk.securityTools")}</ItemTitle>
+              <ItemDescription id="ku-tool-security" className="text-[13px]">{t("desk.manageAccess")}</ItemDescription>
+            </ItemContent>
+            <ItemActions><ChevronRight className="size-4 text-muted-foreground" /></ItemActions>
+            <Button type="button" variant="ghost" className="absolute inset-0 size-full hover:bg-transparent"
+              aria-label={t("desk.securityTools")} aria-describedby="ku-tool-security" onClick={onOpenSettings} />
+          </Item>
+          {moreActions.length > 0 && (
+            <PluginActionSlot
+              slot="nav.workspace.toolbox"
+              variant="toolbox-items"
+              group="more"
+              ctx={toolboxCtx}
+            />
+          )}
+          {onOpenPlugins && (
+            <Item role="listitem" className="ku-tool" data-tool="plugins">
+              <ItemMedia className="ku-tool-icon"><LayoutGrid className="size-[19px]" /></ItemMedia>
+              <ItemContent>
+                <ItemTitle>{isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}</ItemTitle>
+                <ItemDescription id="ku-tool-plugins" className="text-[13px]">
+                  {isStoreChannel ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite")}
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions><ChevronRight className="size-4 text-muted-foreground" /></ItemActions>
+              <Button type="button" variant="ghost" className="absolute inset-0 size-full hover:bg-transparent"
+                aria-label={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                aria-describedby="ku-tool-plugins" onClick={onOpenPlugins} />
+            </Item>
+          )}
+        </ItemGroup>
+      </section>
+      <PluginSlotMount
+        slotId="nav.workspace"
+        variant="toolbox"
+        t={t}
+        platform={isWebControllerRuntime() ? "web" : "desktop"}
+        connected={Boolean(selectedItem?.online)}
+        deviceId={selectedItem?.deviceId ?? null}
+        hostOs={selectedItem?.platformKind ?? null}
+      />
     </section>
   );
 }

@@ -233,6 +233,45 @@ impl PortMappingCoordinator {
         }
     }
 
+    /// Evicts stale runtime failure entries, old rate samples, aged emit throttle entries,
+    /// and bounds `probe_cache` so 7×24h uptime never accumulates unbounded map growth.
+    pub fn sweep_stale_caches(&self) {
+        let now = Instant::now();
+        let active_rule_ids: Option<HashSet<String>> = self
+            .store
+            .read()
+            .ok()
+            .map(|g| g.rules.iter().map(|r| r.rule_id.clone()).collect());
+
+        if let Ok(mut failures) = self.runtime_failures.lock() {
+            if let Some(ref ids) = active_rule_ids {
+                failures.retain(|k, _| ids.contains(k));
+            }
+            if failures.len() > 512 {
+                failures.clear();
+            }
+        }
+
+        if let Ok(mut samples) = self.rate_samples.lock() {
+            samples.retain(|_, s| now.saturating_duration_since(s.last_at) < Duration::from_secs(300));
+            if samples.len() > 512 {
+                samples.clear();
+            }
+        }
+
+        if let Ok(mut probes) = self.probe_cache.lock()
+            && probes.len() > 256
+        {
+            probes.clear();
+        }
+
+        if let Ok(mut throttle) = self.emit_throttle.lock() {
+            throttle
+                .last_emit_at
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+        }
+    }
+
     pub fn upsert_rule(&self, input: PortMappingUpsertInput) -> Result<PortMappingRule, String> {
         let mut normalized = normalize_and_validate_input(input)?;
         let now_ms = now_epoch_ms();
@@ -2220,7 +2259,10 @@ mod tests {
         .expect("controller should connect to test host");
 
         let coord = PortMappingCoordinator::load(&dir);
-        let p_manual = PortMappingCoordinator::pick_free_local_port(Some("127.0.0.1"), None).unwrap();
+        let base_pref = 34_100 + ((uuid::Uuid::new_v4().as_u128() as u16) % 10_000);
+        let p_manual =
+            PortMappingCoordinator::pick_free_local_port(Some("127.0.0.1"), Some(base_pref))
+                .unwrap();
         let mut r_manual_in = tcp_input(host_id, "Manual Only", p_manual);
         r_manual_in.auto_start = false;
         let r_manual = coord.upsert_rule(r_manual_in).unwrap();
@@ -2288,5 +2330,55 @@ mod tests {
         cli.disconnect();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn port_mapping_rules_json_persists_tcp_and_socks5_and_recovers_from_corruption() {
+        let dir = temp_dir("persist-roundtrip");
+        let rules_path = dir.join(RULES_FILE_NAME);
+        fs::write(&rules_path, b"{broken-json").unwrap();
+
+        // Corrupt port_mapping_rules.json falls back cleanly to an empty store.
+        let coord = PortMappingCoordinator::load(&dir);
+        assert!(coord.list_device_ids_with_rules().is_empty());
+
+        let tcp_rule = coord
+            .upsert_rule(tcp_input("dev-alpha", "SSH Tunnel", 22022))
+            .unwrap();
+        let socks_rule = coord
+            .upsert_rule(PortMappingUpsertInput {
+                rule_id: None,
+                device_id: "dev-alpha".to_owned(),
+                name: "SOCKS5 Proxy".to_owned(),
+                mode: PortMappingMode::Socks5,
+                bind_ip: "127.0.0.1".to_owned(),
+                local_port: 10808,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 1080,
+                enabled: true,
+                auto_start: true,
+                max_streams: Some(32),
+                preset_tag: Some("socks5".to_owned()),
+            })
+            .unwrap();
+
+        assert!(rules_path.is_file());
+        let raw = fs::read_to_string(&rules_path).unwrap();
+        assert!(raw.contains(r#""mode": "tcp""#));
+        assert!(raw.contains(r#""mode": "socks5""#));
+
+        // Reloading from disk preserves both rules and tombstones on deletion.
+        let reloaded = PortMappingCoordinator::load(&dir);
+        assert_eq!(reloaded.list_device_ids_with_rules(), vec!["dev-alpha".to_owned()]);
+        reloaded.delete_rule(&tcp_rule.rule_id).unwrap();
+
+        let reloaded2 = PortMappingCoordinator::load(&dir);
+        let snap = reloaded2.export_sync_snapshot();
+        assert_eq!(snap.rules.len(), 1);
+        assert_eq!(snap.rules[0].rule_id, socks_rule.rule_id);
+        assert_eq!(snap.rules[0].mode, PortMappingMode::Socks5);
+        assert!(snap.deleted_ids.contains_key(&tcp_rule.rule_id));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

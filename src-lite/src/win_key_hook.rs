@@ -24,7 +24,24 @@ pub(crate) const MOD_RWIN: u8 = 0x80;
 #[cfg(any(target_os = "windows", test))]
 const LLKHF_EXTENDED: u32 = 0x01;
 #[cfg(any(target_os = "windows", test))]
+const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
+#[cfg(any(target_os = "windows", test))]
+const LLKHF_INJECTED: u32 = 0x10;
+#[cfg(any(target_os = "windows", test))]
 const LLKHF_ALTDOWN: u32 = 0x20;
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn is_self_injected_kuku_key(flags: u32, extra_info: usize) -> bool {
+    (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+        && extra_info == kuku_remote_backend::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn should_prefer_null_hmod_on_retry(zero_delta_streak: u32) -> bool {
+    zero_delta_streak % 2 == 1
+}
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,15 +177,45 @@ impl LiteWinKeyFilter {
         was
     }
 
+    /// Reconciles unswallowed modifier VKs against `GetAsyncKeyState` so missed key-ups while
+    /// unfocused (e.g. pressing `Win+D` on the local desktop or interacting with UAC) never leave
+    /// `held_vks` poisoned and cause subsequent remote chords to pass through locally.
+    pub fn sync_unswallowed_os_modifiers(&mut self, os_mods: u8) {
+        const MAP: [(u32, u8); 8] = [
+            (0xA2, MOD_LCTRL),
+            (0xA3, MOD_RCTRL),
+            (0xA0, MOD_LSHIFT),
+            (0xA1, MOD_RSHIFT),
+            (0xA4, MOD_LALT),
+            (0xA5, MOD_RALT),
+            (0x5B, MOD_LWIN),
+            (0x5C, MOD_RWIN),
+        ];
+        for (vk, bit) in MAP {
+            let idx = vk as usize;
+            if Self::is_set(&self.swallowed_vks, idx) {
+                continue;
+            }
+            if (os_mods & bit) != 0 {
+                Self::set(&mut self.held_vks, idx);
+                self.phys_mods |= bit;
+            } else {
+                Self::clear(&mut self.held_vks, idx);
+                self.phys_mods &= !bit;
+            }
+        }
+    }
+
     pub fn process_key(
         &mut self,
         vk_code: u32,
         scan_code: u32,
         flags: u32,
+        extra_info: usize,
         is_down: bool,
         stage_focused: bool,
     ) -> (bool, Option<HookHidEvent>) {
-        if vk_code == 0 || vk_code >= 256 {
+        if is_self_injected_kuku_key(flags, extra_info) || vk_code == 0 || vk_code >= 256 {
             return (false, None);
         }
         let canon_vk = canonical_win_vk(vk_code, scan_code, flags);
@@ -277,8 +324,9 @@ impl LiteWinKeyFilter {
 mod imp {
     use super::*;
     use kuku_remote::KrpRemoteClient;
+    use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -288,7 +336,10 @@ mod imp {
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
-    const LLKHF_INJECTED: u32 = 0x10;
+    const WM_APP_SYNC_ARM: u32 = 0x8001;
+    const WM_APP_REFRESH_HOOK: u32 = 0x8002;
+    const PM_NOREMOVE: u32 = 0x0000;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
     #[repr(C)]
     struct KbdLlHookStruct {
@@ -303,6 +354,27 @@ mod imp {
     struct Point {
         x: i32,
         y: i32,
+    }
+
+    #[repr(C)]
+    struct RectW {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct GuiThreadInfo {
+        cb_size: u32,
+        flags: u32,
+        hwnd_active: *mut c_void,
+        hwnd_focus: *mut c_void,
+        hwnd_capture: *mut c_void,
+        hwnd_menu_owner: *mut c_void,
+        hwnd_move_size: *mut c_void,
+        hwnd_caret: *mut c_void,
+        rc_caret: RectW,
     }
 
     #[repr(C)]
@@ -331,11 +403,27 @@ mod imp {
         fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
         fn GetForegroundWindow() -> *mut c_void;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn GetGUIThreadInfo(id_thread: u32, lpgui: *mut GuiThreadInfo) -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
         fn GetMessageW(
             lp_msg: *mut Msg,
             hwnd: *mut c_void,
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
+        ) -> i32;
+        fn PostThreadMessageW(
+            id_thread: u32,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
         ) -> i32;
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
@@ -343,21 +431,40 @@ mod imp {
 
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
+        fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
     }
 
-    struct HookDispatchItem {
-        client: Option<Arc<KrpRemoteClient>>,
-        event: HookHidEvent,
+    enum HookDispatchItem {
+        Key {
+            client: Option<Arc<KrpRemoteClient>>,
+            event: HookHidEvent,
+        },
+        Diag {
+            level: kuku_proto::DiagLevel,
+            message: String,
+        },
+    }
+
+    thread_local! {
+        static THREAD_LOCAL_FILTER: RefCell<LiteWinKeyFilter> =
+            RefCell::new(LiteWinKeyFilter::default());
     }
 
     static HOOK_ARMED: AtomicBool = AtomicBool::new(false);
     static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
-    static HOOK_LAST_FAIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static HOOK_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+    static WATCHDOG_LAST_CB_COUNT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static WATCHDOG_LAST_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+    static WATCHDOG_ZERO_STREAK: AtomicU32 = AtomicU32::new(0);
     static HOOK_START_INSTANT: OnceLock<std::time::Instant> = OnceLock::new();
-    static FILTER: OnceLock<Mutex<LiteWinKeyFilter>> = OnceLock::new();
     static EVENT_TX: OnceLock<SyncSender<HookDispatchItem>> = OnceLock::new();
     static ACTIVE_CLIENT: OnceLock<Mutex<Option<Arc<KrpRemoteClient>>>> = OnceLock::new();
+    static DRAIN_CLIENT: OnceLock<Mutex<Option<Arc<KrpRemoteClient>>>> = OnceLock::new();
 
     fn monotonic_ms() -> u64 {
         HOOK_START_INSTANT
@@ -373,18 +480,25 @@ mod imp {
                 .name("kuku-lite-keyhook-dispatch".into())
                 .spawn(move || {
                     while let Ok(item) = rx.recv() {
-                        let cli = item.client.or_else(|| {
-                            ACTIVE_CLIENT
-                                .get()
-                                .and_then(|l| l.lock().ok())
-                                .and_then(|g| g.clone())
-                        });
-                        if let Some(client) = cli {
-                            let _ = client.send_hid_key_with_modifiers(
-                                item.event.hid_usage,
-                                item.event.pressed,
-                                item.event.modifiers,
-                            );
+                        match item {
+                            HookDispatchItem::Key { client, event } => {
+                                let cli = client.or_else(|| {
+                                    ACTIVE_CLIENT
+                                        .get()
+                                        .and_then(|l| l.lock().ok())
+                                        .and_then(|g| g.clone())
+                                });
+                                if let Some(c) = cli {
+                                    let _ = c.send_hid_key_with_modifiers(
+                                        event.hid_usage,
+                                        event.pressed,
+                                        event.modifiers,
+                                    );
+                                }
+                            }
+                            HookDispatchItem::Diag { level, message } => {
+                                kuku_proto::record_diag(level, "lite.keyhook", &message);
+                            }
                         }
                     }
                 });
@@ -392,9 +506,60 @@ mod imp {
         })
     }
 
+    fn post_diag(level: kuku_proto::DiagLevel, message: String) {
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.try_send(HookDispatchItem::Diag { level, message });
+        }
+    }
+
+    fn query_async_os_modifiers() -> u8 {
+        const CHECKS: [(i32, u8); 8] = [
+            (0xA2, MOD_LCTRL),
+            (0xA3, MOD_RCTRL),
+            (0xA0, MOD_LSHIFT),
+            (0xA1, MOD_RSHIFT),
+            (0xA4, MOD_LALT),
+            (0xA5, MOD_RALT),
+            (0x5B, MOD_LWIN),
+            (0x5C, MOD_RWIN),
+        ];
+        let mut mods = 0u8;
+        for (vk, bit) in CHECKS {
+            if (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0 {
+                mods |= bit;
+            }
+        }
+        mods
+    }
+
     fn is_own_window_foreground() -> bool {
-        let fg = unsafe { GetForegroundWindow() };
+        let mut fg = unsafe { GetForegroundWindow() };
         if fg.is_null() {
+            let mut gui = GuiThreadInfo {
+                cb_size: std::mem::size_of::<GuiThreadInfo>() as u32,
+                flags: 0,
+                hwnd_active: std::ptr::null_mut(),
+                hwnd_focus: std::ptr::null_mut(),
+                hwnd_capture: std::ptr::null_mut(),
+                hwnd_menu_owner: std::ptr::null_mut(),
+                hwnd_move_size: std::ptr::null_mut(),
+                hwnd_caret: std::ptr::null_mut(),
+                rc_caret: RectW {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+            };
+            if unsafe { GetGUIThreadInfo(0, &mut gui) } != 0 {
+                fg = if !gui.hwnd_active.is_null() {
+                    gui.hwnd_active
+                } else {
+                    gui.hwnd_focus
+                };
+            }
+        }
+        if fg.is_null() || unsafe { IsIconic(fg) } != 0 {
             return false;
         }
         let mut pid: u32 = 0;
@@ -404,7 +569,7 @@ mod imp {
 
     fn send_event_now(evt: HookHidEvent) {
         if let Some(tx) = EVENT_TX.get() {
-            let _ = tx.try_send(HookDispatchItem {
+            let _ = tx.try_send(HookDispatchItem::Key {
                 client: None,
                 event: evt,
             });
@@ -420,65 +585,186 @@ mod imp {
             let is_down = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
             let is_up = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
             if is_down || is_up {
+                HOOK_CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
                 let info = unsafe { &*(l_param as *const KbdLlHookStruct) };
-                if (info.flags & LLKHF_INJECTED) == 0 {
-                    let focused = HOOK_ARMED.load(Ordering::Acquire) && is_own_window_foreground();
-                    if let Some(lock) = FILTER.get()
-                        && let Ok(mut filter) = lock.try_lock()
-                    {
-                        let (swallow, emit) = filter.process_key(
-                            info.vk_code,
-                            info.scan_code,
-                            info.flags,
-                            is_down,
-                            focused,
-                        );
-                        if let Some(evt) = emit {
-                            send_event_now(evt);
-                        }
-                        if swallow {
-                            return 1;
-                        }
+                let focused = HOOK_ARMED.load(Ordering::Acquire) && is_own_window_foreground();
+                if focused {
+                    WATCHDOG_ZERO_STREAK.store(0, Ordering::Release);
+                    WATCHDOG_LAST_CB_COUNT.store(u64::MAX, Ordering::Release);
+                }
+                let (swallow, emit) = THREAD_LOCAL_FILTER.with(|cell| {
+                    let Ok(mut filter) = cell.try_borrow_mut() else {
+                        return (false, None);
+                    };
+                    if focused {
+                        filter.sync_unswallowed_os_modifiers(query_async_os_modifiers());
                     }
+                    filter.process_key(
+                        info.vk_code,
+                        info.scan_code,
+                        info.flags,
+                        info.dw_extra_info,
+                        is_down,
+                        focused,
+                    )
+                });
+                if let Some(evt) = emit {
+                    send_event_now(evt);
+                }
+                if swallow {
+                    return 1;
                 }
             }
         }
         unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) }
     }
 
-    fn ensure_hook_started() {
-        let now_ms = monotonic_ms().max(1);
-        let last_fail = HOOK_LAST_FAIL_MS.load(Ordering::Acquire);
-        if last_fail > 0 && now_ms.saturating_sub(last_fail) < 5_000 {
-            return;
+    fn install_hook_handle() -> *mut c_void {
+        let prefer_null =
+            should_prefer_null_hmod_on_retry(WATCHDOG_ZERO_STREAK.load(Ordering::Acquire));
+        let (mut hhk, mut hmod_mode) = if prefer_null {
+            (
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, std::ptr::null_mut(), 0) },
+                "null",
+            )
+        } else {
+            let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
+            (
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hmod, 0) },
+                "exe_module",
+            )
+        };
+        if hhk.is_null() {
+            if prefer_null {
+                let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
+                let fallback =
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hmod, 0) };
+                if !fallback.is_null() {
+                    hhk = fallback;
+                    hmod_mode = "exe_module";
+                }
+            } else {
+                let fallback = unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, std::ptr::null_mut(), 0)
+                };
+                if !fallback.is_null() {
+                    hhk = fallback;
+                    hmod_mode = "null";
+                }
+            }
         }
+        if hhk.is_null() {
+            let err = unsafe { GetLastError() };
+            post_diag(
+                kuku_proto::DiagLevel::Warn,
+                format!("WH_KEYBOARD_LL install failed err={err}"),
+            );
+        } else {
+            post_diag(
+                kuku_proto::DiagLevel::Info,
+                format!("WH_KEYBOARD_LL installed hmod={hmod_mode}"),
+            );
+        }
+        hhk
+    }
+
+    fn drain_thread_local_releases_to(cli: &Arc<KrpRemoteClient>) {
+        let releases = THREAD_LOCAL_FILTER.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut f| f.drain_swallowed_releases())
+                .unwrap_or_default()
+        });
+        let tx = EVENT_TX.get();
+        for evt in releases {
+            if let Some(sender) = tx
+                && sender
+                    .try_send(HookDispatchItem::Key {
+                        client: Some(Arc::clone(cli)),
+                        event: evt,
+                    })
+                    .is_ok()
+            {
+                continue;
+            }
+            let _ = cli.send_hid_key_with_modifiers(evt.hid_usage, false, evt.modifiers);
+        }
+    }
+
+    fn sync_thread_hook_state(hhk: &mut *mut c_void, reason: &str) {
+        if HOOK_ARMED.load(Ordering::Acquire) {
+            if let Some(prev_cli) = DRAIN_CLIENT
+                .get()
+                .and_then(|l| l.lock().ok())
+                .and_then(|mut g| g.take())
+            {
+                drain_thread_local_releases_to(&prev_cli);
+            }
+            if !hhk.is_null() && reason == "refresh" {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(*hhk);
+                }
+                *hhk = std::ptr::null_mut();
+            }
+            if hhk.is_null() {
+                THREAD_LOCAL_FILTER.with(|cell| {
+                    if let Ok(mut f) = cell.try_borrow_mut() {
+                        f.sync_unswallowed_os_modifiers(query_async_os_modifiers());
+                    }
+                });
+                *hhk = install_hook_handle();
+            }
+        } else {
+            if let Some(cli) = DRAIN_CLIENT
+                .get()
+                .and_then(|l| l.lock().ok())
+                .and_then(|mut g| g.take())
+                .or_else(|| {
+                    ACTIVE_CLIENT
+                        .get()
+                        .and_then(|l| l.lock().ok())
+                        .and_then(|g| g.clone())
+                })
+            {
+                drain_thread_local_releases_to(&cli);
+            }
+            if !hhk.is_null() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(*hhk);
+                }
+                *hhk = std::ptr::null_mut();
+                post_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "WH_KEYBOARD_LL unhooked while idle".to_owned(),
+                );
+            }
+        }
+    }
+
+    fn post_hook_thread_msg(msg: u32) {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, msg, 0, 0);
+            }
+        }
+    }
+
+    fn ensure_hook_thread_started() {
+        let _ = ACTIVE_CLIENT.get_or_init(|| Mutex::new(None));
+        let _ = DRAIN_CLIENT.get_or_init(|| Mutex::new(None));
+        let _ = get_or_spawn_event_tx();
         if HOOK_STARTED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return;
         }
-        let _ = FILTER.get_or_init(|| Mutex::new(LiteWinKeyFilter::default()));
-        let _ = ACTIVE_CLIENT.get_or_init(|| Mutex::new(None));
-        let _ = get_or_spawn_event_tx();
-
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("kuku-lite-keyhook".into())
             .spawn(|| {
-                let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
-                let mut hhk =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hmod, 0) };
-                if hhk.is_null() {
-                    hhk = unsafe {
-                        SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, std::ptr::null_mut(), 0)
-                    };
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
-                if hhk.is_null() {
-                    HOOK_LAST_FAIL_MS.store(monotonic_ms().max(1), Ordering::Release);
-                    HOOK_STARTED.store(false, Ordering::Release);
-                    return;
-                }
-                HOOK_LAST_FAIL_MS.store(0, Ordering::Release);
                 let mut msg = Msg {
                     hwnd: std::ptr::null_mut(),
                     message: 0,
@@ -487,43 +773,46 @@ mod imp {
                     time: 0,
                     pt: Point { x: 0, y: 0 },
                 };
+                // Prime the Win32 message queue before publishing HOOK_THREAD_ID so
+                // PostThreadMessageW never fails with ERROR_INVALID_THREAD_ID.
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                }
+                HOOK_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+
+                let mut hhk: *mut c_void = std::ptr::null_mut();
+                sync_thread_hook_state(&mut hhk, "startup");
+
                 while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-                    unsafe {
-                        let _ = TranslateMessage(&msg);
-                        let _ = DispatchMessageW(&msg);
+                    match msg.message {
+                        WM_APP_SYNC_ARM => sync_thread_hook_state(&mut hhk, "sync"),
+                        WM_APP_REFRESH_HOOK => sync_thread_hook_state(&mut hhk, "refresh"),
+                        _ => unsafe {
+                            let _ = TranslateMessage(&msg);
+                            let _ = DispatchMessageW(&msg);
+                        },
                     }
                 }
-                unsafe {
-                    let _ = UnhookWindowsHookEx(hhk);
+                if !hhk.is_null() {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hhk);
+                    }
                 }
+                HOOK_THREAD_ID.store(0, Ordering::Release);
                 HOOK_STARTED.store(false, Ordering::Release);
             });
-    }
-
-    fn drain_swallowed_releases_to(cli: &Arc<KrpRemoteClient>) {
-        let releases = FILTER
-            .get()
-            .and_then(|l| l.lock().ok())
-            .map(|mut f| f.drain_swallowed_releases())
-            .unwrap_or_default();
-        let tx = EVENT_TX.get();
-        for evt in releases {
-            let item = HookDispatchItem {
-                client: Some(Arc::clone(cli)),
-                event: evt,
-            };
-            if let Some(sender) = tx
-                && sender.try_send(item).is_ok()
-            {
-                continue;
-            }
-            let _ = cli.send_hid_key_with_modifiers(evt.hid_usage, false, evt.modifiers);
+        if spawned.is_err() {
+            HOOK_STARTED.store(false, Ordering::Release);
+            post_diag(
+                kuku_proto::DiagLevel::Warn,
+                "kuku-lite-keyhook thread spawn failed".to_owned(),
+            );
         }
     }
 
     pub fn update_capture_state(armed: bool, client: Option<Arc<KrpRemoteClient>>) {
         if armed {
-            ensure_hook_started();
+            let mut changed = !HOOK_ARMED.load(Ordering::Acquire);
             let prev_client = if let Some(lock) = ACTIVE_CLIENT.get()
                 && let Ok(mut g) = lock.lock()
             {
@@ -533,34 +822,89 @@ mod imp {
                     _ => false,
                 };
                 if !same {
+                    changed = true;
                     std::mem::replace(&mut *g, client)
                 } else {
                     None
                 }
             } else {
-                None
+                changed = true;
+                let lock = ACTIVE_CLIENT.get_or_init(|| Mutex::new(None));
+                if let Ok(mut g) = lock.lock() {
+                    std::mem::replace(&mut *g, client)
+                } else {
+                    None
+                }
             };
-            if let Some(cli) = prev_client {
-                drain_swallowed_releases_to(&cli);
+            if let Some(prev) = prev_client
+                && let Ok(mut g) = DRAIN_CLIENT.get_or_init(|| Mutex::new(None)).lock()
+            {
+                *g = Some(prev);
             }
             HOOK_ARMED.store(true, Ordering::Release);
+            ensure_hook_thread_started();
+            if changed {
+                post_hook_thread_msg(WM_APP_SYNC_ARM);
+            }
         } else {
             let was_armed = HOOK_ARMED.swap(false, Ordering::AcqRel);
             let prev_client = ACTIVE_CLIENT
                 .get()
                 .and_then(|l| l.lock().ok())
                 .and_then(|mut g| g.take());
-            if was_armed
-                && let Some(cli) = prev_client
-            {
-                drain_swallowed_releases_to(&cli);
+            if was_armed {
+                if let Some(cli) = prev_client
+                    && let Ok(mut g) = DRAIN_CLIENT.get_or_init(|| Mutex::new(None)).lock()
+                {
+                    *g = Some(cli);
+                }
+                post_hook_thread_msg(WM_APP_SYNC_ARM);
             }
         }
+    }
+
+    pub fn request_hook_refresh() {
+        if !HOOK_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        ensure_hook_thread_started();
+        post_hook_thread_msg(WM_APP_REFRESH_HOOK);
+    }
+
+    pub fn notify_stage_key_activity() {
+        if !HOOK_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
+        let prev_cb = WATCHDOG_LAST_CB_COUNT.swap(cb_count, Ordering::AcqRel);
+        if prev_cb == u64::MAX || prev_cb != cb_count {
+            return;
+        }
+        let now_ms = monotonic_ms().max(1);
+        let streak = WATCHDOG_ZERO_STREAK.load(Ordering::Acquire);
+        let backoff_ms = match streak {
+            0 => 1_000,
+            1 => 2_000,
+            2 => 4_000,
+            _ => 8_000,
+        };
+        let last_refresh = WATCHDOG_LAST_REFRESH_MS.load(Ordering::Acquire);
+        if last_refresh > 0 && now_ms.saturating_sub(last_refresh) < backoff_ms {
+            return;
+        }
+        WATCHDOG_LAST_REFRESH_MS.store(now_ms, Ordering::Release);
+        let next_streak = streak.saturating_add(1);
+        WATCHDOG_ZERO_STREAK.store(next_streak, Ordering::Release);
+        post_diag(
+            kuku_proto::DiagLevel::Warn,
+            format!("WH_KEYBOARD_LL watchdog re-seat cb_count={cb_count} streak={next_streak}"),
+        );
+        post_hook_thread_msg(WM_APP_REFRESH_HOOK);
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::update_capture_state;
+pub use imp::{notify_stage_key_activity, request_hook_refresh, update_capture_state};
 
 #[cfg(not(target_os = "windows"))]
 pub fn update_capture_state(
@@ -568,6 +912,12 @@ pub fn update_capture_state(
     _client: Option<std::sync::Arc<kuku_remote::KrpRemoteClient>>,
 ) {
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_hook_refresh() {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn notify_stage_key_activity() {}
 
 #[cfg(test)]
 mod tests {
@@ -578,7 +928,7 @@ mod tests {
         let mut f = LiteWinKeyFilter::default();
 
         // AltLeft down
-        let (sw, ev) = f.process_key(0xA4, 0x38, 0, true, true);
+        let (sw, ev) = f.process_key(0xA4, 0x38, 0, 0, true, true);
         assert!(sw);
         assert_eq!(
             ev,
@@ -590,7 +940,7 @@ mod tests {
         );
 
         // First Tab down/up while Alt held
-        let (sw, ev) = f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, true, true);
+        let (sw, ev) = f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, true);
         assert!(sw);
         assert_eq!(
             ev,
@@ -600,7 +950,7 @@ mod tests {
                 modifiers: MOD_LALT
             })
         );
-        let (sw, ev) = f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, false, true);
+        let (sw, ev) = f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, false, true);
         assert!(sw);
         assert_eq!(
             ev,
@@ -612,10 +962,10 @@ mod tests {
         );
 
         // Alt+Shift+Tab while Alt still held
-        let (sw, ev) = f.process_key(0xA0, 0x2A, LLKHF_ALTDOWN, true, true);
+        let (sw, ev) = f.process_key(0xA0, 0x2A, LLKHF_ALTDOWN, 0, true, true);
         assert!(sw);
         assert_eq!(ev.unwrap().modifiers, MOD_LALT | MOD_LSHIFT);
-        let (sw, ev) = f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, true, true);
+        let (sw, ev) = f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, true);
         assert!(sw);
         assert_eq!(ev.unwrap().modifiers, MOD_LALT | MOD_LSHIFT);
 
@@ -630,15 +980,15 @@ mod tests {
         let mut f = LiteWinKeyFilter::default();
 
         // Pre-held Alt before stage focus -> do not hijack Alt or steal its release.
-        assert_eq!(f.process_key(0xA4, 0x38, 0, true, false), (false, None));
-        assert_eq!(f.process_key(0xA4, 0x38, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0xA4, 0x38, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, false), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, false, true), (false, None));
 
         // Win+D while focused -> both swallowed & forwarded.
-        let (sw, ev) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, true, true);
+        let (sw, ev) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true);
         assert!(sw);
         assert_eq!(ev.unwrap().hid_usage, 0xE3);
-        let (sw, ev) = f.process_key(0x44, 0x20, 0, true, true);
+        let (sw, ev) = f.process_key(0x44, 0x20, 0, 0, true, true);
         assert!(sw);
         assert_eq!(
             ev,
@@ -648,5 +998,66 @@ mod tests {
                 modifiers: MOD_LWIN
             })
         );
+    }
+
+    #[test]
+    fn stale_win_cleared_by_os_modifier_sync_allows_win_d() {
+        let mut f = LiteWinKeyFilter::default();
+
+        // Simulate pressing Win while unfocused (e.g. local desktop Win+D) and missing key-up.
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, false),
+            (false, None)
+        );
+        // Before reconciliation, a repeat Win down while focused would stay passed through.
+        // Reconciling with GetAsyncKeyState reporting no modifiers held clears stale held_vks.
+        f.sync_unswallowed_os_modifiers(0);
+
+        let (sw, ev) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true);
+        assert!(sw);
+        assert_eq!(ev.unwrap().hid_usage, 0xE3);
+        let (sw, ev) = f.process_key(0x44, 0x20, 0, 0, true, true);
+        assert!(sw);
+        assert_eq!(
+            ev,
+            Some(HookHidEvent {
+                hid_usage: 0x07,
+                pressed: true,
+                modifiers: MOD_LWIN
+            })
+        );
+    }
+
+    #[test]
+    fn injected_filter_skips_only_kuku_self_injected_and_retry_alternates() {
+        let mut f = LiteWinKeyFilter::default();
+        let self_tag = kuku_remote_backend::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+
+        // KuKu's own SendInput injection is passed through.
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED | LLKHF_INJECTED, self_tag, true, true),
+            (false, None)
+        );
+
+        // Third-party/OEM remapper injected Win+D is still swallowed and forwarded.
+        let (sw, ev) =
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED | LLKHF_INJECTED, 0x1234, true, true);
+        assert!(sw);
+        assert_eq!(ev.unwrap().hid_usage, 0xE3);
+        let (sw, ev) = f.process_key(0x44, 0x20, LLKHF_INJECTED, 0x1234, true, true);
+        assert!(sw);
+        assert_eq!(
+            ev,
+            Some(HookHidEvent {
+                hid_usage: 0x07,
+                pressed: true,
+                modifiers: MOD_LWIN
+            })
+        );
+
+        assert!(!should_prefer_null_hmod_on_retry(0));
+        assert!(should_prefer_null_hmod_on_retry(1));
+        assert!(!should_prefer_null_hmod_on_retry(2));
+        assert!(should_prefer_null_hmod_on_retry(3));
     }
 }

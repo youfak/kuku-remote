@@ -71,7 +71,8 @@ pub const MCP_SESSION_INSTRUCTIONS: &str = "\
 6. Zero Secrets in Tool Arguments: NEVER ask the user to type passwords, PINs, or API tokens into chat or tool parameters. Call `kuku_open_panel` so the user completes authentication inside the trusted KuKu Remote UI.\n\
 7. Respect Human Takeover: If any call returns `PAUSED_BY_HUMAN`, stop operating immediately, explain what you were doing, and wait for the human user to resume in the KuKu Remote UI (no model tool can unpause).\n\
 8. Background Long Tasks: For builds, servers, or interactive AI CLIs (`claude`, `codex`, `gemini`), use persistent `kuku_term_open` + `kuku_term_write` + `kuku_term_read` (`incremental=true`) instead of huge `timeout_ms` values.\n\
-9. Small Bounded Sequences: Keep `kuku_action_sequence` to 1..=8 deterministic steps and re-observe screen state after navigation or dialog transitions.";
+9. Small Bounded Sequences: Keep `kuku_action_sequence` to 1..=8 deterministic steps and re-observe screen state after navigation or dialog transitions.\n\
+10. SSH / Console Terminal Typing: Inside GUI SSH/console terminals (Xshell, PuTTY, MobaXterm, SecureCRT, bash, vim) where `Ctrl+V` inserts literal `^V` (`quoted-insert`) or `KEYEVENTF_UNICODE` can be mishandled, prefer `kuku_paste_text(shortcut=\"shift_insert\")` / `kuku_paste_text(shortcut=\"ctrl_shift_v\")` for multi-line or CJK text, or `kuku_keyboard_type(method=\"hid\")` for pure ASCII commands.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2218,8 +2219,8 @@ impl McpAdapterEngine {
                         "host_id": client.host_id,
                         "host_name": client.current_host_name(),
                         "host_platform": client.host_platform,
-                        "transport_kind": client.transport_kind,
-                        "rtt_ms": client.handshake_rtt_ms,
+                        "transport_kind": client.active_transport_kind(),
+                        "rtt_ms": client.live_rtt_ms(),
                         "host_identity_pubkey_hex": client.host_identity_pubkey_hex,
                         "mode": triad.mode,
                         "mode_lease_remaining_ms": rem_ms,
@@ -3776,16 +3777,102 @@ impl McpAdapterEngine {
                                 false,
                             ));
                         }
-                        let prev_ack_seq = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
-                        let inject_start = Instant::now();
-                        client
-                            .send_text_commit(text)
-                            .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
-                        let (delivery_state, _) =
-                            await_optional_input_ack(&client, prev_ack_seq, inject_start).await?;
+                        client.ensure_input_target_bound(Some(&target.id));
+                        let chunks = chunk_str_by_chars(text, 256);
+                        let mut delivery_state = IdemDeliveryState::Delivered;
+                        for chunk in chunks {
+                            let prev_ack_seq =
+                                client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                            let inject_start = Instant::now();
+                            let min_wait_ms =
+                                (100u64.saturating_add((chunk.chars().count() as u64).saturating_mul(6)))
+                                    .clamp(100, 2_500);
+                            client
+                                .send_text_commit(chunk)
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            let (chunk_state, _) = await_optional_input_ack_with_floor(
+                                &client,
+                                prev_ack_seq,
+                                inject_start,
+                                min_wait_ms,
+                            )
+                            .await?;
+                            delivery_state = chunk_state;
+                        }
                         let mut resp = json!({
                             "ok": true,
                             "method": "unicode",
+                            "chars_typed": text.chars().count(),
+                            "confirmation": delivery_state,
+                        });
+                        let _ = self
+                            .apply_optional_post_observation(
+                                args,
+                                &client,
+                                &target,
+                                base_snap.as_ref(),
+                                &mut resp,
+                            )
+                            .await?;
+                        Ok((resp, delivery_state))
+                    }
+                    "hid" => {
+                        if text.len() > MAX_MCP_TEXT_INPUT_BYTES {
+                            return Err(McpStructuredError::new(
+                                "MESSAGE_TOO_LARGE",
+                                format!(
+                                    "text input exceeds {} KiB cap",
+                                    MAX_MCP_TEXT_INPUT_BYTES / 1024
+                                ),
+                                false,
+                                false,
+                            ));
+                        }
+                        let mut keystrokes: Vec<(u16, u8)> = Vec::with_capacity(text.len());
+                        let mut chars = text.chars().peekable();
+                        while let Some(ch) = chars.next() {
+                            if ch == '\r' && chars.peek() == Some(&'\n') {
+                                let _ = chars.next();
+                            }
+                            let Some(pair) = ascii_char_to_usb_hid(ch) else {
+                                return Err(McpStructuredError::new(
+                                    "INVALID_ARGUMENT",
+                                    format!(
+                                        "method='hid' supports printable ASCII and Enter/Tab/Backspace only (got U+{:04X}); use kuku_paste_text with shortcut='shift_insert' for SSH/console terminals or shortcut='auto' for desktop apps",
+                                        ch as u32
+                                    ),
+                                    false,
+                                    false,
+                                ));
+                            };
+                            keystrokes.push(pair);
+                        }
+                        client.ensure_input_target_bound(Some(&target.id));
+                        let mut delivery_state = IdemDeliveryState::Delivered;
+                        let last_idx = keystrokes.len().saturating_sub(1);
+                        for (idx, (usage, mods)) in keystrokes.iter().copied().enumerate() {
+                            let prev_ack_seq = if idx == last_idx {
+                                client.latest_input_ack().map(|(s, _)| s).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let inject_start = Instant::now();
+                            send_hid_chord_packets(&client, mods, usage)?;
+                            if idx == last_idx {
+                                let (final_state, _) = await_optional_input_ack(
+                                    &client,
+                                    prev_ack_seq,
+                                    inject_start,
+                                )
+                                .await?;
+                                delivery_state = final_state;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        }
+                        let mut resp = json!({
+                            "ok": true,
+                            "method": "hid",
                             "chars_typed": text.chars().count(),
                             "confirmation": delivery_state,
                         });
@@ -3834,7 +3921,7 @@ impl McpAdapterEngine {
                     other => Err(McpStructuredError::new(
                         "INVALID_ARGUMENT",
                         format!(
-                            "method must be 'unicode', 'clipboard_ctrl_v', 'clipboard_shift_insert', or 'clipboard_ctrl_shift_v', got '{other}'"
+                            "method must be 'unicode', 'hid', 'clipboard_ctrl_v', 'clipboard_shift_insert', or 'clipboard_ctrl_shift_v', got '{other}'"
                         ),
                         false,
                         false,
@@ -4168,6 +4255,7 @@ impl McpAdapterEngine {
                                 }
                                 "type" => {
                                     let txt = step.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                    client.ensure_input_target_bound(Some(&target.id));
                                     client.send_text_commit(txt).map_err(|e| {
                                         McpStructuredError::from_backend_err(&e, true)
                                     })?;
@@ -4926,6 +5014,7 @@ impl McpAdapterEngine {
                                 .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        client.ensure_input_target_bound(Some(&target.id));
                         client
                             .send_text_commit(input_text)
                             .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
@@ -6302,7 +6391,17 @@ async fn await_optional_input_ack(
     prev_seq: u64,
     started: Instant,
 ) -> Result<(IdemDeliveryState, u64), McpStructuredError> {
-    let wait_ms = (u64::from(client.handshake_rtt_ms).saturating_mul(2) + 80).clamp(100, 750);
+    await_optional_input_ack_with_floor(client, prev_seq, started, 100).await
+}
+
+async fn await_optional_input_ack_with_floor(
+    client: &Arc<KrpRemoteClient>,
+    prev_seq: u64,
+    started: Instant,
+    min_wait_ms: u64,
+) -> Result<(IdemDeliveryState, u64), McpStructuredError> {
+    let base_wait_ms = (u64::from(client.handshake_rtt_ms).saturating_mul(2) + 80).clamp(100, 750);
+    let wait_ms = base_wait_ms.max(min_wait_ms.min(2_500));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     while tokio::time::Instant::now() < deadline {
         if let Some((seq, pkt)) = client.latest_input_ack()
@@ -6495,6 +6594,75 @@ pub fn split_remote_dest_dir_and_filename(
         // Bare filename `"hello.txt"` -> `dest_dir = None` (uses remote host default home/shared dir, NEVER `"/"`!)
         Ok((None, trimmed.to_owned()))
     }
+}
+
+fn chunk_str_by_chars(text: &str, max_chars: usize) -> Vec<&str> {
+    if text.is_empty() || max_chars == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (idx, _) in text.char_indices() {
+        if count == max_chars {
+            chunks.push(&text[start..idx]);
+            start = idx;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
+fn ascii_char_to_usb_hid(ch: char) -> Option<(u16, u8)> {
+    let shift = kuku_proto::HID_MOD_LSHIFT;
+    let pair = match ch {
+        '\r' | '\n' => (0x28, 0),
+        '\t' => (0x2B, 0),
+        '\x08' | '\x7f' => (0x2A, 0),
+        ' ' => (0x2C, 0),
+        'a'..='z' => (0x04 + u16::from(ch as u8 - b'a'), 0),
+        'A'..='Z' => (0x04 + u16::from(ch.to_ascii_lowercase() as u8 - b'a'), shift),
+        '1'..='9' => (0x1E + u16::from(ch as u8 - b'1'), 0),
+        '0' => (0x27, 0),
+        '!' => (0x1E, shift),
+        '@' => (0x1F, shift),
+        '#' => (0x20, shift),
+        '$' => (0x21, shift),
+        '%' => (0x22, shift),
+        '^' => (0x23, shift),
+        '&' => (0x24, shift),
+        '*' => (0x25, shift),
+        '(' => (0x26, shift),
+        ')' => (0x27, shift),
+        '-' => (0x2D, 0),
+        '_' => (0x2D, shift),
+        '=' => (0x2E, 0),
+        '+' => (0x2E, shift),
+        '[' => (0x2F, 0),
+        '{' => (0x2F, shift),
+        ']' => (0x30, 0),
+        '}' => (0x30, shift),
+        '\\' => (0x31, 0),
+        '|' => (0x31, shift),
+        ';' => (0x33, 0),
+        ':' => (0x33, shift),
+        '\'' => (0x34, 0),
+        '"' => (0x34, shift),
+        '`' => (0x35, 0),
+        '~' => (0x35, shift),
+        ',' => (0x36, 0),
+        '<' => (0x36, shift),
+        '.' => (0x37, 0),
+        '>' => (0x37, shift),
+        '/' => (0x38, 0),
+        '?' => (0x38, shift),
+        _ => return None,
+    };
+    Some(pair)
 }
 
 fn send_hid_chord_packets(
@@ -7594,7 +7762,7 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "kuku_keyboard_type",
-            "Types Unicode text into the focused GUI window via direct Unicode commit (default) or clipboard paste fallback.",
+            "Types Unicode text into the focused GUI window via direct Unicode commit (default), raw USB HID keystrokes ('hid', ASCII + Enter/Tab/Backspace — best for VM/X11/SSH consoles), or clipboard paste fallback ('clipboard_shift_insert' / 'clipboard_ctrl_shift_v' recommended for SSH terminals where Ctrl+V is quoted-insert).",
             false,
             true,
             true,
@@ -7602,7 +7770,7 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                 "host_id": { "type": "string" },
                 "target_id": { "type": "string" },
                 "text": { "type": "string" },
-                "method": { "type": "string", "enum": ["unicode", "clipboard_ctrl_v", "clipboard_shift_insert", "clipboard_ctrl_shift_v"] },
+                "method": { "type": "string", "enum": ["unicode", "hid", "clipboard_ctrl_v", "clipboard_shift_insert", "clipboard_ctrl_shift_v"] },
                 "snapshot_token": { "type": "string" },
                 "baseline_snapshot_token": { "type": "string" },
                 "observe_after_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
@@ -7613,7 +7781,7 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "kuku_paste_text",
-            "Pastes multi-line, code, or CJK text reliably via remote system clipboard + paste shortcut with configurable sync_delay_ms (solves nested RDP rdpclip.exe races), line_ending normalization, optional clipboard restoration, and optional Enter submit.",
+            "Pastes multi-line, code, or CJK text reliably via remote system clipboard + paste shortcut with configurable sync_delay_ms (solves nested RDP rdpclip.exe races), line_ending normalization, optional clipboard restoration, and optional Enter submit. For SSH/console terminals (Xshell, PuTTY, MobaXterm, bash, vim), pass shortcut='shift_insert' or 'ctrl_shift_v' (Ctrl+V inserts literal ^V).",
             false,
             true,
             true,
@@ -8912,6 +9080,27 @@ mod tests {
             "hid_fallback:ctrl+m"
         );
 
+        // kuku_keyboard_type method='hid' dispatches ASCII + Enter cleanly and rejects CJK before IPC
+        let hid_ok = call(
+            18031,
+            "kuku_keyboard_type",
+            json!({"host_id":"mcp-e2e-host","text":"ls -la\r\n","method":"hid"}),
+        )
+        .await;
+        assert_eq!(hid_ok["result"]["isError"], false, "hid type failed: {hid_ok}");
+        assert_eq!(hid_ok["result"]["structuredContent"]["method"], "hid");
+        assert_eq!(hid_ok["result"]["structuredContent"]["chars_typed"], 8);
+
+        let hid_cjk = call(
+            18032,
+            "kuku_keyboard_type",
+            json!({"host_id":"mcp-e2e-host","text":"你好","method":"hid"}),
+        )
+        .await;
+        assert_eq!(hid_cjk["result"]["isError"], true);
+        assert_eq!(hid_cjk["result"]["structuredContent"]["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(hid_cjk["result"]["structuredContent"]["error"]["dirty"], false);
+
         // kuku_capture_displays must NOT dump raw png_base64 into JSON!
         let disp = call(1804, "kuku_capture_displays", json!({"host_id":"mcp-e2e-host"})).await;
         assert_eq!(disp["result"]["isError"], false);
@@ -9504,5 +9693,46 @@ mod tests {
         );
         assert_eq!(resolve_ui_tree_coord_dims(0, 1080, (3840, 2160)), (3840, 1080));
         assert_eq!(resolve_ui_tree_coord_dims(0, 0, (0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn ascii_hid_mapping_chunking_and_tool_schema_cover_text_input_paths() {
+        // Every printable ASCII char (0x20..=0x7E) plus Enter/Tab/Backspace maps to a valid HID usage
+        for byte in 0x20u8..=0x7Eu8 {
+            let ch = byte as char;
+            let mapped = ascii_char_to_usb_hid(ch);
+            assert!(mapped.is_some(), "missing HID mapping for {ch:?} (0x{byte:02X})");
+            let (usage, mods) = mapped.unwrap();
+            assert!(usage > 0);
+            if ch.is_ascii_uppercase() {
+                assert_eq!(mods, kuku_proto::HID_MOD_LSHIFT);
+            }
+        }
+        assert_eq!(ascii_char_to_usb_hid('\n'), Some((0x28, 0)));
+        assert_eq!(ascii_char_to_usb_hid('\r'), Some((0x28, 0)));
+        assert_eq!(ascii_char_to_usb_hid('\t'), Some((0x2B, 0)));
+        assert_eq!(ascii_char_to_usb_hid('\x08'), Some((0x2A, 0)));
+        assert_eq!(ascii_char_to_usb_hid('中'), None);
+        assert_eq!(ascii_char_to_usb_hid('😀'), None);
+
+        // Chunking never splits multi-byte UTF-8 CJK/emoji chars
+        let mixed = "a中b😀cdef";
+        let parts = chunk_str_by_chars(mixed, 3);
+        assert_eq!(parts, vec!["a中b", "😀cd", "ef"]);
+        assert_eq!(parts.concat(), mixed);
+        assert!(chunk_str_by_chars("", 256).is_empty());
+
+        // Tool schema includes 'hid' in kuku_keyboard_type.method.enum
+        let defs = build_mcp_tool_definitions();
+        let kb_tool = defs
+            .iter()
+            .find(|t| t["name"] == "kuku_keyboard_type")
+            .expect("kuku_keyboard_type schema missing");
+        let methods = kb_tool["inputSchema"]["properties"]["method"]["enum"]
+            .as_array()
+            .expect("method enum missing");
+        assert!(methods.iter().any(|v| v == "hid"));
+        assert!(methods.iter().any(|v| v == "unicode"));
+        assert!(methods.iter().any(|v| v == "clipboard_shift_insert"));
     }
 }

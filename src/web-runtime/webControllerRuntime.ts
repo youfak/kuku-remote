@@ -5,7 +5,7 @@
  * Implements the full `remoteApi` controller command & event contract in pure browser TypeScript
  * backed by `krpTransport.worker.ts` + `kuku_web_wasm.wasm` and 100% browser-local persistence.
  */
-import { extractRemoteDiagSummaryFromZipBytes } from "../utils/feedbackRemoteDiag";
+import { extractRemoteDiagSummaryFromZipBytes } from "../utils/feedbackRemoteDiag.ts";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -17,6 +17,12 @@ import type {
   ClientAnnouncementItem,
   CloudFeedbackFollowUpRequest,
   CloudFeedbackFollowUpResponse,
+  CloudKeymapImportResponse,
+  CloudKeymapPlanDetail,
+  CloudKeymapPlanSummary,
+  CloudKeymapPlanUpsertRequest,
+  CloudKeymapShareRequest,
+  CloudKeymapShareResponse,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
@@ -71,7 +77,7 @@ import type {
 import {
   resolveStreamQualityWire,
   SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
-} from "../types/remote";
+} from "../types/remote.ts";
 import {
   buildSelfHostedBridgeHostRelayUrl,
   deriveDeterministicPeerCode,
@@ -79,21 +85,21 @@ import {
   resolveActiveWebSelfHostedRelayFromParts,
   resolveWebPeerConnectPlan,
   WEB_OFFICIAL_RELAY_OVERRIDE_ID,
-} from "./webRelayRouting";
-import { logDiag } from "../utils/diagLogger";
+} from "./webRelayRouting.ts";
+import { logDiag } from "../utils/diagLogger.ts";
 import {
   decodeRelayBundleCode,
   encodeRelayBundleCode,
   sanitizeRelayNodeForBundle,
   upsertImportedRelayNodes,
-} from "../utils/relayNodeCode";
-import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
-import { loadKukuWebWasm } from "./wasmCryptoBridge";
+} from "../utils/relayNodeCode.ts";
+import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature.ts";
+import type { KukuWebWasmKernel } from "./wasmCryptoBridge.ts";
 import {
   buildWebSessionPopHeaders,
   calibrateWebServerClockFromEpochMs,
   calibrateWebServerClockFromHttpDate,
-} from "./webSessionPop";
+} from "./webSessionPop.ts";
 import {
   DEFAULT_CONTROL_REMOTE_URL,
   getOrCreateWebDeviceIdentity,
@@ -119,7 +125,19 @@ import {
   saveWebUiPreferences,
   updateWebDeviceName,
   upsertWebBookmark,
-} from "./webLocalStorage";
+} from "./webLocalStorage.ts";
+
+let wasmCryptoBridgeModPromise: Promise<typeof import("./wasmCryptoBridge.ts")> | null = null;
+
+function getWasm(): Promise<KukuWebWasmKernel> {
+  if (!wasmCryptoBridgeModPromise) {
+    wasmCryptoBridgeModPromise = import("./wasmCryptoBridge.ts").catch((err) => {
+      wasmCryptoBridgeModPromise = null;
+      throw err;
+    });
+  }
+  return wasmCryptoBridgeModPromise.then((mod) => mod.loadKukuWebWasm());
+}
 
 declare const __KUKU_WEB_BUILD_VERSION__: string | undefined;
 
@@ -597,6 +615,84 @@ async function cloudFetchJson<T>(
   return (await resp.json()) as T;
 }
 
+let inflightWebAuthRefresh: Promise<PersistedWebAuthSession | null> | null = null;
+
+async function refreshWebAuthSessionForRetry(
+  cur: PersistedWebAuthSession
+): Promise<PersistedWebAuthSession | null> {
+  if (!cur.refresh_token) return null;
+  const latest = loadWebAuthSession();
+  if (latest?.access_token && latest.access_token !== cur.access_token) {
+    return latest;
+  }
+  if (inflightWebAuthRefresh) {
+    return inflightWebAuthRefresh;
+  }
+  const run = (async () => {
+    try {
+      const dev = getOrCreateWebDeviceIdentity();
+      const refreshed = await cloudFetchJson<CloudLoginApiResponse>(
+        `${cur.cloud_base_url}/v1/auth/refresh`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            refresh_token: cur.refresh_token,
+            device_id: dev.device_id,
+          }),
+        }
+      );
+      persistCloudLogin(
+        cur.cloud_base_url,
+        refreshed,
+        cur.trust_mode,
+        cur.temp_idle_timeout_mins
+      );
+      return loadWebAuthSession();
+    } catch (err) {
+      if (isAuthRevokedHttpError(err)) {
+        forceSignOutWebSession("unauthorized");
+      }
+      return null;
+    }
+  })().finally(() => {
+    inflightWebAuthRefresh = null;
+  });
+  inflightWebAuthRefresh = run;
+  return run;
+}
+
+async function cloudFetchJsonAuthed<T>(
+  path: string,
+  init: RequestInit = {},
+  requireAuth = true
+): Promise<T> {
+  const cur = loadWebAuthSession();
+  if (requireAuth && !cur?.access_token) {
+    throw new Error("unauthorized");
+  }
+  const base = cur?.cloud_base_url || normalizeCloudOrigin();
+  const tok = cur?.access_token ?? null;
+  try {
+    return await cloudFetchJson<T>(`${base}${path}`, init, tok);
+  } catch (err) {
+    if (
+      err instanceof CloudHttpError &&
+      err.status === 401 &&
+      cur?.refresh_token
+    ) {
+      const next = await refreshWebAuthSessionForRetry(cur);
+      if (next?.access_token) {
+        return await cloudFetchJson<T>(
+          `${next.cloud_base_url}${path}`,
+          init,
+          next.access_token
+        );
+      }
+    }
+    throw err;
+  }
+}
+
 function buildAccountSessionView(
   persisted: PersistedWebAuthSession | null,
   cloudError: string | null = null
@@ -892,7 +988,7 @@ function randomHex(byteLen: number): string {
 
 async function getControllerPubkeyHex(): Promise<string> {
   const dev = getOrCreateWebDeviceIdentity();
-  const wasm = await loadKukuWebWasm();
+  const wasm = await getWasm();
   return wasm.ctrlPubkeyFromSeed(new Uint8Array(dev.controller_seed_32));
 }
 
@@ -1447,7 +1543,7 @@ async function streamUploadStagedFile(
   if (!file) {
     throw new Error("Staged local file not found; please re-select or drag the file again");
   }
-  const wasm = await loadKukuWebWasm();
+  const wasm = await getWasm();
   const hasher = wasm.createStreamingSha256();
   for (let off = 0; off < file.size; off += 1024 * 1024) {
     const chunkBuf = await file.slice(off, Math.min(file.size, off + 1024 * 1024)).arrayBuffer();
@@ -2695,6 +2791,100 @@ async function tryInvokeCloudCommand<T>(
       };
     }
 
+    case "list_cloud_official_keymap_plans": {
+      const base = normalizeCloudOrigin();
+      const params = new URLSearchParams();
+      if (typeof args.category === "string" && args.category.trim()) {
+        params.set("category", args.category.trim());
+      }
+      const osVal = typeof args.targetOs === "string" ? args.targetOs : args.target_os;
+      if (typeof osVal === "string" && osVal.trim()) {
+        params.set("target_os", osVal.trim());
+      }
+      if (typeof args.query === "string" && args.query.trim()) {
+        params.set("q", args.query.trim());
+      }
+      const qs = params.toString();
+      const body = await cloudFetchJson<{ items?: CloudKeymapPlanSummary[] }>(
+        `${base}/v1/keymap-plans/official${qs ? `?${qs}` : ""}`
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "list_cloud_user_keymap_plans": {
+      const body = await cloudFetchJsonAuthed<{ items?: CloudKeymapPlanSummary[] }>(
+        "/v1/keymap-plans/my",
+        {},
+        true
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "get_cloud_keymap_plan_content": {
+      const planId = encodeURIComponent(String(args.planId ?? args.plan_id ?? "").trim());
+      const detail = await cloudFetchJsonAuthed<CloudKeymapPlanDetail>(
+        `/v1/keymap-plans/content/${planId}`,
+        {},
+        false
+      );
+      return { handled: true, value: detail as unknown as T };
+    }
+
+    case "upsert_cloud_user_keymap_plan": {
+      const payload = args.payload as CloudKeymapPlanUpsertRequest;
+      const detail = await cloudFetchJsonAuthed<CloudKeymapPlanDetail>(
+        "/v1/keymap-plans/my",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      return { handled: true, value: detail as unknown as T };
+    }
+
+    case "delete_cloud_user_keymap_plan": {
+      const planId = encodeURIComponent(String(args.planId ?? args.plan_id ?? "").trim());
+      await cloudFetchJsonAuthed(
+        `/v1/keymap-plans/my/${planId}`,
+        { method: "DELETE" },
+        true
+      );
+      return { handled: true, value: undefined as unknown as T };
+    }
+
+    case "create_cloud_keymap_share_code": {
+      const payload = args.payload as CloudKeymapShareRequest;
+      const resp = await cloudFetchJsonAuthed<CloudKeymapShareResponse>(
+        "/v1/keymap-plans/share",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      return { handled: true, value: resp as unknown as T };
+    }
+
+    case "import_cloud_keymap_share_code": {
+      const base = normalizeCloudOrigin();
+      const shareCode = String(args.shareCode ?? args.share_code ?? "").trim();
+      const resp = await cloudFetchJson<CloudKeymapImportResponse>(
+        `${base}/v1/keymap-plans/import`,
+        {
+          method: "POST",
+          body: JSON.stringify({ share_code: shareCode }),
+        }
+      );
+      return { handled: true, value: resp as unknown as T };
+    }
+
     case "fetch_official_announcements": {
       const base = normalizeCloudOrigin();
       const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
@@ -2825,18 +3015,21 @@ export async function webInvoke<T>(
     }
   }
 
-  switch (cmd) {
-    case "get_hot_ui_boot_descriptor": {
-      return {
-        active: false,
-        version: WEB_APP_VERSION,
-        nativeVersion: WEB_APP_VERSION,
-        baseUrl: "",
-        entryJs: "",
-        cssFiles: [],
-      } as unknown as T;
-    }
+  if (
+    !(typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) &&
+    cmd === "get_hot_ui_boot_descriptor"
+  ) {
+    return {
+      active: false,
+      version: WEB_APP_VERSION,
+      nativeVersion: WEB_APP_VERSION,
+      baseUrl: "",
+      entryJs: "",
+      cssFiles: [],
+    } as unknown as T;
+  }
 
+  switch (cmd) {
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
     case "confirm_app_boot_healthy":
@@ -2845,6 +3038,7 @@ export async function webInvoke<T>(
     case "set_mobile_keep_screen_awake":
     case "trigger_mobile_haptic":
     case "set_host_guard_collapsed":
+    case "set_host_guard_theme_layout":
     case "move_host_guard_window":
       return undefined as unknown as T;
 
@@ -3810,7 +4004,7 @@ export async function webInvoke<T>(
       const path = String(args.path ?? "");
       const file = stagedBrowserFiles.get(path);
       if (!file) throw new Error("Local APK/APKS file handle expired; please re-select");
-      const wasm = await loadKukuWebWasm();
+      const wasm = await getWasm();
       const bytes = new Uint8Array(await file.arrayBuffer());
       return wasm.inspectApkBytes(bytes, file.name, path) as unknown as T;
     }
@@ -4120,6 +4314,8 @@ export async function webInvoke<T>(
     case "fetch_app_changelogs":
     case "fetch_official_announcements":
     case "lookup_app_feedback_tickets":
+    case "list_cloud_official_keymap_plans":
+    case "list_cloud_user_keymap_plans":
       return [] as unknown as T;
 
     case "get_diagnostic_log_snapshot": {

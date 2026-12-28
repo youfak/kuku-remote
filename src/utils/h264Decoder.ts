@@ -14,6 +14,16 @@ import {
   getEffectiveMaxInFlightDecodes,
   isDecoderQueueWedged,
 } from "./webCodecsStallGuard.ts";
+import type { VideoDecoderMode } from "./stageViewportPreferences.ts";
+
+export function resolveDecoderHardwareAcceleration(
+  mode: VideoDecoderMode,
+  probedAccel: HardwareAcceleration = "prefer-hardware"
+): HardwareAcceleration {
+  if (mode === "software") return "prefer-software";
+  if (mode === "hardware") return "prefer-hardware";
+  return probedAccel;
+}
 
 const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
 const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
@@ -27,6 +37,27 @@ export function getMaxInFlightHwDecodes(): number {
     return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
   }
   return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
+}
+
+/**
+ * Computes the JS pending-chunk backlog cap for WebCodecs hardware decoding.
+ * Must stay comfortably above the Rust `frame_ws::MAX_DOWNSTREAM_BURST_FRAMES` (8)
+ * and absorb ~300-600ms of transient Wi-Fi/TCP bursts on Android so valid P-frames
+ * are not discarded and do not trigger 2K HEVC IDR storms.
+ */
+/**
+ * Adaptive keyframe-request backoff: repeated requests within 3s double the minimum spacing
+ * (250ms → 2s max) so IDR storms on congested relay TCP cannot starve P-frames; any gap >= 3s resets it.
+ */
+export function nextKeyframeRequestBackoffMs(prevBackoffMs: number, sinceLastRequestMs: number): number {
+  if (sinceLastRequestMs < 3000) {
+    return Math.min(Math.max(prevBackoffMs, 250) * 2, 2000);
+  }
+  return 250;
+}
+
+export function resolveMaxPendingJsChunks(effectiveMaxInFlight: number): number {
+  return effectiveMaxInFlight <= 2 ? 24 : 36;
 }
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
@@ -354,6 +385,175 @@ async function extractYuv420PlanarAndClose(
   }
 }
 
+function minAv1LevelForSize(width: number, height: number): number {
+  const w = Math.max(0, Math.floor(width || 0));
+  const h = Math.max(0, Math.floor(height || 0));
+  const pixels = w * h;
+  const maxDim = Math.max(w, h);
+  if (pixels > 3840 * 2160 || maxDim > 4096) return 16; // Level 6.0+
+  if (pixels > 1920 * 1080 || maxDim > 2048) return 12; // Level 5.0+ (covers 2560x1440 & 4K)
+  return 8; // Level 4.0+ (1080p)
+}
+
+function parseAv1CodecLevel(codec: string | null | undefined): number | null {
+  if (!codec) return null;
+  const m = /^av01\.(\d)\.(\d{2})([MH])\.(\d{2})$/.exec(codec.trim());
+  if (!m) return null;
+  const lvl = Number.parseInt(m[2], 10);
+  return Number.isFinite(lvl) ? lvl : null;
+}
+
+export function pickAv1CodecForSize(
+  width: number,
+  height: number,
+  preferred?: string | null
+): string {
+  const minLvl = minAv1LevelForSize(width, height);
+  const prefLvl = parseAv1CodecLevel(preferred);
+  if (preferred && prefLvl !== null && prefLvl >= minLvl) {
+    return preferred.trim();
+  }
+  if (minLvl >= 16) return "av01.0.17M.08"; // Level 6.1 (8K@60)
+  if (minLvl >= 12) return "av01.0.13M.08"; // Level 5.1 (4K@60 / 1440p@120)
+  return "av01.0.09M.08"; // Level 4.1 (1080p@60)
+}
+
+export function pickVp9CodecForSize(
+  width: number,
+  height: number,
+  preferred?: string | null
+): string {
+  const w = Math.max(0, Math.floor(width || 0));
+  const h = Math.max(0, Math.floor(height || 0));
+  const pixels = w * h;
+  const maxDim = Math.max(w, h);
+  const minLvl =
+    pixels > 3840 * 2160 || maxDim > 4096
+      ? 60
+      : pixels > 1920 * 1080 || maxDim > 2048
+      ? 50
+      : pixels > 1280 * 720 || maxDim > 1280
+      ? 40
+      : 31;
+  if (preferred) {
+    const m = /^vp09\.(\d{2})\.(\d{2})\.(\d{2})$/.exec(preferred.trim());
+    if (m) {
+      const lvl = Number.parseInt(m[2], 10);
+      if (Number.isFinite(lvl) && lvl >= minLvl) {
+        return preferred.trim();
+      }
+    }
+  }
+  if (minLvl >= 60) return "vp09.00.61.08";
+  if (minLvl >= 50) return "vp09.00.51.08";
+  if (minLvl >= 40) return "vp09.00.41.08";
+  return "vp09.00.31.08";
+}
+
+export function parseAv1SequenceHeaderCodec(data: Uint8Array): string | null {
+  let pos = 0;
+  while (pos < data.byteLength) {
+    const header = data[pos++];
+    if ((header & 0x80) !== 0) return null; // obu_forbidden_bit must be 0
+    const obuType = (header >> 3) & 0x0f;
+    const hasExt = (header & 0x04) !== 0;
+    const hasSize = (header & 0x02) !== 0;
+    if (hasExt) {
+      if (pos >= data.byteLength) return null;
+      pos += 1;
+    }
+    if (!hasSize) return null;
+    let obuSize = 0;
+    let shift = 0;
+    let sizeOk = false;
+    while (pos < data.byteLength && shift < 28) {
+      const b = data[pos++];
+      obuSize += (b & 0x7f) * 2 ** shift;
+      if ((b & 0x80) === 0) {
+        sizeOk = true;
+        break;
+      }
+      shift += 7;
+    }
+    if (!sizeOk || obuSize <= 0 || pos + obuSize > data.byteLength) return null;
+    if (obuType === 1) {
+      const end = pos + obuSize;
+      let bitPos = pos * 8;
+      const endBit = end * 8;
+      const readBits = (n: number): number | null => {
+        if (bitPos + n > endBit) return null;
+        let val = 0;
+        for (let i = 0; i < n; i++) {
+          const byteIdx = bitPos >>> 3;
+          const shiftInByte = 7 - (bitPos & 7);
+          val = val * 2 + ((data[byteIdx] >>> shiftInByte) & 1);
+          bitPos += 1;
+        }
+        return val;
+      };
+      const skipUvlc = (): boolean => {
+        let leadingZeros = 0;
+        while (leadingZeros < 32) {
+          const b = readBits(1);
+          if (b === null) return false;
+          if (b === 1) break;
+          leadingZeros += 1;
+        }
+        if (leadingZeros >= 32) return false;
+        return leadingZeros === 0 || readBits(leadingZeros) !== null;
+      };
+      const seqProfile = readBits(3);
+      const stillPicture = readBits(1);
+      const reduced = readBits(1);
+      if (seqProfile === null || stillPicture === null || reduced === null) return null;
+      let levelIdx: number | null = null;
+      let tier = 0;
+      if (reduced === 1) {
+        levelIdx = readBits(5);
+      } else {
+        const timingPresent = readBits(1);
+        if (timingPresent === null) return null;
+        let decoderModelPresent = 0;
+        if (timingPresent === 1) {
+          if (readBits(32) === null || readBits(32) === null) return null;
+          const eqInterval = readBits(1);
+          if (eqInterval === null) return null;
+          if (eqInterval === 1 && !skipUvlc()) return null;
+          const dm = readBits(1);
+          if (dm === null) return null;
+          decoderModelPresent = dm;
+          if (decoderModelPresent === 1) {
+            if (
+              readBits(5) === null ||
+              readBits(32) === null ||
+              readBits(5) === null ||
+              readBits(5) === null
+            ) {
+              return null;
+            }
+          }
+        }
+        if (readBits(1) === null) return null; // initial_display_delay_present_flag
+        const opCountMinus1 = readBits(5);
+        if (opCountMinus1 === null) return null;
+        if (readBits(12) === null) return null; // operating_point_idc[0]
+        levelIdx = readBits(5);
+        if (levelIdx === null) return null;
+        if (levelIdx > 7) {
+          const tBit = readBits(1);
+          if (tBit === null) return null;
+          tier = tBit;
+        }
+      }
+      if (levelIdx === null || levelIdx < 0 || levelIdx > 31) return null;
+      const lvlStr = String(levelIdx).padStart(2, "0");
+      return `av01.${seqProfile}.${lvlStr}${tier === 1 ? "H" : "M"}.08`;
+    }
+    pos += obuSize;
+  }
+  return null;
+}
+
 export interface H264CodecSupport {
   codec: string;
   hardwareAcceleration: HardwareAcceleration;
@@ -410,7 +610,7 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
 
     let av1Codec: string | null = null;
     let av1Hardware = false;
-    const av1Candidates = ["av01.0.08M.08", "av01.0.04M.08"];
+    const av1Candidates = ["av01.0.13M.08", "av01.0.12M.08", "av01.0.09M.08", "av01.0.08M.08"];
     for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
       for (const candidate of av1Candidates) {
         try {
@@ -433,7 +633,7 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
 
     let vp9Codec: string | null = null;
     let vp9Hardware = false;
-    const vp9Candidates = ["vp09.00.31.08", "vp09.00.10.08"];
+    const vp9Candidates = ["vp09.00.51.08", "vp09.00.50.08", "vp09.00.41.08", "vp09.00.31.08"];
     for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
       for (const candidate of vp9Candidates) {
         try {
@@ -791,7 +991,8 @@ class SpsBitWriter {
 export function rewriteH264SpsForZeroLatency(
   sps: Uint8Array,
   zeroHrdBitrates = false,
-  colorFlags?: number
+  colorFlags?: number,
+  minLevelIdc = 0
 ): Uint8Array {
   if (sps.byteLength < 4 || (sps[0] & 0x1f) !== 7) return sps;
   try {
@@ -840,7 +1041,9 @@ export function rewriteH264SpsForZeroLatency(
 
     const profileIdc = copyBits(8);
     copyBits(8); // constraint_set0..5_flag + reserved_zero_2bits
-    copyBits(8); // level_idc
+    const origLevelIdc = r.readBits(8);
+    const effLevelIdc = Math.max(origLevelIdc, minLevelIdc & 0xff);
+    w.writeBits(effLevelIdc, 8);
     copyExpGolomb(); // seq_parameter_set_id
 
     if (H264_HIGH_PROFILE_IDCS.has(profileIdc)) {
@@ -1074,6 +1277,7 @@ export function rewriteH264SpsForZeroLatency(
         // `max_dec_frame_buffering` is already tight (`<= max(1, max_num_ref_frames)`), preventing
         // Qualcomm/MediaTek `MediaCodec` from allocating a 16-frame DPB buffer!
         if (
+          effLevelIdc === origLevelIdc &&
           !injectedColorVui &&
           !(zeroHrdBitrates && hadHrd) &&
           origMaxReorder === 0 &&
@@ -1118,15 +1322,169 @@ export function rewriteH264SpsForZeroLatency(
   }
 }
 
-function buildAvcCDecoderConfig(
+const AVC_LEVEL_LIMITS: ReadonlyArray<readonly [number, number, number]> = [
+  [0x1f, 3600, 108000],
+  [0x20, 5120, 216000],
+  [0x28, 8192, 245760],
+  [0x2a, 8704, 522240],
+  [0x32, 22080, 589824],
+  [0x33, 36864, 983040],
+  [0x34, 36864, 2073600],
+  [0x3c, 139264, 4177920],
+];
+
+/**
+ * Raises a bogus/too-low SPS `level_idc` (e.g. Android encoders emitting Level 1.0 for 1080x2400)
+ * to the minimum AVC level required by the coded size and frame rate so WebCodecs never selects a
+ * software path or rejects the configuration because of an impossible level. Never lowers a level.
+ */
+export function resolveAvcCodecLevelIdc(
+  spsLevelIdc: number,
+  codedW: number,
+  codedH: number,
+  fps = 60
+): number {
+  if (!(codedW > 0) || !(codedH > 0) || !(fps > 0)) return spsLevelIdc;
+  const mbs = Math.ceil(codedW / 16) * Math.ceil(codedH / 16);
+  const mbps = mbs * fps;
+  let required = 0x3c;
+  for (const [level, maxFs, maxMbps] of AVC_LEVEL_LIMITS) {
+    if (maxFs >= mbs && maxMbps >= mbps) {
+      required = level;
+      break;
+    }
+  }
+  return spsLevelIdc >= required ? spsLevelIdc : required;
+}
+
+export function parseH264SpsDimensions(
+  sps: Uint8Array
+): { width: number; height: number } | null {
+  if (sps.byteLength < 4 || (sps[0] & 0x1f) !== 7) return null;
+  try {
+    const rbsp = new Uint8Array(sps.byteLength - 1);
+    let rbspLen = 0;
+    let zeroRun = 0;
+    for (let i = 1; i < sps.byteLength; i++) {
+      const b = sps[i];
+      if (zeroRun >= 2 && b === 0x03) {
+        zeroRun = 0;
+        continue;
+      }
+      rbsp[rbspLen++] = b;
+      zeroRun = b === 0 ? zeroRun + 1 : 0;
+    }
+    if (rbspLen < 3) return null;
+    const r = new SpsBitReader(rbsp, rbspLen * 8);
+    const profileIdc = r.readBits(8);
+    r.readBits(8);
+    r.readBits(8);
+    r.readUe(); // seq_parameter_set_id
+    let chromaFormatIdc = 1;
+    let separateColourPlane = 0;
+    if (H264_HIGH_PROFILE_IDCS.has(profileIdc)) {
+      chromaFormatIdc = r.readUe();
+      if (chromaFormatIdc === 3) {
+        separateColourPlane = r.readBit();
+      }
+      r.readUe();
+      r.readUe();
+      r.readBit();
+      if (r.readBit() === 1) {
+        const listCount = chromaFormatIdc !== 3 ? 8 : 12;
+        for (let i = 0; i < listCount; i++) {
+          if (r.readBit() === 1) {
+            const size = i < 6 ? 16 : 64;
+            let lastScale = 8;
+            let nextScale = 8;
+            for (let j = 0; j < size; j++) {
+              if (nextScale !== 0) {
+                const codeNum = r.readUe();
+                const deltaScale = (codeNum & 1) !== 0 ? (codeNum + 1) >> 1 : -(codeNum >>> 1);
+                nextScale = (lastScale + deltaScale + 256) & 0xff;
+              }
+              lastScale = nextScale === 0 ? lastScale : nextScale;
+            }
+          }
+        }
+      }
+    }
+    r.readUe(); // log2_max_frame_num_minus4
+    const pocType = r.readUe();
+    if (pocType === 0) {
+      r.readUe();
+    } else if (pocType === 1) {
+      r.readBit();
+      r.readUe();
+      r.readUe();
+      const numCycle = r.readUe();
+      if (numCycle > 255) return null;
+      for (let i = 0; i < numCycle; i++) r.readUe();
+    }
+    r.readUe(); // max_num_ref_frames
+    r.readBit(); // gaps_in_frame_num_value_allowed_flag
+    const picWidthInMbsMinus1 = r.readUe();
+    const picHeightInMapUnitsMinus1 = r.readUe();
+    const frameMbsOnly = r.readBit();
+    if (frameMbsOnly === 0) {
+      r.readBit();
+    }
+    r.readBit(); // direct_8x8_inference_flag
+    let cropLeft = 0;
+    let cropRight = 0;
+    let cropTop = 0;
+    let cropBottom = 0;
+    if (r.readBit() === 1) {
+      cropLeft = r.readUe();
+      cropRight = r.readUe();
+      cropTop = r.readUe();
+      cropBottom = r.readUe();
+    }
+    const chromaArrayType = separateColourPlane === 0 ? chromaFormatIdc : 0;
+    let cropUnitX = 1;
+    let cropUnitY = 2 - frameMbsOnly;
+    if (chromaArrayType === 1) {
+      cropUnitX = 2;
+      cropUnitY = 2 * (2 - frameMbsOnly);
+    } else if (chromaArrayType === 2) {
+      cropUnitX = 2;
+      cropUnitY = 2 - frameMbsOnly;
+    }
+    const rawW = (picWidthInMbsMinus1 + 1) * 16;
+    const rawH = (2 - frameMbsOnly) * (picHeightInMapUnitsMinus1 + 1) * 16;
+    const width = Math.max(1, rawW - (cropLeft + cropRight) * cropUnitX);
+    const height = Math.max(1, rawH - (cropTop + cropBottom) * cropUnitY);
+    return { width, height };
+  } catch {
+    return null;
+  }
+}
+
+export function buildAvcCDecoderConfig(
   rawSps: Uint8Array,
   pps: Uint8Array,
-  colorFlags?: number
+  colorFlags?: number,
+  codedW?: number,
+  codedH?: number
 ): { avcC: Uint8Array; codec: string } {
-  const sps = rewriteH264SpsForZeroLatency(rawSps, false, colorFlags);
+  let effW = codedW && codedW > 0 ? codedW : 0;
+  let effH = codedH && codedH > 0 ? codedH : 0;
+  if (!(effW > 0 && effH > 0)) {
+    const parsedDims = parseH264SpsDimensions(rawSps);
+    if (parsedDims) {
+      effW = parsedDims.width;
+      effH = parsedDims.height;
+    }
+  }
+  const rawLevelIdc = rawSps.length > 3 ? rawSps[3] : 0x28;
+  const minLevelIdc =
+    effW > 0 && effH > 0 ? resolveAvcCodecLevelIdc(rawLevelIdc, effW, effH) : rawLevelIdc;
+  const sps = rewriteH264SpsForZeroLatency(rawSps, false, colorFlags, minLevelIdc);
   const profileIdc = sps.length > 1 ? sps[1] : 0x42;
   const profileCompat = sps.length > 2 ? sps[2] : 0xe0;
-  const levelIdc = sps.length > 3 ? sps[3] : 0x28;
+  const spsLevelIdc = sps.length > 3 ? sps[3] : minLevelIdc;
+  const levelIdc =
+    effW > 0 && effH > 0 ? resolveAvcCodecLevelIdc(spsLevelIdc, effW, effH) : spsLevelIdc;
   const codec = `avc1.${hexByte(profileIdc)}${hexByte(profileCompat)}${hexByte(levelIdc)}`;
 
   const spsLen = sps.byteLength;
@@ -1149,6 +1507,81 @@ function buildAvcCDecoderConfig(
   avcC.set(pps, p);
 
   return { avcC, codec };
+}
+
+function rewriteAnnexBH264StreamSps(
+  annexB: Uint8Array,
+  colorFlags: number | undefined,
+  codedW: number,
+  codedH: number
+): { annexB: Uint8Array; codec: string | null; hasIdr: boolean } {
+  const len = annexB.byteLength;
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let i = 0;
+  let nalStart = -1;
+  while (i + 2 < len) {
+    if (annexB[i] === 0 && annexB[i + 1] === 0) {
+      let scLen = 0;
+      if (annexB[i + 2] === 1) {
+        scLen = 3;
+      } else if (i + 3 < len && annexB[i + 2] === 0 && annexB[i + 3] === 1) {
+        scLen = 4;
+      }
+      if (scLen > 0) {
+        if (nalStart >= 0 && i > nalStart) {
+          starts.push(nalStart);
+          ends.push(i);
+        }
+        nalStart = i + scLen;
+        i += scLen;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (nalStart >= 0 && nalStart < len) {
+    starts.push(nalStart);
+    ends.push(len);
+  }
+  let hasSps = false;
+  let hasIdr = false;
+  for (let idx = 0; idx < starts.length; idx++) {
+    const t = annexB[starts[idx]] & 0x1f;
+    if (t === 7) hasSps = true;
+    else if (t === 5) hasIdr = true;
+  }
+  if (!hasSps) {
+    return { annexB, codec: null, hasIdr };
+  }
+  const nals: Uint8Array[] = [];
+  let totalBytes = 0;
+  let codec: string | null = null;
+  for (let idx = 0; idx < starts.length; idx++) {
+    const s = starts[idx];
+    let e = ends[idx];
+    while (e > s && annexB[e - 1] === 0) e--;
+    if (e <= s) continue;
+    let nal = annexB.subarray(s, e);
+    if ((nal[0] & 0x1f) === 7) {
+      const minLevelIdc = resolveAvcCodecLevelIdc(nal[3] ?? 0x28, codedW, codedH);
+      nal = rewriteH264SpsForZeroLatency(nal, false, colorFlags, minLevelIdc);
+      if (nal.length >= 4) {
+        codec = `avc1.${hexByte(nal[1])}${hexByte(nal[2])}${hexByte(nal[3])}`;
+      }
+    }
+    nals.push(nal);
+    totalBytes += 4 + nal.byteLength;
+  }
+  const out = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const nal of nals) {
+    out[pos + 3] = 1;
+    pos += 4;
+    out.set(nal, pos);
+    pos += nal.byteLength;
+  }
+  return { annexB: out, codec, hasIdr };
 }
 
 interface ParsedHevcAnnexBFrame {
@@ -1177,7 +1610,7 @@ function stripRbspHeaderBytes(nalu: Uint8Array, maxOutBytes = 32): Uint8Array {
 
 function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
   const len = annexB.byteLength;
-  const nalRanges: Array<[number, number]> = [];
+  let nalCount = 0;
   let i = 0;
   let nalStart = -1;
 
@@ -1191,7 +1624,19 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
       }
       if (scLen > 0) {
         if (nalStart >= 0 && i > nalStart) {
-          nalRanges.push([nalStart, i]);
+          if (nalCount >= sharedNalStarts.length) {
+            const grown = sharedNalStarts.length * 2;
+            const ns = new Int32Array(grown);
+            const ne = new Int32Array(grown);
+            ns.set(sharedNalStarts);
+            ne.set(sharedNalEnds);
+            sharedNalStarts = ns;
+            sharedNalEnds = ne;
+            sharedSliceIdxs = new Int32Array(grown);
+          }
+          sharedNalStarts[nalCount] = nalStart;
+          sharedNalEnds[nalCount] = i;
+          nalCount++;
         }
         nalStart = i + scLen;
         i += scLen;
@@ -1201,7 +1646,19 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
     i++;
   }
   if (nalStart >= 0 && nalStart < len) {
-    nalRanges.push([nalStart, len]);
+    if (nalCount >= sharedNalStarts.length) {
+      const grown = sharedNalStarts.length * 2;
+      const ns = new Int32Array(grown);
+      const ne = new Int32Array(grown);
+      ns.set(sharedNalStarts);
+      ne.set(sharedNalEnds);
+      sharedNalStarts = ns;
+      sharedNalEnds = ne;
+      sharedSliceIdxs = new Int32Array(grown);
+    }
+    sharedNalStarts[nalCount] = nalStart;
+    sharedNalEnds[nalCount] = len;
+    nalCount++;
   }
 
   let vps: Uint8Array | null = null;
@@ -1209,14 +1666,15 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
   let pps: Uint8Array | null = null;
   let hasIdr = false;
   let totalSliceBytes = 0;
-  const sliceRanges: Array<[number, number]> = [];
+  let sliceCount = 0;
 
-  for (let idx = 0; idx < nalRanges.length; idx++) {
-    const [s, e] = nalRanges[idx];
-    let end = e;
+  for (let idx = 0; idx < nalCount; idx++) {
+    const s = sharedNalStarts[idx];
+    let end = sharedNalEnds[idx];
     while (end > s && annexB[end - 1] === 0) {
       end--;
     }
+    sharedNalEnds[idx] = end;
     const naluLen = end - s;
     if (naluLen < 2) continue;
     const nalType = (annexB[s] >> 1) & 0x3f;
@@ -1232,7 +1690,7 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
       if (nalType >= 16 && nalType <= 21) {
         hasIdr = true;
       }
-      sliceRanges.push([s, end]);
+      sharedSliceIdxs[sliceCount++] = idx;
       totalSliceBytes += 4 + naluLen;
     }
   }
@@ -1241,19 +1699,26 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
     return { vps, sps, pps, hvccPayload: null, hasIdr };
   }
 
-  const out = new Uint8Array(totalSliceBytes);
-  const dv = new DataView(out.buffer);
+  if (totalSliceBytes > sharedAvccScratch.byteLength) {
+    let nextCap = sharedAvccScratch.byteLength * 2;
+    while (nextCap < totalSliceBytes) nextCap *= 2;
+    sharedAvccScratch = new Uint8Array(nextCap);
+    sharedAvccView = new DataView(sharedAvccScratch.buffer);
+  }
+
   let pos = 0;
-  for (let idx = 0; idx < sliceRanges.length; idx++) {
-    const [s, e] = sliceRanges[idx];
+  for (let k = 0; k < sliceCount; k++) {
+    const idx = sharedSliceIdxs[k];
+    const s = sharedNalStarts[idx];
+    const e = sharedNalEnds[idx];
     const naluLen = e - s;
-    dv.setUint32(pos, naluLen, false);
+    sharedAvccView.setUint32(pos, naluLen, false);
     pos += 4;
-    out.set(annexB.subarray(s, e), pos);
+    sharedAvccScratch.set(annexB.subarray(s, e), pos);
     pos += naluLen;
   }
 
-  return { vps, sps, pps, hvccPayload: out, hasIdr };
+  return { vps, sps, pps, hvccPayload: sharedAvccScratch.subarray(0, totalSliceBytes), hasIdr };
 }
 
 function stripHevcRbsp(nalu: Uint8Array): { rbsp: Uint8Array; maxBits: number } | null {
@@ -1990,11 +2455,22 @@ export function rewriteHevcSpsForHybridColor(
   }
 }
 
-function buildHvcCDecoderConfig(
+export function minHevcLevelIdcForResolution(width: number, height: number): number {
+  const pixels = Math.max(0, width || 0) * Math.max(0, height || 0);
+  if (pixels <= 552_960) return 90; // Level 3.0
+  if (pixels <= 983_040) return 93; // Level 3.1
+  if (pixels <= 2_228_224) return 120; // Level 4.0
+  if (pixels <= 8_912_896) return 150; // Level 5.0
+  return 153; // Level 5.1
+}
+
+export function buildHvcCDecoderConfig(
   vps: Uint8Array,
   rawSps: Uint8Array,
   pps: Uint8Array,
-  colorFlags?: number
+  colorFlags?: number,
+  targetWidth?: number,
+  targetHeight?: number
 ): { hvcC: Uint8Array; codec: string } {
   const sps = rewriteHevcSpsForHybridColor(rawSps, colorFlags);
   const rbsp = stripRbspHeaderBytes(sps, 24);
@@ -2011,7 +2487,14 @@ function buildHvcCDecoderConfig(
     rbsp.length >= 12
       ? rbsp.subarray(6, 12)
       : new Uint8Array([0xb0, 0x00, 0x00, 0x00, 0x00, 0x00]);
-  const levelIdc = rbsp.length >= 13 && rbsp[12] > 0 ? rbsp[12] : 120;
+  const rawLevelIdc = rbsp.length >= 13 && rbsp[12] > 0 ? rbsp[12] : 120;
+  const levelIdc =
+    targetWidth !== undefined &&
+    targetHeight !== undefined &&
+    targetWidth > 0 &&
+    targetHeight > 0
+      ? Math.max(rawLevelIdc, minHevcLevelIdcForResolution(targetWidth, targetHeight))
+      : rawLevelIdc;
 
   const codec = `hvc1.${profileIdc}.6.${tierChar}${levelIdc}.B0`;
   const arrays: Array<{ type: number; data: Uint8Array }> = [
@@ -2066,7 +2549,8 @@ export class HardwareH264StreamDecoder {
   private av1FallbackCodec: string | null = null;
   private vp9FallbackCodec: string | null = null;
   private hardwareAcceleration: HardwareAcceleration;
-  private readonly initialHardwareAcceleration: HardwareAcceleration;
+  private initialHardwareAcceleration: HardwareAcceleration;
+  private decoderMode: VideoDecoderMode = "auto";
   private swFallbackPixels = 0;
   private decoder: VideoDecoder | null = null;
   private configuredW = 0;
@@ -2080,7 +2564,7 @@ export class HardwareH264StreamDecoder {
   private lastStructuralSps: Uint8Array | null = null;
   private lastPps: Uint8Array | null = null;
   private cachedHvcC: Uint8Array | null = null;
-  private cachedHevcCodec = "";
+  private cachedHevcCodec: string | null = "";
   private lastHevcVps: Uint8Array | null = null;
   private lastHevcSps: Uint8Array | null = null;
   private lastStructuralHevcVps: Uint8Array | null = null;
@@ -2091,6 +2575,7 @@ export class HardwareH264StreamDecoder {
   private lastFedSeq = 0;
   private nextChunkPts = 0;
   private lastKeyframeReqAt = 0;
+  private keyframeReqBackoffMs = 250;
   private errorCount = 0;
   private hevcErrorCount = 0;
   private av1ErrorCount = 0;
@@ -2108,6 +2593,7 @@ export class HardwareH264StreamDecoder {
   private unansweredChunkSince = 0;
   private lastOutputAt = 0;
   private lastFeedAtMs = 0;
+  private lastFrameQueueWaitMs = 0;
   private queueHighSince = 0;
   private outputWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private consecutiveSilentStalls = 0;
@@ -2124,6 +2610,7 @@ export class HardwareH264StreamDecoder {
     chunkBytes: Uint8Array;
     auxIsKey?: boolean;
     auxChunkBytes?: Uint8Array | null;
+    enqueuedAt?: number;
   }> = [];
   private metaByTs = new Map<
     number,
@@ -2134,6 +2621,7 @@ export class HardwareH264StreamDecoder {
       fedAt: number;
       queueAtFeed: number;
       interFeedGapMs: number;
+      queueWaitMs?: number;
       isHevc: boolean;
       codecKind: ActiveVideoCodecKind;
       isDualYuv444: boolean;
@@ -2216,6 +2704,7 @@ export class HardwareH264StreamDecoder {
     extraOptions?: {
       av1Codec?: string | null;
       vp9Codec?: string | null;
+      decoderMode?: VideoDecoderMode;
       onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
       onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
     }
@@ -2225,7 +2714,9 @@ export class HardwareH264StreamDecoder {
     this.av1FallbackCodec = extraOptions?.av1Codec ?? null;
     this.vp9FallbackCodec = extraOptions?.vp9Codec ?? null;
     this.cachedCodec = codec;
-    this.cachedHevcCodec = hevcFallbackCodec || "hvc1.1.6.L120.B0";
+    this.decoderMode = extraOptions?.decoderMode ?? "auto";
+    this.cachedHevcCodec =
+      hevcFallbackCodec || (this.decoderMode === "software" ? null : "hvc1.1.6.L120.B0");
     this.hardwareAcceleration = hardwareAcceleration;
     this.initialHardwareAcceleration = hardwareAcceleration;
     this.onFrame = onFrame;
@@ -2238,14 +2729,61 @@ export class HardwareH264StreamDecoder {
 
   public setAlternativeCodecs(
     av1Codec: string | null,
-    vp9Codec: string | null
+    vp9Codec: string | null,
+    hevcCodec?: string | null
   ): void {
     this.av1FallbackCodec = av1Codec;
     this.vp9FallbackCodec = vp9Codec;
+    if (hevcCodec !== undefined) {
+      this.hevcFallbackCodec = hevcCodec;
+      if (hevcCodec !== null) {
+        this.cachedHevcCodec = hevcCodec;
+      } else if (this.decoderMode === "software") {
+        this.hevcFallbackCodec = null;
+        this.cachedHevcCodec = null;
+        this.cachedHvcC = null;
+      }
+    }
+  }
+
+  public setDecoderMode(
+    mode: VideoDecoderMode,
+    probedAccel: HardwareAcceleration = "prefer-hardware"
+  ): void {
+    const nextAccel = resolveDecoderHardwareAcceleration(mode, probedAccel);
+    if (
+      this.decoderMode === mode &&
+      this.initialHardwareAcceleration === nextAccel &&
+      this.hardwareAcceleration === nextAccel
+    ) {
+      return;
+    }
+    this.decoderMode = mode;
+    this.initialHardwareAcceleration = nextAccel;
+    this.hardwareAcceleration = nextAccel;
+    if (mode === "software") {
+      this.hevcFallbackCodec = null;
+      this.cachedHevcCodec = null;
+      this.cachedHvcC = null;
+      this.av1FallbackCodec = null;
+      this.vp9FallbackCodec = null;
+    }
+    this.errorCount = 0;
+    this.consecutiveSilentStalls = 0;
+    this.swFallbackPixels = 0;
+    this.closeDecoder();
+    this.closeAuxDecoder();
+    this.waitingForKey = true;
+    this.auxWaitingForKey = true;
+    this.requestKeyframeThrottled();
   }
 
   public getDecodedFrameCount(): number {
     return this.decodedFrameCount;
+  }
+
+  public getLastFrameQueueWaitMs(): number {
+    return this.lastFrameQueueWaitMs;
   }
 
   public isLiveYuv444(): boolean {
@@ -2353,7 +2891,7 @@ export class HardwareH264StreamDecoder {
     const isAndroid =
       typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
     const allowSoftwareFallback =
-      !(isAndroid && this.configuredW * this.configuredH > 1920 * 1200);
+      !(isAndroid && this.configuredW * this.configuredH > 1200 * 2560);
     const action = decideSilentStallAction({
       activeCodec: codecKind,
       hwAccel: this.hardwareAcceleration,
@@ -2394,6 +2932,7 @@ export class HardwareH264StreamDecoder {
         if (
           this.hasDecodedAnyFrame &&
           codecKind === "h264" &&
+          this.decoderMode !== "software" &&
           this.hardwareAcceleration === "prefer-software" &&
           this.consecutiveSilentStalls >= 3
         ) {
@@ -2436,6 +2975,7 @@ export class HardwareH264StreamDecoder {
    * re-subscribes after background pause or mid-session stall recovery.
    */
   public resetForResubscribe(): void {
+    this.keyframeReqBackoffMs = 250;
     if (this.chunksSinceLastOutput > 0 || (this.decoder?.decodeQueueSize ?? 0) > 0) {
       this.closeDecoder();
     }
@@ -2446,6 +2986,7 @@ export class HardwareH264StreamDecoder {
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
     this.lastFeedAtMs = 0;
+    this.lastFrameQueueWaitMs = 0;
     this.queueHighSince = 0;
     this.metaByTs.clear();
     this.pendingHybridMasksBySeq.clear();
@@ -2479,7 +3020,9 @@ export class HardwareH264StreamDecoder {
 
   private requestKeyframeThrottled() {
     const now = performance.now();
-    if (now - this.lastKeyframeReqAt >= 250) {
+    if (this.lastKeyframeReqAt === 0 || now - this.lastKeyframeReqAt >= this.keyframeReqBackoffMs) {
+      const since = this.lastKeyframeReqAt === 0 ? Infinity : now - this.lastKeyframeReqAt;
+      this.keyframeReqBackoffMs = nextKeyframeRequestBackoffMs(this.keyframeReqBackoffMs, since);
       this.lastKeyframeReqAt = now;
       this.onNeedKeyframe();
     }
@@ -2562,10 +3105,11 @@ export class HardwareH264StreamDecoder {
     if (this.disposed) return false;
     if (
       codecKind === "h264" &&
+      this.decoderMode !== "software" &&
       this.hardwareAcceleration === "prefer-software" &&
       this.initialHardwareAcceleration !== "prefer-software" &&
-      this.swFallbackPixels > 1920 * 1200 &&
-      w * h <= 1920 * 1200
+      this.swFallbackPixels > 1200 * 2560 &&
+      w * h <= 1200 * 2560
     ) {
       this.hardwareAcceleration = this.initialHardwareAcceleration;
       this.errorCount = 0;
@@ -2629,6 +3173,10 @@ export class HardwareH264StreamDecoder {
           ) {
             decodeMs = 32;
           }
+          this.lastFrameQueueWaitMs =
+            meta?.queueWaitMs && meta.queueWaitMs > 0
+              ? Math.round(meta.queueWaitMs * 10) / 10
+              : 0;
           const pktIsHevc = meta?.isHevc ?? isHevc;
           const pktCodecKind: ActiveVideoCodecKind = meta?.codecKind ?? codecKind;
           const pktIsDual = meta?.isDualYuv444 ?? false;
@@ -2741,21 +3289,33 @@ export class HardwareH264StreamDecoder {
       });
       const codecAttempts =
         codecKind === "av1"
-          ? Array.from(
-              new Set(
-                [
-                  codec,
-                  this.av1FallbackCodec,
-                  "av01.0.08M.08",
-                  "av01.0.04M.08",
-                ].filter((c): c is string => Boolean(c))
-              )
-            )
+          ? (() => {
+              const sized = pickAv1CodecForSize(w, h, null);
+              const minLvl = minAv1LevelForSize(w, h);
+              const ordered = [
+                codec,
+                sized,
+                "av01.0.13M.08",
+                "av01.0.12M.08",
+                "av01.0.17M.08",
+                this.av1FallbackCodec,
+                "av01.0.09M.08",
+                "av01.0.08M.08",
+                "av01.0.04M.08",
+              ].filter((c): c is string => Boolean(c));
+              const highEnough = ordered.filter((c) => (parseAv1CodecLevel(c) ?? 0) >= minLvl);
+              const lower = ordered.filter((c) => (parseAv1CodecLevel(c) ?? 0) < minLvl);
+              return Array.from(new Set([...highEnough, ...lower]));
+            })()
           : codecKind === "vp9"
           ? Array.from(
               new Set(
                 [
                   codec,
+                  pickVp9CodecForSize(w, h, null),
+                  "vp09.00.51.08",
+                  "vp09.00.50.08",
+                  "vp09.00.41.08",
                   this.vp9FallbackCodec,
                   "vp09.00.31.08",
                   "vp09.00.10.08",
@@ -2804,6 +3364,29 @@ export class HardwareH264StreamDecoder {
             };
             if (description) {
               cfg.description = description;
+            }
+            if (codecKind === "vp9" || codecKind === "av1") {
+              // Supply explicit BT.709 colorimetry defaults for VP9/AV1 so WebCodecs does not
+              // guess BT.601 when bitstream color metadata is omitted; decoders still honor
+              // explicit bitstream color_config / color_space headers when present.
+              if (this.lastHybridColorFlags !== undefined) {
+                const matrixCode = (this.lastHybridColorFlags >> 1) & 3;
+                const fullRange = (this.lastHybridColorFlags & 1) !== 0;
+                const isBt601 = matrixCode === 1;
+                cfg.colorSpace = {
+                  primaries: isBt601 ? "smpte170m" : "bt709",
+                  transfer: "bt709",
+                  matrix: isBt601 ? "smpte170m" : "bt709",
+                  fullRange,
+                };
+              } else {
+                cfg.colorSpace = {
+                  primaries: "bt709",
+                  transfer: "bt709",
+                  matrix: "bt709",
+                  fullRange: false,
+                };
+              }
             }
             dec.configure(cfg);
             chosenCodec = candidateCodec;
@@ -3026,7 +3609,13 @@ export class HardwareH264StreamDecoder {
     const parsed = parseAnnexBToAvc(auxAnnexB);
     let paramsChanged = false;
     if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.auxLastSps, parsed.sps)) {
-      const nextStructuralSps = rewriteH264SpsForZeroLatency(parsed.sps, true);
+      const minLevelIdc = resolveAvcCodecLevelIdc(parsed.sps[3] ?? 0x28, w, h);
+      const nextStructuralSps = rewriteH264SpsForZeroLatency(
+        parsed.sps,
+        true,
+        undefined,
+        minLevelIdc
+      );
       const structuralChanged = !arraysEqual(this.auxLastStructuralSps, nextStructuralSps);
       this.auxLastSps = new Uint8Array(parsed.sps);
       if (structuralChanged) {
@@ -3047,7 +3636,7 @@ export class HardwareH264StreamDecoder {
       return null;
     }
     if (paramsChanged || !this.auxCachedAvcC) {
-      const built = buildAvcCDecoderConfig(this.auxLastSps, this.auxLastPps);
+      const built = buildAvcCDecoderConfig(this.auxLastSps, this.auxLastPps, undefined, w, h);
       this.auxCachedAvcC = built.avcC;
       this.auxCachedCodec = built.codec;
     }
@@ -3195,9 +3784,9 @@ export class HardwareH264StreamDecoder {
     let chunkBytes: Uint8Array = rawAnnexB;
     let isKey = headerKey;
     let targetCodec = pktIsAv1
-      ? this.av1FallbackCodec || "av01.0.08M.08"
+      ? pickAv1CodecForSize(w, h, this.av1FallbackCodec)
       : pktIsVp9
-      ? this.vp9FallbackCodec || "vp09.00.31.08"
+      ? pickVp9CodecForSize(w, h, this.vp9FallbackCodec)
       : pktIsHevc
       ? this.hevcFallbackCodec || "hvc1.1.6.L120.B0"
       : this.fallbackCodec;
@@ -3207,6 +3796,12 @@ export class HardwareH264StreamDecoder {
       // Raw AV1 OBU / VP9 frame payloads feed directly into WebCodecs without avcC/hvcC wrapping.
       chunkBytes = rawAnnexB;
       targetDesc = null;
+      if (pktIsAv1 && isKey) {
+        const parsedAv1 = parseAv1SequenceHeaderCodec(rawAnnexB);
+        if (parsedAv1) {
+          targetCodec = pickAv1CodecForSize(w, h, parsedAv1);
+        }
+      }
     } else if (pktIsHevc) {
       const parsed = parseAnnexBToHevc(rawAnnexB);
       const frameIsHevcKey = headerKey || parsed.hasIdr;
@@ -3273,12 +3868,14 @@ export class HardwareH264StreamDecoder {
           this.lastHevcVps,
           this.lastHevcSps,
           this.lastHevcPps,
-          this.lastAppliedHevcColorFlags
+          this.lastAppliedHevcColorFlags,
+          w,
+          h
         );
         this.cachedHvcC = built.hvcC;
         this.cachedHevcCodec = built.codec;
       }
-      targetCodec = this.cachedHevcCodec;
+      targetCodec = this.cachedHevcCodec || this.hevcFallbackCodec || "hvc1.1.6.L120.B0";
       targetDesc = this.cachedHvcC;
       chunkBytes = parsed.hvccPayload;
     } else if (!this.useAnnexBFallback) {
@@ -3286,11 +3883,17 @@ export class HardwareH264StreamDecoder {
       const frameIsKey = headerKey || parsed.hasIdr;
       let paramsChanged = false;
       const colorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedColorFlags;
+      const dimsChanged =
+        this.configuredW > 0 &&
+        this.configuredH > 0 &&
+        (this.configuredW !== w || this.configuredH !== h);
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
+        const minLevelIdc = resolveAvcCodecLevelIdc(parsed.sps[3] ?? 0x28, w, h);
         const nextStructuralSps = rewriteH264SpsForZeroLatency(
           parsed.sps,
           true,
-          this.lastHybridColorFlags
+          this.lastHybridColorFlags,
+          minLevelIdc
         );
         const structuralChanged = !arraysEqual(this.lastStructuralSps, nextStructuralSps);
         this.lastSps = new Uint8Array(parsed.sps);
@@ -3300,16 +3903,18 @@ export class HardwareH264StreamDecoder {
           paramsChanged = true;
         }
       } else if (
-        colorFlagsChanged &&
+        (colorFlagsChanged || dimsChanged) &&
         frameIsKey &&
         this.lastSps &&
         this.lastSps.byteLength >= 4
       ) {
+        const minLevelIdc = resolveAvcCodecLevelIdc(this.lastSps[3] ?? 0x28, w, h);
         this.lastAppliedColorFlags = this.lastHybridColorFlags;
         this.lastStructuralSps = rewriteH264SpsForZeroLatency(
           this.lastSps,
           true,
-          this.lastHybridColorFlags
+          this.lastHybridColorFlags,
+          minLevelIdc
         );
         paramsChanged = true;
       }
@@ -3331,7 +3936,9 @@ export class HardwareH264StreamDecoder {
         const built = buildAvcCDecoderConfig(
           this.lastSps,
           this.lastPps,
-          this.lastAppliedColorFlags
+          this.lastAppliedColorFlags,
+          w,
+          h
         );
         this.cachedAvcC = built.avcC;
         this.cachedCodec = built.codec;
@@ -3339,6 +3946,23 @@ export class HardwareH264StreamDecoder {
       targetCodec = this.cachedCodec;
       targetDesc = this.cachedAvcC;
       chunkBytes = parsed.avccPayload;
+    } else {
+      const rewrittenAnnexB = rewriteAnnexBH264StreamSps(
+        rawAnnexB,
+        this.lastHybridColorFlags,
+        w,
+        h
+      );
+      chunkBytes = rewrittenAnnexB.annexB;
+      if (rewrittenAnnexB.hasIdr) {
+        isKey = true;
+      }
+      if (rewrittenAnnexB.codec) {
+        this.cachedCodec = rewrittenAnnexB.codec;
+      }
+      if (this.cachedCodec) {
+        targetCodec = this.cachedCodec;
+      }
     }
 
     if (!this.decoder || this.decoder.state !== "configured") {
@@ -3351,6 +3975,7 @@ export class HardwareH264StreamDecoder {
         return true;
       }
       this.waitingForKey = false;
+      this.keyframeReqBackoffMs = 250;
     } else if (!isKey && this.lastFedSeq > 0) {
       const expectedSeq = (this.lastFedSeq + 1) >>> 0;
       const seqDelta = (seq - expectedSeq) >>> 0;
@@ -3439,13 +4064,14 @@ export class HardwareH264StreamDecoder {
     if (isKey && this.pendingChunks.length > 0) {
       // Keyframe fast-forward: drop any undecoded stale P-frames queued in JS before touching GPU!
       this.pendingChunks.length = 0;
+      this.lastFrameQueueWaitMs = 0;
     }
 
     this.lastFedSeq = seq;
     // Cap in-flight hardware `VideoDecoder` depth (2 on Desktop for lowest latency; 4 on Android
-    // so MediaCodec 2-frame DPB pools can run without starving) while granting 6-frame priming
-    // headroom before first frame and in multi-threaded software mode.
-    const MAX_PENDING_JS_CHUNKS = effectiveMaxInFlight <= 2 ? 6 : 14;
+    // so MediaCodec 2-frame DPB pools can run without starving) while sizing the JS pending ring
+    // above Rust's `MAX_DOWNSTREAM_BURST_FRAMES = 8` so coalesced TCP/Wi-Fi bursts never drop P-frames.
+    const MAX_PENDING_JS_CHUNKS = resolveMaxPendingJsChunks(effectiveMaxInFlight);
     if (
       !isKey &&
       (this.pendingChunks.length > 0 || qSize >= effectiveMaxInFlight)
@@ -3458,9 +4084,7 @@ export class HardwareH264StreamDecoder {
             effectiveMaxInFlight,
             this.unansweredChunkSince > 0
               ? Math.max(0, nowFeed - this.unansweredChunkSince)
-              : this.lastOutputAt > 0
-                ? Math.max(0, nowFeed - this.lastOutputAt)
-                : 0,
+              : 0,
             decoderPrimed
           );
         logDiag(
@@ -3474,6 +4098,7 @@ export class HardwareH264StreamDecoder {
           return !this.handleSilentStall("burst_backlog_wedged");
         }
         this.pendingChunks.length = 0;
+        this.lastFrameQueueWaitMs = 0;
         this.waitingForKey = true;
         this.requestKeyframeThrottled();
         return true;
@@ -3489,6 +4114,7 @@ export class HardwareH264StreamDecoder {
         chunkBytes: new Uint8Array(chunkBytes),
         auxIsKey: preparedAux?.isKey,
         auxChunkBytes: preparedAux?.chunkBytes ?? null,
+        enqueuedAt: nowFeed,
       });
       return true;
     }
@@ -3529,6 +4155,7 @@ export class HardwareH264StreamDecoder {
         next.codecKind !== this.configuredCodecKind
       ) {
         this.pendingChunks.length = 0;
+        this.lastFrameQueueWaitMs = 0;
         this.waitingForKey = true;
         this.requestKeyframeThrottled();
         break;
@@ -3536,6 +4163,9 @@ export class HardwareH264StreamDecoder {
       const nextAux = next.auxChunkBytes
         ? { isKey: Boolean(next.auxIsKey), chunkBytes: next.auxChunkBytes }
         : null;
+      const drainNow = performance.now();
+      const queueWaitMs =
+        next.enqueuedAt !== undefined ? Math.max(0, drainNow - next.enqueuedAt) : 0;
       if (
         !this.submitChunkNow(
           next.w,
@@ -3545,9 +4175,10 @@ export class HardwareH264StreamDecoder {
           next.isHevc,
           next.isDualYuv444,
           next.chunkBytes,
-          performance.now(),
+          drainNow,
           nextAux,
-          next.codecKind
+          next.codecKind,
+          queueWaitMs
         )
       ) {
         break;
@@ -3565,7 +4196,8 @@ export class HardwareH264StreamDecoder {
     chunkBytes: Uint8Array,
     nowFeed: number,
     preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null,
-    codecKind: ActiveVideoCodecKind = pktIsHevc ? "hevc" : "h264"
+    codecKind: ActiveVideoCodecKind = pktIsHevc ? "hevc" : "h264",
+    queueWaitMs = 0
   ): boolean {
     if (!this.decoder || this.decoder.state !== "configured") {
       this.waitingForKey = true;
@@ -3585,6 +4217,7 @@ export class HardwareH264StreamDecoder {
       fedAt,
       queueAtFeed,
       interFeedGapMs,
+      queueWaitMs,
       isHevc: pktIsHevc,
       codecKind,
       isDualYuv444: pktIsDualYuv444,
@@ -3639,6 +4272,7 @@ export class HardwareH264StreamDecoder {
     this.queueHighSince = 0;
     this.lastOutputAt = 0;
     this.lastFeedAtMs = 0;
+    this.lastFrameQueueWaitMs = 0;
     this.firstChunkFedAt = 0;
     this.fedChunksWithoutOutput = 0;
     this.decodedFramesInCurrentDecoder = 0;

@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Copy } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { copyTextSafe } from '../api/remote';
 import { useI18n } from '../i18n';
 import { localizeRemoteError } from '../utils/errorLocalizer';
 import { buildQrSvgPath, encodeQrMatrix } from '../utils/qrCodeSvg';
@@ -159,12 +161,24 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
     }
   };
 
+  const handleCopySecret = async () => {
+    if (!setupData?.secret_base32) return;
+    const ok = await copyTextSafe(setupData.secret_base32);
+    if (ok) {
+      setErr(null);
+      setMsg(t('totp2fa.secretCopiedMsg'));
+    } else {
+      setErr(t('totp2fa.copyFailErr'));
+    }
+  };
+
   const copyRecoveryCodes = async () => {
     if (!recoveryCodes?.length) return;
-    try {
-      await navigator.clipboard.writeText(recoveryCodes.join('\n'));
+    const ok = await copyTextSafe(recoveryCodes.join('\n'));
+    if (ok) {
+      setErr(null);
       setMsg(t('totp2fa.copiedMsg'));
-    } catch {
+    } else {
       setErr(t('totp2fa.copyFailErr'));
     }
   };
@@ -248,7 +262,17 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 6, fontFamily: 'monospace', fontSize: 13 }}>
             {recoveryCodes.map((c) => (
-              <code key={c} style={{ padding: '4px 8px', borderRadius: 6, background: 'rgba(0,0,0,0.06)' }}>
+              <code
+                key={c}
+                className="select-text"
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                  background: 'rgba(0,0,0,0.06)',
+                  userSelect: 'text',
+                  WebkitUserSelect: 'text',
+                }}
+              >
                 {c}
               </code>
             ))}
@@ -327,9 +351,28 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
             <div style={{ fontSize: 12, opacity: 0.78 }}>
               {t('totp2fa.step1')}
             </div>
-            <code style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', padding: '6px 8px', borderRadius: 6, background: 'rgba(148,163,184,0.14)' }}>
-              {setupData.secret_base32}
-            </code>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <code
+                className="select-text"
+                style={{
+                  fontFamily: 'monospace',
+                  fontSize: 12,
+                  wordBreak: 'break-all',
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  background: 'rgba(148,163,184,0.14)',
+                  flex: '1 1 160px',
+                  userSelect: 'text',
+                  WebkitUserSelect: 'text',
+                }}
+              >
+                {setupData.secret_base32}
+              </code>
+              <Button type="button" variant="outline" size="sm" onClick={() => void handleCopySecret()}>
+                <Copy className="size-3.5" />
+                <span>{t('totp2fa.copySecretBtn')}</span>
+              </Button>
+            </div>
             <div style={{ fontSize: 12, opacity: 0.78 }}>
               {t('totp2fa.step2')}
             </div>

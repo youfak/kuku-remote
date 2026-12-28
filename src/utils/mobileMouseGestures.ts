@@ -81,6 +81,11 @@ export function resolveFloatingWheelStripTapDy(
 export interface MouseSurface {
   mode: "trackpad" | "touch";
   longPressAction?: MobileLongPressAction;
+  enableLeftClick?: boolean;
+  enableRightClick?: boolean;
+  enableWheel?: boolean;
+  rightLongPressMs?: number;
+  disableBuiltinLongPress?: boolean;
   readOnly: boolean;
   mainButton: number;
   shortSide: number;
@@ -286,6 +291,8 @@ export class MobileMouseGestures {
 
   private click(io: MouseSurface, position: Point, button: number, tap?: Contact) {
     if (io.readOnly || io.held()) return;
+    if (button === 1 && io.enableLeftClick === false) return;
+    if (button === 2 && io.enableRightClick === false) return;
     this.finishPulse();
     this.release();
     let p = position;
@@ -305,9 +312,19 @@ export class MobileMouseGestures {
     if (tap) io.reveal(p);
   }
 
-  private beginDrag(io: MouseSurface, contact: Contact, hold: boolean) {
+  private beginDrag(
+    io: MouseSurface,
+    contact: Contact,
+    hold: boolean,
+    anchorPoint?: Point | null
+  ) {
     if (io.readOnly || io.held() || this.down) return;
-    const p = io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false);
+    if (this.button === 1 && io.enableLeftClick === false) return;
+    if (this.button === 2 && io.enableRightClick === false) return;
+    this.finishPulse();
+    const p =
+      anchorPoint ??
+      (io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false));
     if (!p) {
       this.single = "blocked";
       return;
@@ -346,11 +363,16 @@ export class MobileMouseGestures {
         this.holdTimer = undefined;
         if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
             this.single === "tap" && this.surface) {
+          const anchor = this.doubleTapArmed ? (this.lastClick?.point ?? null) : null;
           this.doubleTapArmed = false;
-          this.beginDrag(this.surface, c, true);
+          this.beginDrag(this.surface, c, true, anchor);
         }
       }, TAP_MS);
-    } else {
+    } else if (!io.disableBuiltinLongPress && io.enableRightClick !== false) {
+      const holdMs = Math.max(
+        200,
+        Math.min(3000, io.rightLongPressMs ?? LONG_PRESS_RIGHT_CLICK_MS)
+      );
       this.holdTimer = window.setTimeout(() => {
         this.holdTimer = undefined;
         if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
@@ -363,7 +385,7 @@ export class MobileMouseGestures {
             this.single = "blocked";
           }
         }
-      }, LONG_PRESS_RIGHT_CLICK_MS);
+      }, holdMs);
     }
   }
 
@@ -408,12 +430,19 @@ export class MobileMouseGestures {
       if (c.travel <= this.halfSlop && quick(c.time - this.pendingRight)) return;
       this.pendingRight = null;
     }
-    if (c.travel > this.halfSlop) this.disarm();
-    if (this.doubleTapArmed && !this.down && this.single === "tap" && c.travel > this.slop) {
-      this.doubleTapArmed = false;
-      this.disarm();
-      this.beginDrag(io, c, false);
+    if (this.doubleTapArmed && !this.down && this.single === "tap") {
+      // Keep the cursor locked on the exact Tap #1 point (e.g. a narrow 1–4px Windows resize
+      // border) instead of drifting with `buttons = 0` between `halfSlop` and `slop`.
+      if (c.travel > this.halfSlop) {
+        const anchor = this.lastClick?.point ?? null;
+        this.doubleTapArmed = false;
+        this.disarm();
+        this.beginDrag(io, c, false, anchor);
+        return;
+      }
+      return;
     }
+    if (c.travel > this.halfSlop) this.disarm();
     if (this.single === "tap" && c.travel > this.slop) {
       this.single = "move";
       this.doubleTapArmed = false;
@@ -457,6 +486,7 @@ export class MobileMouseGestures {
   }
 
   private emitWheel(io: MouseSurface, dx: number, dy: number) {
+    if (io.enableWheel === false) return;
     const phase: WheelGesturePhase = this.wheelActive ? "changed" : "began";
     this.wheelActive = true;
     io.wheel(dx, dy, phase);
@@ -471,7 +501,7 @@ export class MobileMouseGestures {
   }
 
   private scroll(io: MouseSurface, dx: number, dy: number) {
-    if (io.readOnly || (!dx && !dy)) return;
+    if (io.readOnly || io.enableWheel === false || (!dx && !dy)) return;
     // KRP negates horizontal wheel data on the Windows host.
     if (Math.abs(dx) > Math.abs(dy)) this.emitWheel(io, wheelAmount(dx), 0);
     else this.emitWheel(io, 0, wheelAmount(dy));

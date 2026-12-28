@@ -139,6 +139,11 @@ fn emit_native_build_version() {
 
 fn emit_derived_release_key(final_ver: &str) {
     println!("cargo:rerun-if-env-changed=KUKU_RELEASE_TAG_SEED");
+    println!("cargo:rerun-if-env-changed=KUKU_OFFICIAL_RELEASE");
+    let explicit_official = matches!(
+        env::var("KUKU_OFFICIAL_RELEASE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
     let derived = env::var("KUKU_RELEASE_TAG_SEED")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -150,6 +155,9 @@ fn emit_derived_release_key(final_ver: &str) {
             hmac_sha256_hex_const(seed.as_bytes(), msg.as_bytes())
         })
         .unwrap_or_default();
+    if explicit_official && derived.is_empty() {
+        panic!("KUKU_OFFICIAL_RELEASE=1 requires non-empty KUKU_RELEASE_TAG_SEED");
+    }
     println!("cargo:rustc-env=KUKU_DERIVED_RELEASE_KEY={derived}");
 }
 

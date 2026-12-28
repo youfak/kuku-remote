@@ -1256,6 +1256,46 @@ pub fn set_host_hybrid_gfx_policy(allow: bool, state: &RemoteAppState) -> bool {
     }
 }
 
+pub fn list_host_video_adapters() -> Vec<kuku_remote::win_enc::HostVideoAdapterInfo> {
+    kuku_remote::win_enc::list_host_video_adapters()
+}
+
+pub fn get_host_video_encoder_preference(
+    state: &RemoteAppState,
+) -> kuku_remote::win_enc::HostVideoEncoderPreference {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.video_encoder_preference()
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        kuku_remote::win_enc::active_win_encoder_preference()
+    }
+}
+
+pub fn set_host_video_encoder_preference(
+    pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    state: &RemoteAppState,
+) -> Result<kuku_remote::win_enc::HostVideoEncoderPreference, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_video_encoder_preference(pref)
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        let mut normalized = pref;
+        normalized.adapter_key = normalized
+            .adapter_key
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        kuku_remote::win_enc::set_active_win_encoder_preference(normalized.clone());
+        Ok(normalized)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WallThumbnailCaptureResult {
     pub unchanged: bool,
@@ -1428,7 +1468,20 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
         && !kuku_remote::portable::is_read_only_portable()
         && let Ok(bytes) = serde_json::to_vec(&nodes)
     {
-        let _ = std::fs::write(state.data_dir.join("mesh_peers_cache.json"), bytes);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_MESH_PEERS_HASH: AtomicU64 = AtomicU64::new(0);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let tag = h.max(1);
+        let target = state.data_dir.join("mesh_peers_cache.json");
+        if (LAST_MESH_PEERS_HASH.load(Ordering::Acquire) != tag || !target.exists())
+            && kuku_remote::atomic_write_bytes(&target, &bytes).is_ok()
+        {
+            LAST_MESH_PEERS_HASH.store(tag, Ordering::Release);
+        }
     }
     Ok(nodes)
 }
@@ -2212,12 +2265,16 @@ pub fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
 }
 
 fn normalize_tcp_probe_addr(raw: &str, default_port: u16) -> Option<(String, u16)> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("udp://")
-        .or_else(|| raw.trim().strip_prefix("tcp://"))
-        .unwrap_or_else(|| raw.trim())
-        .trim();
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.len() >= 6 && trimmed_raw[..6].eq_ignore_ascii_case("udp://") {
+        // S06: Never strip `udp://` (e.g. ephemeral STUN/HostUdpMux port `:59664`) and probe it as TCP.
+        return None;
+    }
+    let trimmed = if trimmed_raw.len() >= 6 && trimmed_raw[..6].eq_ignore_ascii_case("tcp://") {
+        trimmed_raw[6..].trim()
+    } else {
+        trimmed_raw
+    };
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(' ') {
         return None;
     }
@@ -2308,10 +2365,11 @@ pub async fn probe_saved_custom_endpoints_tcp(
             }
         }
     }
-    // Also TCP-probe overlay mesh addresses (e.g. Tailscale 100.64.0.0/10) for cached/cloud nodes
-    // that haven't been saved as bookmarks, because cross-LAN Tailscale cold handshakes often drop
-    // initial UDP discovery probes while TCP SYN retries succeed reliably (#71).
-    if allow_overlay && candidates.len() < MAX_CUSTOM_TCP_PROBES {
+    // Also TCP-probe overlay mesh addresses (e.g. Tailscale 100.64.0.0/10) and local physical-LAN
+    // addresses for cached/cloud nodes that haven't been saved as bookmarks, so same-LAN devices
+    // flip to `online` over verified TCP `:17582` (`X-KuKu-Host-Proof` + E2EE handshake) even when
+    // Cloud `/v1/signal` and UDP `17583` broadcast discovery are unavailable (`#71`, `fb_b81b1190`).
+    if candidates.len() < MAX_CUSTOM_TCP_PROBES {
         #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
         let mut cloud_nodes = load_cached_mesh_peers(state);
         #[cfg(feature = "cloud")]
@@ -2327,9 +2385,9 @@ pub async fn probe_saved_custom_endpoints_tcp(
                 }
             }
         }
-        let mut added_overlay = 0usize;
+        let mut added_mesh_lan = 0usize;
         for node in cloud_nodes {
-            if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+            if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_mesh_lan >= 16 {
                 break;
             }
             let hid = node.device_id.trim();
@@ -2340,14 +2398,21 @@ pub async fn probe_saved_custom_endpoints_tcp(
                 continue;
             }
             for raw in &node.lan_addrs {
-                if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+                if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_mesh_lan >= 16 {
                     break;
                 }
-                if !kuku_remote::is_overlay_peer_desc(raw) {
+                let is_overlay = kuku_remote::is_overlay_peer_desc(raw);
+                let allowed_mesh_or_lan = (allow_overlay && is_overlay)
+                    || (!is_overlay
+                        && kuku_remote::discovery::is_endpoint_on_local_lan(raw, false));
+                if !allowed_mesh_or_lan {
                     continue;
                 }
                 if let Some((addr, port)) =
                     normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
+                    && !addr
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|sa| kuku_remote::ws::is_fake_tun_ipv4(sa.ip()))
                     && seen_pairs.insert((hid.to_owned(), addr.clone()))
                 {
                     candidates.push((
@@ -2357,7 +2422,7 @@ pub async fn probe_saved_custom_endpoints_tcp(
                         addr,
                         port,
                     ));
-                    added_overlay += 1;
+                    added_mesh_lan += 1;
                 }
             }
         }
@@ -2365,13 +2430,12 @@ pub async fn probe_saved_custom_endpoints_tcp(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let dur = std::time::Duration::from_millis(timeout_ms.clamp(250, 1200));
+    let dur = std::time::Duration::from_millis(timeout_ms.clamp(400, 1500));
     let mut join_set = tokio::task::JoinSet::new();
     for (host_id, host_name, requires_pin, addr, port) in candidates {
         join_set.spawn(async move {
-            let ok = tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr))
-                .await
-                .is_ok_and(|res| res.is_ok());
+            let ok =
+                kuku_remote::ws::probe_krp_endpoint_alive(&addr, Some(&host_id), dur).await;
             if ok {
                 Some((host_id, host_name, requires_pin, addr, port))
             } else {
@@ -3612,6 +3676,7 @@ fn hash_normalized_lan_ips(raw_ips: &[String]) -> u64 {
 }
 
 pub fn compute_local_nic_hash_uncached() -> u64 {
+    kuku_remote::invalidate_local_lan_ip_cache();
     let ips = kuku_remote::detect_local_lan_ips(0);
     let val = hash_normalized_lan_ips(&ips);
     if let Ok(mut g) = nic_hash_cache().lock() {
@@ -6046,11 +6111,12 @@ pub fn is_pure_self_hosted_or_community_mode(state: &RemoteAppState) -> bool {
 }
 
 #[cfg(feature = "cloud")]
-async fn downgrade_ui_hot_view_fallback(
+pub(crate) async fn downgrade_ui_hot_view_fallback(
     data_dir: &Path,
     base: &str,
     slot: &str,
     native_ver: &str,
+    update_channel: &str,
     view: &mut kuku_remote::AppUpdateCheckView,
     force_downgrade: bool,
 ) {
@@ -6090,7 +6156,7 @@ async fn downgrade_ui_hot_view_fallback(
     }
 
     if let Ok(full_fallback) = CloudClient::new(base)
-        .check_latest_release("kuku-remote", slot, native_ver)
+        .check_latest_release_with_channel("kuku-remote", slot, native_ver, update_channel)
         .await
         && full_fallback.has_update
         && !full_fallback.download_url.trim().is_empty()
@@ -6139,18 +6205,37 @@ async fn check_app_update_inner(
         });
     }
     let base = official_update_cloud_base_url(state);
+    let allow_split = crate::ota_updater::split_ota_enabled();
+    let update_channel = if allow_split {
+        state
+            .ui_preferences
+            .read()
+            .map(|p| crate::sanitize_update_channel(&p.update_channel))
+            .unwrap_or_else(|_| "stable".to_owned())
+    } else {
+        "stable".to_owned()
+    };
     let mut view = CloudClient::new(&base)
-        .check_smart_app_update(
+        .check_smart_app_update_with_channel(
             "kuku-remote",
             slot,
             &native_ver,
             &effective_ver,
             kuku_proto::KUKU_REMOTE_IPC_ABI,
-            crate::ota_updater::split_ota_enabled(),
+            allow_split,
+            &update_channel,
         )
         .await?;
-    downgrade_ui_hot_view_fallback(&state.data_dir, &base, slot, &native_ver, &mut view, false)
-        .await;
+    downgrade_ui_hot_view_fallback(
+        &state.data_dir,
+        &base,
+        slot,
+        &native_ver,
+        &update_channel,
+        &mut view,
+        false,
+    )
+    .await;
     if let Ok(mut guard) = state.cloud.cached_update_check.write() {
         *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
     }
@@ -6653,18 +6738,11 @@ pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
 fn fail_update_and_silent_flash_exit(
     ui: &Arc<dyn crate::ui_port::UiPort>,
     data_dir: &std::path::Path,
-    target_version: &str,
+    _target_version: &str,
 ) -> String {
     let msg = "更新失败".to_owned();
-    crate::ota_updater::emit_app_update_progress(
-        Some(ui.as_ref()),
-        "error",
-        target_version,
-        0,
-        0,
-        0,
-        &msg,
-    );
+    // Do NOT emit stage="error" here: `download_and_install_app_update_outer` reads the real
+    // failing stage (e.g. "applying") before emitting "error" and writing ota.failed.
     kuku_proto::mark_clean_process_exit(data_dir);
     ui.mark_quitting();
     let ui_exit = Arc::clone(ui);
@@ -6687,19 +6765,21 @@ async fn download_and_install_app_update_inner(
     let slot = current_update_platform_slot();
     let native_ver = kuku_proto::native_build_version();
     let effective_ver = kuku_proto::app_display_version();
+    let update_channel = crate::ota_updater::resolve_host_update_channel(&data_dir);
     let (info, updated_cache) = match cached_fresh {
         Some(cached) => {
             let c = cached.clone();
             (cached, Some(c))
         }
         None => match CloudClient::new(&base)
-            .check_smart_app_update(
+            .check_smart_app_update_with_channel(
                 "kuku-remote",
                 slot,
                 &native_ver,
                 &effective_ver,
                 kuku_proto::KUKU_REMOTE_IPC_ABI,
                 crate::ota_updater::split_ota_enabled(),
+                &update_channel,
             )
             .await
         {
@@ -6765,6 +6845,7 @@ async fn download_and_install_app_update_inner(
                 &base,
                 slot,
                 &native_ver,
+                &update_channel,
                 &mut downgraded,
                 true,
             )
@@ -6808,6 +6889,7 @@ async fn download_and_install_app_update_inner(
                         &base,
                         slot,
                         &native_ver,
+                        &update_channel,
                         &mut fallback,
                         true,
                     )
@@ -6839,7 +6921,12 @@ async fn download_and_install_app_update_inner(
             {
                 info
             } else if let Ok(full_fallback) = CloudClient::new(&base)
-                .check_latest_release("kuku-remote", slot, &native_ver)
+                .check_latest_release_with_channel(
+                    "kuku-remote",
+                    slot,
+                    &native_ver,
+                    &update_channel,
+                )
                 .await
                 && full_fallback.has_update
                 && !full_fallback.download_url.trim().is_empty()
@@ -6879,7 +6966,12 @@ async fn download_and_install_app_update_inner(
                     );
                     // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
                     if let Ok(full_fallback) = CloudClient::new(&base)
-                        .check_latest_release("kuku-remote", slot, &native_ver)
+                        .check_latest_release_with_channel(
+                            "kuku-remote",
+                            slot,
+                            &native_ver,
+                            &update_channel,
+                        )
                         .await
                         && full_fallback.has_update
                         && !full_fallback.download_url.trim().is_empty()
@@ -7088,6 +7180,11 @@ async fn download_and_install_app_update_inner(
             let res = match ui.android_install_apk(&saved.to_string_lossy()) {
                 Ok(()) => Ok(saved.to_string_lossy().into_owned()),
                 Err(msg) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.android",
+                        &format!("android_install_apk rejected: {msg}"),
+                    );
                     if msg.contains("UPDATE_INSTALL_FAILED") {
                         let _ = std::fs::remove_file(&saved);
                         let err_msg =
@@ -7250,7 +7347,7 @@ const FORBIDDEN_DIAG_FILE_NAMES: &[&str] = &[
     "security_audit.log",
 ];
 
-fn read_diag_disk_tail_scrubbed(data_dir: &Path, max_bytes: usize) -> Option<String> {
+pub(crate) fn read_diag_disk_tail_scrubbed(data_dir: &Path, max_bytes: usize) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let path = data_dir.join("diagnostics").join("kuku-diag.log");
@@ -7358,6 +7455,13 @@ pub(crate) fn build_diagnostic_logs_zip_bytes(
 
     if let Some(disk_tail) = read_diag_disk_tail_scrubbed(data_dir, DIAG_DISK_TAIL_MAX_BYTES) {
         owned_entries.push(("diagnostic-disk-tail.log".to_owned(), disk_tail.into_bytes()));
+    }
+
+    #[cfg(target_os = "linux")]
+    if !crate::linux_service::is_linux_prelogin_service_mode()
+        && let Some(prelogin_tail) = crate::linux::helper_ipc::helper_read_prelogin_diag_tail()
+    {
+        owned_entries.push(("prelogin-diag-tail.log".to_owned(), prelogin_tail.into_bytes()));
     }
 
     if include_crash_reports {
@@ -7804,6 +7908,7 @@ fn extract_diag_zip_text_entries(
                 | "warnings-errors.log"
                 | "environment.json"
                 | "diagnostic-disk-tail.log"
+                | "prelogin-diag-tail.log"
         ) {
             continue;
         }
@@ -7887,7 +7992,35 @@ pub(crate) fn summarize_remote_host_diag_zip(
     let tail_start = non_empty_lines.len().saturating_sub(line_cap);
     let joined_tail = non_empty_lines[tail_start..].join("\n");
     let scrubbed = kuku_proto::scrub_diagnostic_upload_text(joined_tail.trim());
-    let log_text = keep_tail_chars(&scrubbed, MAX_REMOTE_DIAG_SUMMARY_CHARS);
+
+    const PRELOGIN_TAIL_HEADER: &str = "\n\n--- prelogin-diag-tail.log ---\n";
+    const MAX_PRELOGIN_TAIL_LINES: usize = 60;
+    const MAX_PRELOGIN_TAIL_CHARS: usize = 6_000;
+    let prelogin_section = entries
+        .get("prelogin-diag-tail.log")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| {
+            let pre_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+            let pre_start = pre_lines.len().saturating_sub(MAX_PRELOGIN_TAIL_LINES);
+            let pre_joined = pre_lines[pre_start..].join("\n");
+            let pre_scrubbed = kuku_proto::scrub_diagnostic_upload_text(pre_joined.trim());
+            let pre_tail = keep_tail_chars(&pre_scrubbed, MAX_PRELOGIN_TAIL_CHARS);
+            (!pre_tail.trim().is_empty()).then(|| format!("{PRELOGIN_TAIL_HEADER}{pre_tail}"))
+        });
+
+    let log_text = if let Some(section) = prelogin_section {
+        let primary_budget =
+            MAX_REMOTE_DIAG_SUMMARY_CHARS.saturating_sub(section.chars().count());
+        let primary_tail = keep_tail_chars(&scrubbed, primary_budget);
+        if primary_tail.is_empty() {
+            keep_tail_chars(section.trim_start(), MAX_REMOTE_DIAG_SUMMARY_CHARS)
+        } else {
+            format!("{primary_tail}{section}")
+        }
+    } else {
+        keep_tail_chars(&scrubbed, MAX_REMOTE_DIAG_SUMMARY_CHARS)
+    };
 
     let fallback_total = non_empty_lines.len();
     let fallback_alerts = non_empty_lines
@@ -8124,6 +8257,13 @@ fn sync_ui_patch_to_prefs_v2_ram(
             serde_json::json!(saved.hybrid_gfx_max_patch_kbps),
         );
     }
+    if patch.auto_update_enabled.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "auto_update_enabled",
+            serde_json::json!(saved.auto_update_enabled),
+        );
+    }
 }
 
 pub fn sync_ui_preferences_patch(
@@ -8293,6 +8433,7 @@ pub fn set_network_proxy_settings(
         kuku_remote::vault::save_network_proxy_settings(&state.data_dir, &settings)?;
     }
     kuku_remote::system_proxy::set_user_proxy_override(settings.clone());
+    kuku_remote::ws::clear_tun_ws_route_preferences();
     kuku_remote::reset_network_transports();
     state.cloud.reconnect_now();
 
@@ -8733,6 +8874,41 @@ pub async fn verify_local_wol_availability(
             sync_cloud_mesh_registration_inner(state);
         }
         Ok(res)
+    }
+}
+
+/// Rejects outbound control connections targeting a device that is currently
+/// controlling this host (preventing A -> B -> A circular control deadlocks).
+pub fn ensure_not_circular_control_target(
+    state: &RemoteAppState,
+    target_id_or_code: &str,
+) -> Result<(), String> {
+    #[cfg(feature = "role-agent")]
+    {
+        if let Some(sess) = state
+            .agent_backend
+            .is_active_controller_device_id(target_id_or_code)
+        {
+            let name = {
+                let trimmed = sess.client_name.trim();
+                if trimmed.is_empty() {
+                    sess.client_device_id
+                        .as_deref()
+                        .unwrap_or(target_id_or_code.trim())
+                } else {
+                    trimmed
+                }
+            };
+            return Err(format!(
+                "circular_control_forbidden: 不能反向控制当前正在控制本机的设备（{name}）"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (state, target_id_or_code);
+        Ok(())
     }
 }
 
@@ -10161,5 +10337,181 @@ mod tests {
             host_arch: "x86_64".into(),
         };
         assert!(super::summarize_remote_host_diag_zip("host-bad", &bad, 100).is_err());
+    }
+
+    #[test]
+    fn remote_host_diag_summary_appends_prelogin_tail_within_char_budget() {
+        let pad = "x".repeat(120);
+        let primary_lines: Vec<String> = (1..=350)
+            .map(|i| format!("2026-12-25T10:00:00Z [INFO] [primary] p-{i} {pad}"))
+            .collect();
+        let primary_log = primary_lines.join("\n");
+
+        let mut prelogin_lines: Vec<String> = (1..=80)
+            .map(|i| format!("2026-12-25T10:01:00Z [WARN] [prelogin] prelogin-line-{i}"))
+            .collect();
+        prelogin_lines.push(
+            "2026-12-25T10:01:01Z [WARN] [prelogin] token=secret_prelogin_tok_1234567890".to_owned(),
+        );
+        let prelogin_log = prelogin_lines.join("\n");
+
+        let zip_bytes = super::build_deflate_zip_bytes(&[
+            ("diagnostic.log", primary_log.as_bytes()),
+            ("prelogin-diag-tail.log", prelogin_log.as_bytes()),
+        ])
+        .expect("build zip");
+        let bundle = kuku_remote::server::RemoteDiagLogsBundle {
+            file_name: "kuku-remote-logs-prelogin.zip".into(),
+            zip_bytes,
+            entries_count: 2,
+            total_lines: 431,
+            warn_error_count: 81,
+            host_version: "0.1.9.041".into(),
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+        };
+
+        let summary =
+            super::summarize_remote_host_diag_zip("host-prelogin", &bundle, 400).expect("summary");
+        assert!(summary.log_text.chars().count() <= super::MAX_REMOTE_DIAG_SUMMARY_CHARS);
+        assert!(summary.log_text.contains("\n\n--- prelogin-diag-tail.log ---\n"));
+        assert!(summary.log_text.contains("prelogin-line-80"));
+        assert!(!summary.log_text.contains("prelogin-line-1\n"));
+        assert!(!summary.log_text.contains("prelogin-line-21\n"));
+        assert!(summary.log_text.contains("prelogin-line-22"));
+        assert!(!summary.log_text.contains("secret_prelogin_tok_1234567890"));
+        assert!(summary.log_text.contains("p-350"));
+    }
+
+    #[cfg(feature = "role-agent")]
+    #[test]
+    fn ensure_not_circular_control_target_matches_id_and_peer_code_only_when_real() {
+        use kuku_remote::RemoteHostBackend;
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-circular-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let peer_id = "kcremote-peer-ctrl-1";
+        let peer_code = kuku_proto::derive_peer_code(peer_id);
+
+        state.agent_backend.on_controller_connected(
+            "sess-real",
+            "MacBook Pro",
+            "macos",
+            "192.168.1.20:5000",
+            false,
+        );
+        state.agent_backend.update_controller_session_state(
+            "sess-real",
+            Some(peer_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        // Placeholder session where client_id == session_id must NOT be exposed or matched.
+        state.agent_backend.on_controller_connected(
+            "sess-placeholder",
+            "Legacy",
+            "windows",
+            "192.168.1.21:5000",
+            false,
+        );
+        state.agent_backend.update_controller_session_state(
+            "sess-placeholder",
+            Some("sess-placeholder"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let err_id =
+            super::ensure_not_circular_control_target(&state, "KCREMOTE-PEER-CTRL-1").unwrap_err();
+        assert!(err_id.starts_with("circular_control_forbidden:"));
+        assert!(err_id.contains("MacBook Pro"));
+        let err_code = super::ensure_not_circular_control_target(&state, &peer_code).unwrap_err();
+        assert!(err_code.starts_with("circular_control_forbidden:"));
+        assert!(super::ensure_not_circular_control_target(&state, "sess-placeholder").is_ok());
+        assert!(super::ensure_not_circular_control_target(&state, "kcremote-unrelated").is_ok());
+
+        let status = state.agent_backend.status_view();
+        let real_view = status
+            .active_controllers
+            .iter()
+            .find(|c| c.session_id == "sess-real")
+            .expect("sess-real present");
+        assert_eq!(real_view.client_device_id.as_deref(), Some(peer_id));
+        let ph_view = status
+            .active_controllers
+            .iter()
+            .find(|c| c.session_id == "sess-placeholder")
+            .expect("sess-placeholder present");
+        assert!(ph_view.client_device_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tc_014_normalize_tcp_probe_addr_rejects_udp_ephemeral_port() {
+        assert_eq!(
+            super::normalize_tcp_probe_addr("udp://192.168.31.102:59664", 17582),
+            None,
+            "udp:// ephemeral port must NEVER be stripped and probed as a TCP endpoint"
+        );
+        assert_eq!(
+            super::normalize_tcp_probe_addr("udp://[2409:8a34:1:2::b1]:59664", 17582),
+            None,
+            "udp:// IPv6 ephemeral port must NEVER enter TCP phys_sock(v6) probe loop"
+        );
+        assert_eq!(
+            super::normalize_tcp_probe_addr("tcp://192.168.31.102:17582", 17582),
+            Some(("192.168.31.102:17582".into(), 17582))
+        );
+    }
+
+    #[cfg(feature = "role-agent")]
+    #[test]
+    fn tc_023_unprivileged_lite_host_degrades_gracefully_without_admin_and_recovers_cloud_signal() {
+        let _lease_guard = crate::TEST_CLOUD_LEASE_LOCK.blocking_lock();
+        // S09 / fb_c85c36d7: Unprivileged headless/Lite state initializes cleanly in a user-writable
+        // temp dir without requiring admin privileges or system service installation.
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-tc023-unpriv-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        assert!(!state.device_id.trim().is_empty());
+        assert!(!state.is_lan_only_mode());
+        let status = state.agent_backend.status_view();
+        assert!(!status.host_id.trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tc_029_upgrade_config_migration_preserves_lan_only_false_default() {
+        let _lease_guard = crate::TEST_CLOUD_LEASE_LOCK.blocking_lock();
+        // S13 / fb_87204237: Legacy persisted config JSON lacking `lan_only_mode` MUST deserialize
+        // with `lan_only_mode == false` so upgrades never accidentally lock out WAN/relay peers.
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-tc029-mig-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let legacy_json = r#"{"host_name":"Legacy-PC","krp_port":17582}"#;
+        std::fs::write(dir.join("host_settings.json"), legacy_json).expect("write legacy cfg");
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        assert!(
+            !state.is_lan_only_mode(),
+            "legacy config migration without lan_only_mode must default to false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

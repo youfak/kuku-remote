@@ -58,7 +58,7 @@ use kuku_remote::{
     StandbySelfHostedConfig, base64_decode, base64_encode, cancel_pending_auth, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
     decode_relay_bundle_code, detect_local_lan_ips, encode_relay_bundle_code,
     init_global_controller_identity, init_global_pinned_hosts, init_network_profile_cache,
-    invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
+    invalidate_local_lan_ip_cache, invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
     load_self_hosted_relays, load_standby_self_hosted, normalize_relay_connection_mode,
     normalize_relay_link_mode, normalize_self_hosted_relay_node, now_epoch_ms, open_secret_at_rest,
     probe_self_hosted_node, remove_global_pinned_host_key, reset_network_transports,
@@ -478,30 +478,32 @@ pub fn compute_targets_topology_hash(targets: &[RemoteTargetSummary]) -> u64 {
     (h & 0x001F_FFFF_FFFF_FFFF).max(1)
 }
 
-fn nic_hash_cache() -> &'static Mutex<(Instant, u64)> {
-    static CACHE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), 0)))
+fn nic_hash_cache() -> &'static Mutex<Option<(Instant, u64)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn compute_local_nic_hash_uncached() -> u64 {
     use std::hash::{Hash, Hasher};
+    invalidate_local_lan_ip_cache();
     let mut ips = detect_local_lan_ips(0);
     ips.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ips.hash(&mut h);
     let val = h.finish().max(1);
     if let Ok(mut g) = nic_hash_cache().lock() {
-        *g = (Instant::now(), val);
+        *g = Some((Instant::now(), val));
     }
     val
 }
 
 fn compute_local_nic_hash_cached() -> u64 {
     if let Ok(g) = nic_hash_cache().lock()
-        && g.0.elapsed() < Duration::from_millis(1500)
-        && g.1 != 0
+        && let Some((at, val)) = *g
+        && at.elapsed() < Duration::from_millis(1500)
+        && val != 0
     {
-        return g.1;
+        return val;
     }
     compute_local_nic_hash_uncached()
 }
@@ -960,20 +962,20 @@ fn ohos_upsert_self_hosted_relay_nodes(
 }
 
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
-    let direct_network = cli.direct_network();
+    let direct_network = cli.active_direct_network();
     ConnectedHostView {
         host_id: cli.host_id.clone(),
         host_name: cli.current_host_name(),
         host_platform: cli.host_platform.clone(),
-        addr: cli.addr.clone(),
+        addr: cli.active_addr(),
         connected: cli.is_connected(),
-        transport_kind: cli.transport_kind,
+        transport_kind: cli.active_transport_kind(),
         rtt_ms: cli.live_rtt_ms().max(cli.handshake_rtt_ms),
         policy: cli.cached_policy(),
         targets: cli.cached_targets(),
         is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
         direct_network,
-        effective_encryption_mode: cli.effective_encryption_mode,
+        effective_encryption_mode: cli.active_effective_encryption_mode(),
     }
 }
 
@@ -1075,6 +1077,7 @@ impl OhosRemoteRuntime {
         );
 
         let (device_id, pubkey_hex) = load_or_create_device_identity(&meta.files_dir);
+        kuku_remote::client::init_global_controller_device_id(&device_id);
         let effective_name = resolve_device_name(&meta.files_dir, &meta.device_name);
         let bookmarks = load_bookmarks(&meta.files_dir);
         let account = hydrate_account_from_disk(&meta.files_dir, &device_id);
@@ -1124,6 +1127,23 @@ impl OhosRemoteRuntime {
         agent_backend.set_bound_user_id(account.user_id.clone());
 
         let clients: ClientsMap = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let clients_weak = Arc::downgrade(&clients);
+            agent_backend.set_active_outbound_client_checker(Arc::new(move |target_id: &str| {
+                let clean = target_id.trim();
+                if clean.is_empty() {
+                    return false;
+                }
+                let Some(clients_arc) = clients_weak.upgrade() else {
+                    return false;
+                };
+                let Ok(map) = clients_arc.lock() else {
+                    return false;
+                };
+                map.values()
+                    .any(|c| c.is_connected() && c.host_id.eq_ignore_ascii_case(clean))
+            }));
+        }
         let tickets = FrameWsTicketStore::new();
         let ws_port =
             spawn_frame_ws_server_on_handle(rt.handle(), Arc::clone(&clients), tickets.clone());
@@ -1884,6 +1904,7 @@ impl OhosRemoteRuntime {
 
                     ohos_migrate_legacy_standby_into_relays(&dir);
                     let (dev_id, pubkey) = load_or_create_device_identity(&dir);
+                    kuku_remote::client::init_global_controller_device_id(&dev_id);
                     let eff_name = resolve_device_name(&dir, &hw_device_name);
                     let bms = load_bookmarks(&dir);
                     let hydrated_acc = hydrate_account_from_disk(&dir, &dev_id);
@@ -3101,8 +3122,12 @@ impl OhosRemoteRuntime {
                     .trim()
                     .to_owned();
                 if target_device_id == self.current_device_id() {
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
                 }
+                self.ensure_not_circular_control_target(&target_device_id)?;
                 let security_pin = args
                     .get("securityPin")
                     .and_then(Value::as_str)
@@ -3149,6 +3174,17 @@ impl OhosRemoteRuntime {
                     uid_opt,
                 )
                 .await?;
+                if cli.host_id == ctrl_did {
+                    cli.disconnect();
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
+                }
                 let mut view = to_connected_host_view(&cli);
                 view.addr = format!("relay://{target_device_id}");
                 view.policy = ticket.policy;
@@ -3509,6 +3545,7 @@ impl OhosRemoteRuntime {
                     .map(str::to_owned);
                 let clean_target_ws = kuku_proto::normalize_private_node_ws_url(ws_url)
                     .unwrap_or_else(|_| ws_url.trim().to_owned());
+                self.ensure_not_circular_control_target(room_id)?;
                 let dir = self.current_files_dir();
                 let matched_saved = load_self_hosted_relays(&dir).into_iter().find(|n| {
                     kuku_proto::normalize_private_node_ws_url(&n.ws_url)
@@ -3533,7 +3570,14 @@ impl OhosRemoteRuntime {
                 .await?;
                 if cli.host_id == self.current_device_id() {
                     cli.disconnect();
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
                 }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
@@ -3708,6 +3752,7 @@ impl OhosRemoteRuntime {
                             .into(),
                     );
                 }
+                self.ensure_not_circular_control_target(&node.device_id)?;
                 let security_pin = args
                     .get("securityPin")
                     .and_then(Value::as_str)
@@ -3821,6 +3866,10 @@ impl OhosRemoteRuntime {
                     )
                     .await?
                 };
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
+                }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
                 self.hot_swap_connected_client(&cli).await;
@@ -3842,6 +3891,7 @@ impl OhosRemoteRuntime {
                     return Ok(json!(false));
                 }
                 self.reset_all_silent_upgrade_backoffs();
+                reset_network_transports();
                 if let Ok(mut map) = self.clients.lock() {
                     if let Some(hid) = evict_host_id
                         && let Some(prev) = map.remove(hid)
@@ -3858,7 +3908,6 @@ impl OhosRemoteRuntime {
                         }
                     });
                 }
-                reset_network_transports();
                 #[cfg(feature = "cloud")]
                 if let Ok(g) = self.cloud_handle.lock()
                     && let Some(ref h) = *g
@@ -3977,7 +4026,7 @@ impl OhosRemoteRuntime {
                 if let Ok(map) = self.clients.lock()
                     && let Some(existing) = map
                         .values()
-                        .find(|c| c.is_connected() && c.addr == clean_addr)
+                        .find(|c| c.is_connected() && c.active_addr() == clean_addr)
                 {
                     return serde_json::to_value(to_connected_host_view(existing))
                         .map_err(|e| e.to_string());
@@ -4031,7 +4080,17 @@ impl OhosRemoteRuntime {
                     if let Some(mut p) = clean_pin {
                         zeroize_string(&mut p);
                     }
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    if let Some(mut p) = clean_pin {
+                        zeroize_string(&mut p);
+                    }
+                    return Err(err);
                 }
 
                 let expected_pk = pinned_pubkey_before.or_else(|| {
@@ -4184,7 +4243,7 @@ impl OhosRemoteRuntime {
                     .and_then(|map| map.get(host_id).cloned())
                     .filter(|c| c.is_connected());
                 let is_healthy_direct_p2p = existing_opt.as_ref().is_some_and(|existing| {
-                    existing.transport_kind == TransportPathKind::DirectP2p
+                    existing.active_transport_kind() == TransportPathKind::DirectP2p
                         && existing.frames.has_decodable_initial_frame()
                 });
                 if is_healthy_direct_p2p && !has_private_sh {
@@ -4234,8 +4293,13 @@ impl OhosRemoteRuntime {
                             if cli.host_id == self.current_device_id() {
                                 cli.disconnect();
                                 return Err(
-                                    "不能远程连接本机自身（已自动拦截自连死循环）".into(),
+                                    "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                                        .into(),
                                 );
+                            }
+                            if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                                cli.disconnect();
+                                return Err(err);
                             }
                             if cli.host_id != host_id {
                                 cli.disconnect();
@@ -4518,7 +4582,7 @@ impl OhosRemoteRuntime {
                 } else {
                     "connected"
                 };
-                let direct_network = cli.direct_network();
+                let direct_network = cli.active_direct_network();
                 let meta = RemoteSessionLiveMeta {
                     cursor_css: cur.shape.as_css_cursor().to_owned(),
                     cursor_visible: cur.visible,
@@ -4529,11 +4593,11 @@ impl OhosRemoteRuntime {
                     clipboard_text: clip.map(|(_, t)| t),
                     live_rtt_ms: cli.live_rtt_ms(),
                     udp_active: cli.is_udp_active(),
-                    transport_kind: cli.transport_kind,
-                    addr: cli.addr.clone(),
+                    transport_kind: cli.active_transport_kind(),
+                    addr: cli.active_addr(),
                     is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
                     direct_network,
-                    effective_encryption_mode: cli.effective_encryption_mode,
+                    effective_encryption_mode: cli.active_effective_encryption_mode(),
                     local_nic_hash: compute_local_nic_hash_cached(),
                     capture_ms: telem.capture_ms,
                     encode_ms: telem.encode_ms,
@@ -6639,6 +6703,8 @@ impl OhosRemoteRuntime {
             "fetch_app_changelogs"
             | "fetch_official_announcements"
             | "fetch_public_announcements"
+            | "list_cloud_official_keymap_plans"
+            | "list_cloud_user_keymap_plans"
                 if !kuku_remote::CLOUD_ENABLED =>
             {
                 let _ = args;
@@ -6647,6 +6713,11 @@ impl OhosRemoteRuntime {
             "submit_app_feedback"
             | "lookup_app_feedback_tickets"
             | "followup_app_feedback"
+            | "get_cloud_keymap_plan_content"
+            | "upsert_cloud_user_keymap_plan"
+            | "delete_cloud_user_keymap_plan"
+            | "create_cloud_keymap_share_code"
+            | "import_cloud_keymap_share_code"
                 if !kuku_remote::CLOUD_ENABLED =>
             {
                 let _ = args;
@@ -6658,6 +6729,119 @@ impl OhosRemoteRuntime {
                     .fetch_public_changelogs("kuku-remote")
                     .await?;
                 serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "list_cloud_official_keymap_plans" => {
+                let category = args.get("category").and_then(Value::as_str);
+                let target_os = args
+                    .get("targetOs")
+                    .or_else(|| args.get("target_os"))
+                    .and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .list_official_keymap_plans(category, target_os, query)
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "list_cloud_user_keymap_plans" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .list_user_keymap_plans(&tok)
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "get_cloud_keymap_plan_content" => {
+                let plan_id = args
+                    .get("planId")
+                    .or_else(|| args.get("plan_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty());
+                let detail = CloudClient::new(&self.active_cloud_url())
+                    .get_keymap_plan_content(plan_id, tok.as_deref())
+                    .await?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "upsert_cloud_user_keymap_plan" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let payload: kuku_proto::cloud::CloudKeymapPlanUpsertRequest =
+                    serde_json::from_value(args.get("payload").cloned().unwrap_or(args))
+                        .map_err(|e| format!("invalid keymap payload: {e}"))?;
+                let detail = CloudClient::new(&self.active_cloud_url())
+                    .upsert_user_keymap_plan(&tok, &payload)
+                    .await?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "delete_cloud_user_keymap_plan" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let plan_id = args
+                    .get("planId")
+                    .or_else(|| args.get("plan_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                CloudClient::new(&self.active_cloud_url())
+                    .delete_user_keymap_plan(&tok, plan_id)
+                    .await?;
+                Ok(Value::Null)
+            }
+            #[cfg(feature = "cloud")]
+            "create_cloud_keymap_share_code" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let payload: kuku_proto::cloud::CloudKeymapShareRequest =
+                    serde_json::from_value(args.get("payload").cloned().unwrap_or(args))
+                        .map_err(|e| format!("invalid keymap share payload: {e}"))?;
+                let resp = CloudClient::new(&self.active_cloud_url())
+                    .create_keymap_share_code(&tok, &payload)
+                    .await?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "import_cloud_keymap_share_code" => {
+                let share_code = args
+                    .get("shareCode")
+                    .or_else(|| args.get("share_code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let resp = CloudClient::new(&self.active_cloud_url())
+                    .import_keymap_by_share_code(share_code)
+                    .await?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             #[cfg(feature = "cloud")]
             "fetch_official_announcements" | "fetch_public_announcements" => {
@@ -7206,6 +7390,31 @@ impl OhosRemoteRuntime {
         Ok(to_connected_host_view(&client))
     }
 
+    fn ensure_not_circular_control_target(
+        &self,
+        target_id_or_code: &str,
+    ) -> Result<(), String> {
+        if let Some(sess) = self
+            .agent_backend
+            .is_active_controller_device_id(target_id_or_code)
+        {
+            let name = {
+                let trimmed = sess.client_name.trim();
+                if trimmed.is_empty() {
+                    sess.client_device_id
+                        .as_deref()
+                        .unwrap_or(target_id_or_code.trim())
+                } else {
+                    trimmed
+                }
+            };
+            return Err(format!(
+                "circular_control_forbidden: 不能反向控制当前正在控制本机的设备（{name}）"
+            ));
+        }
+        Ok(())
+    }
+
     async fn connect_peer_id_flow(
         &self,
         raw_peer_id: &str,
@@ -7218,7 +7427,13 @@ impl OhosRemoteRuntime {
         }
         let self_dev_id = self.current_device_id();
         if clean_code == kuku_proto::derive_peer_code(&self_dev_id) || raw_trimmed == self_dev_id {
-            return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            return Err(
+                "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+            );
+        }
+        self.ensure_not_circular_control_target(raw_trimmed)?;
+        if !clean_code.is_empty() {
+            self.ensure_not_circular_control_target(&clean_code)?;
         }
 
         let lock_key = if clean_code.is_empty() {
@@ -7287,7 +7502,14 @@ impl OhosRemoteRuntime {
                 .await?;
                 if cli.host_id == self_dev_id {
                     cli.disconnect();
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
                 }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
@@ -7366,7 +7588,13 @@ impl OhosRemoteRuntime {
         .await?;
         if cli.host_id == self_dev_id {
             cli.disconnect();
-            return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            return Err(
+                "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+            );
+        }
+        if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+            cli.disconnect();
+            return Err(err);
         }
         let mut view = to_connected_host_view(&cli);
         view.transport_kind = transport_kind;
@@ -7435,8 +7663,8 @@ impl OhosRemoteRuntime {
         let client_name = self.current_device_name();
         let os_tag = self.os_platform_tag();
 
-        if existing.transport_kind == TransportPathKind::DirectP2p {
-            if is_private_lan_endpoint_str(&existing.addr) {
+        if existing.active_transport_kind() == TransportPathKind::DirectP2p {
+            if is_private_lan_endpoint_str(&existing.active_addr()) {
                 if !existing.is_udp_active() || nic_changed {
                     self.try_throttled_udp_rebind(clean_hid, &existing, nic_changed);
                 }
@@ -7445,51 +7673,79 @@ impl OhosRemoteRuntime {
             if nic_changed
                 && let Some(lan_addr) =
                     kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
-                && let Ok(Ok(lan_client)) = tokio::time::timeout(
-                    Duration::from_millis(650),
-                    KrpRemoteClient::connect_with_account(
-                        &lan_addr,
-                        &client_name,
-                        &os_tag,
-                        pin_opt,
-                        snap.access_token.clone(),
-                        effective_uid,
-                    ),
-                )
-                .await
             {
-                if lan_client.host_id == clean_hid {
-                    lan_client.clone_stream_state_from(&existing).await;
-                    let mut view = to_connected_host_view(&lan_client);
-                    view.transport_kind = TransportPathKind::DirectP2p;
-                    let mut swapped = false;
-                    if let Ok(mut map) = self.clients.lock()
-                        && map
-                            .get(clean_hid)
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
-                    {
-                        map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
-                        swapped = true;
-                    }
-                    if swapped {
-                        self.reset_silent_upgrade_backoff(clean_hid);
-                        let prev_kind = existing.transport_kind;
-                        existing.disconnect();
-                        self.events.emit(
-                            "remote-hosts-transport-updated",
-                            json!({
-                                "host_id": lan_client.host_id,
-                                "transport_kind": lan_client.transport_kind,
-                                "is_lan": view.is_lan,
-                                "direct_network": view.direct_network,
-                                "addr": lan_client.addr,
-                                "promoted_from": prev_kind,
-                            }),
-                        );
-                        return Ok(Some(view));
-                    }
+                if existing.supports_inband_path_migration()
+                    && let Ok(mig_snap) = existing
+                        .migrate_to_endpoint_inband(
+                            Some(&lan_addr),
+                            TransportPathKind::DirectP2p,
+                            true,
+                        )
+                        .await
+                {
+                    self.reset_silent_upgrade_backoff(clean_hid);
+                    let view = to_connected_host_view(&existing);
+                    self.events.emit(
+                        "remote-hosts-transport-updated",
+                        json!({
+                            "host_id": existing.host_id,
+                            "transport_kind": TransportPathKind::DirectP2p,
+                            "is_lan": view.is_lan,
+                            "direct_network": view.direct_network,
+                            "addr": mig_snap.addr,
+                            "promoted_from": TransportPathKind::DirectP2p,
+                        }),
+                    );
+                    return Ok(Some(view));
                 }
-                lan_client.disconnect();
+                if !existing.has_disruptive_live_workloads()
+                    && let Ok(Ok(lan_client)) = tokio::time::timeout(
+                        Duration::from_millis(650),
+                        KrpRemoteClient::connect_with_account(
+                            &lan_addr,
+                            &client_name,
+                            &os_tag,
+                            pin_opt,
+                            snap.access_token.clone(),
+                            effective_uid,
+                        ),
+                    )
+                    .await
+                {
+                    if lan_client.host_id == clean_hid && !existing.has_disruptive_live_workloads()
+                    {
+                        lan_client.clone_stream_state_from(&existing).await;
+                        let mut view = to_connected_host_view(&lan_client);
+                        view.transport_kind = TransportPathKind::DirectP2p;
+                        let mut swapped = false;
+                        if let Ok(mut map) = self.clients.lock()
+                            && map
+                                .get(clean_hid)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
+                        {
+                            map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
+                            swapped = true;
+                        }
+                        if swapped {
+                            self.reset_silent_upgrade_backoff(clean_hid);
+                            let prev_kind = existing.active_transport_kind();
+                            existing.disconnect();
+                            self.events.emit(
+                                "remote-hosts-transport-updated",
+                                json!({
+                                    "host_id": lan_client.host_id,
+                                    "transport_kind": lan_client.active_transport_kind(),
+                                    "is_lan": view.is_lan,
+                                    "direct_network": view.direct_network,
+                                    "addr": lan_client.active_addr(),
+                                    "promoted_from": prev_kind,
+                                }),
+                            );
+                            return Ok(Some(view));
+                        }
+                    }
+                    lan_client.disconnect();
+                }
             }
             if !existing.is_udp_active() || nic_changed {
                 self.try_throttled_udp_rebind(clean_hid, &existing, nic_changed);
@@ -7567,13 +7823,13 @@ impl OhosRemoteRuntime {
             ext: kuku_proto::KrpExtBag::new(),
         };
 
-        let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay)
+        let active_sh_id = (existing.active_transport_kind() == TransportPathKind::SelfHostedRelay)
             .then(|| {
                 let relays = load_self_hosted_relays(&dir);
                 kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
                     &relays,
                     active_sh.as_ref(),
-                    &existing.addr,
+                    &existing.active_addr(),
                 )
             })
             .flatten();
@@ -7585,6 +7841,32 @@ impl OhosRemoteRuntime {
                 .as_deref()
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
         }) {
+            return Ok(None);
+        }
+
+        if existing.supports_inband_path_migration() {
+            let prev_kind = existing.active_transport_kind();
+            if let Ok(mig_snap) = existing
+                .migrate_to_endpoint_inband(None, TransportPathKind::DirectP2p, true)
+                .await
+            {
+                self.reset_silent_upgrade_backoff(clean_hid);
+                let view = to_connected_host_view(&existing);
+                self.events.emit(
+                    "remote-hosts-transport-updated",
+                    json!({
+                        "host_id": existing.host_id,
+                        "transport_kind": TransportPathKind::DirectP2p,
+                        "is_lan": view.is_lan,
+                        "direct_network": view.direct_network,
+                        "addr": mig_snap.addr,
+                        "promoted_from": prev_kind,
+                    }),
+                );
+                return Ok(Some(view));
+            }
+        }
+        if existing.has_disruptive_live_workloads() {
             return Ok(None);
         }
 
@@ -7631,12 +7913,27 @@ impl OhosRemoteRuntime {
             let r = existing.live_rtt_ms();
             (r > 0).then_some(r)
         };
-        let direct_rtt = {
+        let mut direct_rtt = {
             let r = direct_client.live_rtt_ms();
             (r > 0).then_some(r)
         };
+        let existing_kind = existing.active_transport_kind();
+        let prev_is_relay = !matches!(existing_kind, TransportPathKind::DirectP2p);
+        if prev_is_relay
+            && !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+                existing_kind,
+                relay_rtt,
+                direct_rtt,
+            )
+        {
+            // Cold `handshake_rtt_ms` immediately after `smart_connect` includes E2EE/Hello/Welcome
+            // + NAT punch wakeup. Measure one steady-state WS Ping/Pong RTT before rejecting P2P.
+            direct_rtt = direct_client
+                .probe_steady_rtt_ms(Duration::from_millis(400))
+                .await;
+        }
         if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
-            existing.transport_kind,
+            existing_kind,
             relay_rtt,
             direct_rtt,
         ) {
@@ -7645,7 +7942,7 @@ impl OhosRemoteRuntime {
                 "net.p2p",
                 &format!(
                     "silent_upgrade rejected due to degraded P2P RTT target={clean_hid} prev_kind={:?} relay_rtt={:?}ms direct_rtt={:?}ms",
-                    existing.transport_kind, relay_rtt, direct_rtt
+                    existing_kind, relay_rtt, direct_rtt
                 ),
             );
             self.record_silent_upgrade_failure(clean_hid, Instant::now());
@@ -7668,6 +7965,10 @@ impl OhosRemoteRuntime {
         }
         let mut view = to_connected_host_view(&direct_client);
         view.transport_kind = TransportPathKind::DirectP2p;
+        if existing.has_disruptive_live_workloads() {
+            direct_client.disconnect();
+            return Ok(None);
+        }
 
         let mut swapped = false;
         if let Ok(mut map) = self.clients.lock()
@@ -7680,16 +7981,16 @@ impl OhosRemoteRuntime {
         }
         if swapped {
             self.reset_silent_upgrade_backoff(clean_hid);
-            let prev_kind = existing.transport_kind;
+            let prev_kind = existing.active_transport_kind();
             existing.disconnect();
             self.events.emit(
                 "remote-hosts-transport-updated",
                 json!({
                     "host_id": direct_client.host_id,
-                    "transport_kind": direct_client.transport_kind,
+                    "transport_kind": direct_client.active_transport_kind(),
                     "is_lan": view.is_lan,
                     "direct_network": view.direct_network,
-                    "addr": direct_client.addr,
+                    "addr": direct_client.active_addr(),
                     "promoted_from": prev_kind,
                 }),
             );

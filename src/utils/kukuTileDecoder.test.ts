@@ -31,6 +31,7 @@ import {
   decompressLz4RawBlock,
   encodeRgbaToPngDataUrl,
   fnv1a64Slot10,
+  getLastTileBatchParseErrorReason,
   mergeHybridVideoMasks,
   parseLiveCursorBitmapPacket,
   parseLiveTilePatchPacket,
@@ -602,5 +603,130 @@ void describe("kukuTileDecoder", () => {
       }
       assert.equal(fnv1a64Slot10(buf), refFnv1a64Slot10(buf));
     }
+  });
+
+  void it("shouldApplyMoveRect clears sharpMask and decrements sharpCount without underflow", () => {
+    const wm = new HybridTileWatermarkTracker();
+    // 256x128 => 4x2 = 8 tiles
+    wm.onVideoFrame(256, 128, 10, true);
+    assert.equal(wm.getSharpCoveragePct(), 0);
+
+    // Mark 3 tiles as sharp at seq=11: (0,0), (1,0), (3,1)
+    assert.equal(wm.shouldApplyTile(256, 128, 0, 0, 11), true);
+    assert.equal(wm.shouldApplyTile(256, 128, 1, 0, 11), true);
+    assert.equal(wm.shouldApplyTile(256, 128, 3, 1, 11), true);
+    assert.equal(wm.getSharpCoveragePct(), 37.5); // 3/8
+
+    // MoveRect covering (0,0), (1,0), (2,0) at seq=12 clears 2 sharp tiles, leaving (3,1)
+    assert.equal(wm.shouldApplyMoveRect(256, 128, 0, 0, 192, 64, 12), true);
+    assert.equal(wm.getSharpCoveragePct(), 12.5); // 1/8
+
+    // Applying a move over already-non-sharp tiles (0,0) at seq=13 does not underflow
+    assert.equal(wm.shouldApplyMoveRect(256, 128, 0, 0, 64, 64, 13), true);
+    assert.equal(wm.getSharpCoveragePct(), 12.5); // still 1/8
+
+    // Equal-seq video frame at seq=13 must NOT keep (0,0) protected because sharpMask was cleared
+    const mask = new Uint8Array([0b0000_0001]); // bit 0 => (0,0) only; (3,1) stays sharp
+    const filtered = wm.applyAndFilterVideoMask(256, 128, 13, false, 4, mask);
+    assert.ok(filtered !== null);
+    assert.equal(filtered[0] & 0b0000_0001, 0b0000_0001);
+    assert.equal(wm.getSharpCoveragePct(), 12.5); // (3,1) still sharp
+
+    // MoveRect covering (3,1) at seq=14 clears the final sharp tile -> 0%
+    assert.equal(wm.shouldApplyMoveRect(256, 128, 192, 64, 64, 64, 14), true);
+    assert.equal(wm.getSharpCoveragePct(), 0);
+  });
+
+  void it("accepts V1 moveCount up to 256 and rejects 257 with move_count reason", () => {
+    const buildV1WithMoves = (moveCount: number): ArrayBuffer => {
+      const buf = new ArrayBuffer(8 + 14 + moveCount * 12);
+      const dv = new DataView(buf);
+      dv.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+      dv.setUint16(4, EXT_ID_GFX_TILE_PATCH_BATCH_V1, true);
+      dv.setUint16(6, 0, true);
+      dv.setUint16(8, 0, true); // sourceId
+      dv.setUint32(10, 7, true); // refFrameSeq
+      dv.setUint16(14, 1920, true);
+      dv.setUint16(16, 1080, true);
+      dv.setUint16(18, moveCount, true);
+      for (let i = 0; i < moveCount; i++) {
+        const off = 20 + i * 12;
+        dv.setUint16(off, 0, true);
+        dv.setUint16(off + 2, 0, true);
+        dv.setUint16(off + 4, 64, true);
+        dv.setUint16(off + 6, 64, true);
+        dv.setUint16(off + 8, 64, true);
+        dv.setUint16(off + 10, 0, true);
+      }
+      dv.setUint16(20 + moveCount * 12, 0, true); // patchCount
+      return buf;
+    };
+
+    const ok256 = parseLiveTilePatchPacket(buildV1WithMoves(256));
+    assert.ok(ok256 !== null);
+    assert.equal(ok256.moveRects.length, 256);
+    assert.equal(getLastTileBatchParseErrorReason(), null);
+
+    const bad257 = parseLiveTilePatchPacket(buildV1WithMoves(257));
+    assert.equal(bad257, null);
+    assert.equal(getLastTileBatchParseErrorReason(), "move_count");
+
+    // Subsequent valid packet resets the last error reason back to null.
+    assert.ok(parseLiveTilePatchPacket(buildV1WithMoves(1)) !== null);
+    assert.equal(getLastTileBatchParseErrorReason(), null);
+  });
+
+  void it("reports distinct error reasons for history_cache_miss, trailing_bytes, move_count, and lz4_error", () => {
+    const wrapV2 = (flags: number, uncompLen: number, body: Uint8Array): ArrayBuffer => {
+      const buf = new ArrayBuffer(8 + 16 + body.byteLength);
+      const dv = new DataView(buf);
+      dv.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+      dv.setUint16(4, EXT_ID_GFX_TILE_PATCH_BATCH_V2, true);
+      dv.setUint16(6, 0, true);
+      dv.setUint16(8, 0, true); // sourceId
+      dv.setUint32(10, 12, true); // refFrameSeq
+      dv.setUint16(14, 1280, true);
+      dv.setUint16(16, 720, true);
+      dv.setUint8(18, flags);
+      dv.setUint8(19, 0);
+      dv.setUint32(20, uncompLen, true);
+      new Uint8Array(buf, 24).set(body);
+      return buf;
+    };
+
+    // history_cache_miss: valid header + empty cache + ref to slot 5 (0x7805)
+    const histBody = new Uint8Array(8);
+    const hdv = new DataView(histBody.buffer);
+    hdv.setUint16(0, 0, true); // moveCount
+    hdv.setUint16(2, 1, true); // opCount
+    histBody[4] = 0; // gx
+    histBody[5] = 0; // gy
+    hdv.setUint16(6, 0x7805, true);
+    const cache = new KukuTileHistoryCache();
+    assert.equal(
+      parseLiveTilePatchPacket(wrapV2(TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE, histBody.byteLength, histBody), cache),
+      null
+    );
+    assert.equal(getLastTileBatchParseErrorReason(), "history_cache_miss");
+
+    // trailing_bytes: 1 extra byte after empty batch body
+    const trailingBody = new Uint8Array([0, 0, 0, 0, 0xff]);
+    assert.equal(parseLiveTilePatchPacket(wrapV2(0, trailingBody.byteLength, trailingBody)), null);
+    assert.equal(getLastTileBatchParseErrorReason(), "trailing_bytes");
+
+    // trailing_bytes at outer uncompressed payload boundary
+    assert.equal(parseLiveTilePatchPacket(wrapV2(0, 4, trailingBody)), null);
+    assert.equal(getLastTileBatchParseErrorReason(), "trailing_bytes");
+
+    // move_count: V2 moveCount === 257
+    const badMoveBody = new Uint8Array(4);
+    new DataView(badMoveBody.buffer).setUint16(0, 257, true);
+    assert.equal(parseLiveTilePatchPacket(wrapV2(0, badMoveBody.byteLength, badMoveBody)), null);
+    assert.equal(getLastTileBatchParseErrorReason(), "move_count");
+
+    // lz4_error: truncated/corrupt LZ4 payload
+    const badLz4Body = new Uint8Array([0xff, 0x00]);
+    assert.equal(parseLiveTilePatchPacket(wrapV2(TILE_PATCH_BATCH_V2_FLAG_LZ4, 16, badLz4Body)), null);
+    assert.equal(getLastTileBatchParseErrorReason(), "lz4_error");
   });
 });

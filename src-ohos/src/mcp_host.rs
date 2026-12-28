@@ -101,8 +101,8 @@ impl McpBackendHost for OhosMcpBackend {
                         "host_name": cli.current_host_name(),
                         "platform": cli.host_platform,
                         "connected": true,
-                        "transport_kind": cli.transport_kind,
-                        "rtt_ms": cli.handshake_rtt_ms,
+                        "transport_kind": cli.active_transport_kind(),
+                        "rtt_ms": cli.live_rtt_ms(),
                         "targets": cli.cached_targets(),
                     }));
                 }
