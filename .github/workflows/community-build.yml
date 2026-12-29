@@ -8,7 +8,7 @@ on:
       target:
         description: Build all platforms or publish a separate supplement
         type: choice
-        options: [all, web, windows-x64, linux-x64, linux-arm64, macos-x64, macos-arm64, ios-arm64, android-only, android-arm64-controller, android-arm64-agent, android-arm64-full]
+        options: [all, apple-only, web, windows-x64, linux-x64, linux-arm64, macos-x64, macos-arm64, ios-arm64, android-only, android-arm64-controller, android-arm64-agent, android-arm64-full]
         default: all
       base_run:
         description: Optional full build run ID (same main SHA) to complete with this supplement
@@ -41,12 +41,15 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       web: ${{ steps.plan.outputs.web }}
       native: ${{ steps.plan.outputs.native }}
+      apple: ${{ steps.plan.outputs.apple }}
+      apple_runner: ${{ steps.plan.outputs.apple_runner }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - id: plan
         env:
+          COMMUNITY_APPLE_RUNNER: ${{ vars.COMMUNITY_APPLE_RUNNER }}
           TARGET: ${{ inputs.target || 'all' }}
           ANDROID_ONLY: ${{ inputs.android_only || false }}
           BASE_RUN: ${{ inputs.base_run }}
@@ -95,6 +98,50 @@ jobs:
       OSS_ANDROID_KEY_ALIAS: ${{ (!inputs.upstream_sync || vars.SIGN_SYNC_ANDROID == 'true') && secrets.OSS_ANDROID_KEY_ALIAS || '' }}
       OSS_ANDROID_KEY_PASS: ${{ (!inputs.upstream_sync || vars.SIGN_SYNC_ANDROID == 'true') && secrets.OSS_ANDROID_KEY_PASS || '' }}
 
+  # Apple 独立分支：不等待 Windows/Linux 或 Android 完成即可切换 Runner。
+  apple:
+    needs: [prepare, frontend, frontend_retry]
+    if: >-
+      !cancelled() && needs.prepare.outputs.apple == 'true' &&
+      (needs.frontend.result == 'success' || needs.frontend_retry.result == 'success')
+    uses: ./.github/workflows/community-apple.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      matrix_json: ${{ needs.prepare.outputs.matrix }}
+      runner_label: ${{ needs.prepare.outputs.apple_runner }}
+
+  apple_recovery:
+    needs: [prepare, frontend, frontend_retry, apple]
+    if: >-
+      !cancelled() && needs.prepare.outputs.apple == 'true' &&
+      (needs.frontend.result == 'success' || needs.frontend_retry.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.missing.outputs.matrix }}
+      apple: ${{ steps.missing.outputs.apple }}
+      apple_runner: ${{ steps.missing.outputs.apple_runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: missing
+        env:
+          COMMUNITY_APPLE_RUNNER: ${{ vars.COMMUNITY_APPLE_RUNNER }}
+          TARGET: ${{ needs.prepare.outputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/community-missing.sh
+
+  apple_retry:
+    needs: [prepare, apple_recovery]
+    if: "!cancelled() && needs.apple_recovery.outputs.apple == 'true'"
+    uses: ./.github/workflows/community-apple.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      matrix_json: ${{ needs.apple_recovery.outputs.matrix }}
+      runner_label: ${{ needs.apple_recovery.outputs.apple_runner }}
+
   recovery:
     needs: [prepare, frontend, frontend_retry, native]
     if: >-
@@ -114,11 +161,7 @@ jobs:
           TARGET: ${{ needs.prepare.outputs.target }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          # 未分配到 Runner 时任务内部没有步骤可执行，由独立 Linux 任务补调度。
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.expired == false) | .name' > "$RUNNER_TEMP/available"
-          python3 scripts/community_plan.py --artifacts "$RUNNER_TEMP/available" | tee -a "$GITHUB_OUTPUT"
+          bash scripts/community-missing.sh
 
   native_retry:
     needs: [prepare, recovery]
@@ -136,7 +179,7 @@ jobs:
 
   release:
     name: Verify packages and publish
-    needs: [prepare, frontend, frontend_retry, native, recovery, native_retry]
+    needs: [prepare, frontend, frontend_retry, native, recovery, native_retry, apple, apple_recovery, apple_retry]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
       (needs.frontend.result == 'success' || needs.frontend_retry.result == 'success')

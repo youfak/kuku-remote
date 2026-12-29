@@ -54,6 +54,21 @@ class CommunityVerification(unittest.TestCase):
             filename: b"apk", "certificate.txt": certificate.encode(),
         })
 
+    def test_apple_only_isolated_supplement(self):
+        self.artifact("ios-arm64", {IPA: b"ios"})
+        for arch in ("x64", "arm64"):
+            self.artifact(f"macos-{arch}", {
+                f"KuKu-Remote-macos-{arch}.app.tar.gz": b"desktop",
+                f"kuku-lite-cli-macos-{arch}.tar.gz": b"tools",
+            })
+        self.verify("--target", "apple-only")
+        self.assertEqual(self.missing.read_bytes(), b"")
+        self.assertEqual(len((self.release / "SHA256SUMS").read_text().splitlines()), 5)
+
+    def test_apple_only_requires_all_three(self):
+        self.artifact("ios-arm64", {IPA: b"ios"})
+        self.verify("--target", "apple-only", success=False)
+
     def test_android_only_with_test_keys(self):
         for n, flavor in enumerate(("full", "controller", "agent")):
             self.android(flavor, str(n) * 64, "test")

@@ -10,12 +10,11 @@ DESKTOP = {
     "windows-x64": ("windows-latest", "nsis,msi"),
     "linux-x64": ("ubuntu-24.04", "deb"),
     "linux-arm64": ("ubuntu-24.04-arm", "deb"),
-    "macos-arm64": ("macos-latest", "app"),
-    "macos-x64": ("macos-15-intel", "app"),
 }
 ANDROID = {f"android-arm64-{f}": f for f in ("controller", "full", "agent")}
-NATIVE = [*DESKTOP, "ios-arm64", *ANDROID]
-TARGETS = ["all", "android-only", "web", *NATIVE]
+APPLE = ["macos-x64", "macos-arm64", "ios-arm64"]
+NATIVE = [*DESKTOP, *APPLE, *ANDROID]
+TARGETS = ["all", "android-only", "apple-only", "web", *NATIVE]
 
 
 def version(root=Path(".")):
@@ -37,6 +36,8 @@ def selected(target):
         raise ValueError("unknown target")
     if target == "all":
         return ["web", *NATIVE]
+    if target == "apple-only":
+        return APPLE.copy()
     return list(ANDROID) if target == "android-only" else [target]
 
 
@@ -45,15 +46,20 @@ def plan(target, value, artifacts=None):
     selected_keys = selected(target)
     pending = [k for k in selected_keys if k in NATIVE and
                (not retry or f"kuku-remote-{k}-v{value}" not in artifacts)]
-    desktop = []
-    for k in pending:
-        if k in DESKTOP:
-            os_name, bundles = DESKTOP[k]
-            if retry and k.startswith("macos-"):
-                os_name = "macos-15-intel" if k == "macos-arm64" else "macos-latest"
-            desktop.append(dict(platform=k, os=os_name, bundles=bundles))
-    ios = ("macos-15-intel" if retry else "macos-latest") if "ios-arm64" in pending else ""
-    return dict(desktop=desktop, android=[ANDROID[k] for k in pending if k in ANDROID], ios=ios)
+    desktop = [dict(platform=k, os=DESKTOP[k][0], bundles=DESKTOP[k][1])
+               for k in pending if k in DESKTOP]
+    return dict(desktop=desktop, android=[ANDROID[k] for k in pending if k in ANDROID],
+                apple=[k for k in pending if k in APPLE])
+
+
+def apple_runner(primary, retry):
+    # 只使用固定的托管标签，不将任意配置值送到 runs-on。
+    if primary in ("macos-15-intel", "macos-26-intel"):
+        return "macos-latest" if retry else primary
+    if primary in ("macos-latest", "macos-26"):
+        return "macos-15-intel" if retry else primary
+    raise ValueError("Invalid COMMUNITY_APPLE_RUNNER")
+
 
 
 def main():
@@ -75,7 +81,11 @@ def main():
     matrix = plan(target, value, artifacts)
     print(f"version={value}")
     print(f"target={target}")
-    print("native=" + str(any(matrix.values())).lower())
+    print("native=" + str(bool(matrix["desktop"] or matrix["android"])).lower())
+    print("apple=" + str(bool(matrix["apple"])).lower())
+    if matrix["apple"]:
+        primary = os.environ.get("COMMUNITY_APPLE_RUNNER") or "macos-15-intel"
+        print("apple_runner=" + apple_runner(primary, artifacts is not None))
     print("matrix=" + json.dumps(matrix, separators=(",", ":")))
     print("web=" + str("web" in selected(target)).lower())
 

@@ -30,8 +30,9 @@ done
 
 app_archive="KuKu-Remote-$PLATFORM.app.tar.gz"
 cli_archive="kuku-lite-cli-$PLATFORM.tar.gz"
-mkdir -p out
-tar -czf "out/$app_archive" -C "$bundle" "$app"
-tar -czf "out/$cli_archive" -C "$release" kuku-remote-lite kuku
-cd out
+out="${OUTPUT_DIR:-out}"
+mkdir -p "$out"
+tar -czf "$out/$app_archive" -C "$bundle" "$app"
+tar -czf "$out/$cli_archive" -C "$release" kuku-remote-lite kuku
+cd "$out"
 shasum -a 256 "$app_archive" "$cli_archive" > SHA256SUMS

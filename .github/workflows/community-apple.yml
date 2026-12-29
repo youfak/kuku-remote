@@ -1,0 +1,114 @@
+name: Community Apple
+on:
+  workflow_call:
+    inputs:
+      version: {required: true, type: string}
+      matrix_json: {required: true, type: string}
+      runner_label: {required: true, type: string}
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Apple (${{ inputs.runner_label }})
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 240
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      KUKU_COMMUNITY_BUILD: "1"
+      COPYFILE_DISABLE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: community-apple-${{ runner.arch }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-frontend
+          path: dist
+      - id: ready
+        name: Check frontend and Apple toolchain
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          xcodebuild -version
+          df -h .
+      # 每个目标独立校验并立即上传；失败只影响本目标，取消则停止整个作业。
+      - name: Build iPhone and iPad (ARM64)
+        id: ios
+        if: contains(fromJSON(inputs.matrix_json).apple, 'ios-arm64')
+        timeout-minutes: 75
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-ios
+          cargo build --locked --release --target aarch64-apple-ios --lib -p kuku-remote-app --features tauri/custom-protocol
+          bash scripts/package-ios-ipa.sh out/ios-arm64/KuKu-Remote-ios-arm64-unsigned.ipa
+          cd out/ios-arm64
+          unzip -tq KuKu-Remote-ios-arm64-unsigned.ipa
+          shasum -a 256 *.ipa > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.ios.outcome == 'success'"
+        with:
+          name: kuku-remote-ios-arm64-v${{ inputs.version }}
+          path: out/ios-arm64/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - uses: pnpm/action-setup@v5
+        id: pnpm
+        if: "!cancelled() && steps.ready.outcome == 'success' && (contains(fromJSON(inputs.matrix_json).apple, 'macos-x64') || contains(fromJSON(inputs.matrix_json).apple, 'macos-arm64'))"
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        id: node
+        if: "!cancelled() && steps.pnpm.outcome == 'success'"
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install desktop dependencies once
+        id: deps
+        if: "!cancelled() && steps.node.outcome == 'success'"
+        run: pnpm install --frozen-lockfile
+      - name: Build macOS x64 App, Lite and CLI
+        id: mac_x64
+        if: "!cancelled() && steps.deps.outcome == 'success' && contains(fromJSON(inputs.matrix_json).apple, 'macos-x64')"
+        timeout-minutes: 75
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+          PLATFORM: macos-x64
+          OUTPUT_DIR: out/macos-x64
+        run: bash scripts/package-macos-community.sh
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.mac_x64.outcome == 'success'"
+        with:
+          name: kuku-remote-macos-x64-v${{ inputs.version }}
+          path: out/macos-x64/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build macOS arm64 App, Lite and CLI
+        id: mac_arm64
+        if: "!cancelled() && steps.deps.outcome == 'success' && contains(fromJSON(inputs.matrix_json).apple, 'macos-arm64')"
+        timeout-minutes: 75
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+          PLATFORM: macos-arm64
+          OUTPUT_DIR: out/macos-arm64
+        run: bash scripts/package-macos-community.sh
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.mac_arm64.outcome == 'success'"
+        with:
+          name: kuku-remote-macos-arm64-v${{ inputs.version }}
+          path: out/macos-arm64/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14

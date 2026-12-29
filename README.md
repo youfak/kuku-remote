@@ -289,6 +289,8 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 **For in-place updates:** configure a dedicated community keystore under **Settings → Secrets and variables → Actions**: `OSS_ANDROID_KEYSTORE_B64` (single-line Base64), `OSS_ANDROID_STORE_PASS`, `OSS_ANDROID_KEY_ALIAS` and optionally `OSS_ANDROID_KEY_PASS` (defaults to the store password). Only `main` uses these secrets to produce `*-community.apk`. Keep the same signing key and application ID and do not lower the version code. Never commit private keys or keystores.
 
+**Apple builds:** One Mac per attempt (default `macos-15-intel`) builds the selected iOS/iPadOS, macOS Intel and Apple Silicon packages sequentially. Each is checked and uploaded separately. Apple recovery checks for missing artifacts independently and retries only those on the opposite architecture. This can take longer and does not guarantee runner capacity. Override the first label with the Actions variable `COMMUNITY_APPLE_RUNNER` (`macos-15-intel`, `macos-26-intel`, `macos-latest` or `macos-26`); choose `target=apple-only` for all three, or select just one target.
+
 **Recovery and supplements:** The full workflow checks the four-part `VERSION` against the base Cargo, Tauri and frontend versions. The six-hour sync checks for missed main builds. The frontend and missing native artifacts get one retry; macOS can cross-build on the other runner architecture. See **Verify packages and publish** even if the original attempt is red.
 
 - Choose **Run workflow → main** with `target=all` or just one target such as `macos-arm64`. A single target or `target=android-only` publishes a separate pre-release. Legacy `android_only` produces artifacts only.

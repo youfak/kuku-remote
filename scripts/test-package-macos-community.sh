@@ -26,6 +26,7 @@ fi
 
 check() (
   export PLATFORM="$1" triple="$2" expected="$3" host="$4" wrong="${5:-}"
+  export OUTPUT_DIR="out/$PLATFORM"
   mkdir "$root/$PLATFORM-$wrong"
   cd "$root/$PLATFORM-$wrong"
   mkdir -p dist node_modules/.bin
@@ -47,7 +48,7 @@ EOF
     exit
   fi
   bash "$script"
-  cd out
+  cd "$OUTPUT_DIR"
   [[ $(wc -l < SHA256SUMS) -eq 2 ]]
   shasum -a 256 -c SHA256SUMS
   tar -tzf "KuKu-Remote-$PLATFORM.app.tar.gz" | grep -Fx 'KuKu Remote.app/Contents/MacOS/kuku-remote-app'

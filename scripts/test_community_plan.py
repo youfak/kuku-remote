@@ -1,4 +1,7 @@
 import tempfile
+import os
+import subprocess
+import sys
 import json
 import unittest
 from pathlib import Path
@@ -28,9 +31,13 @@ class PlanTests(unittest.TestCase):
         all_keys = plans.selected("all")
         self.assertEqual(len(set(all_keys)), 10)
         matrix = plans.plan("all", VER)
-        self.assertEqual(len(matrix["desktop"]), 5)
+        self.assertEqual(len(matrix["desktop"]), 3)
+        self.assertEqual(matrix["apple"], ["macos-x64", "macos-arm64", "ios-arm64"])
+        self.assertEqual(plans.plan("ios-arm64", VER)["apple"], ["ios-arm64"])
+        self.assertFalse(plans.plan("linux-x64", VER)["apple"])
         self.assertEqual(len(matrix["android"]), 3)
         self.assertEqual(len(plans.selected("android-only")), 3)
+        self.assertEqual(plans.plan("apple-only", VER), dict(desktop=[], android=[], apple=plans.APPLE))
         self.assertFalse(any(plans.plan("web", VER).values()))
         self.assertEqual(plans.plan("android-arm64-agent", VER)["android"], ["agent"])
         with self.assertRaises(ValueError):
@@ -39,13 +46,56 @@ class PlanTests(unittest.TestCase):
     def test_retry(self):
         present = {f"kuku-remote-{p}-v{VER}" for p in plans.NATIVE}
         self.assertFalse(any(plans.plan("all", VER, present).values()))
-        for missing, backup in (("macos-x64", "macos-latest"), ("macos-arm64", "macos-15-intel")):
+        for missing in plans.APPLE:
             remaining = present - {f"kuku-remote-{missing}-v{VER}"}
             remaining.add(f"kuku-remote-{missing}-v0.1.9.034")
             retry = plans.plan("all", VER, remaining)
-            self.assertEqual(retry["desktop"], [dict(platform=missing, os=backup, bundles="app")])
-            self.assertFalse(retry["ios"] or retry["android"])
-        self.assertEqual(plans.plan("ios-arm64", VER, set())["ios"], "macos-15-intel")
+            self.assertEqual(retry["apple"], [missing])
+            self.assertFalse(retry["desktop"] or retry["android"])
+
+    def test_apple_runner(self):
+        for primary in ("macos-15-intel", "macos-26-intel", "macos-26", "macos-latest"):
+            self.assertEqual(plans.apple_runner(primary, False), primary)
+            backup = plans.apple_runner(primary, True)
+            self.assertNotEqual(primary.endswith("intel"), backup.endswith("intel"))
+        with self.assertRaises(ValueError):
+            plans.apple_runner("self-hosted", False)
+
+    def test_independent_recovery(self):
+        present = {f"kuku-remote-{p}-v{VER}" for p in ("macos-x64", "android-arm64-full")}
+        retry = plans.plan("all", VER, present)
+        self.assertEqual(retry["apple"], ["macos-arm64", "ios-arm64"])
+        self.assertEqual(retry["android"], ["controller", "agent"])
+        self.assertFalse(plans.plan("macos-x64", VER, present)["apple"])
+        self.assertFalse(plans.plan("android-only", VER, set())["apple"])
+
+    def test_independent_job_outputs(self):
+        script = Path(plans.__file__).resolve()
+        with tempfile.TemporaryDirectory() as work:
+            names = Path(work) / "first-round"
+            def run(target, present=None):
+                cmd = [sys.executable, "-B", script]
+                if present is not None:
+                    names.write_text("".join(f"kuku-remote-{p}-v{plans.version(script.parent.parent)}\n" for p in present))
+                    cmd.extend(["--artifacts", str(names)])
+                output = subprocess.check_output(
+                    cmd, cwd=script.parent.parent, text=True, timeout=5,
+                    env={**os.environ, "TARGET":target, "ANDROID_ONLY":"false",
+                         "COMMUNITY_APPLE_RUNNER":"", "BASE_RUN":""})
+                return dict(line.split("=", 1) for line in output.splitlines())
+
+            primary = run("apple-only")
+            self.assertEqual(primary["native"], "false")
+            self.assertEqual(primary["apple_runner"], "macos-15-intel")
+            remaining = run("all", ["macos-x64", *plans.DESKTOP, *plans.ANDROID])
+            self.assertEqual(remaining["native"], "false")
+            self.assertEqual(remaining["apple_runner"], "macos-latest")
+            self.assertEqual(json.loads(remaining["matrix"])["apple"], ["macos-arm64", "ios-arm64"])
+            other = run("all", plans.APPLE)
+            self.assertEqual(other["apple"], "false")
+            self.assertNotIn("apple_runner", other)
+            self.assertEqual(other["native"], "true")
+            self.assertEqual(run("web")["apple"], "false")
 
     def test_provenance(self):
         env = dict(GITHUB_REPOSITORY="fork/repo", GITHUB_SHA="abc", GITHUB_RUN_ID="43", BASE_RUN="42")
