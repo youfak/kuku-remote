@@ -129,15 +129,16 @@ export function normalizeCleanSettingsMenu(
 }
 
 /**
- * Returns the ordered clean-core disclosure IDs rendered in the Display & Network tab.
+ * Returns the ordered clean-core disclosure IDs rendered in the Network & Connection tab.
  */
 export function getPrivateNetDisclosureIds(
   flags: Pick<SettingsOutlineFlags, "isWebRuntime" | "agentSupported">
 ): string[] {
-  const ids = ["sec-net-relay", "sec-net-proxy", "sec-net-qos"];
+  const ids = ["sec-net-qos", "sec-net-relay"];
   if (!flags.isWebRuntime && flags.agentSupported) {
     ids.push("sec-net-p2p");
   }
+  ids.push("sec-net-proxy");
   return ids;
 }
 
@@ -237,19 +238,14 @@ export function buildDesktopSettingsOutline(
           badgeTone: flags.dataSaverEnabled ? "online" : undefined,
         },
         {
-          id: "sec-display-clipboard-audio",
-          labelKey: "desk.secDisplayClipboardAudio",
-          icon: "sliders",
-        },
-        {
           id: "sec-display-codec",
           labelKey: "desk.secDisplayCodec",
           icon: "cpu",
         },
         {
-          id: "sec-general-network-profile",
-          labelKey: "desk.secGeneralNetProfile",
-          icon: "activity",
+          id: "sec-display-clipboard-audio",
+          labelKey: "desk.secDisplayClipboardAudio",
+          icon: "sliders",
         },
         {
           id: "sec-general-labs",
@@ -264,23 +260,27 @@ export function buildDesktopSettingsOutline(
     case "private_net": {
       const items: SettingsOutlineItem[] = [
         {
-          id: "sec-net-relay",
-          labelKey: "desk.nodeHead",
-          icon: "route",
-          disclosureId: "sec-net-relay",
-          badgeTone: flags.privateCloudEnabled ? "online" : undefined,
-        },
-        {
-          id: "sec-net-proxy",
-          labelKey: "desk.proxyHead",
-          icon: "network",
-          disclosureId: "sec-net-proxy",
+          id: "sec-general-network-profile",
+          labelKey: "desk.secGeneralNetProfile",
+          icon: "activity",
         },
         {
           id: "sec-net-qos",
           labelKey: "desk.secNetQos",
           icon: "activity",
           disclosureId: "sec-net-qos",
+        },
+        {
+          id: "sec-net-encryption",
+          labelKey: "desk.secDirectEncryption",
+          icon: "lock",
+        },
+        {
+          id: "sec-net-relay",
+          labelKey: "desk.nodeHead",
+          icon: "route",
+          disclosureId: "sec-net-relay",
+          badgeTone: flags.privateCloudEnabled ? "online" : undefined,
         },
       ];
       if (!flags.isWebRuntime && flags.agentSupported) {
@@ -291,6 +291,12 @@ export function buildDesktopSettingsOutline(
           disclosureId: "sec-net-p2p",
         });
       }
+      items.push({
+        id: "sec-net-proxy",
+        labelKey: "desk.proxyHead",
+        icon: "network",
+        disclosureId: "sec-net-proxy",
+      });
       return items;
     }
 
@@ -506,15 +512,6 @@ export function buildVisibleSettingsSearchCatalog(
         "display stage quality preset data saver fit window topbar floating ball orientation pip",
     },
     {
-      id: "sec-display-clipboard-audio",
-      menu: "display",
-      labelKey: "desk.secDisplayClipboardAudio",
-      keywordsKey: "desk.searchKwDisplayClipboardAudio",
-      icon: "sliders",
-      keywords:
-        "smart clipboard file sync clipboardFileSyncEnabled audio sound microphone mic echo suppression gamepad vigem xbox ds4 rumble",
-    },
-    {
       id: "sec-display-codec",
       menu: "display",
       labelKey: "desk.secDisplayCodec",
@@ -524,13 +521,13 @@ export function buildVisibleSettingsSearchCatalog(
         "video codec h264 hevc h265 av1 vp9 hardware software decoder encoder nvenc mft gpu adapter d3d11",
     },
     {
-      id: "sec-general-network-profile",
+      id: "sec-display-clipboard-audio",
       menu: "display",
-      labelKey: "desk.secGeneralNetProfile",
-      keywordsKey: "desk.searchKwGeneralNetProfile",
-      icon: "activity",
+      labelKey: "desk.secDisplayClipboardAudio",
+      keywordsKey: "desk.searchKwDisplayClipboardAudio",
+      icon: "sliders",
       keywords:
-        "dynamic balance qos bitrate ceiling lan wan relay mbps bandwidth",
+        "smart clipboard file sync clipboardFileSyncEnabled audio sound microphone mic echo suppression gamepad vigem xbox ds4 rumble",
     },
     {
       id: "sec-general-labs",
@@ -543,6 +540,32 @@ export function buildVisibleSettingsSearchCatalog(
         "kuku-gfx hybrid lossless tile text sharpening crisp labs experimental",
     },
     {
+      id: "sec-general-network-profile",
+      menu: "private_net",
+      labelKey: "desk.secGeneralNetProfile",
+      keywordsKey: "desk.searchKwGeneralNetProfile",
+      icon: "activity",
+      keywords:
+        "dynamic balance qos bitrate ceiling lan wan relay mbps bandwidth",
+    },
+    {
+      id: "sec-net-qos",
+      menu: "private_net",
+      labelKey: "desk.secNetQos",
+      keywordsKey: "desk.searchKwNetQos",
+      disclosureId: "sec-net-qos",
+      icon: "activity",
+      keywords: "routing qos force relay p2p first tcp websocket udp dscp",
+    },
+    {
+      id: "sec-net-encryption",
+      menu: "private_net",
+      labelKey: "desk.secDirectEncryption",
+      keywordsKey: "desk.searchKwNetEncryption",
+      icon: "lock",
+      keywords: "direct encryption cipher aes chacha wan p2p unencrypted",
+    },
+    {
       id: "sec-net-relay",
       menu: "private_net",
       labelKey: "plugins.coreNetConnectionCardTitle",
@@ -551,6 +574,28 @@ export function buildVisibleSettingsSearchCatalog(
       icon: "network",
       keywords:
         "network connection relay private cloud self hosted proxy socks p2p route premium pool",
+    },
+    ...(!flags.isWebRuntime && flags.agentSupported
+      ? [
+          {
+            id: "sec-net-p2p",
+            menu: "private_net" as const,
+            labelKey: "desk.secNetP2p",
+            keywordsKey: "desk.searchKwNetP2p",
+            disclosureId: "sec-net-p2p",
+            icon: "server" as const,
+            keywords: "p2p port upnp forwarding external host wan",
+          },
+        ]
+      : []),
+    {
+      id: "sec-net-proxy",
+      menu: "private_net",
+      labelKey: "desk.proxyHead",
+      keywordsKey: "desk.searchKwNetProxy",
+      disclosureId: "sec-net-proxy",
+      icon: "network",
+      keywords: "proxy system proxy custom http https socks5 bypass",
     },
     {
       id: "sec-perm-system",

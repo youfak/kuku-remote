@@ -3106,7 +3106,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         key: "display",
         icon: Monitor,
         title: t("plugins.coreTabDisplayNet"),
-        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : t("me.officialNet")}</>,
+        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : globalPreferredCodec === "auto" ? t("stage.videoCodecAuto") : globalPreferredCodec.toUpperCase()}</>,
       },
       {
         key: "private_net",
@@ -4829,6 +4829,367 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 2. SELF-HOSTED RELAY & NETWORK ================= */}
           {activeMenu === "private_net" && (
             <>
+              {(() => {
+                const hasActiveLocalOverride =
+                  localNetOverride.lan_auto_bitrate_kbps != null ||
+                  localNetOverride.wan_p2p_auto_bitrate_kbps != null ||
+                  localNetOverride.relay_auto_bitrate_kbps != null;
+                const canResetNetOverride =
+                  hasActiveLocalOverride ||
+                  lanDraftMbps.trim() !== "" ||
+                  wanDraftMbps.trim() !== "" ||
+                  relayDraftMbps.trim() !== "";
+                const bitrateFields = [
+                  {
+                    id: "dyn-net-lan-ceiling",
+                    label: t("kuku.dynNetLanCeilingLabel"),
+                    hint: t("kuku.dynNetLanCeilingHint"),
+                    value: lanDraftMbps,
+                    onChange: setLanDraftMbps,
+                    placeholder: dynNetProfile
+                      ? formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps)
+                      : "50",
+                    min: "1.5",
+                    max: "100",
+                  },
+                  {
+                    id: "dyn-net-wan-ceiling",
+                    label: t("kuku.dynNetWanCeilingLabel"),
+                    hint: t("kuku.dynNetWanCeilingHint"),
+                    value: wanDraftMbps,
+                    onChange: setWanDraftMbps,
+                    placeholder: dynNetProfile
+                      ? formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps)
+                      : "24",
+                    min: "1.0",
+                    max: "80",
+                  },
+                  {
+                    id: "dyn-net-relay-ceiling",
+                    label: t("kuku.dynNetRelayCeilingLabel"),
+                    hint: t("kuku.dynNetRelayCeilingHint"),
+                    value: relayDraftMbps,
+                    onChange: setRelayDraftMbps,
+                    placeholder: dynNetProfile
+                      ? formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps)
+                      : "10",
+                    min: "0.8",
+                    max: "50",
+                  },
+                ];
+                return (
+                  <Card
+                    id="sec-general-network-profile"
+                    data-settings-anchor="sec-general-network-profile"
+                    data-flash={flashingAnchor === "sec-general-network-profile" ? "true" : undefined}
+                    className="overflow-visible p-5 shadow-none"
+                    style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                            {t("kuku.dynNetTitle")}
+                          </span>
+                          {hasActiveLocalOverride && (
+                            <Badge variant="secondary">
+                              {t("kuku.dynNetLocalOverrideActiveBadge")}
+                            </Badge>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3, lineHeight: 1.45 }}>
+                          {dynNetProfile
+                            ? t("kuku.dynNetDescActive", {
+                                rev: dynNetProfile.revision,
+                                label: dynNetProfile.profile_label,
+                                lanMbps: formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps),
+                                wanMbps: formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps),
+                                relayMbps: formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps),
+                              })
+                            : t("kuku.dynNetDescFallback")}
+                        </div>
+                      </div>
+                      {cloudEnabled && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={syncingNetProfile}
+                          onClick={() => void handleSyncDynamicNetworkProfile()}
+                        >
+                          {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
+                        </Button>
+                      )}
+                    </div>
+
+                    {hasNativeRuntime() ? (
+                      <Collapsible open={netOverrideOpen} onOpenChange={setNetOverrideOpen}>
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--border-subtle)",
+                            paddingTop: 10,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 10,
+                          }}
+                        >
+                          <CollapsibleTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="group w-full justify-between px-2"
+                            >
+                              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("kuku.dynNetCustomBitratesToggle")}
+                              </span>
+                              <ChevronDown className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
+                            </Button>
+                          </CollapsibleTrigger>
+
+                          <CollapsibleContent className="data-[state=closed]:hidden">
+                            <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
+                              <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                                {t("kuku.dynNetCustomBitratesHint")}
+                              </div>
+
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))",
+                                  gap: 10,
+                                }}
+                              >
+                                {bitrateFields.map((field) => (
+                                  <div
+                                    key={field.id}
+                                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                                  >
+                                    <label
+                                      htmlFor={field.id}
+                                      style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}
+                                    >
+                                      {field.label}
+                                    </label>
+                                    <Input
+                                      id={field.id}
+                                      type="number"
+                                      inputMode="decimal"
+                                      min={field.min}
+                                      max={field.max}
+                                      step="0.1"
+                                      value={field.value}
+                                      onChange={(e) => field.onChange(e.target.value)}
+                                      placeholder={field.placeholder}
+                                      autoComplete="off"
+                                      disabled={savingNetOverride}
+                                    />
+                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {field.hint}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={savingNetOverride || syncingNetProfile}
+                                  onClick={() => void handleSaveLocalNetOverride()}
+                                >
+                                  {savingNetOverride
+                                    ? t("kuku.dynNetOverrideSavingBtn")
+                                    : t("kuku.dynNetOverrideSaveBtn")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={!canResetNetOverride || savingNetOverride || syncingNetProfile}
+                                  onClick={() => void handleResetLocalNetOverride()}
+                                >
+                                  {t("kuku.dynNetOverrideResetBtn")}
+                                </Button>
+                              </div>
+                            </div>
+                          </CollapsibleContent>
+                        </div>
+                      </Collapsible>
+                    ) : (
+                      <div
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 8,
+                          fontSize: 11.5,
+                          color: "var(--text-muted)",
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {t("kuku.dynNetWebReadOnlyNote")}
+                      </div>
+                    )}
+                  </Card>
+                );
+              })()}
+
+              {/* Connection Route & Anti-Carrier QoS Card */}
+              <SettingsDisclosure
+                id="sec-net-qos"
+                icon={Route}
+                title={t("relayQoS.disclosureTitle")}
+                hint={t("relayQoS.disclosureHint")}
+                defaultOpen={
+                  connectionRouteMode === "force_relay" ||
+                  relayTransportMode === "tcp_ws_only" ||
+                  relayDisableDscp
+                }
+                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-qos"])}
+                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-qos", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-qos"}
+              >
+                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                    {t("relayQoS.routeModeTitle")}
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    {(
+                      [
+                        {
+                          mode: "p2p_first" as ConnectionRouteMode,
+                          title: t("relayQoS.routeP2pFirstTitle"),
+                          desc: t("relayQoS.routeP2pFirstDesc"),
+                        },
+                        {
+                          mode: "force_relay" as ConnectionRouteMode,
+                          title: t("relayQoS.routeForceRelayTitle"),
+                          desc: t("relayQoS.routeForceRelayDesc"),
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = connectionRouteMode === opt.mode;
+                      return (
+                        <Button
+                          key={opt.mode}
+                          type="button"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          style={{
+                            height: "auto",
+                            padding: "9px 11px",
+                            justifyContent: "flex-start",
+                            textAlign: "left",
+                            whiteSpace: "normal",
+                            flexDirection: "column",
+                            alignItems: "flex-start",
+                            gap: 2,
+                          }}
+                          onClick={() =>
+                            void handleSaveRouteAndRelayPrefs({ connectionRouteMode: opt.mode })
+                          }
+                        >
+                          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
+                          <span style={{ fontSize: 11, opacity: active ? 0.92 : 0.72, fontWeight: 400 }}>
+                            {opt.desc}
+                          </span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ paddingTop: 8, borderTop: "1px solid var(--border-subtle)" }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("relayQoS.transportTitle")}
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    {(
+                      [
+                        {
+                          mode: "auto" as RelayTransportMode,
+                          title: t("relayQoS.transportAutoTitle"),
+                          desc: t("relayQoS.transportAutoDesc"),
+                        },
+                        {
+                          mode: "tcp_ws_only" as RelayTransportMode,
+                          title: t("relayQoS.transportTcpWsOnlyTitle"),
+                          desc: t("relayQoS.transportTcpWsOnlyDesc"),
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = relayTransportMode === opt.mode;
+                      return (
+                        <Button
+                          key={opt.mode}
+                          type="button"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          style={{
+                            height: "auto",
+                            padding: "9px 11px",
+                            justifyContent: "flex-start",
+                            textAlign: "left",
+                            whiteSpace: "normal",
+                            flexDirection: "column",
+                            alignItems: "flex-start",
+                            gap: 2,
+                          }}
+                          onClick={() =>
+                            void handleSaveRouteAndRelayPrefs({ relayTransportMode: opt.mode })
+                          }
+                        >
+                          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
+                          <span style={{ fontSize: 11, opacity: active ? 0.92 : 0.72, fontWeight: 400 }}>
+                            {opt.desc}
+                          </span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      paddingTop: 8,
+                      borderTop: "1px solid var(--border-subtle)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("relayQoS.disableDscpTitle")}
+                      </span>
+                      <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                        {t("relayQoS.disableDscpDesc")}
+                      </span>
+                    </span>
+                    <Switch
+                      checked={relayDisableDscp}
+                      onCheckedChange={(checked) =>
+                        void handleSaveRouteAndRelayPrefs({ relayDisableDscp: checked })
+                      }
+                    />
+                  </label>
+                </Card>
+              </SettingsDisclosure>
+
+              {/* LAN & P2P Direct Encryption Card (always expanded) */}
+              {renderDirectEncryptionCard("sec-net-encryption")}
+
               <SettingsDisclosure
                 id="sec-net-relay"
                 icon={Route}
@@ -6120,6 +6481,201 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Card>
               </SettingsDisclosure>
 
+              {/* Custom Bidirectional P2P Port & Manual Forwarding Card */}
+              {!isWebControllerRuntime() && agentHostStatus?.supported && (
+                <SettingsDisclosure
+                  id="sec-net-p2p"
+                  icon={Network}
+                  title={t("p2pPort.disclosureTitle")}
+                  hint={t("p2pPort.disclosureHint")}
+                  defaultOpen={Boolean(
+                    (agentHostStatus.custom_p2p_port ?? 0) > 0 ||
+                      agentHostStatus.external_wan_host ||
+                      agentHostStatus.enable_local_upnp
+                  )}
+                  open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-p2p"])}
+                  onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-p2p", next)}
+                  flashing={!isMobile && flashingAnchor === "sec-net-p2p"}
+                >
+                  <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>
+                        {t("p2pPort.cardTitle")}
+                      </span>
+                      {agentHostStatus.listening && (
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {t("p2pPort.boundPortBadge", { port: agentHostStatus.krp_port || 17582 })}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      {t("p2pPort.bidirectionalDesc")}
+                    </div>
+
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                          {t("p2pPort.localPortLabel")}
+                        </span>
+                        <Input
+                          inputMode="numeric"
+                          value={customP2pPortDraft}
+                          onChange={(e) => {
+                            setCustomP2pPortDraft(e.target.value);
+                            setP2pDirty(true);
+                            setP2pError(null);
+                            setP2pSavedNotice(false);
+                          }}
+                          placeholder="17582"
+                          autoComplete="off"
+                        />
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("p2pPort.localPortHint")}
+                        </span>
+                      </div>
+
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                          {t("p2pPort.externalPortLabel")}
+                        </span>
+                        <Input
+                          inputMode="numeric"
+                          value={externalWanPortDraft}
+                          onChange={(e) => {
+                            setExternalWanPortDraft(e.target.value);
+                            setP2pDirty(true);
+                            setP2pError(null);
+                            setP2pSavedNotice(false);
+                          }}
+                          placeholder={customP2pPortDraft.trim() || String(agentHostStatus.krp_port || 17582)}
+                          autoComplete="off"
+                        />
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("p2pPort.externalPortHint")}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                        {t("p2pPort.externalHostLabel")}
+                      </span>
+                      <Input
+                        value={externalWanHostDraft}
+                        onChange={(e) => {
+                          setExternalWanHostDraft(e.target.value);
+                          setP2pDirty(true);
+                          setP2pError(null);
+                          setP2pSavedNotice(false);
+                        }}
+                        placeholder={t("p2pPort.externalHostPlaceholder")}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("p2pPort.externalHostHint")}
+                      </span>
+                    </div>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        paddingTop: 6,
+                        borderTop: "1px solid var(--border-subtle)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("p2pPort.upnpToggleTitle")}
+                        </span>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                          {t("p2pPort.upnpToggleDesc")}
+                        </span>
+                        {agentHostStatus.upnp_mapped_addr && (
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--online-text)",
+                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            }}
+                          >
+                            {t("p2pPort.upnpMappedActive", { addr: agentHostStatus.upnp_mapped_addr })}
+                          </span>
+                        )}
+                      </span>
+                      <Switch
+                        checked={enableLocalUpnpDraft}
+                        onCheckedChange={(checked) => {
+                          setEnableLocalUpnpDraft(checked);
+                          setP2pDirty(true);
+                          setP2pError(null);
+                          setP2pSavedNotice(false);
+                        }}
+                      />
+                    </label>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={p2pSaving}
+                        onClick={() => void handleSaveP2pPortSettings()}
+                      >
+                        {p2pSaving ? t("networkProxy.savingBtn") : t("p2pPort.saveBtn")}
+                      </Button>
+                      {p2pSavedNotice && !p2pError && (
+                        <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
+                          ✓ {t("p2pPort.savedToast")}
+                        </span>
+                      )}
+                    </div>
+
+                    {p2pError && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "rgba(239, 68, 68, 0.12)",
+                          border: "1px solid rgba(239, 68, 68, 0.35)",
+                          fontSize: 12,
+                          color: "#ef4444",
+                        }}
+                      >
+                        {p2pError}
+                      </div>
+                    )}
+                  </Card>
+                </SettingsDisclosure>
+              )}
+
               {/* Network Proxy Settings Card */}
               <SettingsDisclosure
                 id="sec-net-proxy"
@@ -6603,359 +7159,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </Card>
               </SettingsDisclosure>
-
-              {/* LAN & P2P Direct Encryption Card (always expanded) */}
-              {renderDirectEncryptionCard("sec-net-encryption")}
-
-              {/* Connection Route & Anti-Carrier QoS Card */}
-              <SettingsDisclosure
-                id="sec-net-qos"
-                icon={Route}
-                title={t("relayQoS.disclosureTitle")}
-                hint={t("relayQoS.disclosureHint")}
-                defaultOpen={
-                  connectionRouteMode === "force_relay" ||
-                  relayTransportMode === "tcp_ws_only" ||
-                  relayDisableDscp
-                }
-                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-qos"])}
-                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-qos", next)}
-                flashing={!isMobile && flashingAnchor === "sec-net-qos"}
-              >
-                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                    {t("relayQoS.routeModeTitle")}
-                  </div>
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
-                      gap: 8,
-                    }}
-                  >
-                    {(
-                      [
-                        {
-                          mode: "p2p_first" as ConnectionRouteMode,
-                          title: t("relayQoS.routeP2pFirstTitle"),
-                          desc: t("relayQoS.routeP2pFirstDesc"),
-                        },
-                        {
-                          mode: "force_relay" as ConnectionRouteMode,
-                          title: t("relayQoS.routeForceRelayTitle"),
-                          desc: t("relayQoS.routeForceRelayDesc"),
-                        },
-                      ] as const
-                    ).map((opt) => {
-                      const active = connectionRouteMode === opt.mode;
-                      return (
-                        <Button
-                          key={opt.mode}
-                          type="button"
-                          variant={active ? "default" : "outline"}
-                          aria-pressed={active}
-                          style={{
-                            height: "auto",
-                            padding: "9px 11px",
-                            justifyContent: "flex-start",
-                            textAlign: "left",
-                            whiteSpace: "normal",
-                            flexDirection: "column",
-                            alignItems: "flex-start",
-                            gap: 2,
-                          }}
-                          onClick={() =>
-                            void handleSaveRouteAndRelayPrefs({ connectionRouteMode: opt.mode })
-                          }
-                        >
-                          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
-                          <span style={{ fontSize: 11, opacity: active ? 0.92 : 0.72, fontWeight: 400 }}>
-                            {opt.desc}
-                          </span>
-                        </Button>
-                      );
-                    })}
-                  </div>
-
-                  <div style={{ paddingTop: 8, borderTop: "1px solid var(--border-subtle)" }}>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
-                      {t("relayQoS.transportTitle")}
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
-                      gap: 8,
-                    }}
-                  >
-                    {(
-                      [
-                        {
-                          mode: "auto" as RelayTransportMode,
-                          title: t("relayQoS.transportAutoTitle"),
-                          desc: t("relayQoS.transportAutoDesc"),
-                        },
-                        {
-                          mode: "tcp_ws_only" as RelayTransportMode,
-                          title: t("relayQoS.transportTcpWsOnlyTitle"),
-                          desc: t("relayQoS.transportTcpWsOnlyDesc"),
-                        },
-                      ] as const
-                    ).map((opt) => {
-                      const active = relayTransportMode === opt.mode;
-                      return (
-                        <Button
-                          key={opt.mode}
-                          type="button"
-                          variant={active ? "default" : "outline"}
-                          aria-pressed={active}
-                          style={{
-                            height: "auto",
-                            padding: "9px 11px",
-                            justifyContent: "flex-start",
-                            textAlign: "left",
-                            whiteSpace: "normal",
-                            flexDirection: "column",
-                            alignItems: "flex-start",
-                            gap: 2,
-                          }}
-                          onClick={() =>
-                            void handleSaveRouteAndRelayPrefs({ relayTransportMode: opt.mode })
-                          }
-                        >
-                          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
-                          <span style={{ fontSize: 11, opacity: active ? 0.92 : 0.72, fontWeight: 400 }}>
-                            {opt.desc}
-                          </span>
-                        </Button>
-                      );
-                    })}
-                  </div>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      paddingTop: 8,
-                      borderTop: "1px solid var(--border-subtle)",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("relayQoS.disableDscpTitle")}
-                      </span>
-                      <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                        {t("relayQoS.disableDscpDesc")}
-                      </span>
-                    </span>
-                    <Switch
-                      checked={relayDisableDscp}
-                      onCheckedChange={(checked) =>
-                        void handleSaveRouteAndRelayPrefs({ relayDisableDscp: checked })
-                      }
-                    />
-                  </label>
-                </Card>
-              </SettingsDisclosure>
-
-              {/* Custom Bidirectional P2P Port & Manual Forwarding Card */}
-              {!isWebControllerRuntime() && agentHostStatus?.supported && (
-                <SettingsDisclosure
-                  id="sec-net-p2p"
-                  icon={Network}
-                  title={t("p2pPort.disclosureTitle")}
-                  hint={t("p2pPort.disclosureHint")}
-                  defaultOpen={Boolean(
-                    (agentHostStatus.custom_p2p_port ?? 0) > 0 ||
-                      agentHostStatus.external_wan_host ||
-                      agentHostStatus.enable_local_upnp
-                  )}
-                  open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-p2p"])}
-                  onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-p2p", next)}
-                  flashing={!isMobile && flashingAnchor === "sec-net-p2p"}
-                >
-                  <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>
-                        {t("p2pPort.cardTitle")}
-                      </span>
-                      {agentHostStatus.listening && (
-                        <span
-                          style={{
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                            padding: "2px 8px",
-                            borderRadius: 999,
-                            background: "var(--bg-elevated)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          {t("p2pPort.boundPortBadge", { port: agentHostStatus.krp_port || 17582 })}
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                      {t("p2pPort.bidirectionalDesc")}
-                    </div>
-
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))",
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                          {t("p2pPort.localPortLabel")}
-                        </span>
-                        <Input
-                          inputMode="numeric"
-                          value={customP2pPortDraft}
-                          onChange={(e) => {
-                            setCustomP2pPortDraft(e.target.value);
-                            setP2pDirty(true);
-                            setP2pError(null);
-                            setP2pSavedNotice(false);
-                          }}
-                          placeholder="17582"
-                          autoComplete="off"
-                        />
-                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("p2pPort.localPortHint")}
-                        </span>
-                      </div>
-
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                          {t("p2pPort.externalPortLabel")}
-                        </span>
-                        <Input
-                          inputMode="numeric"
-                          value={externalWanPortDraft}
-                          onChange={(e) => {
-                            setExternalWanPortDraft(e.target.value);
-                            setP2pDirty(true);
-                            setP2pError(null);
-                            setP2pSavedNotice(false);
-                          }}
-                          placeholder={customP2pPortDraft.trim() || String(agentHostStatus.krp_port || 17582)}
-                          autoComplete="off"
-                        />
-                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("p2pPort.externalPortHint")}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                        {t("p2pPort.externalHostLabel")}
-                      </span>
-                      <Input
-                        value={externalWanHostDraft}
-                        onChange={(e) => {
-                          setExternalWanHostDraft(e.target.value);
-                          setP2pDirty(true);
-                          setP2pError(null);
-                          setP2pSavedNotice(false);
-                        }}
-                        placeholder={t("p2pPort.externalHostPlaceholder")}
-                        autoComplete="off"
-                        spellCheck={false}
-                      />
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("p2pPort.externalHostHint")}
-                      </span>
-                    </div>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "flex-start",
-                        justifyContent: "space-between",
-                        gap: 10,
-                        paddingTop: 6,
-                        borderTop: "1px solid var(--border-subtle)",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("p2pPort.upnpToggleTitle")}
-                        </span>
-                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                          {t("p2pPort.upnpToggleDesc")}
-                        </span>
-                        {agentHostStatus.upnp_mapped_addr && (
-                          <span
-                            style={{
-                              fontSize: 11.5,
-                              color: "var(--online-text)",
-                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                            }}
-                          >
-                            {t("p2pPort.upnpMappedActive", { addr: agentHostStatus.upnp_mapped_addr })}
-                          </span>
-                        )}
-                      </span>
-                      <Switch
-                        checked={enableLocalUpnpDraft}
-                        onCheckedChange={(checked) => {
-                          setEnableLocalUpnpDraft(checked);
-                          setP2pDirty(true);
-                          setP2pError(null);
-                          setP2pSavedNotice(false);
-                        }}
-                      />
-                    </label>
-
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={p2pSaving}
-                        onClick={() => void handleSaveP2pPortSettings()}
-                      >
-                        {p2pSaving ? t("networkProxy.savingBtn") : t("p2pPort.saveBtn")}
-                      </Button>
-                      {p2pSavedNotice && !p2pError && (
-                        <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
-                          ✓ {t("p2pPort.savedToast")}
-                        </span>
-                      )}
-                    </div>
-
-                    {p2pError && (
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: 9,
-                          background: "rgba(239, 68, 68, 0.12)",
-                          border: "1px solid rgba(239, 68, 68, 0.35)",
-                          fontSize: 12,
-                          color: "#ef4444",
-                        }}
-                      >
-                        {p2pError}
-                      </div>
-                    )}
-                  </Card>
-                </SettingsDisclosure>
-              )}
             </>
           )}
 
@@ -11360,7 +11563,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
 
-          {/* ================= 4B. DISPLAY & NETWORK (Clean Core) ================= */}
+          {/* ================= 4B. DISPLAY & INTERACTION (Clean Core) ================= */}
           {activeMenu === "display" && (
             <>
               {(isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
@@ -12597,261 +12800,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </Card>
 
               <Card
-                id="sec-display-clipboard-audio"
-                data-settings-anchor="sec-display-clipboard-audio"
-                data-flash={flashingAnchor === "sec-display-clipboard-audio" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                  {t("desk.secDisplayClipboardAudio")}
-                </div>
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.smartClipPrefTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.smartClipPrefDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.smartClipboardEnabled ?? true}
-                      onCheckedChange={(checked) =>
-                        updateStagePrefs({ smartClipboardEnabled: checked })
-                      }
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("permCenter.clipFilesTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("permCenter.clipFilesDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={Boolean(clipboardFileSyncEnabled)}
-                      onCheckedChange={(checked) => {
-                        triggerHapticSafe("light");
-                        onChangeClipboardFileSyncEnabled?.(checked);
-                      }}
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.clipboardFilePromptPrefTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.clipboardFilePromptPrefDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
-                      onCheckedChange={(checked) => {
-                        triggerHapticSafe("light");
-                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
-                      }}
-                    />
-                  </label>
-
-                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
-                    const currentClipWin: SmartClipboardWindowMinutes =
-                      stagePrefs.smartClipboardWindowMinutes ?? 5;
-                    const clipWinOptions: Array<{
-                      minutes: SmartClipboardWindowMinutes;
-                      label: string;
-                    }> = [
-                      { minutes: 1, label: t("stage.smartClipWin1m") },
-                      { minutes: 5, label: t("stage.smartClipWin5m") },
-                      { minutes: 15, label: t("stage.smartClipWin15m") },
-                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
-                    ];
-                    return (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.smartClipWindowTitle")}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: "var(--text-muted)",
-                              marginTop: 2,
-                              lineHeight: 1.45,
-                            }}
-                          >
-                            {t("stage.smartClipWindowDesc")}
-                          </div>
-                        </div>
-                        <div
-                          role="group"
-                          aria-label={t("stage.smartClipWindowTitle")}
-                          style={{
-                            display: "flex",
-                            gap: 6,
-                            background: "var(--bg-subbox)",
-                            padding: 3,
-                            borderRadius: 8,
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          {clipWinOptions.map((opt) => {
-                            const active = currentClipWin === opt.minutes;
-                            return (
-                              <Button
-                                key={opt.minutes}
-                                type="button"
-                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
-                                onClick={() => {
-                                  triggerHapticSafe("light");
-                                  updateStagePrefs({
-                                    smartClipboardWindowMinutes: opt.minutes,
-                                  });
-                                }}
-                              >
-                                {opt.label}
-                              </Button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  <div
-                    style={{
-                      borderTop: "1px solid var(--border-subtle)",
-                      paddingTop: 12,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 10,
-                    }}
-                  >
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("pluginCatalog.micUplink.fieldEchoSuppress")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                          {t("pluginCatalog.micUplink.desc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={corePeripheralPrefs.micEchoSuppression}
-                        onCheckedChange={(checked) => {
-                          triggerHapticSafe("light");
-                          updateCorePeripheralPrefs({ micEchoSuppression: checked });
-                        }}
-                      />
-                    </label>
-
-                    <div
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("pluginCatalog.gamepadVigem.fieldTargetProfile")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                          {t("pluginCatalog.gamepadVigem.desc")}
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        {(
-                          [
-                            { id: "x360" as const, label: t("pluginCatalog.gamepadVigem.profileX360") },
-                            { id: "ds4" as const, label: t("pluginCatalog.gamepadVigem.profileDs4") },
-                          ]
-                        ).map((opt) => {
-                          const active = corePeripheralPrefs.gamepadTargetProfile === opt.id;
-                          return (
-                            <Button
-                              key={opt.id}
-                              type="button"
-                              size="xs"
-                              variant={active ? "default" : "outline"}
-                              aria-pressed={active}
-                              onClick={() => {
-                                triggerHapticSafe("light");
-                                updateCorePeripheralPrefs({ gamepadTargetProfile: opt.id });
-                              }}
-                            >
-                              {opt.label}
-                            </Button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("pluginCatalog.gamepadVigem.fieldRumble")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={corePeripheralPrefs.gamepadRumbleEnabled}
-                        onCheckedChange={(checked) => {
-                          triggerHapticSafe("light");
-                          updateCorePeripheralPrefs({ gamepadRumbleEnabled: checked });
-                        }}
-                      />
-                    </label>
-                  </div>
-              </Card>
-
-              <Card
                 id="sec-display-codec"
                 data-settings-anchor="sec-display-codec"
                 data-flash={flashingAnchor === "sec-display-codec" ? "true" : undefined}
@@ -13111,208 +13059,260 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </Card>
 
-              {(() => {
-                const hasActiveLocalOverride =
-                  localNetOverride.lan_auto_bitrate_kbps != null ||
-                  localNetOverride.wan_p2p_auto_bitrate_kbps != null ||
-                  localNetOverride.relay_auto_bitrate_kbps != null;
-                const canResetNetOverride =
-                  hasActiveLocalOverride ||
-                  lanDraftMbps.trim() !== "" ||
-                  wanDraftMbps.trim() !== "" ||
-                  relayDraftMbps.trim() !== "";
-                const bitrateFields = [
-                  {
-                    id: "dyn-net-lan-ceiling",
-                    label: t("kuku.dynNetLanCeilingLabel"),
-                    hint: t("kuku.dynNetLanCeilingHint"),
-                    value: lanDraftMbps,
-                    onChange: setLanDraftMbps,
-                    placeholder: dynNetProfile
-                      ? formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps)
-                      : "50",
-                    min: "1.5",
-                    max: "100",
-                  },
-                  {
-                    id: "dyn-net-wan-ceiling",
-                    label: t("kuku.dynNetWanCeilingLabel"),
-                    hint: t("kuku.dynNetWanCeilingHint"),
-                    value: wanDraftMbps,
-                    onChange: setWanDraftMbps,
-                    placeholder: dynNetProfile
-                      ? formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps)
-                      : "24",
-                    min: "1.0",
-                    max: "80",
-                  },
-                  {
-                    id: "dyn-net-relay-ceiling",
-                    label: t("kuku.dynNetRelayCeilingLabel"),
-                    hint: t("kuku.dynNetRelayCeilingHint"),
-                    value: relayDraftMbps,
-                    onChange: setRelayDraftMbps,
-                    placeholder: dynNetProfile
-                      ? formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps)
-                      : "10",
-                    min: "0.8",
-                    max: "50",
-                  },
-                ];
-                return (
-                  <Card
-                    id="sec-general-network-profile"
-                    data-settings-anchor="sec-general-network-profile"
-                    data-flash={flashingAnchor === "sec-general-network-profile" ? "true" : undefined}
-                    className="overflow-visible p-5 shadow-none"
-                    style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              <Card
+                id="sec-display-clipboard-audio"
+                data-settings-anchor="sec-display-clipboard-audio"
+                data-flash={flashingAnchor === "sec-display-clipboard-audio" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secDisplayClipboardAudio")}
+                </div>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                      <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                            {t("kuku.dynNetTitle")}
-                          </span>
-                          {hasActiveLocalOverride && (
-                            <Badge variant="secondary">
-                              {t("kuku.dynNetLocalOverrideActiveBadge")}
-                            </Badge>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3, lineHeight: 1.45 }}>
-                          {dynNetProfile
-                            ? t("kuku.dynNetDescActive", {
-                                rev: dynNetProfile.revision,
-                                label: dynNetProfile.profile_label,
-                                lanMbps: formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps),
-                                wanMbps: formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps),
-                                relayMbps: formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps),
-                              })
-                            : t("kuku.dynNetDescFallback")}
-                        </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.smartClipPrefTitle")}
                       </div>
-                      {cloudEnabled && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={syncingNetProfile}
-                          onClick={() => void handleSyncDynamicNetworkProfile()}
-                        >
-                          {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
-                        </Button>
-                      )}
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.smartClipPrefDesc")}
+                      </div>
                     </div>
+                    <Switch
+                      checked={stagePrefs.smartClipboardEnabled ?? true}
+                      onCheckedChange={(checked) =>
+                        updateStagePrefs({ smartClipboardEnabled: checked })
+                      }
+                    />
+                  </label>
 
-                    {hasNativeRuntime() ? (
-                      <Collapsible open={netOverrideOpen} onOpenChange={setNetOverrideOpen}>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("permCenter.clipFilesTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("permCenter.clipFilesDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={Boolean(clipboardFileSyncEnabled)}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        onChangeClipboardFileSyncEnabled?.(checked);
+                      }}
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.clipboardFilePromptPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.clipboardFilePromptPrefDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
+                      }}
+                    />
+                  </label>
+
+                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
+                    const currentClipWin: SmartClipboardWindowMinutes =
+                      stagePrefs.smartClipboardWindowMinutes ?? 5;
+                    const clipWinOptions: Array<{
+                      minutes: SmartClipboardWindowMinutes;
+                      label: string;
+                    }> = [
+                      { minutes: 1, label: t("stage.smartClipWin1m") },
+                      { minutes: 5, label: t("stage.smartClipWin5m") },
+                      { minutes: 15, label: t("stage.smartClipWin15m") },
+                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.smartClipWindowTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.smartClipWindowDesc")}
+                          </div>
+                        </div>
                         <div
+                          role="group"
+                          aria-label={t("stage.smartClipWindowTitle")}
                           style={{
-                            borderTop: "1px solid var(--border-subtle)",
-                            paddingTop: 10,
                             display: "flex",
-                            flexDirection: "column",
-                            gap: 10,
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
                           }}
                         >
-                          <CollapsibleTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className="group w-full justify-between px-2"
-                            >
-                              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                {t("kuku.dynNetCustomBitratesToggle")}
-                              </span>
-                              <ChevronDown className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
-                            </Button>
-                          </CollapsibleTrigger>
-
-                          <CollapsibleContent className="data-[state=closed]:hidden">
-                            <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
-                              <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                                {t("kuku.dynNetCustomBitratesHint")}
-                              </div>
-
-                              <div
-                                style={{
-                                  display: "grid",
-                                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))",
-                                  gap: 10,
+                          {clipWinOptions.map((opt) => {
+                            const active = currentClipWin === opt.minutes;
+                            return (
+                              <Button
+                                key={opt.minutes}
+                                type="button"
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    smartClipboardWindowMinutes: opt.minutes,
+                                  });
                                 }}
                               >
-                                {bitrateFields.map((field) => (
-                                  <div
-                                    key={field.id}
-                                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
-                                  >
-                                    <label
-                                      htmlFor={field.id}
-                                      style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}
-                                    >
-                                      {field.label}
-                                    </label>
-                                    <Input
-                                      id={field.id}
-                                      type="number"
-                                      inputMode="decimal"
-                                      min={field.min}
-                                      max={field.max}
-                                      step="0.1"
-                                      value={field.value}
-                                      onChange={(e) => field.onChange(e.target.value)}
-                                      placeholder={field.placeholder}
-                                      autoComplete="off"
-                                      disabled={savingNetOverride}
-                                    />
-                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                      {field.hint}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-
-                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  disabled={savingNetOverride || syncingNetProfile}
-                                  onClick={() => void handleSaveLocalNetOverride()}
-                                >
-                                  {savingNetOverride
-                                    ? t("kuku.dynNetOverrideSavingBtn")
-                                    : t("kuku.dynNetOverrideSaveBtn")}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={!canResetNetOverride || savingNetOverride || syncingNetProfile}
-                                  onClick={() => void handleResetLocalNetOverride()}
-                                >
-                                  {t("kuku.dynNetOverrideResetBtn")}
-                                </Button>
-                              </div>
-                            </div>
-                          </CollapsibleContent>
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
                         </div>
-                      </Collapsible>
-                    ) : (
-                      <div
-                        style={{
-                          borderTop: "1px solid var(--border-subtle)",
-                          paddingTop: 8,
-                          fontSize: 11.5,
-                          color: "var(--text-muted)",
-                          lineHeight: 1.45,
-                        }}
-                      >
-                        {t("kuku.dynNetWebReadOnlyNote")}
                       </div>
-                    )}
-                  </Card>
-                );
-              })()}
+                    );
+                  })()}
+
+                  <div
+                    style={{
+                      borderTop: "1px solid var(--border-subtle)",
+                      paddingTop: 12,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("pluginCatalog.micUplink.fieldEchoSuppress")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("pluginCatalog.micUplink.desc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={corePeripheralPrefs.micEchoSuppression}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          updateCorePeripheralPrefs({ micEchoSuppression: checked });
+                        }}
+                      />
+                    </label>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("pluginCatalog.gamepadVigem.fieldTargetProfile")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("pluginCatalog.gamepadVigem.desc")}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {(
+                          [
+                            { id: "x360" as const, label: t("pluginCatalog.gamepadVigem.profileX360") },
+                            { id: "ds4" as const, label: t("pluginCatalog.gamepadVigem.profileDs4") },
+                          ]
+                        ).map((opt) => {
+                          const active = corePeripheralPrefs.gamepadTargetProfile === opt.id;
+                          return (
+                            <Button
+                              key={opt.id}
+                              type="button"
+                              size="xs"
+                              variant={active ? "default" : "outline"}
+                              aria-pressed={active}
+                              onClick={() => {
+                                triggerHapticSafe("light");
+                                updateCorePeripheralPrefs({ gamepadTargetProfile: opt.id });
+                              }}
+                            >
+                              {opt.label}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("pluginCatalog.gamepadVigem.fieldRumble")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={corePeripheralPrefs.gamepadRumbleEnabled}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          updateCorePeripheralPrefs({ gamepadRumbleEnabled: checked });
+                        }}
+                      />
+                    </label>
+                  </div>
+              </Card>
 
               <SettingsDisclosure
                 id="sec-general-labs"

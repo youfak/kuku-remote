@@ -83,10 +83,21 @@ void describe("Clean Core 4-tab settings outline", () => {
       [
         "sec-display-virtual",
         "sec-display-stage",
-        "sec-display-clipboard-audio",
         "sec-display-codec",
-        "sec-general-network-profile",
+        "sec-display-clipboard-audio",
         "sec-general-labs",
+      ]
+    );
+    const privateNet = buildDesktopSettingsOutline("private_net", desktopNativeFlags);
+    assert.deepEqual(
+      privateNet.map((i) => i.id),
+      [
+        "sec-general-network-profile",
+        "sec-net-qos",
+        "sec-net-encryption",
+        "sec-net-relay",
+        "sec-net-p2p",
+        "sec-net-proxy",
       ]
     );
     assert.deepEqual(
@@ -170,7 +181,7 @@ void describe("Clean Core 4-tab settings outline", () => {
   void it("returns clean-core disclosure id for private net", () => {
     assert.deepEqual(
       getPrivateNetDisclosureIds({ isWebRuntime: false, agentSupported: true }),
-      ["sec-net-relay", "sec-net-proxy", "sec-net-qos", "sec-net-p2p"]
+      ["sec-net-qos", "sec-net-relay", "sec-net-p2p", "sec-net-proxy"]
     );
   });
 
@@ -184,7 +195,8 @@ void describe("Clean Core 4-tab settings outline", () => {
       const items = buildDesktopSettingsOutline(menu, desktopNativeFlags);
       for (const item of items) {
         assert.ok(
-          source.includes(`id="${item.id}"`),
+          source.includes(`id="${item.id}"`) ||
+            source.includes(`renderDirectEncryptionCard("${item.id}")`),
           `missing anchor id="${item.id}" in SettingsCenterView.tsx for menu ${menu}`
         );
       }
@@ -363,6 +375,14 @@ void describe("searchSettingsCatalog", () => {
 
     const netHits = searchSettingsCatalog("relay", desktopNativeFlags, t);
     assert.ok(netHits.some((r) => r.id === "sec-net-relay"));
+
+    const dynNetHits = searchSettingsCatalog("mbps", desktopNativeFlags, t);
+    assert.ok(
+      dynNetHits.some((r) => r.id === "sec-general-network-profile" && r.menu === "private_net")
+    );
+
+    const encHits = searchSettingsCatalog("\u76f4\u8fde\u52a0\u5bc6", desktopNativeFlags, t);
+    assert.ok(encHits.some((r) => r.id === "sec-net-encryption" && r.menu === "private_net"));
 
     const totpHits = searchSettingsCatalog("TOTP", desktopNativeFlags, t);
     assert.ok(totpHits.some((r) => r.id === "sec-sec-host-totp"));
