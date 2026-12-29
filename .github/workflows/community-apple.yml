@@ -26,8 +26,23 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      # Rust 构建脚本可能缓存 Swift/Clang 绝对路径，同架构的不同 Xcode 也要隔离。
+      - name: Identify the active Apple toolchain before restoring Rust artifacts
+        id: toolchain
+        run: |
+          set -euo pipefail
+          {
+            xcode-select -p
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-path
+            xcrun --sdk iphoneos --show-sdk-path
+            xcrun --sdk iphoneos clang -print-resource-dir
+          } > "$RUNNER_TEMP/apple-toolchain"
+          fingerprint=$(shasum -a 256 "$RUNNER_TEMP/apple-toolchain" | awk '{print $1}')
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: apple-v2-${{ steps.toolchain.outputs.fingerprint }}
           key: community-apple-${{ runner.arch }}
       - uses: actions/download-artifact@v8
         with:
