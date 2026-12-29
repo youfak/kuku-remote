@@ -1,4 +1,4 @@
-"""由同一提交的 VERSION 决定全部平台版本；第二轮只调度缺产物的平台。"""
+"""由同一提交的 VERSION 决定全部平台版本；补跑只调度缺少产物的平台。"""
 import argparse
 import json
 import os
@@ -52,20 +52,26 @@ def plan(target, value, artifacts=None):
                 apple=[k for k in pending if k in APPLE])
 
 
-def apple_runner(primary, retry):
-    # 只使用固定的托管标签，不将任意配置值送到 runs-on。
-    if primary in ("macos-15-intel", "macos-26-intel"):
-        return "macos-latest" if retry else primary
-    if primary in ("macos-latest", "macos-26"):
-        return "macos-15-intel" if retry else primary
-    raise ValueError("Invalid COMMUNITY_APPLE_RUNNER")
-
+def apple_runner(primary, attempt):
+    # macos-latest 与 macos-26 可能使用相同的 ARM 池，不把这两个别名当作两次独立机会。
+    labels = ["macos-26-intel", "macos-15-intel", "macos-26"]
+    if primary not in (*labels, "macos-latest"):
+        raise ValueError("Invalid COMMUNITY_APPLE_RUNNER")
+    if attempt not in (1, 2, 3, 4):
+        raise ValueError("Invalid Apple attempt")
+    if primary == "macos-latest":
+        labels[-1] = primary
+    labels.remove(primary)
+    return [primary, *labels, primary][attempt - 1]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--apple-attempt", type=int, choices=(2, 3, 4))
     args = parser.parse_args()
+    if args.apple_attempt and not args.artifacts:
+        parser.error("Apple retry requires an artifact inventory")
     value = version()
     target = os.environ.get("TARGET") or "all"
     if os.environ.get("ANDROID_ONLY") == "true":
@@ -79,13 +85,15 @@ def main():
     if args.artifacts:
         artifacts = set(args.artifacts.read_text(encoding="utf-8").splitlines())
     matrix = plan(target, value, artifacts)
+    if args.apple_attempt:
+        matrix = dict(apple=matrix["apple"], desktop=[], android=[])
     print(f"version={value}")
     print(f"target={target}")
     print("native=" + str(bool(matrix["desktop"] or matrix["android"])).lower())
     print("apple=" + str(bool(matrix["apple"])).lower())
     if matrix["apple"]:
-        primary = os.environ.get("COMMUNITY_APPLE_RUNNER") or "macos-15-intel"
-        print("apple_runner=" + apple_runner(primary, artifacts is not None))
+        primary = os.environ.get("COMMUNITY_APPLE_RUNNER") or "macos-26-intel"
+        print("apple_runner=" + apple_runner(primary, args.apple_attempt or (2 if artifacts is not None else 1)))
     print("matrix=" + json.dumps(matrix, separators=(",", ":")))
     print("web=" + str("web" in selected(target)).lower())
 

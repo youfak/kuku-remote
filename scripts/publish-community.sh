@@ -27,7 +27,9 @@ flags=(--latest)
   echo "[构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
 } > notes.md
 cat notes.md >> "$GITHUB_STEP_SUMMARY"
-if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+[[ -n "$head_sha" ]] || { echo "::error::Cannot determine main SHA"; exit 1; }
+if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
   echo "Newer main detected; skipping obsolete release." >> "$GITHUB_STEP_SUMMARY"
   exit 0
 fi

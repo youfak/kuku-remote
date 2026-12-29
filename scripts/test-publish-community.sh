@@ -14,7 +14,7 @@ echo fixture > release/SHA256SUMS
 : > missing.txt
 gh() {
   case "$1" in
-    api) echo "$TIP" ;;
+    api) [[ "$TIP" != offline ]] || return 1; echo "$TIP" ;;
     release) echo "$*" > called ;;
     *) exit 1 ;;
   esac
@@ -33,4 +33,6 @@ grep -q ' --prerelease --latest=false ' called
 : > called
 TIP=newer bash "$script"
 test ! -s called
-echo 'PASS: full, supplement, repaired, incomplete, stale'
+if TIP=offline bash "$script"; then exit 1; fi
+test ! -s called
+echo 'PASS: full, supplement, repaired, incomplete, stale, API failure'

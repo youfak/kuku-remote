@@ -301,9 +301,12 @@ cargo test --locked -p kuku-remote --lib -- http_relay:: self_hosted_stun_
 
 **需要覆盖升级**：在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 设置独立的社区签名密钥：`OSS_ANDROID_KEYSTORE_B64`（单行 Base64 编码的密钥库）、`OSS_ANDROID_STORE_PASS`、`OSS_ANDROID_KEY_ALIAS`，以及可选的 `OSS_ANDROID_KEY_PASS`（默认同密钥库密码）。仅 `main` 使用这些密钥生成 `*-community.apk`。保持同一签名和包名并使用不低于原包的版本号。不要提交密钥库或私钥。
 
-**Apple 构建**：每轮只申请一台 Mac，默认优先 `macos-15-intel`，按需依次打包 iOS/iPadOS、macOS Intel 和 Apple Silicon。每份产物单独校验和上传。Apple 首轮结束后独立检查缺包，换另一架构的 Runner 只补缺项；不等其他平台。串行构建可能更慢，托管 Runner 也可能仍排不到。可用仓库 Actions 变量 `COMMUNITY_APPLE_RUNNER` 切换首选标签（`macos-15-intel`、`macos-26-intel`、`macos-latest`、`macos-26`）。手动选择 `target=apple-only` 可单独打三包，或只选所缺平台。
+**Apple 构建**：每轮仅申请一台 Mac，按需生成 iOS/iPadOS、macOS Intel、macOS Apple Silicon 三份产物，各自校验、上传。默认顺序为 `macos-26-intel` → `macos-15-intel` → `macos-26`。前三轮仍缺包时，在 Linux 等待 10 分钟，复查主分支和产物后用首选机型最后补跑一次。每轮只构建本次运行缺少的 Apple 包，主分支已更新则停止补跑。不保证 GitHub 有空闲 Runner；任务标红时请核对发布附件。
 
-**自动重试与独立补包**：全量构建默认使用当前 `main` 的四段 `VERSION`，并核对 Cargo、前端与 Tauri 的基础版本。每六小时的同步任务也检查当前提交是否漏触发。前端失败重试一次；第一轮原生构建结束后，单独检查缺失的目标并补跑一次，macOS 可换另一架构的 Runner 交叉编译。若原任务失败，GitHub 仍可能显示红色，请核对 **Verify packages and publish** 和实际发布附件。
+- 仓库 Actions Variables：`COMMUNITY_APPLE_RUNNER` 可指定上述任一首选标签或 `macos-latest`；`COMMUNITY_APPLE_RETRY_MINUTES` 可设为 1–30 分钟。
+- 如需手动补齐，选择 `target=apple-only`（本次重建全部三份 Apple 包）或具体平台。要复用原全量运行的非目标产物，请填写 `base_run`，且保持同一个 main 提交。
+
+**自动重试与独立补包**：全量构建默认使用当前 `main` 的四段 `VERSION`，并核对 Cargo、前端与 Tauri 的基础版本。每六小时的同步任务也检查当前提交是否漏触发。前端、Windows、Linux 和 Android 各有一次补跑机会，Apple 构建采用上面的独立策略。若原任务失败，GitHub 仍可能显示红色，请核对 **Verify packages and publish** 和实际发布附件。
 
 - 在 **Run workflow → main** 选择 `target=all` 全量构建，或选择如 `macos-arm64` 单独补包。仅选平台时，独立发布预发布版，不覆盖最新完整版本。`target=android-only` 会发布三款安卓补包；旧选项 `android_only` 仅生成 Artifacts。
 - 要补齐同一提交的全量构建，选择目标并填写 `base_run`（原全量运行 URL 中 `/runs/` 后的数字，非序号）。仅复用同仓库、同工作流、同 main 提交、未过期的包；不同提交请重新全量构建。所有目标均验收后才标记 latest。缺整个平台会列明预发布缺项，校验和或文件内容不符合要求则阻止发布。

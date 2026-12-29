@@ -66,6 +66,7 @@ jobs:
           timeout 55s bash scripts/test-package-macos-community.sh
           timeout 55s bash scripts/test-android-signing.sh
           timeout 55s bash scripts/test-publish-community.sh
+          timeout 55s bash scripts/test-apple-recovery.sh
 
   frontend:
     needs: prepare
@@ -110,37 +111,41 @@ jobs:
       matrix_json: ${{ needs.prepare.outputs.matrix }}
       runner_label: ${{ needs.prepare.outputs.apple_runner }}
 
-  apple_recovery:
-    needs: [prepare, frontend, frontend_retry, apple]
+  apple_retry:
+    needs: [prepare, apple]
     if: >-
       !cancelled() && needs.prepare.outputs.apple == 'true' &&
-      (needs.frontend.result == 'success' || needs.frontend_retry.result == 'success')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.missing.outputs.matrix }}
-      apple: ${{ steps.missing.outputs.apple }}
-      apple_runner: ${{ steps.missing.outputs.apple_runner }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - id: missing
-        env:
-          COMMUNITY_APPLE_RUNNER: ${{ vars.COMMUNITY_APPLE_RUNNER }}
-          TARGET: ${{ needs.prepare.outputs.target }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bash scripts/community-missing.sh
-
-  apple_retry:
-    needs: [prepare, apple_recovery]
-    if: "!cancelled() && needs.apple_recovery.outputs.apple == 'true'"
-    uses: ./.github/workflows/community-apple.yml
+      needs.apple.result != 'skipped'
+    uses: ./.github/workflows/community-apple-recovery.yml
     with:
+      attempt: 2
       version: ${{ needs.prepare.outputs.version }}
-      matrix_json: ${{ needs.apple_recovery.outputs.matrix }}
-      runner_label: ${{ needs.apple_recovery.outputs.apple_runner }}
+      target: ${{ needs.prepare.outputs.target }}
+      primary: ${{ needs.prepare.outputs.apple_runner }}
+
+  apple_retry_3:
+    needs: [prepare, apple_retry]
+    if: >-
+      !cancelled() && needs.prepare.outputs.apple == 'true' &&
+      needs.apple_retry.result != 'skipped' && needs.apple_retry.outputs.needed != 'false'
+    uses: ./.github/workflows/community-apple-recovery.yml
+    with:
+      attempt: 3
+      version: ${{ needs.prepare.outputs.version }}
+      target: ${{ needs.prepare.outputs.target }}
+      primary: ${{ needs.prepare.outputs.apple_runner }}
+
+  apple_delayed:
+    needs: [prepare, apple_retry_3]
+    if: >-
+      !cancelled() && needs.prepare.outputs.apple == 'true' &&
+      needs.apple_retry_3.result != 'skipped' && needs.apple_retry_3.outputs.needed != 'false'
+    uses: ./.github/workflows/community-apple-recovery.yml
+    with:
+      attempt: 4
+      version: ${{ needs.prepare.outputs.version }}
+      target: ${{ needs.prepare.outputs.target }}
+      primary: ${{ needs.prepare.outputs.apple_runner }}
 
   recovery:
     needs: [prepare, frontend, frontend_retry, native]
@@ -179,7 +184,7 @@ jobs:
 
   release:
     name: Verify packages and publish
-    needs: [prepare, frontend, frontend_retry, native, recovery, native_retry, apple, apple_recovery, apple_retry]
+    needs: [prepare, frontend, frontend_retry, native, recovery, native_retry, apple, apple_retry, apple_retry_3, apple_delayed]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
       (needs.frontend.result == 'success' || needs.frontend_retry.result == 'success')

@@ -55,11 +55,16 @@ class PlanTests(unittest.TestCase):
 
     def test_apple_runner(self):
         for primary in ("macos-15-intel", "macos-26-intel", "macos-26", "macos-latest"):
-            self.assertEqual(plans.apple_runner(primary, False), primary)
-            backup = plans.apple_runner(primary, True)
-            self.assertNotEqual(primary.endswith("intel"), backup.endswith("intel"))
+            labels = [plans.apple_runner(primary, i) for i in range(1, 5)]
+            self.assertEqual(labels[0], primary)
+            self.assertEqual(labels[-1], primary)
+            self.assertEqual({s.replace("macos-latest", "macos-26") for s in labels[:3]},
+                             {"macos-26-intel", "macos-15-intel", "macos-26"})
         with self.assertRaises(ValueError):
-            plans.apple_runner("self-hosted", False)
+            plans.apple_runner("self-hosted", 1)
+        for i in (0, 5):
+            with self.assertRaises(ValueError):
+                plans.apple_runner("macos-26-intel", i)
 
     def test_independent_recovery(self):
         present = {f"kuku-remote-{p}-v{VER}" for p in ("macos-x64", "android-arm64-full")}
@@ -86,10 +91,10 @@ class PlanTests(unittest.TestCase):
 
             primary = run("apple-only")
             self.assertEqual(primary["native"], "false")
-            self.assertEqual(primary["apple_runner"], "macos-15-intel")
+            self.assertEqual(primary["apple_runner"], "macos-26-intel")
             remaining = run("all", ["macos-x64", *plans.DESKTOP, *plans.ANDROID])
             self.assertEqual(remaining["native"], "false")
-            self.assertEqual(remaining["apple_runner"], "macos-latest")
+            self.assertEqual(remaining["apple_runner"], "macos-15-intel")
             self.assertEqual(json.loads(remaining["matrix"])["apple"], ["macos-arm64", "ios-arm64"])
             other = run("all", plans.APPLE)
             self.assertEqual(other["apple"], "false")

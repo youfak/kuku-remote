@@ -1,0 +1,46 @@
+name: Apple package recovery
+on:
+  workflow_call:
+    inputs:
+      attempt: {required: true, type: number}
+      target: {required: true, type: string}
+      version: {required: true, type: string}
+      primary: {required: true, type: string}
+    outputs:
+      needed:
+        value: ${{ jobs.inventory.outputs.apple }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inventory:
+    name: Check missing Apple packages (attempt ${{ inputs.attempt }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    outputs:
+      apple: ${{ steps.plan.outputs.apple }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      label: ${{ steps.plan.outputs.apple_runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+          COMMUNITY_APPLE_RUNNER: ${{ inputs.primary }}
+          APPLE_RETRY_MINUTES: ${{ vars.COMMUNITY_APPLE_RETRY_MINUTES || '10' }}
+          APPLE_ATTEMPT: ${{ inputs.attempt }}
+        run: bash scripts/community-missing.sh
+
+  build:
+    needs: inventory
+    if: needs.inventory.outputs.apple == 'true'
+    uses: ./.github/workflows/community-apple.yml
+    with:
+      version: ${{ inputs.version }}
+      matrix_json: ${{ needs.inventory.outputs.matrix }}
+      runner_label: ${{ needs.inventory.outputs.label }}
