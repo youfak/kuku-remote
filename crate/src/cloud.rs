@@ -4735,6 +4735,7 @@ fn make_fresh_direct_http_client() -> reqwest::Client {
     make_http_client_inner(true)
 }
 
+#[cfg(feature = "cloud")]
 fn shared_http_client() -> reqwest::Client {
     let lock = SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(make_fresh_http_client()));
     lock.read()

@@ -170,26 +170,69 @@ jobs:
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
 
       - name: Linux Rust Clippy (-D warnings) & unit tests
+        id: linux
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
 
-      - name: Android 3-Flavor zero-warning Clippy gate
-        run: |
-          cargo clippy -p kuku-remote -p kuku-remote-app --target aarch64-linux-android -- -D warnings
-          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-controller,cloud,community-build -- -D warnings
-          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,cloud,community-build -- -D warnings
-          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-controller,community-build -- -D warnings
-          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
+      # 逐组保留失败状态；任一角色失败不应遮住其它角色的诊断。
+      - name: Annotate Android Rust diagnostics
+        if: steps.linux.outcome == 'success'
+        run: echo "::add-matcher::.github/rust-short.json"
+
+      - name: Android Clippy · full + cloud
+        if: "!cancelled() && steps.linux.outcome == 'success'"
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo clippy --locked --message-format=short -p kuku-remote -p kuku-remote-app --target aarch64-linux-android -- -D warnings
+
+      - name: Android Clippy · controller + cloud
+        if: "!cancelled() && steps.linux.outcome == 'success'"
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo clippy --locked --message-format=short -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-controller,cloud,community-build -- -D warnings
+
+      - name: Android Clippy · agent + cloud
+        if: "!cancelled() && steps.linux.outcome == 'success'"
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo clippy --locked --message-format=short -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,cloud,community-build -- -D warnings
+
+      - name: Android Clippy · controller (no cloud)
+        if: "!cancelled() && steps.linux.outcome == 'success'"
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo clippy --locked --message-format=short -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-controller,community-build -- -D warnings
+
+      - name: Android Clippy · agent (no cloud)
+        if: "!cancelled() && steps.linux.outcome == 'success'"
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo clippy --locked --message-format=short -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
 
   macos-check:
     name: macOS Apple Silicon & Intel x64 Clippy (-D warnings)
     timeout-minutes: 40
     needs: gate
     if: needs.gate.outputs.run_macos == 'true'
-    runs-on: macos-latest
-    steps:
+    # 默认与社区打包使用同一 Intel 池，不接受任意自托管标签。
+    runs-on: ${{ (vars.COMMUNITY_APPLE_RUNNER == 'macos-26-intel' || vars.COMMUNITY_APPLE_RUNNER == 'macos-latest' || vars.COMMUNITY_APPLE_RUNNER == 'macos-26') && vars.COMMUNITY_APPLE_RUNNER || 'macos-15-intel' }}
+    outputs:
+      acquired: ${{ steps.host.outputs.acquired }}
+    steps: &macos_steps
+      - name: Select the other architecture for cross checks
+        id: host
+        run: |
+          echo 'acquired=true' >> "$GITHUB_OUTPUT"
+          case "$RUNNER_ARCH" in
+            X64)   cross=aarch64-apple-darwin ;;
+            ARM64) cross=x86_64-apple-darwin ;;
+            *) echo "::error::Unexpected Mac architecture: $RUNNER_ARCH"; exit 1 ;;
+          esac
+          echo "CROSS_TARGET=$cross" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Configure Git credentials for private sibling repos (if configured)
         env:
           KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
@@ -215,7 +258,7 @@ jobs:
           node scripts/fetch-official-plugins.mjs --profile offline-full
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
+          cargo clippy --target "$CROSS_TARGET" -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
       - name: macOS 11.0 Big Sur Compatibility Gate (kuku-remote-lite)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -223,8 +266,20 @@ jobs:
         run: |
           cargo build -p kuku-remote-lite
           python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/debug/kuku-remote-lite
-          cargo build --target x86_64-apple-darwin -p kuku-remote-lite
-          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/x86_64-apple-darwin/debug/kuku-remote-lite
+          cargo build --target "$CROSS_TARGET" -p kuku-remote-lite
+          python3 scripts/check-macos-compat.py --max-minos 11.0 -v "target-lite/$CROSS_TARGET/debug/kuku-remote-lite"
+
+  macos-retry:
+    name: macOS Clippy (alternate runner)
+    needs: [gate, macos-check]
+    # 只在没有执行首步时换机，不能用重试掩盖真正的编译、测试错误。
+    if: >-
+      !cancelled() && needs.gate.outputs.run_macos == 'true' &&
+      contains(fromJSON('["failure","cancelled"]'), needs.macos-check.result) &&
+      needs.macos-check.outputs.acquired != 'true'
+    runs-on: ${{ (vars.COMMUNITY_APPLE_RUNNER == 'macos-latest' || vars.COMMUNITY_APPLE_RUNNER == 'macos-26') && 'macos-15-intel' || 'macos-latest' }}
+    timeout-minutes: 40
+    steps: *macos_steps
 
   windows-check:
     name: Windows x64 MSVC Clippy (-D warnings)
