@@ -613,6 +613,10 @@ refresh_kuku_prelogin_service_if_installed() {
 StartLimitIntervalSec=0' "$unit" 2>/dev/null || true
     $SUDO rm -f "${unit}.bak" 2>/dev/null || true
   fi
+  if grep -q "^PrivateTmp=yes" "$unit" 2>/dev/null; then
+    $SUDO sed -i.bak -E 's|^PrivateTmp=yes[[:space:]]*$|PrivateTmp=no|' "$unit" 2>/dev/null || true
+    $SUDO rm -f "${unit}.bak" 2>/dev/null || true
+  fi
   if [[ -x "/usr/bin/kuku-remote-app" ]]; then
     local exec_line="" raw_cmd="" exec_bin="" repair_exec=0
     exec_line=$(grep '^ExecStart=' "$unit" 2>/dev/null | head -n 1 || true)

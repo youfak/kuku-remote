@@ -191,3 +191,49 @@ export class FitOscillationGuard {
     this.sessions.clear();
   }
 }
+
+export function hasActiveFitWindowForSession(
+  fitWindowMap: Readonly<Record<string, boolean>>,
+  hostId: string | null | undefined,
+  targetId?: string | null
+): boolean {
+  if (!hostId) return false;
+  if (targetId && fitWindowMap[`${hostId}::${targetId}`]) {
+    return true;
+  }
+  const prefix = `${hostId}::`;
+  for (const [key, active] of Object.entries(fitWindowMap)) {
+    if (active && key.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveScaleModeWithActiveFitWindow<T extends string>(
+  persistedScaleMode: T,
+  fitWindowMap: Readonly<Record<string, boolean>>,
+  hostId: string | null | undefined,
+  targetId?: string | null
+): T | "adaptive" {
+  return hasActiveFitWindowForSession(fitWindowMap, hostId, targetId)
+    ? "adaptive"
+    : persistedScaleMode;
+}
+
+export function shouldAcceptFitOscillationStreamSample(params: {
+  activeSessionKey: string;
+  sampleSessionKey: string | null | undefined;
+  hasFirstFrame: boolean;
+  streamW: number;
+  streamH: number;
+}): boolean {
+  const { activeSessionKey, sampleSessionKey, hasFirstFrame, streamW, streamH } = params;
+  if (!activeSessionKey || !hasFirstFrame || streamW <= 0 || streamH <= 0) {
+    return false;
+  }
+  if (!sampleSessionKey) {
+    return false;
+  }
+  return sampleSessionKey === activeSessionKey;
+}

@@ -8,6 +8,8 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
@@ -5259,61 +5261,81 @@ void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
             cap->_desiredBitrateBps = bitrate_bps;
             os_unfair_lock_unlock(&cap->_lock);
 
-            VTCompressionSessionRef liveSession = NULL;
-            float wantQual = 0.91f;
-            uint8_t wantQpMin = 14u;
-            uint8_t wantQpMax = 28u;
-            BOOL applyQp = NO;
-            os_unfair_lock_lock(&cap->_vtLock);
-            if (!cap->_invalidated && cap->_vtSession != NULL) {
-                BOOL crossedDown = (cap->_vtBitrateBps > 25000000u && bitrate_bps <= 25000000u);
-                BOOL crossedUp = (cap->_vtBitrateBps <= 25000000u && bitrate_bps > 25000000u);
-                cap->_vtBitrateBps = bitrate_bps;
-                wantQual = cap->_desiredSpatialQuality;
-                wantQpMin = cap->_desiredQpMin;
-                wantQpMax = cap->_desiredQpMax;
-                uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                if (wantQpMax >= 40u || (bitrate_bps > 0u && bitrate_bps <= 23500000u)) {
-                    cap->_vtStrictCapActive = YES;
-                    cap->_vtAboveHighBpsSinceNs = 0;
-                } else if (bitrate_bps >= 30000000u) {
-                    if (cap->_vtStrictCapActive) {
-                        if (cap->_vtAboveHighBpsSinceNs == 0) {
-                            cap->_vtAboveHighBpsSinceNs = nowNs;
-                        } else if ((nowNs - cap->_vtAboveHighBpsSinceNs) >= 5000000000ULL) {
-                            cap->_vtStrictCapActive = NO;
+            dispatch_queue_t encQ = cap->_encodeQueue;
+            if (!encQ) {
+                continue;
+            }
+            // Serialize VideoToolbox property updates onto `_encodeQueue` under `_vtFlushMutex`
+            // so `VTSessionSetProperty` never races with `CompleteFrames` / `Invalidate`
+            // or blocks Tokio `kuku-krp-session` workers on synchronous XPC replies.
+            dispatch_async(encQ, ^{
+                @autoreleasepool {
+                    os_unfair_lock_lock(&cap->_lock);
+                    uint32_t effBps = cap->_desiredBitrateBps;
+                    os_unfair_lock_unlock(&cap->_lock);
+
+                    pthread_mutex_lock(&cap->_vtFlushMutex);
+                    VTCompressionSessionRef liveSession = NULL;
+                    float wantQual = 0.91f;
+                    uint8_t wantQpMin = 14u;
+                    uint8_t wantQpMax = 28u;
+                    BOOL applyQp = NO;
+                    os_unfair_lock_lock(&cap->_vtLock);
+                    if (!cap->_invalidated && cap->_vtSession != NULL) {
+                        uint32_t prevBps = cap->_vtBitrateBps;
+                        BOOL crossedDown = (prevBps > 25000000u && effBps <= 25000000u);
+                        BOOL crossedUp = (prevBps <= 25000000u && effBps > 25000000u);
+                        wantQual = cap->_desiredSpatialQuality;
+                        wantQpMin = cap->_desiredQpMin;
+                        wantQpMax = cap->_desiredQpMax;
+                        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        if (wantQpMax >= 40u || (effBps > 0u && effBps <= 23500000u)) {
+                            cap->_vtStrictCapActive = YES;
+                            cap->_vtAboveHighBpsSinceNs = 0;
+                        } else if (effBps >= 30000000u) {
+                            if (cap->_vtStrictCapActive) {
+                                if (cap->_vtAboveHighBpsSinceNs == 0) {
+                                    cap->_vtAboveHighBpsSinceNs = nowNs;
+                                } else if ((nowNs - cap->_vtAboveHighBpsSinceNs) >= 5000000000ULL) {
+                                    cap->_vtStrictCapActive = NO;
+                                    cap->_vtAboveHighBpsSinceNs = 0;
+                                }
+                            }
+                        } else {
                             cap->_vtAboveHighBpsSinceNs = 0;
                         }
+                        BOOL strictCap = cap->_vtStrictCapActive;
+                        applyQp = crossedDown || crossedUp || strictCap;
+                        if (prevBps != effBps || applyQp) {
+                            cap->_vtBitrateBps = effBps;
+                            if (applyQp) {
+                                uint8_t effMin = wantQpMin < 1u ? 1u : (wantQpMin > 51u ? 51u : wantQpMin);
+                                uint8_t effMax = wantQpMax < effMin ? effMin : (wantQpMax > 51u ? 51u : wantQpMax);
+                                if (strictCap && effMax < 44u) {
+                                    effMax = 44u;
+                                }
+                                cap->_vtQpMin = effMin;
+                                cap->_vtQpMax = effMax;
+                                if (!strictCap) {
+                                    cap->_vtQualityApplied = YES;
+                                }
+                            }
+                            liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
+                        }
                     }
-                } else {
-                    cap->_vtAboveHighBpsSinceNs = 0;
-                }
-                BOOL strictCap = cap->_vtStrictCapActive;
-                applyQp = crossedDown || crossedUp || strictCap;
-                if (applyQp) {
-                    uint8_t effMin = wantQpMin < 1u ? 1u : (wantQpMin > 51u ? 51u : wantQpMin);
-                    uint8_t effMax = wantQpMax < effMin ? effMin : (wantQpMax > 51u ? 51u : wantQpMax);
-                    if (strictCap && effMax < 44u) {
-                        effMax = 44u;
+                    os_unfair_lock_unlock(&cap->_vtLock);
+                    if (liveSession) {
+                        if (applyQp) {
+                            kuku_vt_apply_quality_and_qp_bounds(
+                                liveSession, wantQual, wantQpMin, wantQpMax, effBps
+                            );
+                        }
+                        kuku_vt_apply_bitrate(liveSession, effBps);
+                        CFRelease(liveSession);
                     }
-                    cap->_vtQpMin = effMin;
-                    cap->_vtQpMax = effMax;
-                    if (!strictCap) {
-                        cap->_vtQualityApplied = YES;
-                    }
+                    pthread_mutex_unlock(&cap->_vtFlushMutex);
                 }
-                liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
-            }
-            os_unfair_lock_unlock(&cap->_vtLock);
-            if (liveSession) {
-                if (applyQp) {
-                    kuku_vt_apply_quality_and_qp_bounds(
-                        liveSession, wantQual, wantQpMin, wantQpMax, bitrate_bps
-                    );
-                }
-                kuku_vt_apply_bitrate(liveSession, bitrate_bps);
-                CFRelease(liveSession);
-            }
+            });
         }
     }
 }
@@ -5331,35 +5353,58 @@ void kuku_macos_capture_set_quality_bounds(float ratio, uint8_t qp_min, uint8_t 
         os_unfair_lock_unlock(&gInitLock);
 
         for (KukuMacCaptureOutput *cap in allCaps) {
-            VTCompressionSessionRef liveSession = NULL;
-            uint32_t liveBps = 0u;
             os_unfair_lock_lock(&cap->_vtLock);
             cap->_desiredSpatialQuality = spatialQuality;
             cap->_desiredQpMin = effMin;
             cap->_desiredQpMax = effMax;
-            if (!cap->_invalidated && cap->_vtSession != NULL) {
-                liveBps = cap->_vtBitrateBps > 0u ? cap->_vtBitrateBps : cap->_desiredBitrateBps;
-                BOOL strictCap = (liveBps > 0u && liveBps <= 25000000u) || effMax >= 40u;
-                uint8_t appliedMax = (strictCap && effMax < 44u) ? 44u : effMax;
-                if (fabsf(spatialQuality - cap->_vtSpatialQuality) >= 0.03f
-                    || abs((int)appliedMax - (int)cap->_vtQpMax) >= 2
-                    || abs((int)effMin - (int)cap->_vtQpMin) >= 2) {
-                    cap->_vtSpatialQuality = spatialQuality;
-                    cap->_vtQpMin = effMin;
-                    cap->_vtQpMax = appliedMax;
-                    if (!strictCap) {
-                        cap->_vtQualityApplied = YES;
-                    }
-                    liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
-                }
-            }
             os_unfair_lock_unlock(&cap->_vtLock);
-            if (liveSession) {
-                kuku_vt_apply_quality_and_qp_bounds(
-                    liveSession, spatialQuality, effMin, effMax, liveBps
-                );
-                CFRelease(liveSession);
+
+            dispatch_queue_t encQ = cap->_encodeQueue;
+            if (!encQ) {
+                continue;
             }
+            dispatch_async(encQ, ^{
+                @autoreleasepool {
+                    os_unfair_lock_lock(&cap->_lock);
+                    uint32_t desiredBps = cap->_desiredBitrateBps;
+                    os_unfair_lock_unlock(&cap->_lock);
+
+                    pthread_mutex_lock(&cap->_vtFlushMutex);
+                    VTCompressionSessionRef liveSession = NULL;
+                    float wantQual = spatialQuality;
+                    uint8_t wantMin = effMin;
+                    uint8_t wantMax = effMax;
+                    uint32_t liveBps = 0u;
+                    os_unfair_lock_lock(&cap->_vtLock);
+                    wantQual = cap->_desiredSpatialQuality;
+                    wantMin = cap->_desiredQpMin;
+                    wantMax = cap->_desiredQpMax;
+                    if (!cap->_invalidated && cap->_vtSession != NULL) {
+                        liveBps = cap->_vtBitrateBps > 0u ? cap->_vtBitrateBps : desiredBps;
+                        BOOL strictCap = (liveBps > 0u && liveBps <= 25000000u) || wantMax >= 40u;
+                        uint8_t appliedMax = (strictCap && wantMax < 44u) ? 44u : wantMax;
+                        if (fabsf(wantQual - cap->_vtSpatialQuality) >= 0.03f
+                            || abs((int)appliedMax - (int)cap->_vtQpMax) >= 2
+                            || abs((int)wantMin - (int)cap->_vtQpMin) >= 2) {
+                            cap->_vtSpatialQuality = wantQual;
+                            cap->_vtQpMin = wantMin;
+                            cap->_vtQpMax = appliedMax;
+                            if (!strictCap) {
+                                cap->_vtQualityApplied = YES;
+                            }
+                            liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
+                        }
+                    }
+                    os_unfair_lock_unlock(&cap->_vtLock);
+                    if (liveSession) {
+                        kuku_vt_apply_quality_and_qp_bounds(
+                            liveSession, wantQual, wantMin, wantMax, liveBps
+                        );
+                        CFRelease(liveSession);
+                    }
+                    pthread_mutex_unlock(&cap->_vtFlushMutex);
+                }
+            });
         }
     }
 }
@@ -7858,6 +7903,26 @@ void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
     } else if (desiredTier < 2 && prevTier >= 2) {
         kuku_macos_release_wake_assertion();
     }
+}
+
+int kuku_macos_is_on_ac_power(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (info == NULL) {
+        return 1;
+    }
+    CFArrayRef list = IOPSCopyPowerSourcesList(info);
+    if (list == NULL || CFArrayGetCount(list) == 0) {
+        if (list != NULL) {
+            CFRelease(list);
+        }
+        CFRelease(info);
+        return 1;
+    }
+    CFStringRef type = IOPSGetProvidingPowerSourceType(info);
+    int on_ac = (type != NULL && CFEqual(type, CFSTR(kIOPMACPowerKey))) ? 1 : 0;
+    CFRelease(list);
+    CFRelease(info);
+    return on_ac;
 }
 
 void kuku_macos_install_power_sleep_observer(

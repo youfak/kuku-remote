@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "Экспорт журналов диагностики отключён на этом удалённом хосте. Включите его в центре безопасности хоста.",
     "fbRemoteHostUnsupportedErr": "Эта версия удалённого хоста пока не поддерживает удалённый экспорт журналов диагностики.",
     "fbRemoteHostFetchFailedErr": "Не удалось получить журнал удалённого хоста: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Ваш отзыв уже отправлен; открываем историю."
+    "fbDuplicateAlreadySubmittedToast": "Ваш отзыв уже отправлен; открываем историю.",
+    "ssoBrowserLoginBtn": "Войти через системный браузер",
+    "turnstileFallbackBrowserLoginBtn": "Войти через системный браузер"
   },
   "hosts": {
     "poolBindingKey": "Открытый ключ привязки устройства (Ed25519)",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "Скрытые LAN-устройства возвращены",
     "copyBtn": "Коп.",
     "selfHostedDisconnectOfficialBtn": "Отключить и перейти на официальный ретранслятор",
-    "selfHostedSwitchedOfficialToast": "Свой ретранслятор отключён. Выполнен переход на официальный ретранслятор."
+    "selfHostedSwitchedOfficialToast": "Свой ретранслятор отключён. Выполнен переход на официальный ретранслятор.",
+    "relayPoolPremiumLabel": "Премиум-пул ретрансляторов",
+    "relayPoolPremiumShort": "Премиум-пул",
+    "relayPoolPremiumDesc": "Проверено ≥ 30 Мбит/с · > 7 дн. онлайн · SLA 7 дн. > 90%",
+    "relayPoolOfficialLabel": "Официальные узлы",
+    "relayPoolOfficialShort": "Официальный",
+    "relayPoolOfficialDesc": "Магистральные ретрансляторы KuKu",
+    "relayPoolStandardLabel": "Обычные узлы сообщества",
+    "relayPoolStandardShort": "Сообщество",
+    "relayPoolStandardDesc": "Общие ретрансляторы сообщества",
+    "relayPoolOnboardingLabel": "Новые узлы (наблюдение)",
+    "relayPoolOnboardingShort": "Новый",
+    "relayPoolOnboardingDesc": "Новые узлы, отделённые от премиум-пула"
   },
   "stage": {
     "emptyTitle": "Нет активного экрана",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "Закрыть уведомление",
     "resOrientationLandscape": "Альбомная",
     "resOrientationPortrait": "Книжная",
-    "hostOtaCompletedToast": "Хост обновлён до v{version}"
+    "hostOtaCompletedToast": "Хост обновлён до v{version}",
+    "proViewOnlyShort": "Только просмотр",
+    "proControllingShort": "Управление",
+    "proViewOnlySwitchToControlTitle": "Сейчас режим «Только просмотр». Нажмите, чтобы перейти в режим управления.",
+    "proControllingSwitchToViewOnlyTitle": "Сейчас режим управления. Нажмите, чтобы перейти в режим «Только просмотр».",
+    "errVirtualDisplayWin10AdapterInitFailed": "Не удалось инициализировать виртуальный дисплей Windows 10: совместимый драйвер был применён автоматически, но система не предоставила доступный видеовыход. Проверьте Windows Update, обновите драйвер видеокарты или перезагрузите ПК и повторите попытку."
   },
   "drawer": {
     "targetDeviceLabel": "Целевое устройство / ВМ",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "Задайте пароль перед копированием.",
     "copyEncryptedEnc1Btn": "Коп. kuku-relay://enc1/...",
     "addAnotherBtn": "Добавить ещё",
-    "doneBtn": "Готово"
+    "doneBtn": "Готово",
+    "reverseProxyTlsToggle": "За обратным прокси TLS 443 Nginx / Traefik / Caddy (домен wss://)",
+    "reverseProxyHint": "Проксируйте HTTPS 443 на 127.0.0.1:{port} с заголовками WebSocket (Upgrade / Connection); открывать внутренний нешифрованный порт наружу не требуется."
   },
   "relaySync": {
     "importCodeBtn": "Импорт кода",
@@ -4122,14 +4143,20 @@
     "statusOff": "Выкл.",
     "statusActive": "Активен",
     "statusLidActive": "С закрытой крышкой активен",
+    "statusPausedOnBattery": "Приостановлено от батареи",
     "enableTitle": "Предотвращать переход в спящий режим",
     "enableDesc": "Права администратора не требуются. Поддерживает компьютер активным для удалённого доступа.",
+    "onlyOnAcTitle": "Включать только при питании от сети",
+    "onlyOnAcDesc": "Не даёт системе засыпать только при подключённом адаптере питания; при работе от батареи автоматически ставит запрет сна на паузу.",
+    "pausedOnBatteryHint": "Устройство работает от батареи — запрет сна приостановлен и автоматически возобновится при подключении питания.",
     "lidTitle": "Не засыпать при закрытии крышки (MacBook)",
     "lidDesc": "Один раз запросит права администратора, чтобы MacBook оставался в сети с закрытой крышкой. При отключении или выходе из KuKu Remote обычный режим сна восстановится за 2 секунды.",
     "lidSafetyNote": "Рекомендация: держите питание подключённым, следите за вентиляцией и не убирайте ноутбук в закрытый рюкзак.",
     "methodLabel": "Механизм: {method}",
     "toggledOnToast": "Запрет сна в фоне включён",
     "toggledOffToast": "Запрет сна в фоне выключен",
+    "onlyOnAcOnToast": "Запрет сна ограничен работой от сети",
+    "onlyOnAcOffToast": "Запрет сна разрешён и при работе от батареи",
     "lidOnToast": "Работа с закрытой крышкой включена",
     "lidOffToast": "Работа с закрытой крышкой выключена; восстановление режима сна"
   },

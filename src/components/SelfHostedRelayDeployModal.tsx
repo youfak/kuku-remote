@@ -79,6 +79,37 @@ export function buildWsUrlFromHostAndPort(rawHost: string, port: number): string
   return buildRelayWsUrl(rawHost, port, defaultScheme);
 }
 
+function buildReverseProxyPublicWssUrl(rawHost: string, publicPort: number | null): string {
+  const trimmed = rawHost.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  const stripped = trimmed.replace(/^(wss?|https?):\/\//i, "");
+  if (!stripped) return "";
+  const slashIdx = stripped.indexOf("/");
+  const rawAuthority = (slashIdx >= 0 ? stripped.slice(0, slashIdx) : stripped).trim();
+  const path = slashIdx >= 0 ? stripped.slice(slashIdx).replace(/\/+$/, "") : "";
+  if (!rawAuthority) return "";
+  const hasExplicitPort =
+    /:[0-9]{1,5}$/.test(rawAuthority) &&
+    (!rawAuthority.includes("[") || /\]:[0-9]{1,5}$/.test(rawAuthority));
+  if (hasExplicitPort) {
+    return `wss://${rawAuthority.replace(/:443$/, "")}${path}`;
+  }
+  if (publicPort && publicPort !== 443) {
+    return `wss://${rawAuthority}:${publicPort}${path}`;
+  }
+  return `wss://${rawAuthority}${path}`;
+}
+
+function isSafeShellUrl(raw: string): boolean {
+  return raw.length > 0 && raw.length <= 256 && /^[A-Za-z0-9._:/@%+-]+$/.test(raw);
+}
+
+function looksLikeReverseProxyDomain(rawHost: string): boolean {
+  const trimmed = rawHost.trim();
+  if (!trimmed) return false;
+  return /^(https|wss):\/\//i.test(trimmed);
+}
+
 function formatRelayCodeDecodeError(
   err: unknown,
   t: (key: string, params?: Record<string, string | number>) => string
@@ -129,6 +160,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const [hostInput, setHostInput] = useState<string>("");
   const [portInput, setPortInput] = useState<string>(DEFAULT_RELAY_PORT);
   const [publicPortInput, setPublicPortInput] = useState<string>("");
+  const [reverseProxyTls, setReverseProxyTls] = useState<boolean>(false);
   const [embedKey, setEmbedKey] = useState<boolean>(false);
   const [keepConfigOnUninstall, setKeepConfigOnUninstall] = useState<boolean>(false);
   const [copiedJustNow, setCopiedJustNow] = useState<boolean>(false);
@@ -141,13 +173,24 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const effectivePort = parseValidPort(portInput) ?? 17690;
   const effectivePublicPort = parseValidPort(publicPortInput);
   const dialPort = effectivePublicPort ?? effectivePort;
+  const useProxyTls = reverseProxyTls || looksLikeReverseProxyDomain(hostInput);
   const trimmedKey = syncedAccessKey.trim();
   const keyValidForScript = isValidRelayScriptKey(trimmedKey);
 
-  const derivedWsUrl = useMemo(
-    () => buildWsUrlFromHostAndPort(hostInput, dialPort),
-    [hostInput, dialPort]
-  );
+  const derivedWsUrl = useMemo(() => {
+    if (useProxyTls) {
+      return buildReverseProxyPublicWssUrl(hostInput, effectivePublicPort);
+    }
+    return buildWsUrlFromHostAndPort(hostInput, dialPort);
+  }, [useProxyTls, hostInput, effectivePublicPort, dialPort]);
+
+  const proxyPublicUrl = useMemo(() => {
+    const derived = buildReverseProxyPublicWssUrl(hostInput, effectivePublicPort);
+    if (derived && isSafeShellUrl(derived)) return derived;
+    return effectivePublicPort && effectivePublicPort !== 443
+      ? `wss://relay.example.com:${effectivePublicPort}`
+      : "wss://relay.example.com";
+  }, [hostInput, effectivePublicPort]);
 
   const liveQuickCode = useMemo(() => {
     if (!derivedWsUrl || trimmedKey.length < 8) return "";
@@ -183,34 +226,66 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
     }
     if (deployMode === "docker" && dockerFlavor === "compose") {
       const composeKey = embedKey && keyValidForScript ? trimmedKey : "kuku_replace_with_your_key";
-      const composeLines = [
-        "services:",
-        "  kuku-relay:",
-        "    image: ghcr.io/kukuvm/kuku-relay:latest",
-        "    container_name: kuku-relay",
-        "    restart: unless-stopped",
-        "    security_opt:",
-        "      - no-new-privileges:true",
-        "    cap_drop:",
-        "      - ALL",
-        "    ports:",
-        `      - "${dialPort}:${effectivePort}/tcp"`,
-        `      - "${dialPort}:${effectivePort}/udp"`,
-        "    environment:",
-        '      RELAY_HOST: "0.0.0.0"',
-        `      RELAY_PORT: "${effectivePort}"`,
-        `      RELAY_PUBLIC_PORT: "${dialPort}"`,
-        '      RELAY_MODE: "self-hosted"',
-        `      KUKU_RELAY_KEY: "${composeKey}"`,
-        "    volumes:",
-        "      - kuku-relay-state:/data",
-        "volumes:",
-        "  kuku-relay-state: {}",
-      ];
+      const composeLines = useProxyTls
+        ? [
+            "services:",
+            "  kuku-relay:",
+            "    image: ghcr.io/kukuvm/kuku-relay:latest",
+            "    container_name: kuku-relay",
+            "    restart: unless-stopped",
+            "    security_opt:",
+            "      - no-new-privileges:true",
+            "    cap_drop:",
+            "      - ALL",
+            "    ports:",
+            `      - "127.0.0.1:${effectivePort}:${effectivePort}/tcp"`,
+            "    environment:",
+            '      RELAY_HOST: "0.0.0.0"',
+            `      RELAY_PORT: "${effectivePort}"`,
+            `      RELAY_PUBLIC_URL: "${proxyPublicUrl}"`,
+            '      RELAY_PROXY_TLS: "true"',
+            '      RELAY_TRUST_PROXY: "true"',
+            '      RELAY_MODE: "self-hosted"',
+            `      KUKU_RELAY_KEY: "${composeKey}"`,
+            "    volumes:",
+            "      - kuku-relay-state:/data",
+            "volumes:",
+            "  kuku-relay-state: {}",
+          ]
+        : [
+            "services:",
+            "  kuku-relay:",
+            "    image: ghcr.io/kukuvm/kuku-relay:latest",
+            "    container_name: kuku-relay",
+            "    restart: unless-stopped",
+            "    security_opt:",
+            "      - no-new-privileges:true",
+            "    cap_drop:",
+            "      - ALL",
+            "    ports:",
+            `      - "${dialPort}:${effectivePort}/tcp"`,
+            `      - "${dialPort}:${effectivePort}/udp"`,
+            "    environment:",
+            '      RELAY_HOST: "0.0.0.0"',
+            `      RELAY_PORT: "${effectivePort}"`,
+            `      RELAY_PUBLIC_PORT: "${dialPort}"`,
+            '      RELAY_MODE: "self-hosted"',
+            `      KUKU_RELAY_KEY: "${composeKey}"`,
+            "    volumes:",
+            "      - kuku-relay-state:/data",
+            "volumes:",
+            "  kuku-relay-state: {}",
+          ];
       return composeLines.join("\n");
     }
     const args: string[] = ["--port", String(effectivePort)];
-    if (effectivePublicPort && effectivePublicPort !== effectivePort) {
+    if (useProxyTls) {
+      if (deployMode === "docker") {
+        args.push("--public-url", proxyPublicUrl, "--proxy-tls", "--trust-proxy");
+      } else {
+        args.push("--public-port", String(effectivePublicPort ?? 443));
+      }
+    } else if (effectivePublicPort && effectivePublicPort !== effectivePort) {
       args.push("--public-port", String(effectivePublicPort));
     }
     args.push("--self-hosted");
@@ -230,6 +305,8 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
     effectivePort,
     effectivePublicPort,
     dialPort,
+    useProxyTls,
+    proxyPublicUrl,
     embedKey,
     keyValidForScript,
     trimmedKey,
@@ -412,7 +489,13 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
               onChange={(e) => {
                 const nextHost = e.target.value;
                 setHostInput(nextHost);
-                const nextWs = buildWsUrlFromHostAndPort(nextHost, dialPort);
+                const nextProxyTls = reverseProxyTls || looksLikeReverseProxyDomain(nextHost);
+                if (looksLikeReverseProxyDomain(nextHost) && !reverseProxyTls) {
+                  setReverseProxyTls(true);
+                }
+                const nextWs = nextProxyTls
+                  ? buildReverseProxyPublicWssUrl(nextHost, effectivePublicPort)
+                  : buildWsUrlFromHostAndPort(nextHost, dialPort);
                 if (nextWs) {
                   onSyncWsUrl?.(nextWs);
                 }
@@ -420,6 +503,33 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
               placeholder={t("relayDeploy.serverHostPlaceholder")}
             />
           </div>
+
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 11.5,
+              color: "var(--text-secondary)",
+              cursor: "pointer",
+              userSelect: "none",
+            }}
+          >
+            <Checkbox
+              checked={useProxyTls}
+              onCheckedChange={(checked) => {
+                const next = checked === true;
+                setReverseProxyTls(next);
+                if (hostInput.trim()) {
+                  const nextWs = next
+                    ? buildReverseProxyPublicWssUrl(hostInput, effectivePublicPort)
+                    : buildWsUrlFromHostAndPort(hostInput, dialPort);
+                  if (nextWs) onSyncWsUrl?.(nextWs);
+                }
+              }}
+            />
+            <span>{t("relayDeploy.reverseProxyTlsToggle")}</span>
+          </label>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -454,8 +564,10 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
                   const nextPubRaw = e.target.value.replace(/[^0-9]/g, "").slice(0, 5);
                   setPublicPortInput(nextPubRaw);
                   if (hostInput.trim()) {
-                    const p = parseValidPort(nextPubRaw) ?? effectivePort;
-                    const nextWs = buildWsUrlFromHostAndPort(hostInput, p);
+                    const parsedPub = parseValidPort(nextPubRaw);
+                    const nextWs = useProxyTls
+                      ? buildReverseProxyPublicWssUrl(hostInput, parsedPub)
+                      : buildWsUrlFromHostAndPort(hostInput, parsedPub ?? effectivePort);
                     if (nextWs) onSyncWsUrl?.(nextWs);
                   }
                 }}
@@ -542,9 +654,11 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             ? t("relayDeploy.upgradeHint")
             : deployMode === "uninstall"
               ? t("relayDeploy.uninstallHint")
-              : deployMode === "docker" && dockerFlavor === "compose"
-                ? t("relayDeploy.composeHint", { port: dialPort })
-                : t("relayDeploy.firewallHint", { port: dialPort })}
+              : useProxyTls
+                ? t("relayDeploy.reverseProxyHint", { port: effectivePort })
+                : deployMode === "docker" && dockerFlavor === "compose"
+                  ? t("relayDeploy.composeHint", { port: dialPort })
+                  : t("relayDeploy.firewallHint", { port: dialPort })}
         </span>
         <Button
           type="button"

@@ -13,7 +13,7 @@
 ///   low-RTT abundant networks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum VideoCompressionEffort {
+pub enum VideoCompressionEffort {
     #[default]
     HighCompression,
     AbundantNetwork,
@@ -58,7 +58,18 @@ pub fn compute_scaled_even_dims(src_w: u32, src_h: u32, max_short_edge_px: u32) 
     };
     let short_edge = w.min(h);
     let long_edge = w.max(h);
-    if (short_edge <= short_cap && long_edge <= long_cap)
+    let native_1to1_long_cap = if short_cap <= 1088 {
+        // Preserve 1:1 native displays whose short edge already fits `short_cap` and whose long
+        // edge stays within the Level 4.2 1920px ceiling (e.g. `1920x1020`, `1920x1050`,
+        // `1920x900`, `1366x768`), preventing `ceil(1020 * 16/9) = 1814` from causing blurry
+        // 0.945x downscales (`fb_df9c2f06`) while still bounding `1080x2400` to Level 4.2.
+        (((u64::from(short_cap) * 22) / 9)
+            .max(u64::from(short_cap))
+            .min(1920)) as u32
+    } else {
+        long_cap
+    };
+    if (short_edge <= short_cap && long_edge <= native_1to1_long_cap)
         || (short_cap >= 1080 && short_edge <= 1200 && long_edge <= 1920)
         || (short_cap >= 1440 && short_edge <= 1600 && long_edge <= 2560)
     {
@@ -100,23 +111,40 @@ pub(crate) fn effective_win_hw_qp_max(
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WinMftStepRateProps {
+pub struct WinMftStepRateProps {
     pub mean_bps: u32,
     pub max_bps: u32,
     pub vbv_bytes: u32,
     pub quality_pct: u32,
 }
 
+/// Computes per-step Windows MFT rate-control & quality overrides, separating vendor-safe static
+/// refinement from destructive bitrate/VBV pulsing:
+/// - Non-QSV hardware MFTs (NVENC/AMF): briefly pulse `MeanBitRate`/`MaxBitRate`/`VBV` and lift
+///   `AVEncCommonQuality >= 88` during static refinement frames.
+/// - Intel QSV (`is_intel_qsv == true`): keeps `MeanBitRate`/`MaxBitRate`/`VBV` steady to avoid
+///   Haswell/Broadwell `MFXVideoENCODE_Reset()` unrequested IDR flashes, while still lifting
+///   `AVEncCommonQuality >= 85` so static text converges crisply alongside lowered `MaxQP`
+///   (`fb_df9c2f06`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn compute_win_mft_static_refinement_rate_override(
+pub fn compute_win_mft_static_refinement_rate_override_for_vendor(
     bitrate_bps: u32,
     is_hw_mft: bool,
+    is_intel_qsv: bool,
     is_static_refinement: bool,
     normal_max_bps: u32,
     normal_vbv_bytes: u32,
     normal_quality_pct: u32,
 ) -> WinMftStepRateProps {
     if is_hw_mft && is_static_refinement {
+        if is_intel_qsv {
+            return WinMftStepRateProps {
+                mean_bps: bitrate_bps,
+                max_bps: normal_max_bps,
+                vbv_bytes: normal_vbv_bytes,
+                quality_pct: normal_quality_pct.max(85),
+            };
+        }
         // Static refinement fires at ~7-8 Hz (115-145ms cadence, 2-3 passes before 0 KB/s idle)
         // while `MF_MT_FRAME_RATE` is 60 fps. Low `MeanBitRate` (800k-3M) starves each P-frame to
         // 2-5 KB and keeps `CODECAPI_AVEncCommonQuality` stuck at 38-45%, so briefly pulse
@@ -141,6 +169,110 @@ pub(crate) fn compute_win_mft_static_refinement_rate_override(
         max_bps: normal_max_bps,
         vbv_bytes: normal_vbv_bytes,
         quality_pct: normal_quality_pct,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn compute_win_mft_static_refinement_rate_override(
+    bitrate_bps: u32,
+    is_hw_mft: bool,
+    is_static_refinement: bool,
+    normal_max_bps: u32,
+    normal_vbv_bytes: u32,
+    normal_quality_pct: u32,
+) -> WinMftStepRateProps {
+    compute_win_mft_static_refinement_rate_override_for_vendor(
+        bitrate_bps,
+        is_hw_mft,
+        false,
+        is_static_refinement,
+        normal_max_bps,
+        normal_vbv_bytes,
+        normal_quality_pct,
+    )
+}
+
+/// Resolves `CODECAPI_AVEncCommonQualityVsSpeed` (`0..=100`, where higher favors visual quality
+/// over speed). Intel Quick Sync maps `0..20` to TU7 (fastest / blurriest mode, especially on
+/// Haswell/Broadwell HD 4600+), so Intel QSV runs at balanced TU4 (`50` in `HighCompression` or
+/// on legacy Intel iGPUs; `45` on modern QSV under `AbundantNetwork`) while non-Intel HW MFTs
+/// keep low-latency defaults (`fb_df9c2f06`).
+pub fn resolve_win_mft_quality_vs_speed(
+    is_hw_mft: bool,
+    is_intel_qsv: bool,
+    is_legacy_intel_igpu: bool,
+    compression_effort: VideoCompressionEffort,
+    is_original_sw: bool,
+    is_high_clarity_sw: bool,
+) -> u32 {
+    if is_hw_mft && (is_intel_qsv || is_legacy_intel_igpu) {
+        return match compression_effort {
+            VideoCompressionEffort::HighCompression => 50,
+            VideoCompressionEffort::AbundantNetwork => {
+                if is_legacy_intel_igpu {
+                    50
+                } else {
+                    45
+                }
+            }
+        };
+    }
+    match compression_effort {
+        VideoCompressionEffort::AbundantNetwork => {
+            if is_hw_mft {
+                0
+            } else {
+                5
+            }
+        }
+        VideoCompressionEffort::HighCompression => {
+            if is_hw_mft {
+                20
+            } else if is_original_sw {
+                28
+            } else if is_high_clarity_sw {
+                24
+            } else {
+                18
+            }
+        }
+    }
+}
+
+/// Staged fallback policy when negotiating Windows Media Foundation `IMFMediaType`:
+/// 1. `FullAttributes`: Keep IEC 61966-2-1 `sRGB` transfer + `MF_MT_GEOMETRIC_APERTURE` /
+///    `MF_MT_MINIMUM_DISPLAY_APERTURE` (+ `MF_MT_DEFAULT_STRIDE` on input).
+/// 2. `DowngradeTransferToBt709KeepAperture`: Legacy drivers (e.g. Haswell Intel HD 4600) may
+///    reject `MFVideoTransFunc_sRGB`; downgrade ONLY the transfer function to `BT.709` while
+///    explicitly preserving both display aperture attributes (`fb_df9c2f06`).
+/// 3. `StripApertureAndStride`: Last-resort fallback only if Stage 2 is also rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinMftMediaTypeFallbackStage {
+    FullAttributes,
+    DowngradeTransferToBt709KeepAperture,
+    StripApertureAndStride,
+}
+
+impl WinMftMediaTypeFallbackStage {
+    pub const ORDER: [Self; 3] = [
+        Self::FullAttributes,
+        Self::DowngradeTransferToBt709KeepAperture,
+        Self::StripApertureAndStride,
+    ];
+
+    #[inline]
+    pub const fn downgrades_srgb_to_bt709(self) -> bool {
+        !matches!(self, Self::FullAttributes)
+    }
+
+    #[inline]
+    pub const fn preserves_display_aperture(self) -> bool {
+        !matches!(self, Self::StripApertureAndStride)
+    }
+
+    #[inline]
+    pub const fn strips_default_stride(self) -> bool {
+        matches!(self, Self::StripApertureAndStride)
     }
 }
 
@@ -292,16 +424,7 @@ pub(crate) fn win_mft_resolve_effective_adapter_luid(
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn win_mft_is_legacy_intel_non_mod16(
-    adapter_name: &str,
-    mft_name: &str,
-    width: u32,
-    height: u32,
-) -> bool {
-    if (width & 15) == 0 && (height & 15) == 0 {
-        return false;
-    }
+pub fn win_mft_is_legacy_intel_igpu(adapter_name: &str, mft_name: &str) -> bool {
     let ad = adapter_name.to_ascii_lowercase();
     let mft = mft_name.to_ascii_lowercase();
     if !(ad.contains("intel") || mft.contains("intel") || mft.contains("quick sync")) {
@@ -326,6 +449,35 @@ pub(crate) fn win_mft_is_legacy_intel_non_mod16(
         "iris(tm) pro graphics 6200",
     ];
     LEGACY_MODELS.iter().any(|model| ad.contains(model))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_is_legacy_intel_non_mod16(
+    adapter_name: &str,
+    mft_name: &str,
+    width: u32,
+    height: u32,
+) -> bool {
+    if (width & 15) == 0 && (height & 15) == 0 {
+        return false;
+    }
+    win_mft_is_legacy_intel_igpu(adapter_name, mft_name)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_legacy_intel_coded_dims(
+    adapter_name: &str,
+    mft_name: &str,
+    visible_w: u32,
+    visible_h: u32,
+) -> (u32, u32) {
+    if win_mft_is_legacy_intel_non_mod16(adapter_name, mft_name, visible_w, visible_h) {
+        let coded_w = visible_w.div_ceil(16).saturating_mul(16).clamp(16, 4096);
+        let coded_h = visible_h.div_ceil(16).saturating_mul(16).clamp(16, 4096);
+        (coded_w, coded_h)
+    } else {
+        (visible_w, visible_h)
+    }
 }
 
 pub(crate) const WIN_ASYNC_MFT_CODEC_SLOTS: usize = 8;
@@ -504,7 +656,7 @@ pub fn record_external_hw_encoder_stall() -> Option<u64> {
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn effective_win_hw_qp_max_for_step(
+pub fn effective_win_hw_qp_max_for_step(
     raw_qmax: u32,
     auto_qmax: u32,
     is_hw_mft: bool,
@@ -514,14 +666,13 @@ pub(crate) fn effective_win_hw_qp_max_for_step(
 ) -> u32 {
     if is_hw_mft && is_static_refinement {
         // Residual-only static P-frame refinement encodes zero new motion at slow cadence
-        // (~7-8 Hz), so bypassing the full-motion `auto_qmax >= 34 -> 42` VBV guard lets
-        // Windows HW MFT (QSV/NVENC/AMF) sharpen dark-mode UI text down to QP <= 24
-        // without risking 4K moving-frame VBV overflow.
+        // (~7-8 Hz), so bypassing the full-motion VBV guard lets Windows HW MFT (QSV/NVENC/AMF)
+        // sharpen dark-mode UI text down to QP <= 24 without risking moving-frame VBV overflow.
         return raw_qmax.clamp(qmin.saturating_add(4), 24.max(qmin.saturating_add(4)));
     }
     let safe_auto_qmax = if is_hw_mft {
         if bitrate_bps <= 25_000_000 {
-            if auto_qmax >= 34 {
+            if auto_qmax >= 38 || (bitrate_bps < 3_500_000 && auto_qmax >= 34) {
                 auto_qmax.max(42)
             } else {
                 auto_qmax.max(38)
@@ -2071,6 +2222,7 @@ struct ScaledNv12Params {
     sh: usize,
     dw: usize,
     dh: usize,
+    dst_stride: usize,
     x_taps_ptr: *const (usize, usize, i32),
     x_taps_len: usize,
 }
@@ -2135,11 +2287,11 @@ fn convert_rgba_scaled_band_to_nv12(
         sh,
         dw,
         dh,
+        dst_stride,
         x_taps_ptr,
         x_taps_len,
     } = params;
-    // SAFETY: `rgba_to_nv12_scaled_into_slice` keeps `x_taps` alive on stack until all worker
-    // bands signal `done_rx`.
+    // SAFETY: Caller keeps `x_taps` alive on stack until all worker bands signal `done_rx`.
     let x_taps = unsafe { std::slice::from_raw_parts(x_taps_ptr, x_taps_len) };
 
     let sh_u64 = sh as u64;
@@ -2157,7 +2309,7 @@ fn convert_rgba_scaled_band_to_nv12(
         (iy0, iy1, wy)
     };
 
-    let band_rows = y_band.len() / dw;
+    let band_rows = y_band.len() / dst_stride;
     let row_bytes = dw * 4;
     let mut pair_rgba = vec![0u8; row_bytes * 2];
     for local_dy in (0..band_rows).step_by(2) {
@@ -2186,9 +2338,9 @@ fn convert_rgba_scaled_band_to_nv12(
             dst_r1[off + 3] = 255;
         }
 
-        let y_pair = &mut y_band[local_dy * dw..(local_dy + 2) * dw];
-        let uv_pair = &mut uv_band[(local_dy / 2) * dw..(local_dy / 2 + 1) * dw];
-        convert_rgba_band_to_nv12(&pair_rgba, row_bytes, dw, dw, 0, y_pair, uv_pair);
+        let y_pair = &mut y_band[local_dy * dst_stride..(local_dy + 2) * dst_stride];
+        let uv_pair = &mut uv_band[(local_dy / 2) * dst_stride..(local_dy / 2 + 1) * dst_stride];
+        convert_rgba_band_to_nv12(&pair_rgba, row_bytes, dw, dst_stride, 0, y_pair, uv_pair);
     }
 }
 
@@ -2271,6 +2423,7 @@ pub(crate) fn rgba_to_nv12_scaled_into_slice(
         sh,
         dw,
         dh,
+        dst_stride: dw,
         x_taps_ptr: x_taps.as_ptr(),
         x_taps_len: x_taps.len(),
     };
@@ -2291,7 +2444,14 @@ pub(crate) fn rgba_to_nv12_scaled_into_slice(
 ///   and fills horizontal right-edge padding `[dst_w..dst_stride)` with studio-black luma (`0x10`)
 ///   and neutral zero-saturation chroma (`0x80`) so hardware macroblock/tile reads never see `0x00`
 ///   (`U=0, V=0` neon green).
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn rgba_to_nv12_scaled_strided_into_slice(
     rgba: &[u8],
     src_dims: (u32, u32),
@@ -2387,6 +2547,688 @@ pub(crate) fn rgba_to_nv12_scaled_strided_into_slice(
         }
     }
     Ok(())
+}
+
+/// Copies a packed NV12 frame of size `(visible_w, visible_h)` into the top-left of a mod-16
+/// padded strided NV12 surface of size `(coded_w, coded_h)` (`coded_w >= visible_w`,
+/// `coded_h >= visible_h`, `dst_stride >= coded_w`), edge-replicating the last visible pixel/row
+/// across the right/bottom padding bands so hardware encoders see zero sharp black/green edges
+/// inside border macroblocks (`fb_df9c2f06`).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+pub fn copy_packed_nv12_padded_into_strided(
+    packed_nv12: &[u8],
+    visible_dims: (u32, u32),
+    coded_dims: (u32, u32),
+    dst_stride: usize,
+    dst_slice: &mut [u8],
+) -> Result<(), String> {
+    let (vis_w_u32, vis_h_u32) = visible_dims;
+    let (coded_w_u32, coded_h_u32) = coded_dims;
+    let vw = vis_w_u32 as usize;
+    let vh = vis_h_u32 as usize;
+    let cw = coded_w_u32 as usize;
+    let ch = coded_h_u32 as usize;
+    if vw < 2
+        || vh < 2
+        || (vw & 1) != 0
+        || (vh & 1) != 0
+        || (cw & 1) != 0
+        || (ch & 1) != 0
+        || cw < vw
+        || ch < vh
+        || dst_stride < cw
+    {
+        return Err("invalid dimensions or stride for padded NV12 copy".into());
+    }
+    let src_y_len = vw
+        .checked_mul(vh)
+        .ok_or_else(|| "visible NV12 Y size overflow".to_owned())?;
+    let src_total = src_y_len
+        .checked_add(src_y_len / 2)
+        .ok_or_else(|| "visible NV12 total size overflow".to_owned())?;
+    if packed_nv12.len() < src_total {
+        return Err("short packed NV12 input for padded copy".into());
+    }
+    let total_rows = ch
+        .checked_add(ch / 2)
+        .ok_or_else(|| "coded NV12 row count overflow".to_owned())?;
+    let min_span = total_rows
+        .saturating_sub(1)
+        .checked_mul(dst_stride)
+        .and_then(|off| off.checked_add(cw))
+        .ok_or_else(|| "coded NV12 destination span overflow".to_owned())?;
+    if dst_slice.len() < min_span {
+        return Err("short destination buffer for padded NV12 copy".into());
+    }
+
+    let (src_y, src_uv) = packed_nv12[..src_total].split_at(src_y_len);
+    // 1. Copy visible Y rows and replicate right-edge pixel across `vw..cw`.
+    for row in 0..vh {
+        let dst_off = row * dst_stride;
+        let src_off = row * vw;
+        let src_row = &src_y[src_off..src_off + vw];
+        dst_slice[dst_off..dst_off + vw].copy_from_slice(src_row);
+        if cw > vw {
+            let edge_y = src_row[vw - 1];
+            dst_slice[dst_off + vw..dst_off + cw].fill(edge_y);
+        }
+        let pad_end = (dst_off + dst_stride).min(dst_slice.len());
+        if dst_off + cw < pad_end {
+            dst_slice[dst_off + cw..pad_end].fill(0x10);
+        }
+    }
+    // 2. Replicate last visible Y row across `vh..ch`.
+    if ch > vh {
+        let last_vis_off = (vh - 1) * dst_stride;
+        for row in vh..ch {
+            let dst_off = row * dst_stride;
+            dst_slice.copy_within(last_vis_off..last_vis_off + cw, dst_off);
+            let pad_end = (dst_off + dst_stride).min(dst_slice.len());
+            if dst_off + cw < pad_end {
+                dst_slice[dst_off + cw..pad_end].fill(0x10);
+            }
+        }
+    }
+    // 3. Copy visible UV rows starting at `ch * dst_stride`, replicating right-edge `(U, V)` pair.
+    let vis_uv_h = vh / 2;
+    let coded_uv_h = ch / 2;
+    for uv_row in 0..vis_uv_h {
+        let dst_off = (ch + uv_row) * dst_stride;
+        let src_off = uv_row * vw;
+        let src_row = &src_uv[src_off..src_off + vw];
+        dst_slice[dst_off..dst_off + vw].copy_from_slice(src_row);
+        if cw > vw {
+            let edge_u = src_row[vw - 2];
+            let edge_v = src_row[vw - 1];
+            for px in (vw..cw).step_by(2) {
+                dst_slice[dst_off + px] = edge_u;
+                dst_slice[dst_off + px + 1] = edge_v;
+            }
+        }
+        let pad_end = (dst_off + dst_stride).min(dst_slice.len());
+        if dst_off + cw < pad_end {
+            dst_slice[dst_off + cw..pad_end].fill(0x80);
+        }
+    }
+    // 4. Replicate last visible UV row across `vis_uv_h..coded_uv_h`.
+    if coded_uv_h > vis_uv_h {
+        let last_uv_off = (ch + vis_uv_h - 1) * dst_stride;
+        for uv_row in vis_uv_h..coded_uv_h {
+            let dst_off = (ch + uv_row) * dst_stride;
+            dst_slice.copy_within(last_uv_off..last_uv_off + cw, dst_off);
+            let pad_end = (dst_off + dst_stride).min(dst_slice.len());
+            if dst_off + cw < pad_end {
+                dst_slice[dst_off + cw..pad_end].fill(0x80);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Single-pass RGBA8888 -> padded strided NV12 converter of `(coded_w, coded_h)`:
+/// writes visible `(visible_w, visible_h)` luma (`0..visible_h`) and chroma (`coded_h..coded_h+visible_h/2`)
+/// directly into `out_strided_nv12` at `dst_stride` with zero full-frame `packed_scratch` second copy,
+/// then edge-replicates any right (`visible_w..coded_w`) and bottom (`visible_h..coded_h`) mod-16
+/// padding bands in-place (`fb_df9c2f06`).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rgba_to_nv12_padded_strided_into_slice(
+    rgba: &[u8],
+    src_dims: (u32, u32),
+    visible_dims: (u32, u32),
+    coded_dims: (u32, u32),
+    dst_stride: usize,
+    out_strided_nv12: &mut [u8],
+    packed_scratch: &mut Vec<u8>,
+) -> Result<(), String> {
+    if visible_dims == coded_dims {
+        return rgba_to_nv12_scaled_strided_into_slice(
+            rgba,
+            src_dims,
+            visible_dims,
+            dst_stride,
+            out_strided_nv12,
+            packed_scratch,
+        );
+    }
+    let (src_w, src_h) = src_dims;
+    let (vis_w, vis_h) = visible_dims;
+    let (coded_w, coded_h) = coded_dims;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let vw = vis_w as usize;
+    let vh = vis_h as usize;
+    let cw = coded_w as usize;
+    let ch = coded_h as usize;
+    if sw < 2
+        || sh < 2
+        || vw < 2
+        || vh < 2
+        || sw > 32_768
+        || sh > 32_768
+        || vw > 32_768
+        || vh > 32_768
+        || (vw & 1) != 0
+        || (vh & 1) != 0
+        || (cw & 1) != 0
+        || (ch & 1) != 0
+        || cw < vw
+        || ch < vh
+        || dst_stride < cw
+    {
+        return Err("invalid dimensions or stride for padded NV12 conversion".into());
+    }
+    let src_stride = sw
+        .checked_mul(4)
+        .ok_or_else(|| "source stride overflow for padded NV12 conversion".to_owned())?;
+    let needed_rgba = src_stride
+        .checked_mul(sh)
+        .ok_or_else(|| "RGBA buffer size overflow for padded NV12 conversion".to_owned())?;
+    if rgba.len() < needed_rgba {
+        return Err("short RGBA input for padded NV12 conversion".into());
+    }
+    let total_rows = ch
+        .checked_add(ch / 2)
+        .ok_or_else(|| "coded NV12 row count overflow".to_owned())?;
+    let min_span = total_rows
+        .saturating_sub(1)
+        .checked_mul(dst_stride)
+        .and_then(|off| off.checked_add(cw))
+        .ok_or_else(|| "coded NV12 destination span overflow".to_owned())?;
+    if out_strided_nv12.len() < min_span {
+        return Err("short destination buffer for padded NV12 conversion".into());
+    }
+    let y_plane_bytes = ch
+        .checked_mul(dst_stride)
+        .ok_or_else(|| "coded NV12 Y plane span overflow".to_owned())?;
+    let (y_full, uv_full) = out_strided_nv12.split_at_mut(y_plane_bytes);
+    let vis_uv_rows = vh / 2;
+    let uv_full_vis_bytes = vis_uv_rows
+        .checked_mul(dst_stride)
+        .ok_or_else(|| "visible UV span overflow".to_owned())?;
+    // When `ch == vh` and `dst_stride > cw`, the caller's `out_strided_nv12` may end at exact
+    // `min_span` (so the final UV row has `cw..dst_stride` bytes instead of a full `dst_stride`).
+    // Convert `0..main_rows` directly via SIMD/worker bands and handle the final 2-row pair (if
+    // any) via a tiny 2-row buffer so zero full-frame copy is ever performed.
+    let main_rows = if uv_full.len() >= uv_full_vis_bytes {
+        vh
+    } else {
+        vh.saturating_sub(2)
+    };
+    let is_unscaled = src_w >= vis_w && src_h >= vis_h && (src_w & !1) == vis_w && (src_h & !1) == vis_h;
+    if is_unscaled {
+        if main_rows > 0 {
+            let y_vis = &mut y_full[..main_rows * dst_stride];
+            let uv_vis = &mut uv_full[..(main_rows / 2) * dst_stride];
+            dispatch_nv12_bands(rgba, dst_stride, main_rows, y_vis, uv_vis, |y_start_row| {
+                Nv12BandKind::Unscaled {
+                    src_stride,
+                    ew: vw,
+                    dst_stride,
+                    y_start_row,
+                }
+            });
+        }
+        if main_rows < vh {
+            let mut tail_y = vec![0u8; 2 * vw];
+            let mut tail_uv = vec![0u8; vw];
+            convert_rgba_band_to_nv12(
+                rgba,
+                src_stride,
+                vw,
+                vw,
+                main_rows,
+                &mut tail_y,
+                &mut tail_uv,
+            );
+            y_full[main_rows * dst_stride..main_rows * dst_stride + vw]
+                .copy_from_slice(&tail_y[..vw]);
+            y_full[(main_rows + 1) * dst_stride..(main_rows + 1) * dst_stride + vw]
+                .copy_from_slice(&tail_y[vw..2 * vw]);
+            let uv_off = (main_rows / 2) * dst_stride;
+            uv_full[uv_off..uv_off + vw].copy_from_slice(&tail_uv);
+        }
+    } else {
+        let mut x_taps: Vec<(usize, usize, i32)> = Vec::with_capacity(vw);
+        let sw_u64 = sw as u64;
+        let vw_u64 = vw as u64;
+        for dx in 0..vw {
+            let num = ((dx as u64) * 2 + 1) * sw_u64 * 128;
+            let fx = (num / vw_u64).saturating_sub(128);
+            let ix0 = ((fx >> 8) as usize).min(sw - 1);
+            let ix1 = (ix0 + 1).min(sw - 1);
+            let wx = if num < vw_u64 * 128 {
+                0
+            } else {
+                (fx & 0xff) as i32
+            };
+            x_taps.push((ix0 * 4, ix1 * 4, wx));
+        }
+        if main_rows > 0 {
+            let params = ScaledNv12Params {
+                src_stride,
+                sh,
+                dw: vw,
+                dh: vh,
+                dst_stride,
+                x_taps_ptr: x_taps.as_ptr(),
+                x_taps_len: x_taps.len(),
+            };
+            let y_vis = &mut y_full[..main_rows * dst_stride];
+            let uv_vis = &mut uv_full[..(main_rows / 2) * dst_stride];
+            dispatch_nv12_bands(rgba, dst_stride, main_rows, y_vis, uv_vis, |dy_start| {
+                Nv12BandKind::Scaled { params, dy_start }
+            });
+        }
+        if main_rows < vh {
+            let tail_params = ScaledNv12Params {
+                src_stride,
+                sh,
+                dw: vw,
+                dh: vh,
+                dst_stride: vw,
+                x_taps_ptr: x_taps.as_ptr(),
+                x_taps_len: x_taps.len(),
+            };
+            let mut tail_y = vec![0u8; 2 * vw];
+            let mut tail_uv = vec![0u8; vw];
+            convert_rgba_scaled_band_to_nv12(
+                rgba,
+                tail_params,
+                main_rows,
+                &mut tail_y,
+                &mut tail_uv,
+            );
+            y_full[main_rows * dst_stride..main_rows * dst_stride + vw]
+                .copy_from_slice(&tail_y[..vw]);
+            y_full[(main_rows + 1) * dst_stride..(main_rows + 1) * dst_stride + vw]
+                .copy_from_slice(&tail_y[vw..2 * vw]);
+            let uv_off = (main_rows / 2) * dst_stride;
+            uv_full[uv_off..uv_off + vw].copy_from_slice(&tail_uv);
+        }
+    }
+
+    // 1. Edge-replicate right Y padding (`vw..cw`) and fill stride tail (`cw..dst_stride`) with `0x10`.
+    if cw > vw || dst_stride > cw {
+        for row in 0..vh {
+            let dst_off = row * dst_stride;
+            if cw > vw {
+                let edge_y = y_full[dst_off + vw - 1];
+                y_full[dst_off + vw..dst_off + cw].fill(edge_y);
+            }
+            if dst_stride > cw {
+                y_full[dst_off + cw..dst_off + dst_stride].fill(0x10);
+            }
+        }
+    }
+    // 2. Replicate last visible Y row across `vh..ch`.
+    if ch > vh {
+        let last_vis_off = (vh - 1) * dst_stride;
+        for row in vh..ch {
+            let dst_off = row * dst_stride;
+            y_full.copy_within(last_vis_off..last_vis_off + cw, dst_off);
+            if dst_stride > cw {
+                y_full[dst_off + cw..dst_off + dst_stride].fill(0x10);
+            }
+        }
+    }
+    // 3. Edge-replicate right UV `(U, V)` pair (`vw..cw`) and fill stride tail (`cw..dst_stride`) with `0x80`.
+    let coded_uv_h = ch / 2;
+    if cw > vw || dst_stride > cw {
+        for uv_row in 0..vis_uv_rows {
+            let dst_off = uv_row * dst_stride;
+            if cw > vw {
+                let edge_u = uv_full[dst_off + vw - 2];
+                let edge_v = uv_full[dst_off + vw - 1];
+                for px in (vw..cw).step_by(2) {
+                    uv_full[dst_off + px] = edge_u;
+                    uv_full[dst_off + px + 1] = edge_v;
+                }
+            }
+            let pad_end = (dst_off + dst_stride).min(uv_full.len());
+            if dst_off + cw < pad_end {
+                uv_full[dst_off + cw..pad_end].fill(0x80);
+            }
+        }
+    }
+    // 4. Replicate last visible UV row across `vis_uv_rows..coded_uv_h`.
+    if coded_uv_h > vis_uv_rows {
+        let last_uv_off = (vis_uv_rows - 1) * dst_stride;
+        for uv_row in vis_uv_rows..coded_uv_h {
+            let dst_off = uv_row * dst_stride;
+            uv_full.copy_within(last_uv_off..last_uv_off + cw, dst_off);
+            let pad_end = (dst_off + dst_stride).min(uv_full.len());
+            if dst_off + cw < pad_end {
+                uv_full[dst_off + cw..pad_end].fill(0x80);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Detailed outcome of [`patch_h264_sps_frame_crop_for_visible_dims_detailed`], distinguishing an
+/// already-exact SPS crop from an unsupported/unparseable SPS so callers never silently drop
+/// visible cropping without emitting a diagnostic warning (`fb_df9c2f06`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum H264SpsCropPatchOutcome {
+    Patched(Vec<u8>),
+    AlreadyExact,
+    Unsupported { reason: &'static str },
+}
+
+/// Ensures an H.264 4:2:0 progressive SPS NAL (`nal[0] & 0x1F == 7`) declares exact
+/// `frame_cropping_flag = 1` offsets cropping `(coded_w, coded_h)` down to `(visible_w, visible_h)`,
+/// preserving all remaining VUI/RBSP bits verbatim.
+pub fn patch_h264_sps_frame_crop_for_visible_dims_detailed(
+    sps_nal: &[u8],
+    coded_w: u32,
+    coded_h: u32,
+    visible_w: u32,
+    visible_h: u32,
+) -> H264SpsCropPatchOutcome {
+    if coded_w == visible_w && coded_h == visible_h {
+        return H264SpsCropPatchOutcome::AlreadyExact;
+    }
+    if sps_nal.len() < 4 || (sps_nal[0] & 0x1F) != 7 {
+        return H264SpsCropPatchOutcome::Unsupported {
+            reason: "not_h264_sps_nal",
+        };
+    }
+    if visible_w > coded_w
+        || visible_h > coded_h
+        || (coded_w - visible_w) & 1 != 0
+        || (coded_h - visible_h) & 1 != 0
+    {
+        return H264SpsCropPatchOutcome::Unsupported {
+            reason: "invalid_visible_crop_dims",
+        };
+    }
+    // 1. Strip H.264 emulation prevention bytes (`00 00 03` -> `00 00`).
+    let ebsp = &sps_nal[1..];
+    let mut rbsp = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0u32;
+    for &b in ebsp {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0 {
+            zeros = zeros.saturating_add(1);
+        } else {
+            zeros = 0;
+        }
+    }
+    // Locate the RBSP trailing stop bit (`1` followed by zero padding in the last non-zero byte).
+    let Some(last_nz_idx) = rbsp.iter().rposition(|&b| b != 0) else {
+        return H264SpsCropPatchOutcome::Unsupported {
+            reason: "missing_rbsp_stop_bit",
+        };
+    };
+    let tz = rbsp[last_nz_idx].trailing_zeros() as usize;
+    let rbsp_payload_bits = last_nz_idx * 8 + (7 - tz);
+
+    struct RbspReader<'a> {
+        bytes: &'a [u8],
+        bit_pos: usize,
+        limit_bits: usize,
+    }
+    impl<'a> RbspReader<'a> {
+        fn read_bit(&mut self) -> Option<u32> {
+            if self.bit_pos >= self.limit_bits {
+                return None;
+            }
+            let byte = self.bytes[self.bit_pos >> 3];
+            let bit = u32::from((byte >> (7 - (self.bit_pos & 7))) & 1);
+            self.bit_pos += 1;
+            Some(bit)
+        }
+        fn read_bits(&mut self, n: usize) -> Option<u32> {
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | self.read_bit()?;
+            }
+            Some(v)
+        }
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut leading_zeros = 0usize;
+            while self.read_bit()? == 0 {
+                leading_zeros += 1;
+                if leading_zeros > 31 {
+                    return None;
+                }
+            }
+            if leading_zeros == 0 {
+                return Some(0);
+            }
+            let suffix = self.read_bits(leading_zeros)?;
+            ((1u32.checked_shl(leading_zeros as u32)?).wrapping_sub(1)).checked_add(suffix)
+        }
+        fn read_se(&mut self) -> Option<i32> {
+            let code = self.read_ue()?;
+            let mag = (code / 2) as i32;
+            if (code & 1) != 0 {
+                Some(mag + 1)
+            } else {
+                Some(-mag)
+            }
+        }
+    }
+
+    let parse = || -> Result<H264SpsCropPatchOutcome, &'static str> {
+        let mut r = RbspReader {
+            bytes: &rbsp,
+            bit_pos: 0,
+            limit_bits: rbsp_payload_bits,
+        };
+        let profile_idc = r.read_bits(8).ok_or("truncated_sps_header")?;
+        let _constraint_and_level = r.read_bits(16).ok_or("truncated_sps_header")?;
+        let _sps_id = r.read_ue().ok_or("truncated_sps_id")?;
+        if matches!(
+            profile_idc,
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+        ) {
+            let chroma_format_idc = r.read_ue().ok_or("truncated_chroma_format")?;
+            if chroma_format_idc != 1 {
+                return Err("non_420_chroma_format");
+            }
+            let _bit_depth_luma = r.read_ue().ok_or("truncated_high_profile_meta")?;
+            let _bit_depth_chroma = r.read_ue().ok_or("truncated_high_profile_meta")?;
+            let _qpprime = r.read_bit().ok_or("truncated_high_profile_meta")?;
+            if r.read_bit().ok_or("truncated_scaling_matrix")? == 1 {
+                for i in 0..8usize {
+                    if r.read_bit().ok_or("truncated_scaling_matrix")? == 1 {
+                        let list_len = if i < 6 { 16 } else { 64 };
+                        let mut last_scale = 8i32;
+                        let mut next_scale = 8i32;
+                        for _ in 0..list_len {
+                            if next_scale != 0 {
+                                let delta = r.read_se().ok_or("truncated_scaling_matrix")?;
+                                next_scale = (last_scale + delta + 256) % 256;
+                            }
+                            if next_scale != 0 {
+                                last_scale = next_scale;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _log2_max_frame_num = r.read_ue().ok_or("truncated_frame_num")?;
+        let poc_type = r.read_ue().ok_or("truncated_poc_type")?;
+        if poc_type == 0 {
+            let _ = r.read_ue().ok_or("truncated_poc_0")?;
+        } else if poc_type == 1 {
+            let _ = r.read_bit().ok_or("truncated_poc_1")?;
+            let _ = r.read_se().ok_or("truncated_poc_1")?;
+            let _ = r.read_se().ok_or("truncated_poc_1")?;
+            let cycle_len = r.read_ue().ok_or("truncated_poc_1")?;
+            if cycle_len > 256 {
+                return Err("poc_cycle_too_long");
+            }
+            for _ in 0..cycle_len {
+                let _ = r.read_se().ok_or("truncated_poc_1")?;
+            }
+        }
+        let _max_num_ref_frames = r.read_ue().ok_or("truncated_ref_frames")?;
+        let _gaps = r.read_bit().ok_or("truncated_gaps")?;
+        let pic_width_in_mbs_minus1 = r.read_ue().ok_or("truncated_pic_dims")?;
+        let pic_height_in_map_units_minus1 = r.read_ue().ok_or("truncated_pic_dims")?;
+        let frame_mbs_only_flag = r.read_bit().ok_or("truncated_frame_mbs_only")?;
+        if frame_mbs_only_flag != 1 {
+            return Err("interlaced_sps_unsupported");
+        }
+        let _direct_8x8 = r.read_bit().ok_or("truncated_direct_8x8")?;
+
+        let sps_coded_w = pic_width_in_mbs_minus1
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(16))
+            .ok_or("coded_dims_overflow")?;
+        let sps_coded_h = pic_height_in_map_units_minus1
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(16))
+            .ok_or("coded_dims_overflow")?;
+        if sps_coded_w != coded_w || sps_coded_h != coded_h {
+            return Err("sps_coded_dims_mismatch");
+        }
+
+        let crop_start_bit = r.bit_pos;
+        let cur_crop_flag = r.read_bit().ok_or("truncated_crop_flag")?;
+        let (cur_l, cur_r, cur_t, cur_b) = if cur_crop_flag == 1 {
+            (
+                r.read_ue().ok_or("truncated_crop_offsets")?,
+                r.read_ue().ok_or("truncated_crop_offsets")?,
+                r.read_ue().ok_or("truncated_crop_offsets")?,
+                r.read_ue().ok_or("truncated_crop_offsets")?,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let crop_end_bit = r.bit_pos;
+
+        let want_r = (coded_w - visible_w) / 2;
+        let want_b = (coded_h - visible_h) / 2;
+        if cur_crop_flag == 1 && cur_l == 0 && cur_r == want_r && cur_t == 0 && cur_b == want_b {
+            return Ok(H264SpsCropPatchOutcome::AlreadyExact);
+        }
+
+        struct RbspWriter {
+            bytes: Vec<u8>,
+            cur_byte: u8,
+            cur_bits: u8,
+        }
+        impl RbspWriter {
+            fn new(cap: usize) -> Self {
+                Self {
+                    bytes: Vec::with_capacity(cap),
+                    cur_byte: 0,
+                    cur_bits: 0,
+                }
+            }
+            fn push_bit(&mut self, bit: u32) {
+                self.cur_byte = (self.cur_byte << 1) | ((bit & 1) as u8);
+                self.cur_bits += 1;
+                if self.cur_bits == 8 {
+                    self.bytes.push(self.cur_byte);
+                    self.cur_byte = 0;
+                    self.cur_bits = 0;
+                }
+            }
+            fn push_bits(&mut self, val: u32, n: u32) {
+                for i in (0..n).rev() {
+                    self.push_bit((val >> i) & 1);
+                }
+            }
+            fn push_ue(&mut self, val: u32) {
+                let code = val + 1;
+                let bits = 32 - code.leading_zeros();
+                for _ in 0..(bits - 1) {
+                    self.push_bit(0);
+                }
+                self.push_bits(code, bits);
+            }
+            fn copy_range(&mut self, src: &[u8], start_bit: usize, end_bit: usize) {
+                for pos in start_bit..end_bit {
+                    let bit = u32::from((src[pos >> 3] >> (7 - (pos & 7))) & 1);
+                    self.push_bit(bit);
+                }
+            }
+            fn finish_rbsp(mut self) -> Vec<u8> {
+                self.push_bit(1);
+                if self.cur_bits > 0 {
+                    self.cur_byte <<= 8 - self.cur_bits;
+                    self.bytes.push(self.cur_byte);
+                }
+                self.bytes
+            }
+        }
+
+        let mut w = RbspWriter::new(rbsp.len() + 8);
+        w.copy_range(&rbsp, 0, crop_start_bit);
+        w.push_bit(1);
+        w.push_ue(0);
+        w.push_ue(want_r);
+        w.push_ue(0);
+        w.push_ue(want_b);
+        w.copy_range(&rbsp, crop_end_bit, rbsp_payload_bits);
+        let new_rbsp = w.finish_rbsp();
+
+        // Re-insert emulation prevention bytes (`00 00 {00..=03}` -> `00 00 03 {00..=03}`).
+        let mut out = Vec::with_capacity(new_rbsp.len() + 8);
+        out.push(sps_nal[0]);
+        let mut z = 0u32;
+        for b in new_rbsp {
+            if z >= 2 && b <= 0x03 {
+                out.push(0x03);
+                z = 0;
+            }
+            out.push(b);
+            if b == 0 {
+                z = z.saturating_add(1);
+            } else {
+                z = 0;
+            }
+        }
+        Ok(H264SpsCropPatchOutcome::Patched(out))
+    };
+
+    match parse() {
+        Ok(outcome) => outcome,
+        Err(reason) => H264SpsCropPatchOutcome::Unsupported { reason },
+    }
+}
+
+/// Ensures an H.264 4:2:0 progressive SPS NAL (`nal[0] & 0x1F == 7`) declares exact
+/// `frame_cropping_flag = 1` offsets cropping `(coded_w, coded_h)` down to `(visible_w, visible_h)`,
+/// preserving all remaining VUI/RBSP bits verbatim.
+///
+/// Returns `Some(patched_sps_nal)` only when the SPS parses cleanly, matches `(coded_w, coded_h)`,
+/// and needs updated crop offsets (returns `None` when already exact or unsupported).
+pub fn patch_h264_sps_frame_crop_for_visible_dims(
+    sps_nal: &[u8],
+    coded_w: u32,
+    coded_h: u32,
+    visible_w: u32,
+    visible_h: u32,
+) -> Option<Vec<u8>> {
+    match patch_h264_sps_frame_crop_for_visible_dims_detailed(
+        sps_nal, coded_w, coded_h, visible_w, visible_h,
+    ) {
+        H264SpsCropPatchOutcome::Patched(patched) => Some(patched),
+        H264SpsCropPatchOutcome::AlreadyExact | H264SpsCropPatchOutcome::Unsupported { .. } => None,
+    }
 }
 
 /// Pre-initializes an NV12 input buffer of length `buf.len() >= even_w * even_h * 3 / 2` so the
@@ -4763,6 +5605,7 @@ mod win_mf {
         is_async_mft: bool,
         is_sw_cpu_mft: bool,
         is_intel_qsv: bool,
+        is_legacy_intel_igpu: bool,
         hw_cooldown_fallback: bool,
         cpu_720p_cap: bool,
         initialized_original_sw: bool,
@@ -4807,6 +5650,8 @@ mod win_mf {
         chosen_prof: u32,
         width: u32,
         height: u32,
+        coded_width: u32,
+        coded_height: u32,
         fps: u32,
         bitrate_bps: u32,
         frame_index: i64,
@@ -4991,13 +5836,38 @@ mod win_mf {
             }
         }
 
+        unsafe fn downgrade_transfer_to_bt709_keep_aperture(mt: &IMFMediaType) {
+            unsafe {
+                // Legacy GPU MFT drivers may reject MFVideoTransFunc_sRGB; downgrade ONLY transfer
+                // to BT.709 while explicitly preserving MF_MT_GEOMETRIC_APERTURE and
+                // MF_MT_MINIMUM_DISPLAY_APERTURE (`fb_df9c2f06`).
+                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            }
+        }
+
         unsafe fn strip_optional_layout_attrs(mt: &IMFMediaType) {
             unsafe {
                 let _ = mt.DeleteItem(&MF_MT_GEOMETRIC_APERTURE);
                 let _ = mt.DeleteItem(&MF_MT_MINIMUM_DISPLAY_APERTURE);
                 let _ = mt.DeleteItem(&MF_MT_DEFAULT_STRIDE);
-                // Legacy GPU MFT drivers may reject MFVideoTransFunc_sRGB; downgrade to 709 on retry.
                 let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            }
+        }
+
+        unsafe fn apply_media_type_fallback_stage(
+            mt: &IMFMediaType,
+            stage: super::WinMftMediaTypeFallbackStage,
+        ) {
+            unsafe {
+                match stage {
+                    super::WinMftMediaTypeFallbackStage::FullAttributes => {}
+                    super::WinMftMediaTypeFallbackStage::DowngradeTransferToBt709KeepAperture => {
+                        Self::downgrade_transfer_to_bt709_keep_aperture(mt);
+                    }
+                    super::WinMftMediaTypeFallbackStage::StripApertureAndStride => {
+                        Self::strip_optional_layout_attrs(mt);
+                    }
+                }
             }
         }
 
@@ -5007,6 +5877,7 @@ mod win_mf {
             dims: (u32, u32),
             bps_clamped: u32,
             is_hw_mft: bool,
+            is_intel_qsv: bool,
             auto_bps_sw_floor: bool,
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
@@ -5079,9 +5950,10 @@ mod win_mf {
                 } else if !is_hw_mft && raw_qmin <= 14 && bps_clamped > 25_000_000 {
                     normal_quality_pct = normal_quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
                 }
-                let step_rate = super::compute_win_mft_static_refinement_rate_override(
+                let step_rate = super::compute_win_mft_static_refinement_rate_override_for_vendor(
                     bps_clamped,
                     is_hw_mft,
+                    is_intel_qsv,
                     is_static_refinement,
                     normal_max_bps,
                     normal_vbv_bytes,
@@ -5140,6 +6012,8 @@ mod win_mf {
             dims: (u32, u32),
             bps_clamped: u32,
             is_hw_mft: bool,
+            is_intel_qsv: bool,
+            is_legacy_intel_igpu: bool,
             chosen_prof: u32,
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
@@ -5174,25 +6048,17 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
                 }
 
-                // QualityVsSpeed=15 on GPU MFTs (AMF/NVENC/QSV) keeps High-profile CABAC sharp
-                // text while avoiding the slower offline TU heuristics (`35`) that push Intel Iris
-                // Xe and Kepler NVENC past the 16.67ms 60Hz VBlank budget.
-                let qvs = match compression_effort {
-                    super::VideoCompressionEffort::AbundantNetwork => {
-                        if is_hw_mft { 0 } else { 5 }
-                    }
-                    super::VideoCompressionEffort::HighCompression => {
-                        if is_hw_mft {
-                            20
-                        } else if is_original_sw {
-                            28
-                        } else if is_high_clarity_sw {
-                            24
-                        } else {
-                            18
-                        }
-                    }
-                };
+                // Intel QSV uses balanced TU4 (`45..=50`) instead of blurry TU7 (`0/20`) so
+                // Haswell–Broadwell HD 4600+ preserves sharp desktop text (`fb_df9c2f06`), while
+                // NVENC/AMF keep low-latency `0/20`.
+                let qvs = super::resolve_win_mft_quality_vs_speed(
+                    is_hw_mft,
+                    is_intel_qsv,
+                    is_legacy_intel_igpu,
+                    compression_effort,
+                    is_original_sw,
+                    is_high_clarity_sw,
+                );
                 let v_speed = make_variant_u32(qvs);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
                 let cpu_threads = if is_hw_mft {
@@ -5260,6 +6126,7 @@ mod win_mf {
                     (w_px, h_px),
                     bps_clamped,
                     is_hw_mft,
+                    is_intel_qsv,
                     current_win_sw_auto_bps_floor(),
                     target_codec,
                     explicit_qp,
@@ -5388,6 +6255,8 @@ mod win_mf {
                 cpu_720p_cap: bool,
                 even_w: u32,
                 even_h: u32,
+                coded_w: u32,
+                coded_h: u32,
                 adapter_name: String,
                 mft_name: String,
                 cfg: InitializedMftConfig,
@@ -5432,8 +6301,12 @@ mod win_mf {
                 let init_mft = |mft: &IMFTransform,
                                 is_async: bool,
                                 is_sw_cpu: bool,
+                                is_intel_qsv: bool,
+                                is_legacy_intel_igpu: bool,
                                 w_px: u32,
-                                h_px: u32|
+                                h_px: u32,
+                                visible_w_px: u32,
+                                visible_h_px: u32|
                  -> Result<InitializedMftConfig, String> {
                     let is_hw = !is_sw_cpu;
                     let explicit_qp_bounds = if is_sw_cpu {
@@ -5472,6 +6345,8 @@ mod win_mf {
                             (w_px, h_px),
                             eff_bps,
                             is_hw,
+                            is_intel_qsv,
+                            is_legacy_intel_igpu,
                             if target_is_h264 { H264_PROFILE_HIGH } else { 0 },
                             target_codec,
                             explicit_qp_bounds,
@@ -5509,7 +6384,7 @@ mod win_mf {
                         1,
                     );
                     Self::tag_bt709_studio_color(&out_type, target_codec);
-                    Self::tag_visible_display_aperture(&out_type, w_px, h_px);
+                    Self::tag_visible_display_aperture(&out_type, visible_w_px, visible_h_px);
                     // Cascade `MF_MT_FRAME_RATE` across deduplicated candidates: negotiate `60fps`
                     // when `nominal_mft_fps <= 60` so GPU MFT rate controllers allocate full `1/60th`
                     // per-frame bit budgets (preventing `MF_MT_AVG_BITRATE / 120` half-budget blur and
@@ -5548,10 +6423,8 @@ mod win_mf {
                             } else {
                                 [H264_PROFILE_MAIN, H264_PROFILE_HIGH, base_prof]
                             };
-                            'out_attempt: for strip_aperture in [false, true] {
-                                if strip_aperture {
-                                    Self::strip_optional_layout_attrs(&out_type);
-                                }
+                            'out_attempt: for stage in super::WinMftMediaTypeFallbackStage::ORDER {
+                                Self::apply_media_type_fallback_stage(&out_type, stage);
                                 for &prof_idc in &prof_order {
                                     let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, prof_idc);
                                     for &try_fps in &fps_candidates[..fps_cand_len] {
@@ -5568,10 +6441,8 @@ mod win_mf {
                             }
                         }
                         kuku_proto::VideoFrameCodec::HevcAnnexB => {
-                            'out_attempt_hevc: for strip_aperture in [false, true] {
-                                if strip_aperture {
-                                    Self::strip_optional_layout_attrs(&out_type);
-                                }
+                            'out_attempt_hevc: for stage in super::WinMftMediaTypeFallbackStage::ORDER {
+                                Self::apply_media_type_fallback_stage(&out_type, stage);
                                 for prof_opt in [Some(1u32), None] {
                                     match prof_opt {
                                         Some(p) => {
@@ -5596,10 +6467,8 @@ mod win_mf {
                         }
                         _ => {
                             let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
-                            'out_attempt_other: for strip_aperture in [false, true] {
-                                if strip_aperture {
-                                    Self::strip_optional_layout_attrs(&out_type);
-                                }
+                            'out_attempt_other: for stage in super::WinMftMediaTypeFallbackStage::ORDER {
+                                Self::apply_media_type_fallback_stage(&out_type, stage);
                                 for &try_fps in &fps_candidates[..fps_cand_len] {
                                     let try_rate_packed = (u64::from(try_fps) << 32) | 1u64;
                                     let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, try_rate_packed);
@@ -5656,13 +6525,11 @@ mod win_mf {
                         1,
                     );
                     Self::tag_bt709_studio_color(&in_type, target_codec);
-                    Self::tag_visible_display_aperture(&in_type, w_px, h_px);
+                    Self::tag_visible_display_aperture(&in_type, visible_w_px, visible_h_px);
                     let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, w_px);
                     let mut last_in_err = None;
-                    'in_attempt: for strip_optional in [false, true] {
-                        if strip_optional {
-                            Self::strip_optional_layout_attrs(&in_type);
-                        }
+                    'in_attempt: for stage in super::WinMftMediaTypeFallbackStage::ORDER {
+                        Self::apply_media_type_fallback_stage(&in_type, stage);
                         for &try_in_fps in &in_fps_candidates[..in_fps_len] {
                             let _ = in_type.SetUINT64(
                                 &MF_MT_FRAME_RATE,
@@ -5691,6 +6558,8 @@ mod win_mf {
                             (w_px, h_px),
                             eff_bps,
                             is_hw,
+                            is_intel_qsv,
+                            is_legacy_intel_igpu,
                             chosen_prof,
                             target_codec,
                             explicit_qp_bounds,
@@ -5792,16 +6661,16 @@ mod win_mf {
                                     let _ = act.ShutdownObject();
                                     continue;
                                 }
-                                if !is_sw_cpu
+                                let legacy_non_mod16 = !is_sw_cpu
                                     && win_mft_is_legacy_intel_non_mod16(
                                         &adapter_name,
                                         &mft_name,
                                         orig_even_w,
                                         orig_even_h,
-                                    )
-                                {
+                                    );
+                                if legacy_non_mod16 && !target_is_h264 {
                                     record_mft_warn_once(&format!(
-                                        "skipping legacy Intel HW MFT on non-mod-16 {orig_even_w}x{orig_even_h} (name=\"{mft_name}\" adapter=\"{adapter_name}\"); falling back cleanly to avoid hangs/mosaic"
+                                        "skipping legacy Intel HW MFT on non-mod-16 {orig_even_w}x{orig_even_h} for non-H.264 {target_codec:?} (name=\"{mft_name}\" adapter=\"{adapter_name}\")"
                                     ));
                                     let _ = act.ShutdownObject();
                                     continue;
@@ -5842,7 +6711,35 @@ mod win_mf {
                                         allow_original_sw,
                                     )
                                 };
+                                // For legacy Intel iGPUs (HD 4000–6000) on non-mod-16 H.264
+                                // (e.g. `1920x1020` -> `1920x1024`, `1920x1080` -> `1920x1088`),
+                                // pad the MFT coded surface to mod-16 while tagging visible
+                                // display aperture + H.264 SPS `frame_cropping` so QSV hardware
+                                // encoding stays active with 1:1 crisp output (`fb_df9c2f06`).
+                                let (mut coded_cw, mut coded_ch) = if !is_sw_cpu && target_is_h264 {
+                                    super::win_mft_legacy_intel_coded_dims(
+                                        &adapter_name,
+                                        &mft_name,
+                                        cw,
+                                        ch,
+                                    )
+                                } else {
+                                    (cw, ch)
+                                };
+                                if (coded_cw, coded_ch) != (cw, ch) {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "video.encoder",
+                                        &format!(
+                                            "legacy Intel HW MFT mod-16 pad: visible {cw}x{ch} -> coded {coded_cw}x{coded_ch} with aperture/SPS crop (name=\"{mft_name}\" adapter=\"{adapter_name}\")"
+                                        ),
+                                    );
+                                }
                                 let mut cand_cpu_720p_cap = false;
+                                let cand_is_intel_qsv = !is_sw_cpu
+                                    && super::win_mft_is_intel_qsv(&mft_name, &adapter_name);
+                                let cand_is_legacy_intel_igpu = !is_sw_cpu
+                                    && super::win_mft_is_legacy_intel_igpu(&adapter_name, &mft_name);
                                 let mut bound_dxgi: Option<(
                                     windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
                                     windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -5867,7 +6764,17 @@ mod win_mf {
                                     {
                                         bound_dxgi = Some((mgr, dev));
                                     }
-                                    match init_mft(&mft, is_async, is_sw_cpu, cw, ch) {
+                                    match init_mft(
+                                        &mft,
+                                        is_async,
+                                        is_sw_cpu,
+                                        cand_is_intel_qsv,
+                                        cand_is_legacy_intel_igpu,
+                                        coded_cw,
+                                        coded_ch,
+                                        cw,
+                                        ch,
+                                    ) {
                                         Ok(cfg) => Ok(cfg),
                                         Err(bound_err) => {
                                             if bound_dxgi.take().is_some() {
@@ -5875,14 +6782,34 @@ mod win_mf {
                                                     windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER,
                                                     0,
                                                 );
-                                                init_mft(&mft, is_async, is_sw_cpu, cw, ch)
+                                                init_mft(
+                                                    &mft,
+                                                    is_async,
+                                                    is_sw_cpu,
+                                                    cand_is_intel_qsv,
+                                                    cand_is_legacy_intel_igpu,
+                                                    coded_cw,
+                                                    coded_ch,
+                                                    cw,
+                                                    ch,
+                                                )
                                             } else {
                                                 Err(bound_err)
                                             }
                                         }
                                     }
                                 } else {
-                                    match init_mft(&mft, is_async, is_sw_cpu, cw, ch) {
+                                    match init_mft(
+                                        &mft,
+                                        is_async,
+                                        is_sw_cpu,
+                                        cand_is_intel_qsv,
+                                        cand_is_legacy_intel_igpu,
+                                        coded_cw,
+                                        coded_ch,
+                                        cw,
+                                        ch,
+                                    ) {
                                         Ok(cfg) => Ok(cfg),
                                         Err(first_err) if is_async => {
                                             // Dual-GPU Optimus / AMD Advantage / VDD laptops often require an
@@ -5897,7 +6824,17 @@ mod win_mf {
                                                 )
                                             {
                                                 bound_dxgi = Some((mgr, dev));
-                                                init_mft(&mft, is_async, is_sw_cpu, cw, ch)
+                                                init_mft(
+                                                    &mft,
+                                                    is_async,
+                                                    is_sw_cpu,
+                                                    cand_is_intel_qsv,
+                                                    cand_is_legacy_intel_igpu,
+                                                    coded_cw,
+                                                    coded_ch,
+                                                    cw,
+                                                    ch,
+                                                )
                                             } else {
                                                 Err(first_err)
                                             }
@@ -5908,10 +6845,15 @@ mod win_mf {
                                                 let (cw1080, ch1080) =
                                                     Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h);
                                                 if (cw1080, ch1080) != (cw, ch) {
-                                                    match init_mft(&mft, false, true, cw1080, ch1080) {
+                                                    match init_mft(
+                                                        &mft, false, true, false, false, cw1080,
+                                                        ch1080, cw1080, ch1080,
+                                                    ) {
                                                         Ok(cfg) => {
                                                             cw = cw1080;
                                                             ch = ch1080;
+                                                            coded_cw = cw1080;
+                                                            coded_ch = ch1080;
                                                             retry_res = Ok(cfg);
                                                         }
                                                         Err(e1080) => retry_res = Err(e1080),
@@ -5924,10 +6866,15 @@ mod win_mf {
                                                     orig_even_h,
                                                 );
                                                 if (cw720, ch720) != (cw, ch) {
-                                                    match init_mft(&mft, false, true, cw720, ch720) {
+                                                    match init_mft(
+                                                        &mft, false, true, false, false, cw720,
+                                                        ch720, cw720, ch720,
+                                                    ) {
                                                         Ok(cfg) => {
                                                             cw = cw720;
                                                             ch = ch720;
+                                                            coded_cw = cw720;
+                                                            coded_ch = ch720;
                                                             cand_cpu_720p_cap = true;
                                                             retry_res = Ok(cfg);
                                                         }
@@ -5960,6 +6907,8 @@ mod win_mf {
                                             cpu_720p_cap: cand_cpu_720p_cap,
                                             even_w: cw,
                                             even_h: ch,
+                                            coded_w: coded_cw,
+                                            coded_h: coded_ch,
                                             adapter_name,
                                             mft_name,
                                             cfg,
@@ -6068,6 +7017,8 @@ mod win_mf {
                     cpu_720p_cap,
                     even_w,
                     even_h,
+                    coded_w,
+                    coded_h,
                     adapter_name,
                     mft_name,
                     cfg:
@@ -6102,7 +7053,7 @@ mod win_mf {
                         allow_original_sw,
                     );
                     let mut fallback_cpu_720p_cap = false;
-                    let cfg = match init_mft(&cpu_mft, false, true, cw, ch) {
+                    let cfg = match init_mft(&cpu_mft, false, true, false, false, cw, ch, cw, ch) {
                         Ok(cfg) => cfg,
                         Err(first_err) if cw > 1280 || ch > 720 => {
                             let mut retry_res = Err(first_err);
@@ -6116,7 +7067,9 @@ mod win_mf {
                                     cpu_mft = create_cpu_mft()?;
                                     cw = cw1080;
                                     ch = ch1080;
-                                    retry_res = init_mft(&cpu_mft, false, true, cw, ch);
+                                    retry_res = init_mft(
+                                        &cpu_mft, false, true, false, false, cw, ch, cw, ch,
+                                    );
                                 }
                             }
                             if retry_res.is_err() {
@@ -6130,7 +7083,9 @@ mod win_mf {
                                     cw = cw720;
                                     ch = ch720;
                                     fallback_cpu_720p_cap = true;
-                                    retry_res = init_mft(&cpu_mft, false, true, cw, ch);
+                                    retry_res = init_mft(
+                                        &cpu_mft, false, true, false, false, cw, ch, cw, ch,
+                                    );
                                 }
                             }
                             retry_res?
@@ -6147,6 +7102,8 @@ mod win_mf {
                         cpu_720p_cap: fallback_cpu_720p_cap,
                         even_w: cw,
                         even_h: ch,
+                        coded_w: cw,
+                        coded_h: ch,
                         adapter_name: "CPU".into(),
                         mft_name: "Microsoft H264 Encoder MFT".into(),
                         cfg,
@@ -6214,12 +7171,12 @@ mod win_mf {
                     (None, None, None)
                 };
 
-                let nv12_bytes = ((even_w as usize) * (even_h as usize) * 3 / 2) as u32;
+                let nv12_bytes = ((coded_w as usize) * (coded_h as usize) * 3 / 2) as u32;
                 let input_alloc_bytes = nv12_bytes.max(in_cb_size);
-                let y_plane_bytes = (even_w as usize) * (even_h as usize);
+                let y_plane_bytes = (coded_w as usize) * (coded_h as usize);
                 let align_mask = in_cb_align.max(64).next_power_of_two().saturating_sub(1);
                 let mut used_2d_buffer = false;
-                let mut initial_buf_pitch = in_negotiated_stride.max(even_w as i32);
+                let mut initial_buf_pitch = in_negotiated_stride.max(coded_w as i32);
 
                 unsafe fn try_mf_create_2d_media_buffer(
                     width: u32,
@@ -6268,18 +7225,19 @@ mod win_mf {
                     Ok(unsafe { IMFMediaBuffer::from_raw(raw_ptr) })
                 }
 
-                let force_1d_aligned_input = super::win_mft_is_legacy_intel_non_mod16(
-                    &adapter_name,
-                    &mft_name,
-                    even_w,
-                    even_h,
-                );
+                let force_1d_aligned_input = (coded_w != even_w || coded_h != even_h)
+                    || super::win_mft_is_legacy_intel_non_mod16(
+                        &adapter_name,
+                        &mft_name,
+                        even_w,
+                        even_h,
+                    );
                 if force_1d_aligned_input {
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Info,
                         "video.encoder",
                         &format!(
-                            "legacy Intel iGPU non-mod-16 ({even_w}x{even_h}) detected on \"{adapter_name}\"; using 1D aligned input buffer"
+                            "legacy Intel iGPU non-mod-16 (visible={even_w}x{even_h}, coded={coded_w}x{coded_h}) detected on \"{adapter_name}\"; using 1D aligned input buffer"
                         ),
                     );
                 }
@@ -6289,28 +7247,28 @@ mod win_mf {
                         Err(windows::core::Error::from_hresult(windows::core::HRESULT(-2147467263_i32)))
                     } else {
                         try_mf_create_2d_media_buffer(
-                            even_w,
-                            even_h,
+                            coded_w,
+                            coded_h,
                             MFVideoFormat_NV12.data1,
                             false,
                         )
                     } {
                         Ok(buf2d_media) => {
-                            let mut locked_pitch = even_w as i32;
+                            let mut locked_pitch = coded_w as i32;
                             if let Ok(b2d) = buf2d_media.cast::<IMF2DBuffer>() {
                                 let mut scan0: *mut u8 = ptr::null_mut();
                                 let mut lp: i32 = 0;
                                 if b2d.Lock2D(&mut scan0, &mut lp).is_ok() {
-                                    if !scan0.is_null() && lp >= even_w as i32 {
+                                    if !scan0.is_null() && lp >= coded_w as i32 {
                                         locked_pitch = lp;
                                         let stride = lp as usize;
-                                        let total_rows = (even_h as usize) + (even_h as usize) / 2;
+                                        let total_rows = (coded_h as usize) + (coded_h as usize) / 2;
                                         let span =
-                                            total_rows.saturating_sub(1) * stride + (even_w as usize);
+                                            total_rows.saturating_sub(1) * stride + (coded_w as usize);
                                         let slice = std::slice::from_raw_parts_mut(scan0, span);
                                         super::prefill_nv12_buffer_neutral(
                                             slice,
-                                            stride * (even_h as usize),
+                                            stride * (coded_h as usize),
                                         );
                                     }
                                     let _ = b2d.Unlock2D();
@@ -6336,7 +7294,7 @@ mod win_mf {
                                 let _ = b1d.Unlock();
                             }
                             if record_layout.is_none() {
-                                *record_layout = Some((false, even_w as i32));
+                                *record_layout = Some((false, coded_w as i32));
                             }
                             b1d
                         }
@@ -6398,6 +7356,29 @@ mod win_mf {
                         &mut cached_seq_header,
                     );
                 }
+                if target_codec == kuku_proto::VideoFrameCodec::H264AnnexB
+                    && (coded_w != even_w || coded_h != even_h)
+                    && !cached_sps.is_empty()
+                {
+                    match super::patch_h264_sps_frame_crop_for_visible_dims_detailed(
+                        &cached_sps,
+                        coded_w,
+                        coded_h,
+                        even_w,
+                        even_h,
+                    ) {
+                        super::H264SpsCropPatchOutcome::Patched(patched) => {
+                            cached_sps = patched;
+                        }
+                        super::H264SpsCropPatchOutcome::AlreadyExact => {}
+                        super::H264SpsCropPatchOutcome::Unsupported { reason } => {
+                            record_mft_warn_once(&format!(
+                                "H.264 SPS visible crop patch skipped at init (coded={coded_w}x{coded_h} visible={even_w}x{even_h} reason={reason} sps_len={})",
+                                cached_sps.len()
+                            ));
+                        }
+                    }
+                }
 
                 let last_rc_prop_update_at =
                     codec_api.as_ref().map(|_| std::time::Instant::now());
@@ -6421,6 +7402,8 @@ mod win_mf {
                     is_sw_cpu_mft,
                     is_intel_qsv: !is_sw_cpu_mft
                         && super::win_mft_is_intel_qsv(&mft_name, &adapter_name),
+                    is_legacy_intel_igpu: !is_sw_cpu_mft
+                        && super::win_mft_is_legacy_intel_igpu(&adapter_name, &mft_name),
                     hw_cooldown_fallback: is_sw_cpu_mft
                         && !prefer_hw_mft
                         && crate::net_profile::active_network_profile().win_prefer_hw_mft,
@@ -6468,6 +7451,8 @@ mod win_mf {
                     chosen_prof,
                     width: even_w,
                     height: even_h,
+                    coded_width: coded_w,
+                    coded_height: coded_h,
                     fps: if !is_sw_cpu_mft {
                         hw_runtime_fps
                     } else {
@@ -7108,10 +8093,11 @@ mod win_mf {
                         (self.width, self.height),
                         clamped,
                         !self.is_sw_cpu_mft,
+                        self.is_intel_qsv,
                         self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
-                        allow_rc_pulse,
+                        self.static_refinement_active,
                         &mut self.applied_qp_bounds,
                         (
                             &mut self.applied_mean_bps,
@@ -7180,14 +8166,13 @@ mod win_mf {
             let (_, auto_qmax, _) =
                 super::calc_h264_q_values(self.width, self.height, self.bitrate_bps);
             let is_hw_mft = !self.is_sw_cpu_mft;
-            let allow_rc_pulse = is_static_refinement && !self.is_intel_qsv;
             let qmax = super::effective_win_hw_qp_max_for_step(
                 raw_qmax,
                 auto_qmax,
                 is_hw_mft,
                 qmin,
                 self.bitrate_bps,
-                allow_rc_pulse,
+                is_static_refinement,
             );
             if self.is_sw_cpu_mft {
                 let want_original_sw = raw_qmin <= 14;
@@ -7195,8 +8180,7 @@ mod win_mf {
                     self.pending_sw_original_reinit = true;
                 }
             }
-            let prev_allow_rc_pulse = self.static_refinement_active && !self.is_intel_qsv;
-            let static_refinement_changed = prev_allow_rc_pulse != allow_rc_pulse;
+            let static_refinement_changed = self.static_refinement_active != is_static_refinement;
             self.static_refinement_active = is_static_refinement;
             if !static_refinement_changed
                 && self.applied_qp_bounds == (qmin, qmax)
@@ -7219,10 +8203,11 @@ mod win_mf {
                         (self.width, self.height),
                         self.bitrate_bps,
                         is_hw_mft,
+                        self.is_intel_qsv,
                         self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
-                        allow_rc_pulse,
+                        is_static_refinement,
                         &mut self.applied_qp_bounds,
                         (
                             &mut self.applied_mean_bps,
@@ -7286,6 +8271,8 @@ mod win_mf {
             input: MftInputSource<'_>,
             even_w: u32,
             even_h: u32,
+            coded_w: u32,
+            coded_h: u32,
             input_alloc_bytes: u32,
             strided_scratch: &mut Vec<u8>,
         ) -> Result<(), String> {
@@ -7299,6 +8286,8 @@ mod win_mf {
                             src_h,
                             even_w,
                             even_h,
+                            coded_w,
+                            coded_h,
                             input_alloc_bytes,
                             strided_scratch,
                         )
@@ -7311,6 +8300,8 @@ mod win_mf {
                             src_h,
                             even_w,
                             even_h,
+                            coded_w,
+                            coded_h,
                             input_alloc_bytes,
                             strided_scratch,
                         )
@@ -7327,6 +8318,8 @@ mod win_mf {
             src_h: u32,
             even_w: u32,
             even_h: u32,
+            coded_w: u32,
+            coded_h: u32,
             input_alloc_bytes: u32,
             strided_scratch: &mut Vec<u8>,
         ) -> Result<(), String> {
@@ -7334,6 +8327,8 @@ mod win_mf {
             let sh = src_h as usize;
             let ew = even_w as usize;
             let eh = even_h as usize;
+            let cw = coded_w as usize;
+            let ch = coded_h as usize;
             let src_y_len = sw
                 .checked_mul(sh)
                 .ok_or_else(|| "source NV12 size overflow".to_owned())?;
@@ -7343,15 +8338,16 @@ mod win_mf {
             if nv12.len() < src_total_len {
                 return Err("NV12 input shorter than expected dimensions".into());
             }
-            let nv12_len = ew * eh * 3 / 2;
+            let vis_nv12_len = ew * eh * 3 / 2;
+            let coded_nv12_len = cw * ch * 3 / 2;
             let packed_nv12: &[u8] = if src_w == even_w && src_h == even_h {
-                &nv12[..nv12_len]
+                &nv12[..vis_nv12_len]
             } else {
-                if strided_scratch.len() < nv12_len {
-                    strided_scratch.resize(nv12_len, 0x80);
+                if strided_scratch.len() < vis_nv12_len {
+                    strided_scratch.resize(vis_nv12_len, 0x80);
                 }
                 let y_bytes = ew * eh;
-                let (dst_y, dst_uv) = strided_scratch[..nv12_len].split_at_mut(y_bytes);
+                let (dst_y, dst_uv) = strided_scratch[..vis_nv12_len].split_at_mut(y_bytes);
                 let (src_y, src_uv) = nv12[..src_total_len].split_at(src_y_len);
                 for dy in 0..eh {
                     let sy = ((dy * sh) / eh).min(sh - 1);
@@ -7376,7 +8372,7 @@ mod win_mf {
                         drow[dx * 2 + 1] = srow[sx + 1];
                     }
                 }
-                &strided_scratch[..nv12_len]
+                &strided_scratch[..vis_nv12_len]
             };
 
             unsafe {
@@ -7384,39 +8380,28 @@ mod win_mf {
                     let mut scan0: *mut u8 = ptr::null_mut();
                     let mut pitch: i32 = 0;
                     if buf_2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
-                        if !scan0.is_null() && pitch >= even_w as i32 {
+                        if !scan0.is_null() && pitch >= coded_w as i32 {
                             let stride = pitch as usize;
-                            let total_rows = eh + eh / 2;
-                            let span_len = total_rows.saturating_sub(1) * stride + ew;
+                            let total_rows = ch + ch / 2;
+                            let span_len = total_rows.saturating_sub(1) * stride + cw;
                             let dst_slice = std::slice::from_raw_parts_mut(scan0, span_len);
-                            if stride == ew {
-                                dst_slice[..nv12_len].copy_from_slice(packed_nv12);
+                            let copy_res = if coded_w == even_w && coded_h == even_h && stride == ew
+                            {
+                                dst_slice[..coded_nv12_len].copy_from_slice(packed_nv12);
+                                Ok(())
                             } else {
-                                let (src_y, src_uv) = packed_nv12.split_at(ew * eh);
-                                for row in 0..eh {
-                                    let dst_off = row * stride;
-                                    let src_off = row * ew;
-                                    dst_slice[dst_off..dst_off + ew]
-                                        .copy_from_slice(&src_y[src_off..src_off + ew]);
-                                    let pad_end = (dst_off + stride).min(dst_slice.len());
-                                    if dst_off + ew < pad_end {
-                                        dst_slice[dst_off + ew..pad_end].fill(0x10);
-                                    }
-                                }
-                                for uv_row in 0..(eh / 2) {
-                                    let dst_off = (eh + uv_row) * stride;
-                                    let src_off = uv_row * ew;
-                                    dst_slice[dst_off..dst_off + ew]
-                                        .copy_from_slice(&src_uv[src_off..src_off + ew]);
-                                    let pad_end = (dst_off + stride).min(dst_slice.len());
-                                    if dst_off + ew < pad_end {
-                                        dst_slice[dst_off + ew..pad_end].fill(0x80);
-                                    }
-                                }
-                            }
+                                super::copy_packed_nv12_padded_into_strided(
+                                    packed_nv12,
+                                    (even_w, even_h),
+                                    (coded_w, coded_h),
+                                    stride,
+                                    dst_slice,
+                                )
+                            };
                             let _ = buf_2d.Unlock2D();
+                            copy_res?;
                             let contig_len =
-                                buf_2d.GetContiguousLength().unwrap_or(nv12_len as u32);
+                                buf_2d.GetContiguousLength().unwrap_or(coded_nv12_len as u32);
                             let max_len = in_buf.GetMaxLength().unwrap_or(contig_len);
                             in_buf
                                 .SetCurrentLength(contig_len.min(max_len))
@@ -7437,19 +8422,31 @@ mod win_mf {
                     return Err("IMFMediaBuffer::Lock returned null".into());
                 }
                 let avail = max_len as usize;
-                if avail < nv12_len {
+                if avail < coded_nv12_len {
                     let _ = in_buf.Unlock();
                     return Err(format!(
-                        "IMFMediaBuffer::Lock capacity {avail} < required NV12 {nv12_len} bytes"
+                        "IMFMediaBuffer::Lock capacity {avail} < required NV12 {coded_nv12_len} bytes"
                     ));
                 }
                 let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, avail);
-                dst_slice[..nv12_len].copy_from_slice(packed_nv12);
-                if avail > nv12_len {
-                    dst_slice[nv12_len..avail].fill(0x80);
+                let copy_res = if coded_w == even_w && coded_h == even_h {
+                    dst_slice[..coded_nv12_len].copy_from_slice(packed_nv12);
+                    Ok(())
+                } else {
+                    super::copy_packed_nv12_padded_into_strided(
+                        packed_nv12,
+                        (even_w, even_h),
+                        (coded_w, coded_h),
+                        cw,
+                        &mut dst_slice[..coded_nv12_len],
+                    )
+                };
+                if copy_res.is_ok() && avail > coded_nv12_len {
+                    dst_slice[coded_nv12_len..avail].fill(0x80);
                 }
                 let _ = in_buf.Unlock();
-                let target_len = input_alloc_bytes.max(nv12_len as u32).min(max_len);
+                copy_res?;
+                let target_len = input_alloc_bytes.max(coded_nv12_len as u32).min(max_len);
                 in_buf
                     .SetCurrentLength(target_len)
                     .map_err(|e| e.to_string())?;
@@ -7465,25 +8462,28 @@ mod win_mf {
             src_h: u32,
             even_w: u32,
             even_h: u32,
+            coded_w: u32,
+            coded_h: u32,
             input_alloc_bytes: u32,
             strided_scratch: &mut Vec<u8>,
         ) -> Result<(), String> {
-            let nv12_len = (even_w as usize) * (even_h as usize) * 3 / 2;
+            let coded_nv12_len = (coded_w as usize) * (coded_h as usize) * 3 / 2;
             unsafe {
                 if let Ok(buf_2d) = in_buf.cast::<IMF2DBuffer>() {
                     let mut scan0: *mut u8 = ptr::null_mut();
                     let mut pitch: i32 = 0;
                     if buf_2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
-                        if !scan0.is_null() && pitch >= even_w as i32 {
+                        if !scan0.is_null() && pitch >= coded_w as i32 {
                             let stride = pitch as usize;
-                            let total_rows = (even_h as usize) + (even_h as usize) / 2;
+                            let total_rows = (coded_h as usize) + (coded_h as usize) / 2;
                             let span_len =
-                                total_rows.saturating_sub(1) * stride + (even_w as usize);
+                                total_rows.saturating_sub(1) * stride + (coded_w as usize);
                             let dst_slice = std::slice::from_raw_parts_mut(scan0, span_len);
-                            let conv_res = super::rgba_to_nv12_scaled_strided_into_slice(
+                            let conv_res = super::rgba_to_nv12_padded_strided_into_slice(
                                 rgba,
                                 (src_w, src_h),
                                 (even_w, even_h),
+                                (coded_w, coded_h),
                                 stride,
                                 dst_slice,
                                 strided_scratch,
@@ -7491,7 +8491,7 @@ mod win_mf {
                             let _ = buf_2d.Unlock2D();
                             conv_res?;
                             let contig_len =
-                                buf_2d.GetContiguousLength().unwrap_or(nv12_len as u32);
+                                buf_2d.GetContiguousLength().unwrap_or(coded_nv12_len as u32);
                             let max_len = in_buf.GetMaxLength().unwrap_or(contig_len);
                             in_buf
                                 .SetCurrentLength(contig_len.min(max_len))
@@ -7512,28 +8512,29 @@ mod win_mf {
                     return Err("IMFMediaBuffer::Lock returned null".into());
                 }
                 let avail = max_len as usize;
-                if avail < nv12_len {
+                if avail < coded_nv12_len {
                     let _ = in_buf.Unlock();
                     return Err(format!(
-                        "IMFMediaBuffer::Lock capacity {avail} < required NV12 {nv12_len} bytes"
+                        "IMFMediaBuffer::Lock capacity {avail} < required NV12 {coded_nv12_len} bytes"
                     ));
                 }
                 let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, avail);
-                let conv_res = super::rgba_to_nv12_scaled_into_slice(
+                let conv_res = super::rgba_to_nv12_padded_strided_into_slice(
                     rgba,
-                    src_w,
-                    src_h,
-                    even_w,
-                    even_h,
-                    &mut dst_slice[..nv12_len],
+                    (src_w, src_h),
+                    (even_w, even_h),
+                    (coded_w, coded_h),
+                    coded_w as usize,
+                    &mut dst_slice[..coded_nv12_len],
+                    strided_scratch,
                 );
-                if conv_res.is_ok() && avail > nv12_len {
-                    dst_slice[nv12_len..avail].fill(0x80);
+                if conv_res.is_ok() && avail > coded_nv12_len {
+                    dst_slice[coded_nv12_len..avail].fill(0x80);
                 }
                 let _ = in_buf.Unlock();
                 conv_res?;
                 let target_len = input_alloc_bytes
-                    .max(nv12_len as u32)
+                    .max(coded_nv12_len as u32)
                     .min(max_len);
                 in_buf
                     .SetCurrentLength(target_len)
@@ -7694,12 +8695,52 @@ mod win_mf {
                     self.awaiting_forced_kf_output = true;
                 }
 
-                if let Some((annex_b, is_kf)) = super::normalize_mf_h264_annex_b_with_clean_point(
+                let crop_needed =
+                    self.coded_width != self.width || self.coded_height != self.height;
+                if let Some((mut annex_b, is_kf)) = super::normalize_mf_h264_annex_b_with_clean_point(
                     &raw_bytes,
                     &mut self.cached_sps,
                     &mut self.cached_pps,
                     clean_pt,
                 ) {
+                    if crop_needed && !self.cached_sps.is_empty() {
+                        match super::patch_h264_sps_frame_crop_for_visible_dims_detailed(
+                            &self.cached_sps,
+                            self.coded_width,
+                            self.coded_height,
+                            self.width,
+                            self.height,
+                        ) {
+                            super::H264SpsCropPatchOutcome::Patched(patched_sps) => {
+                                self.cached_sps = patched_sps;
+                                if is_kf {
+                                    let mut patched_out = Vec::with_capacity(annex_b.len() + 8);
+                                    for (s, e, nt) in super::parse_annex_b_nal_spans(&annex_b) {
+                                        patched_out.extend_from_slice(&[0, 0, 0, 1]);
+                                        if nt == 7 {
+                                            patched_out.extend_from_slice(&self.cached_sps);
+                                        } else {
+                                            patched_out.extend_from_slice(&annex_b[s..e]);
+                                        }
+                                    }
+                                    if !patched_out.is_empty() {
+                                        annex_b = patched_out;
+                                    }
+                                }
+                            }
+                            super::H264SpsCropPatchOutcome::AlreadyExact => {}
+                            super::H264SpsCropPatchOutcome::Unsupported { reason } => {
+                                record_mft_warn_once(&format!(
+                                    "H.264 SPS visible crop patch skipped on output sample (coded={}x{} visible={}x{} reason={reason} sps_len={})",
+                                    self.coded_width,
+                                    self.coded_height,
+                                    self.width,
+                                    self.height,
+                                    self.cached_sps.len()
+                                ));
+                            }
+                        }
+                    }
                     self.last_output_pts_100ns = sample_pts;
                     if incomplete {
                         self.staging_incomplete_au = Some((annex_b, is_kf, sample_pts));
@@ -7938,6 +8979,33 @@ mod win_mf {
                         &mut self.cached_pps,
                         &mut self.cached_seq_header,
                     );
+                    if self.active_codec == kuku_proto::VideoFrameCodec::H264AnnexB
+                        && (self.coded_width != self.width || self.coded_height != self.height)
+                        && !self.cached_sps.is_empty()
+                    {
+                        match super::patch_h264_sps_frame_crop_for_visible_dims_detailed(
+                            &self.cached_sps,
+                            self.coded_width,
+                            self.coded_height,
+                            self.width,
+                            self.height,
+                        ) {
+                            super::H264SpsCropPatchOutcome::Patched(patched) => {
+                                self.cached_sps = patched;
+                            }
+                            super::H264SpsCropPatchOutcome::AlreadyExact => {}
+                            super::H264SpsCropPatchOutcome::Unsupported { reason } => {
+                                record_mft_warn_once(&format!(
+                                    "H.264 SPS visible crop patch skipped on stream change (coded={}x{} visible={}x{} reason={reason} sps_len={})",
+                                    self.coded_width,
+                                    self.coded_height,
+                                    self.width,
+                                    self.height,
+                                    self.cached_sps.len()
+                                ));
+                            }
+                        }
+                    }
                     if let Some(ref api) = self.codec_api {
                         let v_true = make_variant_bool(true);
                         let v_false = make_variant_bool(false);
@@ -7955,21 +9023,36 @@ mod win_mf {
                         {
                             let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
                         }
+                        let is_original_sw = self.is_sw_cpu_mft
+                            && self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
+                        let is_high_clarity_sw = self.is_sw_cpu_mft
+                            && (is_original_sw
+                                || self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14));
+                        let qvs = super::resolve_win_mft_quality_vs_speed(
+                            !self.is_sw_cpu_mft,
+                            self.is_intel_qsv,
+                            self.is_legacy_intel_igpu,
+                            self.compression_effort,
+                            is_original_sw,
+                            is_high_clarity_sw,
+                        );
+                        let v_speed = make_variant_u32(qvs);
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
                         self.applied_qp_bounds = (0, 0);
                         self.applied_mean_bps = 0;
                         self.applied_max_bps = 0;
                         self.applied_vbv_bytes = 0;
                         self.applied_quality_pct = 0;
-                        let allow_rc_pulse = self.static_refinement_active && !self.is_intel_qsv;
                         Self::apply_rate_and_qp_props(
                             api,
                             (self.width, self.height),
                             self.bitrate_bps,
                             !self.is_sw_cpu_mft,
+                            self.is_intel_qsv,
                             self.auto_bps_sw_floor,
                             self.active_codec,
                             self.explicit_qp_bounds,
-                            allow_rc_pulse,
+                            self.static_refinement_active,
                             &mut self.applied_qp_bounds,
                             (
                                 &mut self.applied_mean_bps,
@@ -8320,6 +9403,8 @@ mod win_mf {
                             input,
                             even_w,
                             even_h,
+                            self.coded_width,
+                            self.coded_height,
                             self.input_alloc_bytes,
                             &mut self.strided_nv12_scratch,
                         )?;
@@ -8419,6 +9504,8 @@ mod win_mf {
                                 input,
                                 even_w,
                                 even_h,
+                                self.coded_width,
+                                self.coded_height,
                                 self.input_alloc_bytes,
                                 &mut self.strided_nv12_scratch,
                             )
@@ -8572,6 +9659,8 @@ mod win_mf {
                     input,
                     even_w,
                     even_h,
+                    self.coded_width,
+                    self.coded_height,
                     self.input_alloc_bytes,
                     &mut self.strided_nv12_scratch,
                 )?;
@@ -9787,6 +10876,14 @@ mod cross_platform_h264_tests {
         assert_eq!(compute_scaled_even_dims(3840, 2160, 2160), (3840, 2160));
         // Standard 1366x768 laptop panels must stay native 1366x768 (not 1364x766 subpixel blur).
         assert_eq!(compute_scaled_even_dims(1366, 768, 768), (1366, 768));
+        // Slightly wider-than-16:9 1080p-class desktops (`fb_df9c2f06`: `1920x1020`, `1920x1050`,
+        // `1920x900`) MUST stay 1:1 native when `src_short <= max_short`, never `1814x964`!
+        assert_eq!(compute_scaled_even_dims(1920, 1020, 1020), (1920, 1020));
+        assert_eq!(compute_scaled_even_dims(1920, 1020, 1080), (1920, 1020));
+        assert_eq!(compute_scaled_even_dims(1920, 1050, 1050), (1920, 1050));
+        assert_eq!(compute_scaled_even_dims(1920, 900, 900), (1920, 900));
+        // Downscaling `1920x1020` to `720p` tier still scales cleanly within `1280x720`.
+        assert_eq!(compute_scaled_even_dims(1920, 1020, 720), (1280, 680));
         // Tiny/zero/odd & u32::MAX inputs never panic or underflow 16x16
         assert_eq!(compute_scaled_even_dims(0, 0, 0), (16, 16));
         assert_eq!(compute_scaled_even_dims(1, 15, 1080), (16, 16));
@@ -10374,6 +11471,185 @@ mod cross_platform_h264_tests {
             1920,
             1020
         ));
+
+        // Legacy Intel mod-16 surface alignment helper keeps HD 4600 on QSV HW encoding (`fb_df9c2f06`).
+        assert_eq!(
+            win_mft_legacy_intel_coded_dims(
+                "Intel(R) HD Graphics 4600",
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                1920,
+                1020
+            ),
+            (1920, 1024)
+        );
+        assert_eq!(
+            win_mft_legacy_intel_coded_dims(
+                "Intel(R) HD Graphics 4600",
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                1920,
+                1080
+            ),
+            (1920, 1088)
+        );
+        assert_eq!(
+            win_mft_legacy_intel_coded_dims(
+                "Intel(R) HD Graphics 4600",
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                1366,
+                768
+            ),
+            (1376, 768)
+        );
+        assert_eq!(
+            win_mft_legacy_intel_coded_dims(
+                "Intel(R) UHD Graphics 770",
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                1920,
+                1020
+            ),
+            (1920, 1020)
+        );
+    }
+
+    #[test]
+    fn legacy_intel_mod16_nv12_padding_and_h264_sps_crop_patcher() {
+        // 1. Padded NV12 copy (`16x12 -> 16x16` and `14x12 -> 16x16`) replicates bottom/right edge
+        //    cleanly and places UV plane strictly at `coded_h * stride` (not `visible_h * stride`).
+        let (vw, vh, cw, ch) = (14u32, 12u32, 16u32, 16u32);
+        let mut src_nv12 = vec![0u8; (vw * vh * 3 / 2) as usize];
+        for y in 0..vh as usize {
+            for x in 0..vw as usize {
+                src_nv12[y * vw as usize + x] = (16 + y * 10 + x) as u8;
+            }
+        }
+        let uv_base = (vw * vh) as usize;
+        for uy in 0..(vh / 2) as usize {
+            for ux in 0..(vw / 2) as usize {
+                src_nv12[uv_base + uy * vw as usize + ux * 2] = (100 + uy * 4 + ux) as u8;
+                src_nv12[uv_base + uy * vw as usize + ux * 2 + 1] = (140 + uy * 4 + ux) as u8;
+            }
+        }
+        let mut dst = vec![0x00u8; (cw * ch * 3 / 2) as usize];
+        copy_packed_nv12_padded_into_strided(&src_nv12, (vw, vh), (cw, ch), cw as usize, &mut dst)
+            .unwrap();
+        // Right-edge Y replication on row 0: cols 14..16 match col 13 (`16 + 13 = 29`).
+        assert_eq!(dst[13], 29);
+        assert_eq!(dst[14], 29);
+        assert_eq!(dst[15], 29);
+        // Bottom-edge Y replication on rows 12..16 matches row 11 (`16 + 110 + x`).
+        for pad_y in 12..16usize {
+            assert_eq!(dst[pad_y * 16], 16 + 110);
+            assert_eq!(dst[pad_y * 16 + 15], 16 + 110 + 13);
+        }
+        // UV plane starts at `16 * 16 = 256`; row 0 right-edge UV matches `(106, 146)`.
+        assert_eq!(dst[256 + 12], 106);
+        assert_eq!(dst[256 + 13], 146);
+        assert_eq!(dst[256 + 14], 106);
+        assert_eq!(dst[256 + 15], 146);
+        // Padded UV rows 6..8 match visible UV row 5 (`uy = 5`: `(120, 160)` .. `(126, 166)`).
+        for pad_uy in 6..8usize {
+            let off = (16 + pad_uy) * 16;
+            assert_eq!(dst[off], 120);
+            assert_eq!(dst[off + 1], 160);
+            assert_eq!(dst[off + 14], 126);
+            assert_eq!(dst[off + 15], 166);
+        }
+        // Also verify `rgba_to_nv12_padded_strided_into_slice` on a `16x12 -> 16x16` RGBA frame.
+        let rgba_16x12 = vec![0xFFu8; 16 * 12 * 4];
+        let mut rgba_dst = vec![0x00u8; 16 * 16 * 3 / 2];
+        let mut scratch = Vec::new();
+        rgba_to_nv12_padded_strided_into_slice(
+            &rgba_16x12,
+            (16, 12),
+            (16, 12),
+            (16, 16),
+            16,
+            &mut rgba_dst,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(rgba_dst[12 * 16], rgba_dst[11 * 16]);
+        assert_eq!(rgba_dst[15 * 16 + 15], rgba_dst[11 * 16 + 15]);
+        assert_eq!(rgba_dst[(16 + 7) * 16], rgba_dst[(16 + 5) * 16]);
+
+        // 2. Construct a synthetic High-profile (`profile_idc = 100`) H.264 SPS for `1920x1024`
+        //    with `frame_cropping_flag = 0` and a VUI tail (`vui_parameters_present_flag = 1`,
+        //    followed by a distinctive 16-bit marker `0xA55A`), then patch to `1920x1020`.
+        struct MiniWriter(Vec<u8>, u8, u8);
+        impl MiniWriter {
+            fn bit(&mut self, b: u32) {
+                self.1 = (self.1 << 1) | (b as u8 & 1);
+                self.2 += 1;
+                if self.2 == 8 {
+                    self.0.push(self.1);
+                    self.1 = 0;
+                    self.2 = 0;
+                }
+            }
+            fn bits(&mut self, v: u32, n: u32) {
+                for i in (0..n).rev() {
+                    self.bit((v >> i) & 1);
+                }
+            }
+            fn ue(&mut self, v: u32) {
+                let c = v + 1;
+                let n = 32 - c.leading_zeros();
+                for _ in 0..(n - 1) {
+                    self.bit(0);
+                }
+                self.bits(c, n);
+            }
+            fn finish(mut self) -> Vec<u8> {
+                self.bit(1);
+                if self.2 > 0 {
+                    self.1 <<= 8 - self.2;
+                    self.0.push(self.1);
+                }
+                self.0
+            }
+        }
+        let mut mw = MiniWriter(Vec::new(), 0, 0);
+        mw.bits(100, 8); // High profile
+        mw.bits(0, 8); // constraint flags
+        mw.bits(42, 8); // Level 4.2
+        mw.ue(0); // sps_id
+        mw.ue(1); // chroma_format_idc = 4:2:0
+        mw.ue(0); // bit_depth_luma_minus8
+        mw.ue(0); // bit_depth_chroma_minus8
+        mw.bit(0); // qpprime_y_zero_transform_bypass
+        mw.bit(0); // seq_scaling_matrix_present
+        mw.ue(0); // log2_max_frame_num_minus4
+        mw.ue(0); // pic_order_cnt_type
+        mw.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        mw.ue(2); // max_num_ref_frames
+        mw.bit(0); // gaps_in_frame_num
+        mw.ue(119); // pic_width_in_mbs_minus1 -> 120 * 16 = 1920
+        mw.ue(63); // pic_height_in_map_units_minus1 -> 64 * 16 = 1024
+        mw.bit(1); // frame_mbs_only_flag
+        mw.bit(1); // direct_8x8_inference_flag
+        mw.bit(0); // frame_cropping_flag = 0 (unpatched!)
+        mw.bit(1); // vui_parameters_present_flag = 1
+        mw.bits(0xA55A, 16); // distinctive VUI payload bits
+        let mut sps_unpatched = vec![0x67];
+        sps_unpatched.extend_from_slice(&mw.finish());
+
+        let patched = patch_h264_sps_frame_crop_for_visible_dims(
+            &sps_unpatched,
+            1920,
+            1024,
+            1920,
+            1020,
+        )
+        .expect("should patch uncropped 1920x1024 SPS to 1920x1020");
+        assert_eq!(patched[0], 0x67);
+        // Re-running on already-patched SPS returns `None` (idempotent, exact crop verified!).
+        assert!(
+            patch_h264_sps_frame_crop_for_visible_dims(&patched, 1920, 1024, 1920, 1020).is_none()
+        );
+        // Changing target visible height from `1920x1020` to `1920x1016` updates crop cleanly.
+        assert!(
+            patch_h264_sps_frame_crop_for_visible_dims(&patched, 1920, 1024, 1920, 1016).is_some()
+        );
     }
 
     #[test]
@@ -10423,6 +11699,197 @@ mod cross_platform_h264_tests {
         ));
         assert!(!win_mft_should_apply_dynamic_bitrate_change(
             false, false, 12_000_000, 11_600_000, 5_000
+        ));
+    }
+
+    #[test]
+    fn fb_df9c2f06_intel_qsv_static_refinement_qvs_aperture_and_single_pass_nv12() {
+        // 1. Intel QSV (especially Haswell HD 4600) must use balanced QualityVsSpeed (>= 45),
+        //    never TU7 `0`/`20`!
+        let hd4600_hi = resolve_win_mft_quality_vs_speed(
+            true,
+            true,
+            true,
+            VideoCompressionEffort::HighCompression,
+            false,
+            false,
+        );
+        let hd4600_abundant = resolve_win_mft_quality_vs_speed(
+            true,
+            true,
+            true,
+            VideoCompressionEffort::AbundantNetwork,
+            false,
+            false,
+        );
+        let modern_qsv_abundant = resolve_win_mft_quality_vs_speed(
+            true,
+            true,
+            false,
+            VideoCompressionEffort::AbundantNetwork,
+            false,
+            false,
+        );
+        assert!(hd4600_hi >= 50, "HD 4600 QSV HighCompression must be >= 50, got {hd4600_hi}");
+        assert!(
+            hd4600_abundant >= 50,
+            "HD 4600 QSV AbundantNetwork must not drop to TU7 0/20, got {hd4600_abundant}"
+        );
+        assert!(
+            modern_qsv_abundant >= 45,
+            "modern Intel QSV AbundantNetwork must stay >= 45, got {modern_qsv_abundant}"
+        );
+        assert_eq!(
+            resolve_win_mft_quality_vs_speed(
+                true,
+                false,
+                false,
+                VideoCompressionEffort::HighCompression,
+                false,
+                false
+            ),
+            20
+        );
+        assert_eq!(
+            resolve_win_mft_quality_vs_speed(
+                true,
+                false,
+                false,
+                VideoCompressionEffort::AbundantNetwork,
+                false,
+                false
+            ),
+            0
+        );
+
+        // 2. 1920x1020 @ 4.75 Mbps Intel QSV:
+        //    - Moving frame is no longer deadlocked at MaxQP=42 (relaxes to 38).
+        //    - Static refinement tightens MaxQP <= 24 and lifts AVEncCommonQuality >= 85
+        //      WITHOUT pulsing MeanBitRate/MaxBitRate/VBV (preventing MFXVideoENCODE_Reset).
+        let (auto_qmin, auto_qmax, normal_qual) = calc_h264_q_values(1920, 1020, 4_750_000);
+        assert_eq!(auto_qmax, 34);
+        assert_eq!(normal_qual, 58);
+        let moving_qmax = effective_win_hw_qp_max_for_step(
+            24,
+            auto_qmax,
+            true,
+            auto_qmin,
+            4_750_000,
+            false,
+        );
+        assert!(
+            moving_qmax <= 38,
+            "1920x1020 @ 4.75 Mbps moving HW MFT should not deadlock at MaxQP=42, got {moving_qmax}"
+        );
+        let static_qmax = effective_win_hw_qp_max_for_step(
+            24,
+            auto_qmax,
+            true,
+            auto_qmin,
+            4_750_000,
+            true,
+        );
+        assert!(
+            static_qmax <= 24,
+            "Intel QSV static refinement must converge MaxQP <= 24, got {static_qmax}"
+        );
+        let qsv_static = compute_win_mft_static_refinement_rate_override_for_vendor(
+            4_750_000,
+            true,
+            true,
+            true,
+            5_462_500,
+            593_750,
+            normal_qual,
+        );
+        assert_eq!(qsv_static.mean_bps, 4_750_000, "QSV static refinement must not pulse MeanBitRate");
+        assert_eq!(qsv_static.max_bps, 5_462_500, "QSV static refinement must not pulse MaxBitRate");
+        assert_eq!(qsv_static.vbv_bytes, 593_750, "QSV static refinement must not pulse VBV");
+        assert!(
+            qsv_static.quality_pct >= 85,
+            "QSV static refinement must lift AVEncCommonQuality >= 85, got {}",
+            qsv_static.quality_pct
+        );
+
+        // 3. Staged MediaType fallback: Stage 2 downgrades sRGB -> BT.709 while preserving Aperture.
+        assert_eq!(WinMftMediaTypeFallbackStage::ORDER.len(), 3);
+        let stage1 = WinMftMediaTypeFallbackStage::ORDER[1];
+        assert_eq!(stage1, WinMftMediaTypeFallbackStage::DowngradeTransferToBt709KeepAperture);
+        assert!(stage1.downgrades_srgb_to_bt709());
+        assert!(stage1.preserves_display_aperture());
+        assert!(!stage1.strips_default_stride());
+        let stage2 = WinMftMediaTypeFallbackStage::ORDER[2];
+        assert!(!stage2.preserves_display_aperture());
+        assert!(stage2.strips_default_stride());
+
+        // 4. Single-pass `rgba_to_nv12_padded_strided_into_slice` matches two-pass
+        //    `rgba_to_nv12_scaled_into_slice + copy_packed_nv12_padded_into_strided` byte-for-byte
+        //    with ZERO writes to `packed_scratch` across small (`10x6 -> 16x16`), exact-min-span
+        //    strided (`14x12 -> 16x12`, stride=32), scaled (`20x12 -> 14x10 -> 16x16`), and
+        //    full HD (`1920x1020 -> 1920x1024`)!
+        for (src_dims, vis_dims, coded_dims, stride, exact_min_span) in [
+            ((10u32, 6u32), (10u32, 6u32), (16u32, 16u32), 16usize, false),
+            ((14, 12), (14, 12), (16, 12), 32, true),
+            ((20, 12), (14, 10), (16, 16), 24, false),
+            ((1920, 1020), (1920, 1020), (1920, 1024), 1920, false),
+        ] {
+            let (sw, sh) = src_dims;
+            let (vw, vh) = vis_dims;
+            let (cw, ch) = coded_dims;
+            let mut rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+            for y in 0..sh as usize {
+                for x in 0..sw as usize {
+                    let off = (y * (sw as usize) + x) * 4;
+                    rgba[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+                    rgba[off + 1] = ((x * 5 + y * 11 + 40) & 0xFF) as u8;
+                    rgba[off + 2] = ((x * 13 + y * 2 + 90) & 0xFF) as u8;
+                    rgba[off + 3] = 255;
+                }
+            }
+            let total_rows = (ch as usize) + (ch as usize) / 2;
+            let dst_len = if exact_min_span {
+                total_rows.saturating_sub(1) * stride + (cw as usize)
+            } else {
+                total_rows * stride
+            };
+            let mut ref_packed = vec![0x80u8; (vw as usize) * (vh as usize) * 3 / 2];
+            rgba_to_nv12_scaled_into_slice(&rgba, sw, sh, vw, vh, &mut ref_packed).unwrap();
+            let mut ref_out = vec![0x5Au8; dst_len];
+            copy_packed_nv12_padded_into_strided(&ref_packed, vis_dims, coded_dims, stride, &mut ref_out)
+                .unwrap();
+
+            let mut direct_out = vec![0x5Au8; dst_len];
+            let mut scratch = Vec::new();
+            rgba_to_nv12_padded_strided_into_slice(
+                &rgba,
+                src_dims,
+                vis_dims,
+                coded_dims,
+                stride,
+                &mut direct_out,
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(
+                scratch.is_empty(),
+                "single-pass padded NV12 must not allocate packed_scratch for {vis_dims:?}->{coded_dims:?}"
+            );
+            assert_eq!(
+                direct_out, ref_out,
+                "single-pass padded NV12 must match two-pass reference byte-for-byte for {src_dims:?}->{vis_dims:?}->{coded_dims:?} stride={stride}"
+            );
+        }
+
+        // 5. Detailed SPS crop outcome distinguishes Unsupported from AlreadyExact.
+        assert!(matches!(
+            patch_h264_sps_frame_crop_for_visible_dims_detailed(
+                &[0x67, 0x64, 0x00, 0x2A],
+                1920,
+                1024,
+                1920,
+                1020
+            ),
+            H264SpsCropPatchOutcome::Unsupported { .. }
         ));
     }
 

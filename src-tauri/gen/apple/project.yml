@@ -58,7 +58,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.1.9
-        CFBundleVersion: "1090050"
+        CFBundleVersion: "1090052"
         ITSAppUsesNonExemptEncryption: false
         UIApplicationSupportsIndirectInputEvents: true
         UIViewControllerBasedStatusBarAppearance: true

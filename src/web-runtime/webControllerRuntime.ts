@@ -1012,6 +1012,7 @@ interface RelayNodeCapabilityMeta {
   supports_http_tunnel?: boolean;
   tls_enabled?: boolean;
   pool_kind?: string;
+  pool_tier?: string;
   max_parallel_lanes?: number;
 }
 
@@ -1130,6 +1131,7 @@ async function fetchOfficialRelayNodesWithCaps(
       supports_http_tunnel: Boolean(cap?.supports_http_tunnel),
       tls_enabled: cap?.tls_enabled ?? derivedHttps !== null,
       pool_kind: cap?.pool_kind ?? "official_managed",
+      pool_tier: cap?.pool_tier ?? "standard",
       max_parallel_lanes: cap?.max_parallel_lanes ?? 8,
     };
   });
@@ -4462,6 +4464,9 @@ export async function webInvoke<T>(
         active: false,
         prevent_lid_sleep: false,
         lid_sleep_supported: false,
+        only_on_ac_power: false,
+        on_ac_power: null,
+        paused_on_battery: false,
         platform: "web",
         method: "idle",
         detail: "web controller runtime",

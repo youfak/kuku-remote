@@ -752,7 +752,10 @@ function PluginIframeSandboxInner({
   );
   const inventoryFingerprint = useMemo(() => {
     const hSig = (hostContext?.hosts ?? [])
-      .map((h) => `${h.host_id}:${h.connected ? 1 : 0}:${h.transport_kind}:${Math.round(h.rtt_ms ?? 0)}:${(h.targets ?? []).map((t) => `${t.id}=${t.status}:${t.battery_percent ?? ""}`).join(",")}`)
+      .map(
+        (h) =>
+          `${h.host_id}:${h.connected ? 1 : 0}:${h.host_name ?? ""}:${h.host_platform ?? ""}:${h.transport_kind}:${(h.targets ?? []).map((t) => `${t.id}=${t.status}:${t.battery_percent ?? ""}`).join(",")}`
+      )
       .join("|");
     const cSig = (hostContext?.cloudNodes ?? [])
       .map((n) => `${n.device_id}:${n.online ? 1 : 0}:${n.display_name}:${n.requires_pin ? 1 : 0}`)

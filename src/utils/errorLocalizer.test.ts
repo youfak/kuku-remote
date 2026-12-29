@@ -167,6 +167,16 @@ describe("errorLocalizer RPC connection closed & virtual display failure details
     );
   });
 
+  it("maps VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED to stage.errVirtualDisplayWin10AdapterInitFailed", () => {
+    assert.equal(
+      localizeRemoteError(
+        "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: compatible driver loaded but Windows exposed no virtual output",
+        mockT
+      ),
+      "stage.errVirtualDisplayWin10AdapterInitFailed"
+    );
+  });
+
   it("preserves non-empty descriptive detail on create_virtual_display_failed while hiding bare codes", () => {
     assert.equal(
       localizeRemoteError(

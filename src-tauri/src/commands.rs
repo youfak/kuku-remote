@@ -12081,6 +12081,7 @@ pub async fn get_keep_awake_status(
 pub async fn set_keep_awake_preferences(
     enabled: Option<bool>,
     prevent_lid_sleep: Option<bool>,
+    only_on_ac_power: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<kuku_remote_backend::KeepAwakeStatus, String> {
@@ -12088,6 +12089,7 @@ pub async fn set_keep_awake_preferences(
         &state,
         enabled,
         prevent_lid_sleep,
+        only_on_ac_power,
     ))
     .await?;
     #[cfg(not(mobile))]

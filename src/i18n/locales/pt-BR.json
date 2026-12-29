@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "A exportação de logs está desativada neste host remoto. Ative-a na Central de Segurança do host.",
     "fbRemoteHostUnsupportedErr": "Esta versão do host remoto ainda não suporta exportação remota de logs de diagnóstico.",
     "fbRemoteHostFetchFailedErr": "Falha ao buscar os logs do host remoto: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Seu feedback já foi enviado; abrindo seu histórico."
+    "fbDuplicateAlreadySubmittedToast": "Seu feedback já foi enviado; abrindo seu histórico.",
+    "ssoBrowserLoginBtn": "Entrar pelo navegador do sistema",
+    "turnstileFallbackBrowserLoginBtn": "Usar navegador do sistema"
   },
   "hosts": {
     "poolBindingKey": "Chave pública do dispositivo (Ed25519)",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "Dispositivos LAN ocultos restaurados",
     "copyBtn": "Copiar",
     "selfHostedDisconnectOfficialBtn": "Desconectar e usar relay oficial",
-    "selfHostedSwitchedOfficialToast": "Relay próprio desconectado. Voltamos para o relay oficial."
+    "selfHostedSwitchedOfficialToast": "Relay próprio desconectado. Voltamos para o relay oficial.",
+    "relayPoolPremiumLabel": "Pool de nós Premium",
+    "relayPoolPremiumShort": "Pool Premium",
+    "relayPoolPremiumDesc": "Verificado ≥ 30 Mbps · > 7d online · SLA 7d > 90%",
+    "relayPoolOfficialLabel": "Nós oficiais",
+    "relayPoolOfficialShort": "Oficial",
+    "relayPoolOfficialDesc": "Relays oficiais gerenciados pela KuKu",
+    "relayPoolStandardLabel": "Nós comunitários padrão",
+    "relayPoolStandardShort": "Comunidade",
+    "relayPoolStandardDesc": "Relays compartilhados da comunidade",
+    "relayPoolOnboardingLabel": "Novos nós (observação)",
+    "relayPoolOnboardingShort": "Novo",
+    "relayPoolOnboardingDesc": "Novos nós separados do pool Premium"
   },
   "stage": {
     "emptyTitle": "Nenhuma tela remota ativa",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "Dispensar aviso",
     "resOrientationLandscape": "Paisagem",
     "resOrientationPortrait": "Retrato",
-    "hostOtaCompletedToast": "Host atualizado para v{version}"
+    "hostOtaCompletedToast": "Host atualizado para v{version}",
+    "proViewOnlyShort": "Somente ver",
+    "proControllingShort": "Controlando",
+    "proViewOnlySwitchToControlTitle": "Atualmente no modo Somente visualização. Clique para alternar para o modo Controle.",
+    "proControllingSwitchToViewOnlyTitle": "Atualmente no modo Controle. Clique para alternar para o modo Somente visualização.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Falha ao inicializar o adaptador de tela virtual no Windows 10: o driver compatível foi tentado automaticamente, mas o Windows não expôs uma saída utilizável. Verifique o Windows Update, atualize o driver de vídeo ou reinicie e tente novamente."
   },
   "drawer": {
     "targetDeviceLabel": "Dispositivo / VM alvo",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "Defina uma frase-senha antes de copiar; outros dispositivos precisarão dela para descriptografar.",
     "copyEncryptedEnc1Btn": "Copiar código criptografado (kuku-relay://enc1/...)",
     "addAnotherBtn": "Adicionar outro",
-    "doneBtn": "Concluir"
+    "doneBtn": "Concluir",
+    "reverseProxyTlsToggle": "Atrás de proxy reverso TLS 443 Nginx / Traefik / Caddy (domínio wss://)",
+    "reverseProxyHint": "Encaminhe HTTPS 443 no proxy reverso para 127.0.0.1:{port} com cabeçalhos WebSocket (Upgrade / Connection); não é preciso expor a porta interna sem TLS."
   },
   "relaySync": {
     "importCodeBtn": "Importar código",
@@ -4122,14 +4143,20 @@
     "statusOff": "Desativado",
     "statusActive": "Ativo",
     "statusLidActive": "Tampa fechada ativa",
+    "statusPausedOnBattery": "Pausado na bateria",
     "enableTitle": "Impedir suspensão por inatividade",
     "enableDesc": "Sem necessidade de permissão de administrador. Mantém o computador acordado para acesso remoto.",
+    "onlyOnAcTitle": "Ativar apenas na tomada",
+    "onlyOnAcDesc": "Mantém o sistema ativo somente quando conectado à energia; pausa automaticamente na bateria para economizar carga.",
+    "pausedOnBatteryHint": "Usando bateria — o modo manter ativo está pausado e será retomado automaticamente ao conectar à energia.",
     "lidTitle": "Não suspender com a tampa fechada (MacBook)",
     "lidDesc": "Solicita autorização de administrador uma vez para evitar a suspensão com a tampa fechada. Restaura a suspensão normal em até 2 segundos ao desativar ou sair do KuKu Remote.",
     "lidSafetyNote": "Dica de segurança: mantenha na tomada com boa ventilação e não guarde em mochila fechada.",
     "methodLabel": "Método: {method}",
     "toggledOnToast": "Modo manter ativo habilitado",
     "toggledOffToast": "Modo manter ativo desabilitado",
+    "onlyOnAcOnToast": "Modo manter ativo restrito à energia elétrica",
+    "onlyOnAcOffToast": "Modo manter ativo permitido na bateria",
     "lidOnToast": "Modo tampa fechada habilitado",
     "lidOffToast": "Modo tampa fechada desabilitado; restaurando suspensão padrão"
   },

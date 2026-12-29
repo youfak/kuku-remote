@@ -1,51 +1,147 @@
 {
-  "schemaVersion": 1,
-  "manifestHash": "d63a2f040f546dc83d75283e713da9d7e3a290e9b6b4a8b7310a57c5f8d32bd4",
-  "count": 4,
+  "schemaVersion": 2,
+  "source": "github-merged-prs+community-acknowledgements",
+  "repos": [
+    "kukuvm/kuku-remote",
+    "kukuvm/kuku-relay",
+    "kukuvm/kuku-plugins",
+    "kukuvm/kuku-plugin-sdk",
+    "kukuvm/kuku-proto",
+    "kukuvm/kuku-core",
+    "kukuvm/kuku-apk",
+    "kukuvm/kuku-gfx"
+  ],
+  "manifestHash": "35816cb24f238f7427a774ec8c95d54e4fa26ac0b3fac2384fb186de7b29f525",
+  "count": 11,
   "contributors": [
     {
-      "publicId": "ext_williamwang1721",
-      "accountBound": false,
-      "displayName": "WilliamWang1721",
       "githubLogin": "WilliamWang1721",
-      "avatarUrl": "https://github.com/WilliamWang1721.png?size=128",
-      "pointsBpu": 8388608000,
-      "kindsCount": 1,
-      "firstContributionAtMs": 1704067200000,
-      "fallback": true
+      "githubId": 140129782,
+      "profileUrl": "https://github.com/WilliamWang1721",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/140129782?v=4&s=96",
+      "prCount": 6,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-14T05:27:50Z",
+      "source": "github_pr"
     },
     {
-      "publicId": "ext_jtao1395",
-      "accountBound": false,
-      "displayName": "jtao1395",
-      "githubLogin": "jtao1395",
-      "avatarUrl": "https://github.com/jtao1395.png?size=128",
-      "pointsBpu": 6291456000,
-      "kindsCount": 1,
-      "firstContributionAtMs": 1704153600000,
-      "fallback": true
+      "githubLogin": "Ryan119911",
+      "githubId": 94781150,
+      "profileUrl": "https://github.com/Ryan119911",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/94781150?v=4&s=96",
+      "prCount": 3,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-21T13:13:15Z",
+      "source": "github_pr"
     },
     {
-      "publicId": "ext_ultraypy",
-      "accountBound": false,
-      "displayName": "ultraypy",
-      "githubLogin": "ultraypy",
-      "avatarUrl": "https://github.com/ultraypy.png?size=128",
-      "pointsBpu": 5242880000,
-      "kindsCount": 1,
-      "firstContributionAtMs": 1704240000000,
-      "fallback": true
+      "githubLogin": "Sunakier",
+      "githubId": 128236579,
+      "profileUrl": "https://github.com/Sunakier",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/128236579?v=4&s=96",
+      "prCount": 2,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-15T03:07:33Z",
+      "source": "github_pr"
     },
     {
-      "publicId": "ext_montenegrox",
-      "accountBound": false,
-      "displayName": "MonteNegroX",
+      "githubLogin": "stevessr",
+      "githubId": 89645372,
+      "profileUrl": "https://github.com/stevessr",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/89645372?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-19T08:18:06Z",
+      "source": "github_pr"
+    },
+    {
+      "githubLogin": "ra9fael",
+      "githubId": 42881610,
+      "profileUrl": "https://github.com/ra9fael",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/42881610?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-19T18:41:12Z",
+      "source": "github_pr"
+    },
+    {
+      "githubLogin": "ArtichoKaleyard",
+      "githubId": 148449486,
+      "profileUrl": "https://github.com/ArtichoKaleyard",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/148449486?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-23T06:48:23Z",
+      "source": "github_pr"
+    },
+    {
       "githubLogin": "MonteNegroX",
-      "avatarUrl": "https://github.com/MonteNegroX.png?size=128",
-      "pointsBpu": 4194304000,
-      "kindsCount": 1,
-      "firstContributionAtMs": 1704326400000,
-      "fallback": true
+      "githubId": 133212006,
+      "profileUrl": "https://github.com/MonteNegroX",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/133212006?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-24T10:23:23Z",
+      "source": "github_pr"
+    },
+    {
+      "githubLogin": "taogl88",
+      "githubId": 190446906,
+      "profileUrl": "https://github.com/taogl88",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/190446906?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-25T14:11:50Z",
+      "source": "github_pr"
+    },
+    {
+      "githubLogin": "r0n9",
+      "githubId": 11883963,
+      "profileUrl": "https://github.com/r0n9",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/11883963?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #119 Commit 1 cherry-picked (macOS VideoToolbox deadlock fix)"
+    },
+    {
+      "githubLogin": "jtao1395",
+      "githubId": 315632410,
+      "profileUrl": "https://github.com/jtao1395",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/315632410?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "Early community feedback, testing & suggestions"
+    },
+    {
+      "githubLogin": "ultraypy",
+      "githubId": 56919476,
+      "profileUrl": "https://github.com/ultraypy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/56919476?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "Early community feedback, testing & suggestions"
     }
   ]
 }

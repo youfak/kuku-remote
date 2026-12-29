@@ -2,6 +2,65 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.052] - 2026-12-28
+
+> **Harden Windows virtual display driver downloader pure-Rust TLS & solidify 111 anti-regression guards & Fix Win10 MttVDD 24.12.24 zero-mode recovery, legacy Intel QSV blur, WinService RDP bridge & auth error frame, add macOS AC-only keep-awake (#122) & real GitHub README contributors** · 加固 Windows 虚拟屏驱动下载纯 Rust TLS 链路并固化 111 项防复发回归门禁、修复 Win10 虚拟屏 24.12.24 零模式恢复、老 Intel QSV 画质模糊、Win 服务 RDP 桥接与错误帧，新增 Mac 仅接电源防休眠 (#122) 及重构真实开源 README 贡献墙
+
+### 🐛 Bug Fixes
+- **`windows`**: Configure preconfigured pure-Rust webpki-roots TLS (tls_backend_preconfigured) on the Windows MttVDD driver archive HTTP downloader to eliminate bare reqwest TLS drift, backed by workspace-wide static invariants and 111 anti-regression test guards
+- **`windows`**: Fix Win10 MttVDD 24.12.24 zombie enum_modes=0 output and skipped recovery: emit clean deduplicated 5-block 24.12.24 XML with default GPU, track usable_mtt_adapters (attached or enum_modes>0) to trigger safe-XML + PnP recovery, log reboot_required, and add regression tests
+- **`windows`**: Fix KuKuRemoteService closing auth-rejected pipe clients without writing a structured error frame (causing os error 233 and breaking UAC fallback), support spawning/preserving --uac-helper in active logged-in RDP sessions when console is inactive, guard pipe self-heal by active session state, and add regression tests
+
+### ✨ Improvements & Architecture
+- **`video`**: Fix legacy Intel QSV (e.g. HD 4600) blur caused by disabled static refinement, MaxQP=42 clamp, and QualityVsSpeed=20/0: unlock static QP/quality convergence without rate-reset pulses, tune QSV quality balance (45–50), preserve Aperture on sRGB fallback, eliminate 1D NV12 double copy, smooth Overlay cold-start pacing to prevent 2.5s UDP stalls, and add regression tests
+- **`macos`**: Add macOS Keep-Awake 'Only when plugged in (AC power)' option (#122): monitor AC power via IOKit (IOPSCopyPowerSourcesInfo) to pause keep-awake & release assertions on battery and auto-resume on AC power with zero IPC ABI break, 10-locale i18n, and unit tests
+
+### 🔧 Build, Signing & Release Pipeline
+- **`oss`**: Refactor all 10 OSS README contributor sections and sync script: remove hardcoded seed points and pixel placeholder PNGs, and render real clickable GitHub avatars from merged OSS PRs & acknowledgements (excluding maintainer accounts and closed-source cloud changes)
+
+### 📋 中文更新说明
+- **[修复 · `windows`]** 为 Windows MttVDD 虚拟屏驱动归档下载 HTTP 客户端补齐纯 Rust webpki-roots TLS 预配置（tls_backend_preconfigured），消除绕过统一 TLS 工厂的隐患，并全仓静态门禁锁死 111 项历史云端缺陷防复发回归测试
+- **[修复 · `windows`]** 修复 Windows 10 降级 MttVDD 24.12.24 后因 XML 含 26.12.3 残留块与重复 60Hz 刷新率导致虚拟输出处于 enum_modes=0 僵尸态及跳过恢复的问题：为 24.12.24 生成纯净无重复 5 块 XML（默认 GPU default），新增 usable_mtt_adapters（已附着或 enum_modes>0）检测触发自动安全 XML + PnP 恢复并记录 reboot_required，同步补齐回归测试
+- **[优化 · `video`]** 修复老款 Intel 核显（HD 4600 等）启用 Quick Sync 硬编后因禁用静态锐化、MaxQP 锁死 42 及 QualityVsSpeed=20/0 导致画面比软编更糊的问题：静态细化允许降 MaxQP 与提升 Quality（不触发重置码率脉冲）、调优 QSV 画质平衡档（45–50）、sRGB 降级保留 Aperture 裁剪属性并消除 1D NV12 整帧二次拷贝；优化 EasyTier/Overlay 冷启动温和慢启动与在途窗口抑爆，缓解 2.5s UDP stall，同步纳入回归测试
+- **[修复 · `windows`]** 修复 KuKuRemoteService 管道鉴权拒接非提权调用时未回写错误帧即断管导致客户端收到 os error 233 无法回退 UAC 的问题；修复服务主循环在 RDP 会话下不拉起并主动杀掉 --uac-helper 导致 RDP 持续 uac_pipe_avail=false 及无效自愈重启的问题，补齐会话态校验与回归测试
+- **[优化 · `macos`]** 新增 Mac 端防止休眠「仅在连接电源时开启」选项（#122）：通过 IOKit（IOPSCopyPowerSourcesInfo）实时监测交流电源状态，拔电自动暂停防休眠并释放合盖/唤醒断言避免耗干电量，插回电源自动恢复，零 IPC ABI 变更并补齐 10 语言文案与单元测试
+- **[构建 · `oss`]** 重构 10 份多语言开源 README 贡献者墙与同步脚本：彻底移除硬编码假种子积分与像素占位图，改从 8 个开源仓真实已合并 PR 与社区致谢生成高清可点击 GitHub 头像墙（排除维护者本人，且不混入闭源云端改动）
+
+## [v0.1.9.051] - 2026-12-28
+
+> **Fix drag coalescing regression, EasyTier/QSV quality & latency, Win10 dual-VDD, Ubuntu Xorg pre-login capture, fit-window/screen-wall/Turnstile & Relay 443 proxy & Merge PR #121 IME fixes, fix Windows lockscreen curtain auto-unlock (#111), Win10 pre-login black screen, UAC pipe OTA self-heal & Android >4K decode downscale** · 修复拖窗合帧回归、EasyTier/QSV画质延迟、Win10双驱动虚拟屏、Ubuntu Xorg登录前出图、适应窗口/电视墙/Turnstile及Relay反代443与合入 PR #121 输入法修复、修复 Win 锁屏推罩自动解锁 (#111)、Win10 登录前黑屏、UAC 管道热更自愈及 Android 超 4K 硬解降分辨率
+
+### 🐛 Bug Fixes
+- **`net`**: Fix v0.1.9.050 FrameScheduler regression that bypassed pointer-drag and wheel coalescing, and prevent legacy host UdpReliableStream video fallback from locking out UDP recovery
+- **`windows`**: Bundle and auto-select signed MttVDD v24.12.24 for Windows 10 (build < 22000) with forced downgrade from 26.12.3 (keeping 26.12.3 on Win11) plus localized guidance; forward custom proxy & disable Tracking Prevention on isolated Windows WebView2 profile; add one-click System Browser SSO fallback on Turnstile stall/error (#118)
+- **`linux`**: Add read-only X11 MIT-SHM capture fallback to Linux pre-login service when NVIDIA Xorg GDM bypasses DRM KMS (0 active CRTCs), switch systemd PrivateTmp to no with upgrade self-healing, and log active VT/Xorg diagnostics
+- **`macos`**: Cherry-pick community fix (@r0n9, PR #119 Commit 1): serialize macOS VideoToolbox bitrate/quality property updates onto _encodeQueue under _vtFlushMutex with no-op deduplication to prevent flush races and Tokio worker stalls
+- **`ui`**: Fix multi-host switching breaking Fit-to-Window via stale streamStats and transient adaptive overwrite (#116); stop paused Screen Wall from refreshing on rtt_ms jitter; add persistent bidirectional Controlling / View-Only toggle in desktop stage top bar
+- **`relay`**: Fix self-hosted kuku-relay appending :17690 when RELAY_PROXY_TLS=true behind 443 reverse proxies (Traefik/Nginx/Caddy), and align docker-compose.yml, docker-start.sh, startup logs, and client deploy wizard
+- **`input`**: Merge community PR #121 (closes #120, thanks @Ryan119911): require fresh logind greeter/lock verification before Linux root helper wake_screen Shift taps; swallow bare Shift & Shift chords on focused Windows remote sessions (preserving Shift boss keys, macOS companion keys, and frontend native modifier state) so bare Shift no longer toggles local IME
+- **`windows`**: Fix Windows lockscreen curtain auto-dismiss short-circuiting on offscreen PasswordBox focus (#111) with 30ms VK_SPACE hold, retry, and frontend follow-up probe; fix Win10 pre-login WinSta0\Winlogon black frames by enabling DWM anchor, DXGI WARP fallback, and GDI CAPTUREBLT for system worker capture; add non-blocking debounced self-heal when KuKuRemoteService named pipe stays unavailable after core_silent OTA restart
+- **`android`**: Fix Android hardware decode stall loop (reopen_same) on >4K Level 6.0 hosts (e.g. 3840x2560): cap mobile streams within Level 5.2 hardware decode bounds and auto-step down host resolution on repeated hardware decode timeouts
+
+### ✨ Improvements & Architecture
+- **`video`**: Fix 1:1 resolutions wider than 16:9 (e.g. 1920x1020) being mis-scaled to 1814x964 over non-LAN/EasyTier; preserve legacy Intel QSV hardware encoding via mod-16 padding + H.264 SPS crop patching; raise low-RTT Overlay QoS clarity floor
+
+### 📋 中文更新说明
+- **[修复 · `net`]** 修复 v0.1.9.050 FrameScheduler 掏空高优输入通道导致按住拖窗/缩放与滚轮合帧失效的延迟回归，并兼容旧版被控端向 UdpReliableStream 回退视频帧时不锁死 UDP 恢复
+- **[优化 · `video`]** 修复非局域网/EasyTier 下 1920×1020 等宽于 16:9 的原生分辨率被误缩为 1814×964 变糊的问题；老款 Intel 核显（HD 4600 等）遇到非 16 对齐分辨率自动 mod-16 填充并写入 H.264 SPS 裁剪偏移保住 QSV 硬编；放宽低延迟虚拟组网（Overlay）的 QoS 清晰度码率底线
+- **[修复 · `windows`]** Windows 10（Build < 22000）内置并自动分流安装 SignPath 签名的 MttVDD v24.12.24 兼容驱动（支持强制降级替换不兼容的 26.12.3，Win11 保持 26.12.3）并补充前端引导；Windows WebView2 启动同步应用内自定义代理并关闭隔离 Profile 跟踪防护；登录页 Turnstile 卡死/失败缩短超时并新增一键「改用系统浏览器登录」兜底按钮（#118）
+- **[修复 · `linux`]** 修复 Ubuntu + NVIDIA 专有驱动下 GDM Xorg 绕过 DRM KMS 导致登录前键鼠可控但无画面的问题：登录前服务在 DRM 零 CRTC 且检测到独立 Xorg 时自动启用只读 X11 MIT-SHM 抓屏回退，同步将 systemd PrivateTmp 改为 no 并在升级脚本自动自愈
+- **[修复 · `macos`]** 合入社区贡献（@r0n9，PR #119 Commit 1）：将 macOS VideoToolbox 码率与画质属性更新序列化至 _encodeQueue 并在 _vtFlushMutex 保护下执行，附带同值短路去重与锁保护优化，消除与 CompleteFrames/Invalidate 竞态及 Tokio 工作线程阻塞
+- **[修复 · `ui`]** 修复多主机切换导致「适应窗口」因残留 streamStats 误熔断或 transient 缩放模式被覆盖而失效的问题（#116）；修复电视墙设为「暂停」后仍因 rtt_ms 抖动高频刷新的问题；桌面端远控顶栏新增「操控中 / 仅观看」常驻双向一键切换按钮
+- **[修复 · `relay`]** 修复自建 kuku-relay 开启 RELAY_PROXY_TLS=true 配合 Traefik/Nginx/Caddy 443 反代时仍强行拼接 :17690 导致 Import Code 导入验证失败的问题，同步完善 docker-compose.yml、docker-start.sh、反代日志展示及客户端部署向导
+- **[修复 · `input`]** 合入社区 PR #121（修复 #120，感谢 @Ryan119911）：Linux root helper 执行 wake_screen 时实时通过 logind 校验是否处于 greeter/锁屏才点按 Shift，彻底消除已解锁会话静置切换输入法；Windows 远控聚焦时默认拦截单键 Shift 与 Shift 组合键（同步修复含 Shift 老板键及 macOS 伴随键与前端原生修饰键保护），避免单按 Shift 同时切换本机与远端输入法
+- **[修复 · `windows`]** 修复 Windows 锁屏停留在时钟壁纸遮罩页时因离屏密码框焦点短路跳过 VK_SPACE 导致无法自动推开解锁的问题（#111），改为 30ms 按键时长与二次推罩重试及前端首帧延迟补检；修复 Windows 10 安装重启后停在 WinSta0\Winlogon 登录前态时因缺少 DWM 锚点/DXGI WARP 与 GDI CAPTUREBLT 导致持续发送黑屏帧的问题；修复 core_silent 热更重启后 KuKuRemoteService 管道未就绪（uac_pipe_avail=false）时跳过自愈的问题，新增防抖后台自动重启恢复
+- **[修复 · `android`]** 修复 Android 端连接 3840×2560（H.264 Level 6.0）等超高分辨率主机时硬解持续超时且陷入 reopen_same 死循环的问题：移动端自动将超出 Level 5.2（3840×2160）的源分辨率封顶至安全硬解高度，并在连续硬解超时时自动阶梯请求主机降分辨率恢复 60fps 流畅播放
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@r0n9](https://github.com/r0n9)** ([#119](https://github.com/kukuvm/kuku-remote/pull/119)): Serialize macOS VideoToolbox bitrate/quality updates onto encode queue to avoid flush race and worker stalls (PR #119 Commit 1) · 修复 macOS VideoToolbox 码率/画质更新序列化防死锁与阻塞（PR #119 Commit 1）
+- **[@Ryan119911](https://github.com/Ryan119911)** ([#121](https://github.com/kukuvm/kuku-remote/pull/121)): Guard Linux root helper wake_screen Shift taps and isolate Windows Shift IME toggles (#120 / #121) · 修复 Linux root helper 静置唤醒误发 Shift 及 Windows 远控 Shift 输入法双端同切（#120 / #121）
+
 ## [v0.1.9.050] - 2026-12-28
 
 > **Comprehensive P2P & LAN direct stability fixes and automated regression suite & Merge PR #115 IME fixes, fix NVENC zero-copy 0x80070057 (#113), Win10 MttVDD recovery, Linux pre-login self-healing, and macOS SCStream zero-frame stall** · P2P 与局域网直连全链路稳定性修复与自动化回归、合入 PR #115 输入法修复、修复 RTX 4090 D NVENC 零拷贝 (#113)、Win10 虚拟屏零输出恢复、Ubuntu 登录前服务自愈与 macOS SCStream 零帧假活

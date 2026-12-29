@@ -647,6 +647,14 @@ export function modifierBitForDomCode(code: string): number {
   return 0;
 }
 
+export function modifierMaskForDomCodes(codes: Iterable<string>): number {
+  let mask = 0;
+  for (const code of codes) {
+    mask |= modifierBitForDomCode(code);
+  }
+  return mask;
+}
+
 /**
  * Strips the modifier family bit for `releasedCode` on `keyup` unless an opposite-side physical
  * modifier key of the same family is still held in `heldCodes` or latched in `stickyMask`.
@@ -682,13 +690,14 @@ export function reconcileStaleHeldModifiers(
   options?: {
     exemptCode?: string;
     stickyMask?: number;
+    nativeSwallowedMask?: number;
   }
 ): number[] {
   const exemptCode = options?.exemptCode;
-  const stickyMask = options?.stickyMask ?? 0;
+  const exemptFamilyMask = (options?.stickyMask ?? 0) | (options?.nativeSwallowedMask ?? 0);
   const staleUsages: number[] = [];
   for (const fam of MODIFIER_FAMILY_DOM_CODES) {
-    if (liveMods[fam.flag] || (stickyMask & fam.bit) !== 0) {
+    if (liveMods[fam.flag] || (exemptFamilyMask & fam.bit) !== 0) {
       continue;
     }
     for (const domCode of fam.codes) {

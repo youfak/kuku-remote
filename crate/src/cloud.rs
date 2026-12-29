@@ -4555,6 +4555,44 @@ async fn connect_signal_ws_with_failover(
     Err(format!("signal connect failed: {last_err}"))
 }
 
+/// Per-node capability and pool partition metadata returned by `/v1/mesh/relay/nodes`.
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayNodePoolMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_url: Option<String>,
+    #[serde(default)]
+    pub supports_http_tunnel: bool,
+    #[serde(default)]
+    pub tls_enabled: bool,
+    #[serde(default)]
+    pub pool_kind: String,
+    #[serde(default)]
+    pub pool_tier: String,
+    #[serde(default)]
+    pub max_parallel_lanes: u32,
+}
+
+#[cfg(feature = "cloud")]
+static CACHED_OFFICIAL_RELAY_POOL_META: OnceLock<RwLock<HashMap<String, RelayNodePoolMeta>>> =
+    OnceLock::new();
+
+#[cfg(feature = "cloud")]
+pub fn cache_official_relay_pool_meta(caps: HashMap<String, RelayNodePoolMeta>) {
+    let lock = CACHED_OFFICIAL_RELAY_POOL_META.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = caps;
+    }
+}
+
+#[cfg(feature = "cloud")]
+pub fn cached_official_relay_pool_meta(node_id: &str) -> Option<RelayNodePoolMeta> {
+    CACHED_OFFICIAL_RELAY_POOL_META
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|guard| guard.get(node_id).cloned())
+}
+
 #[cfg(feature = "cloud")]
 pub fn cache_official_relay_certs(
     base_url: &str,
@@ -8189,6 +8227,8 @@ impl CloudClient {
         struct RelayNodesBody {
             authority_pubkey_hex: String,
             nodes: Vec<OfficialRelayNodeCert>,
+            #[serde(default)]
+            node_capabilities: HashMap<String, RelayNodePoolMeta>,
         }
         let url = format!("{}/v1/mesh/relay/nodes", self.base_url);
         let resp = self
@@ -8208,6 +8248,7 @@ impl CloudClient {
             .into_iter()
             .filter(|cert| cert.verify_with_authority_pubkey(&parsed.authority_pubkey_hex, now).is_ok())
             .collect();
+        cache_official_relay_pool_meta(parsed.node_capabilities);
         cache_official_relay_certs(
             &self.base_url,
             Some(&parsed.authority_pubkey_hex),

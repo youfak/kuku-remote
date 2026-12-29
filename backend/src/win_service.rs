@@ -534,18 +534,233 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
         .output();
 
     let started = start_and_wait_windows_service_running(4_500);
-    if started {
-        let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
-        let stamp = serde_json::json!({
-            "version": kuku_proto::native_build_version(),
-            "exe": exe,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&stamp) {
-            let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
-        }
+    if !started {
+        let st = get_windows_prelogin_status();
+        let err = format!(
+            "{WINDOWS_SERVICE_NAME} did not reach SERVICE_RUNNING within 4500ms (installed={}, running={})",
+            st.service_installed, st.service_running
+        );
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "win.service", &err);
+        return Err(err);
+    }
+
+    let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
+    let stamp = serde_json::json!({
+        "version": kuku_proto::native_build_version(),
+        "exe": exe,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
     }
 
     Ok(())
+}
+
+pub const UAC_PIPE_HEAL_COOLDOWN_MS: u64 = 120_000;
+pub const UAC_PIPE_HEAL_MAX_ATTEMPTS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UacPipeHealDecision {
+    Ready,
+    SkipNotElevatedOrNoSession,
+    SkipSessionNotActive,
+    SkipCooldownOrExhausted,
+    HealRequired,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decide_uac_pipe_self_heal(
+    is_elevated: bool,
+    has_session_id: bool,
+    session_connect_state: Option<i32>,
+    pipe_avail: bool,
+    tcp_avail: bool,
+    now_ms: u64,
+    last_heal_ms: u64,
+    heal_attempts: u32,
+) -> UacPipeHealDecision {
+    if pipe_avail || tcp_avail {
+        return UacPipeHealDecision::Ready;
+    }
+    if !is_elevated || !has_session_id {
+        return UacPipeHealDecision::SkipNotElevatedOrNoSession;
+    }
+    if session_connect_state != Some(WIN_WTS_CONNECT_STATE_ACTIVE) {
+        return UacPipeHealDecision::SkipSessionNotActive;
+    }
+    if heal_attempts >= UAC_PIPE_HEAL_MAX_ATTEMPTS {
+        return UacPipeHealDecision::SkipCooldownOrExhausted;
+    }
+    if last_heal_ms > 0 && now_ms.saturating_sub(last_heal_ms) < UAC_PIPE_HEAL_COOLDOWN_MS {
+        return UacPipeHealDecision::SkipCooldownOrExhausted;
+    }
+    UacPipeHealDecision::HealRequired
+}
+
+#[cfg(target_os = "windows")]
+static UAC_PIPE_HEAL_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static LAST_UAC_PIPE_HEAL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static UAC_PIPE_HEAL_ATTEMPTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
+fn is_uac_pipe_or_tcp_endpoint_ready(sid: Option<u32>) -> (bool, bool) {
+    let pipe_avail = sid.is_some_and(|s| {
+        is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
+    });
+    let tcp_avail = load_uac_bridge_endpoint().is_some();
+    (pipe_avail, tcp_avail)
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_uac_service_pipe_self_heal_async(user_data_dir: Option<PathBuf>) {
+    use std::sync::atomic::Ordering;
+
+    if kuku_remote::portable::is_portable_mode()
+        || !crate::desktop_host::is_process_elevated()
+        || std::env::args().any(|a| {
+            a == "--windows-service"
+                || a == "--uac-helper"
+                || a == "--uac-desktop-worker"
+                || a == "--loginwindow-agent"
+        })
+    {
+        return;
+    }
+    let sid = current_process_session_id_win32();
+    let sid_state = sid.and_then(query_session_connect_state_win32);
+    let (pipe_avail, tcp_avail) = is_uac_pipe_or_tcp_endpoint_ready(sid);
+    let now_ms = uac_monotonic_ms().max(1);
+    let last_ms = LAST_UAC_PIPE_HEAL_MS.load(Ordering::Relaxed);
+    let attempts = UAC_PIPE_HEAL_ATTEMPTS.load(Ordering::Relaxed);
+    if decide_uac_pipe_self_heal(
+        true,
+        sid.is_some(),
+        sid_state,
+        pipe_avail,
+        tcp_avail,
+        now_ms,
+        last_ms,
+        attempts,
+    ) != UacPipeHealDecision::HealRequired
+    {
+        return;
+    }
+    if UAC_PIPE_HEAL_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawn_res = std::thread::Builder::new()
+        .name("kuku-uac-heal".into())
+        .spawn(move || {
+            struct HealGuard;
+            impl Drop for HealGuard {
+                fn drop(&mut self) {
+                    UAC_PIPE_HEAL_IN_PROGRESS.store(false, Ordering::Release);
+                }
+            }
+            let _guard = HealGuard;
+
+            // Brief grace window (6 × 250ms = 1.5s) in case the service/helper is still finishing
+            // cold startup or OTA restart before taking corrective action.
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let cur_sid = current_process_session_id_win32();
+                let (p, t) = is_uac_pipe_or_tcp_endpoint_ready(cur_sid);
+                if p || t {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "host.uac",
+                        &format!(
+                            "UAC bridge became ready during boot grace probe: sid={cur_sid:?} uac_pipe_avail={p} uac_tcp_endpoint={t}"
+                        ),
+                    );
+                    return;
+                }
+            }
+
+            if !crate::desktop_host::is_process_elevated() {
+                return;
+            }
+            let cur_sid = current_process_session_id_win32();
+            let cur_sid_state = cur_sid.and_then(query_session_connect_state_win32);
+            let now_ms = uac_monotonic_ms().max(1);
+            let prev_ms = LAST_UAC_PIPE_HEAL_MS.load(Ordering::Relaxed);
+            let cur_attempts = UAC_PIPE_HEAL_ATTEMPTS.load(Ordering::Relaxed);
+            if decide_uac_pipe_self_heal(
+                true,
+                cur_sid.is_some(),
+                cur_sid_state,
+                false,
+                false,
+                now_ms,
+                prev_ms,
+                cur_attempts,
+            ) != UacPipeHealDecision::HealRequired
+            {
+                return;
+            }
+            LAST_UAC_PIPE_HEAL_MS.store(now_ms, Ordering::Release);
+            let attempt = UAC_PIPE_HEAL_ATTEMPTS
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.uac",
+                &format!(
+                    "UAC service running without live pipe/tcp endpoint after 1.5s probe (sid={cur_sid:?}, state={cur_sid_state:?}); syncing executable & restarting {WINDOWS_SERVICE_NAME} (attempt={attempt}/{UAC_PIPE_HEAL_MAX_ATTEMPTS})"
+                ),
+            );
+            match apply_windows_service_install_elevated_opt(user_data_dir.as_deref()) {
+                Ok(()) => {
+                    // Wait up to 2.0s (8 × 250ms) for the restarted service supervisor loop to
+                    // launch `--uac-helper` and bind the session pipe before poking active-session
+                    // warm-up, avoiding burning the 2s poke debounce before the pipe exists.
+                    let mut post_pipe = false;
+                    let mut post_tcp = false;
+                    let mut notified_helper = false;
+                    for tick in 0..8 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let sid_now = current_process_session_id_win32();
+                        let ctl_ready = sid_now.is_some_and(is_uac_control_pipe_available_fast);
+                        let (p, t) = is_uac_pipe_or_tcp_endpoint_ready(sid_now);
+                        if !notified_helper && (ctl_ready || p || t || tick == 4) {
+                            notify_uac_helper_active_session_if_needed(true);
+                            notified_helper = true;
+                        }
+                        post_pipe = p;
+                        post_tcp = t;
+                        if p || t {
+                            break;
+                        }
+                    }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "host.uac",
+                        &format!(
+                            "UAC service pipe self-heal completed: attempt={attempt} uac_pipe_avail={post_pipe} uac_tcp_endpoint={post_tcp} notified_helper={notified_helper}"
+                        ),
+                    );
+                }
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.uac",
+                        &format!("UAC service pipe self-heal failed (attempt={attempt}): {e}"),
+                    );
+                }
+            }
+        });
+    if spawn_res.is_err() {
+        UAC_PIPE_HEAL_IN_PROGRESS.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -606,14 +821,11 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         }
         let running = st.service_running || start_and_wait_windows_service_running(3_500);
         if running {
+            let sid = current_process_session_id_win32();
+            let (pipe_avail, tcp_avail) = is_uac_pipe_or_tcp_endpoint_ready(sid);
             static LOGGED_BOOT_UAC_OK: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_BOOT_UAC_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let sid = current_process_session_id_win32();
-                let pipe_avail = sid.is_some_and(|s| {
-                    is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
-                });
-                let tcp_avail = load_uac_bridge_endpoint().is_some();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "host.uac",
@@ -621,6 +833,9 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
                         "UAC service ready at boot: is_elevated=true service_installed=true service_running=true sid={sid:?} uac_pipe_avail={pipe_avail} uac_tcp_endpoint={tcp_avail}"
                     ),
                 );
+            }
+            if !pipe_avail && !tcp_avail && sid.is_some() {
+                schedule_uac_service_pipe_self_heal_async(user_data_dir.map(Path::to_path_buf));
             }
             return;
         }
@@ -796,14 +1011,31 @@ fn run_elevated_self_command(exe: &str, params: &str) -> bool {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(crate) const WIN_WTS_CONNECT_STATE_ACTIVE: i32 = 0;
-#[cfg(any(target_os = "windows", test))]
-pub(crate) const WIN_WTS_CONNECT_STATE_CONNECTED: i32 = 1;
-#[cfg(any(target_os = "windows", test))]
-pub(crate) const WIN_WTS_CONNECT_STATE_SHADOW: i32 = 3;
-#[cfg(any(target_os = "windows", test))]
-pub(crate) const WIN_WTS_CONNECT_STATE_DISCONNECTED: i32 = 4;
+pub const WIN_WTS_CONNECT_STATE_ACTIVE: i32 = 0;
+pub const WIN_WTS_CONNECT_STATE_CONNECTED: i32 = 1;
+pub const WIN_WTS_CONNECT_STATE_SHADOW: i32 = 3;
+pub const WIN_WTS_CONNECT_STATE_DISCONNECTED: i32 = 4;
+
+/// Resolves which interactive user session should host the SYSTEM `--uac-helper` supervisor.
+///
+/// Priority:
+/// 1. Logged-in physical console session (`console_sid` when `console_active == true`).
+/// 2. Active logged-in RDP session (`active_rdp_sid`, non-zero / valid session id).
+/// 3. `None` when no active logged-in graphical session exists.
+pub fn resolve_uac_helper_target_session(
+    console_sid: Option<u32>,
+    console_active: bool,
+    active_rdp_sid: Option<u32>,
+) -> Option<u32> {
+    if let Some(csid) = console_sid
+        && csid != 0
+        && csid != 0xFFFF_FFFF
+        && console_active
+    {
+        return Some(csid);
+    }
+    active_rdp_sid.filter(|&sid| sid != 0 && sid != 0xFFFF_FFFF)
+}
 
 #[cfg(target_os = "windows")]
 fn query_session_connect_state_win32(session_id: u32) -> Option<i32> {
@@ -1386,6 +1618,7 @@ unsafe extern "system" {
         pp_process_info: *mut *mut WinWtsProcessInfoW,
         p_count: *mut u32,
     ) -> i32;
+    fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut std::ffi::c_void) -> i32;
     fn WTSFreeMemory(p_memory: *mut std::ffi::c_void);
 }
 
@@ -1984,33 +2217,37 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                 }
             }
 
-            let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
-            let mut user_logged_in = false;
-            if console_sid != 0 && console_sid != 0xFFFF_FFFF {
-                user_logged_in = is_console_session_user_logged_in(console_sid);
-                if !user_logged_in {
+            let console_sid_raw = unsafe { WTSGetActiveConsoleSessionId() };
+            let console_sid = (console_sid_raw != 0 && console_sid_raw != 0xFFFF_FFFF)
+                .then_some(console_sid_raw);
+            let console_active = console_sid.is_some_and(is_console_session_user_logged_in);
+            let active_rdp_sid = if console_active {
+                None
+            } else {
+                find_active_logged_in_rdp_session_id()
+            };
+            let target_uac_sid =
+                resolve_uac_helper_target_session(console_sid, console_active, active_rdp_sid);
+            let user_logged_in = console_active || target_uac_sid.is_some();
+
+            if let Some(csid) = console_sid {
+                if !console_active {
                     logged_in_since = None;
-                    if let Some((h, _, _)) = uac_helper_proc.take() {
-                        unsafe {
-                            let _ = TerminateProcess(h, 0);
-                            let _ = CloseHandle(h);
-                        }
-                        let _ = fs::remove_file(&uac_ep_path);
-                    }
-                    let mut excluded_pids = Vec::with_capacity(4);
+                    let mut excluded_pids = Vec::with_capacity(5);
                     excluded_pids.push(std::process::id());
                     if let Some((_, _, wpid)) = worker_proc {
                         excluded_pids.push(wpid);
+                    }
+                    if let Some((_, _, upid)) = uac_helper_proc {
+                        excluded_pids.push(upid);
                     }
                     let active_uac_wpid =
                         ACTIVE_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Acquire);
                     if active_uac_wpid != 0 {
                         excluded_pids.push(active_uac_wpid);
                     }
-                    let suppress_loginwindow = should_suppress_loginwindow_agent_for_user_session(
-                        console_sid,
-                        &excluded_pids,
-                    );
+                    let suppress_loginwindow = active_rdp_sid.is_some()
+                        || should_suppress_loginwindow_agent_for_user_session(csid, &excluded_pids);
                     if suppress_loginwindow {
                         worker_fast_exit_streak = 0;
                         worker_next_spawn_at = None;
@@ -2018,17 +2255,17 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                             worker_spawned_at = None;
                             let _ = fs::write(&yield_flag, b"user_session_present");
                             let is_os_shutdown = fs::read_to_string(&yield_flag)
-                .ok()
-                .is_some_and(|s| s.trim() == "service_shutdown");
-            #[cfg(feature = "role-agent")]
-            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
-                crate::agent_host::notify_active_host_power_evict(
-                    "host_power_shutdown",
-                    "被控端正在关机，远程连接已自动断开",
-                );
-            }
-            let _ = is_os_shutdown;
-            sync_cloud_session_back_to_user_dir(sys_dir);
+                                .ok()
+                                .is_some_and(|s| s.trim() == "service_shutdown");
+                            #[cfg(feature = "role-agent")]
+                            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
+                                crate::agent_host::notify_active_host_power_evict(
+                                    "host_power_shutdown",
+                                    "被控端正在关机，远程连接已自动断开",
+                                );
+                            }
+                            let _ = is_os_shutdown;
+                            sync_cloud_session_back_to_user_dir(sys_dir);
                             unsafe {
                                 if WaitForSingleObject(h, 2500) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
@@ -2038,8 +2275,7 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                             let _ = fs::remove_file(&listening_flag);
                         }
                     } else {
-                        let wrong_session =
-                            worker_proc.is_some_and(|(_, sid, _)| sid != console_sid);
+                        let wrong_session = worker_proc.is_some_and(|(_, sid, _)| sid != csid);
                         if wrong_session
                             && let Some((h, _, _)) = worker_proc.take()
                         {
@@ -2063,7 +2299,7 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                             for desktop_name in desktop_order {
                                 if let Some((child_h, child_pid)) =
                                     spawn_console_system_worker_on_desktop(
-                                        console_sid,
+                                        csid,
                                         desktop_name,
                                         "--autostart --loginwindow-agent",
                                     )
@@ -2071,10 +2307,10 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                                     append_service_supervisor_log(
                                         sys_dir,
                                         &format!(
-                                            "spawned loginwindow-agent pid={child_pid} session={console_sid} desktop=winsta0\\{desktop_name}"
+                                            "spawned loginwindow-agent pid={child_pid} session={csid} desktop=winsta0\\{desktop_name}"
                                         ),
                                     );
-                                    worker_proc = Some((child_h, console_sid, child_pid));
+                                    worker_proc = Some((child_h, csid, child_pid));
                                     worker_spawned_at = Some(std::time::Instant::now());
                                     worker_next_spawn_at = None;
                                     break;
@@ -2093,7 +2329,7 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                                 append_service_supervisor_log(
                                     sys_dir,
                                     &format!(
-                                        "all loginwindow-agent spawn attempts failed for session={console_sid}; streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
+                                        "all loginwindow-agent spawn attempts failed for session={csid}; streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
                                     ),
                                 );
                             }
@@ -2108,11 +2344,15 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                         // signals `user_session_yield.flag`. Only force-retire after 60s wall-clock
                         // IF a user-session host process actually exists — never kill pre-login
                         // into permanent offline when autostart is disabled or delayed.
-                        let login_elapsed = *logged_in_since.get_or_insert_with(std::time::Instant::now);
-                        let mut excluded_pids = Vec::with_capacity(4);
+                        let login_elapsed =
+                            *logged_in_since.get_or_insert_with(std::time::Instant::now);
+                        let mut excluded_pids = Vec::with_capacity(5);
                         excluded_pids.push(std::process::id());
                         if let Some((_, _, wpid)) = worker_proc {
                             excluded_pids.push(wpid);
+                        }
+                        if let Some((_, _, upid)) = uac_helper_proc {
+                            excluded_pids.push(upid);
                         }
                         let active_uac_wpid =
                             ACTIVE_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Acquire);
@@ -2122,23 +2362,23 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                         let should_yield = yield_flag.exists()
                             || (login_elapsed.elapsed() >= std::time::Duration::from_secs(60)
                                 && should_suppress_loginwindow_agent_for_user_session(
-                                    console_sid,
+                                    csid,
                                     &excluded_pids,
                                 ));
                         if should_yield {
                             let _ = fs::write(&yield_flag, b"user_logged_in");
                             let is_os_shutdown = fs::read_to_string(&yield_flag)
-                .ok()
-                .is_some_and(|s| s.trim() == "service_shutdown");
-            #[cfg(feature = "role-agent")]
-            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
-                crate::agent_host::notify_active_host_power_evict(
-                    "host_power_shutdown",
-                    "被控端正在关机，远程连接已自动断开",
-                );
-            }
-            let _ = is_os_shutdown;
-            sync_cloud_session_back_to_user_dir(sys_dir);
+                                .ok()
+                                .is_some_and(|s| s.trim() == "service_shutdown");
+                            #[cfg(feature = "role-agent")]
+                            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
+                                crate::agent_host::notify_active_host_power_evict(
+                                    "host_power_shutdown",
+                                    "被控端正在关机，远程连接已自动断开",
+                                );
+                            }
+                            let _ = is_os_shutdown;
+                            sync_cloud_session_back_to_user_dir(sys_dir);
                             if let Some((h, _, _)) = worker_proc.take() {
                                 worker_spawned_at = None;
                                 unsafe {
@@ -2153,14 +2393,25 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                             logged_in_since = None;
                         }
                     }
-                    // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active
-                    // console session so the user's KuKu Remote host can view and click Windows UAC
-                    // Secure Desktop (`WinSta0\Winlogon`) prompts without disconnecting or freezing!
+                }
+            }
+
+            // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active
+            // logged-in physical console session OR active logged-in RDP session so the user's
+            // KuKu Remote host can bypass UIPI and view/click Windows UAC prompts seamlessly!
+            match target_uac_sid {
+                Some(target_sid) => {
                     let wrong_uac_sid =
-                        uac_helper_proc.is_some_and(|(_, sid, _)| sid != console_sid);
+                        uac_helper_proc.is_some_and(|(_, sid, _)| sid != target_sid);
                     if wrong_uac_sid
-                        && let Some((h, _, _)) = uac_helper_proc.take()
+                        && let Some((h, prev_sid, prev_pid)) = uac_helper_proc.take()
                     {
+                        append_service_supervisor_log(
+                            sys_dir,
+                            &format!(
+                                "switching uac-helper from session={prev_sid} (pid={prev_pid}) to session={target_sid}"
+                            ),
+                        );
                         unsafe {
                             let _ = TerminateProcess(h, 0);
                             let _ = CloseHandle(h);
@@ -2169,9 +2420,30 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
                     }
                     if uac_helper_proc.is_none()
                         && let Some((child_h, child_pid)) =
-                            spawn_console_system_worker_on_default(console_sid, "--uac-helper")
+                            spawn_console_system_worker_on_default(target_sid, "--uac-helper")
                     {
-                        uac_helper_proc = Some((child_h, console_sid, child_pid));
+                        append_service_supervisor_log(
+                            sys_dir,
+                            &format!(
+                                "spawned uac-helper pid={child_pid} session={target_sid} (console_sid={console_sid:?}, console_active={console_active}, active_rdp_sid={active_rdp_sid:?})"
+                            ),
+                        );
+                        uac_helper_proc = Some((child_h, target_sid, child_pid));
+                    }
+                }
+                None => {
+                    if let Some((h, prev_sid, prev_pid)) = uac_helper_proc.take() {
+                        append_service_supervisor_log(
+                            sys_dir,
+                            &format!(
+                                "stopping uac-helper pid={prev_pid} session={prev_sid}: no active logged-in console or RDP session"
+                            ),
+                        );
+                        unsafe {
+                            let _ = TerminateProcess(h, 0);
+                            let _ = CloseHandle(h);
+                        }
+                        let _ = fs::remove_file(&uac_ep_path);
                     }
                 }
             }
@@ -2480,8 +2752,7 @@ pub(crate) fn validate_signed_core_ota_for_service(
     Ok(clean_ver.to_owned())
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn should_fallback_to_uac_after_service_core_ota_error(err: &str) -> bool {
+pub fn should_fallback_to_uac_after_service_core_ota_error(err: &str) -> bool {
     err.starts_with("service_ctl_pipe_unavailable")
         || err.starts_with("unsupported_op_")
         || err.starts_with("service_exe_not_protected")
@@ -2901,8 +3172,7 @@ pub(crate) fn decode_service_ctl_request(buf: &[u8; 5]) -> Result<u8, &'static s
     Ok(buf[4])
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn encode_service_ctl_response(ok: bool, detail: &str) -> Vec<u8> {
+pub fn encode_service_ctl_response(ok: bool, detail: &str) -> Vec<u8> {
     let raw = detail.as_bytes();
     let capped_len = raw.len().min(1024);
     let mut out = Vec::with_capacity(3 + capped_len);
@@ -2912,8 +3182,7 @@ pub(crate) fn encode_service_ctl_response(ok: bool, detail: &str) -> Vec<u8> {
     out
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn decode_service_ctl_response(hdr: &[u8; 3], body: &[u8]) -> Result<(), String> {
+pub fn decode_service_ctl_response(hdr: &[u8; 3], body: &[u8]) -> Result<(), String> {
     let msg = String::from_utf8_lossy(body).into_owned();
     if hdr[0] != 0 {
         Ok(())
@@ -3371,10 +3640,7 @@ fn verify_service_ctl_pipe_client_win32(
 }
 
 #[cfg(target_os = "windows")]
-fn should_suppress_loginwindow_agent_for_user_session(
-    console_sid: u32,
-    excluded_pids: &[u32],
-) -> bool {
+fn enumerate_wts_sessions_win32() -> Vec<(u32, i32)> {
     #[repr(C)]
     struct WinWtsSessionInfoW {
         session_id: u32,
@@ -3408,7 +3674,7 @@ fn should_suppress_loginwindow_agent_for_user_session(
         }
     });
     let Some(enum_sessions) = enum_sessions_fn else {
-        return false;
+        return Vec::new();
     };
 
     let mut sessions: Vec<(u32, i32)> = Vec::new();
@@ -3423,6 +3689,55 @@ fn should_suppress_loginwindow_agent_for_user_session(
             WTSFreeMemory(p_sess.cast());
         }
     }
+    sessions
+}
+
+#[cfg(target_os = "windows")]
+fn is_session_user_token_present_win32(session_id: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+
+    if session_id == 0 || session_id == 0xFFFF_FFFF {
+        return false;
+    }
+    let mut user_tok: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe { WTSQueryUserToken(session_id, &mut user_tok) != 0 };
+    if ok && !user_tok.is_null() {
+        unsafe {
+            let _ = CloseHandle(HANDLE(user_tok));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_active_logged_in_rdp_session_id() -> Option<u32> {
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+
+    let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+    let sessions = enumerate_wts_sessions_win32();
+    sessions.into_iter().find_map(|(sid, state)| {
+        if sid != 0
+            && sid != 0xFFFF_FFFF
+            && sid != console_sid
+            && state == WIN_WTS_CONNECT_STATE_ACTIVE
+            && is_console_session_user_logged_in(sid)
+            && is_session_user_token_present_win32(sid)
+        {
+            Some(sid)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn should_suppress_loginwindow_agent_for_user_session(
+    console_sid: u32,
+    excluded_pids: &[u32],
+) -> bool {
+    let sessions = enumerate_wts_sessions_win32();
     if sessions.is_empty() {
         return false;
     }
@@ -3589,6 +3904,48 @@ static SERVICE_CTL_PIPE_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
+fn write_service_ctl_rejection_and_close(
+    pipe_h: *mut std::ffi::c_void,
+    reason: &'static str,
+    active_rejects: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+
+    // Bound concurrent rejection-reply threads so a stalled peer that never reads can never
+    // block the accept loop or starve authorized service control requests.
+    if active_rejects.load(Ordering::Relaxed) >= 4 {
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe_h);
+            let _ = CloseHandle(HANDLE(pipe_h));
+        }
+        return;
+    }
+
+    let resp = encode_service_ctl_response(false, reason);
+    active_rejects.fetch_add(1, Ordering::SeqCst);
+    let rej_cnt = std::sync::Arc::clone(active_rejects);
+    let mut stream = unsafe { ServerNamedPipeStream::from_raw(pipe_h) };
+    let spawn_res = std::thread::Builder::new()
+        .name("kuku-svc-ctl-rej".into())
+        .spawn(move || {
+            struct RejectGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for RejectGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = RejectGuard(rej_cnt);
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+        });
+    if spawn_res.is_err() {
+        active_rejects.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn spawn_service_control_pipe_server() {
     use std::io::{Read, Write};
     use std::sync::{
@@ -3606,6 +3963,7 @@ fn spawn_service_control_pipe_server() {
 
     const ERROR_PIPE_CONNECTED: u32 = 535;
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_rejects = Arc::new(AtomicUsize::new(0));
     let _ = std::thread::Builder::new()
         .name("kuku-svc-ctl-pipe".into())
         .spawn(move || {
@@ -3614,7 +3972,7 @@ fn spawn_service_control_pipe_server() {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     continue;
                 }
-                let Some(pipe_h) = create_uac_named_pipe_instance(SERVICE_CTL_PIPE_NAME, 8) else {
+                let Some(pipe_h) = create_uac_named_pipe_instance(SERVICE_CTL_PIPE_NAME, 12) else {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     continue;
                 };
@@ -3634,10 +3992,7 @@ fn spawn_service_control_pipe_server() {
                             "win.service",
                             &format!("Rejected service control pipe caller: {reason}"),
                         );
-                        unsafe {
-                            let _ = DisconnectNamedPipe(pipe_h);
-                            let _ = CloseHandle(HANDLE(pipe_h));
-                        }
+                        write_service_ctl_rejection_and_close(pipe_h, reason, &active_rejects);
                         continue;
                     }
                 };
@@ -6466,5 +6821,151 @@ mod tests {
         assert!(dst.join("host_security.json").is_file());
         assert!(!dst.join("plugins").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn service_ctl_unauthorized_rejection_frame_triggers_uac_fallback() {
+        let pkt = encode_service_ctl_response(false, "service_ctl_caller_unauthorized");
+        assert!(pkt.len() >= 3);
+        let hdr = [pkt[0], pkt[1], pkt[2]];
+        let body_len = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+        assert_eq!(body_len, pkt.len() - 3);
+        let decoded_err =
+            decode_service_ctl_response(&hdr, &pkt[3..]).expect_err("rejection must decode as Err");
+        assert_eq!(decoded_err, "service_ctl_caller_unauthorized");
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            &decoded_err
+        ));
+    }
+
+    #[test]
+    fn resolve_uac_helper_target_session_covers_console_and_rdp_combinations() {
+        // 1. Physical console active only -> console session
+        assert_eq!(resolve_uac_helper_target_session(Some(1), true, None), Some(1));
+
+        // 2. Physical console not logged in + RDP active -> RDP session
+        assert_eq!(
+            resolve_uac_helper_target_session(Some(2), false, Some(1)),
+            Some(1)
+        );
+        assert_eq!(resolve_uac_helper_target_session(None, false, Some(3)), Some(3));
+
+        // 3. Both physical console and RDP active -> physical console takes priority
+        assert_eq!(
+            resolve_uac_helper_target_session(Some(2), true, Some(1)),
+            Some(2)
+        );
+
+        // 4. Neither active -> None (clean up --uac-helper)
+        assert_eq!(resolve_uac_helper_target_session(Some(2), false, None), None);
+        assert_eq!(resolve_uac_helper_target_session(None, false, None), None);
+
+        // Invalid session IDs (0 / 0xFFFF_FFFF) are never selected.
+        assert_eq!(
+            resolve_uac_helper_target_session(Some(0), true, Some(2)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_uac_helper_target_session(Some(0xFFFF_FFFF), true, Some(0)),
+            None
+        );
+    }
+
+    #[test]
+    fn uac_pipe_self_heal_decision_enforces_elevation_session_state_cooldown_and_attempt_cap() {
+        let active = Some(WIN_WTS_CONNECT_STATE_ACTIVE);
+
+        // Ready whenever either named pipe or loopback TCP endpoint is live.
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, true, active, true, false, 10_000, 0, 0),
+            UacPipeHealDecision::Ready
+        );
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                Some(WIN_WTS_CONNECT_STATE_DISCONNECTED),
+                false,
+                true,
+                10_000,
+                0,
+                0
+            ),
+            UacPipeHealDecision::Ready
+        );
+
+        // Non-elevated or missing session must never attempt service restart.
+        assert_eq!(
+            decide_uac_pipe_self_heal(false, true, active, false, false, 10_000, 0, 0),
+            UacPipeHealDecision::SkipNotElevatedOrNoSession
+        );
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, false, active, false, false, 10_000, 0, 0),
+            UacPipeHealDecision::SkipNotElevatedOrNoSession
+        );
+
+        // Disconnected, non-active, or unknown WTS session state must skip restart.
+        for inactive_state in [
+            Some(WIN_WTS_CONNECT_STATE_DISCONNECTED),
+            Some(WIN_WTS_CONNECT_STATE_CONNECTED),
+            Some(WIN_WTS_CONNECT_STATE_SHADOW),
+            None,
+        ] {
+            assert_eq!(
+                decide_uac_pipe_self_heal(true, true, inactive_state, false, false, 10_000, 0, 0),
+                UacPipeHealDecision::SkipSessionNotActive
+            );
+        }
+
+        // First heal allowed when elevated, active session, and both pipe & TCP endpoint are absent.
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, true, active, false, false, 10_000, 0, 0),
+            UacPipeHealDecision::HealRequired
+        );
+
+        // Debounce cooldown blocks rapid retries within 120s.
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                active,
+                false,
+                false,
+                10_000 + UAC_PIPE_HEAL_COOLDOWN_MS - 1,
+                10_000,
+                1
+            ),
+            UacPipeHealDecision::SkipCooldownOrExhausted
+        );
+
+        // After cooldown expires, second attempt is allowed.
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                active,
+                false,
+                false,
+                10_000 + UAC_PIPE_HEAL_COOLDOWN_MS,
+                10_000,
+                1
+            ),
+            UacPipeHealDecision::HealRequired
+        );
+
+        // Hard cap prevents infinite restart loops even after cooldown.
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                active,
+                false,
+                false,
+                10_000 + UAC_PIPE_HEAL_COOLDOWN_MS * 10,
+                10_000,
+                UAC_PIPE_HEAL_MAX_ATTEMPTS
+            ),
+            UacPipeHealDecision::SkipCooldownOrExhausted
+        );
     }
 }

@@ -359,6 +359,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED")) {
     return t("stage.errVirtualDisplayAutoInstallFailed");
   }
+  if (raw.includes("VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED")) {
+    return t("stage.errVirtualDisplayWin10AdapterInitFailed");
+  }
   if (
     raw.includes("VIRTUAL_DISPLAY_IDD_MISSING") ||
     raw.includes("VIRTUAL_DISPLAY_DRIVER_MISSING")

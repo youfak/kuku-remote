@@ -212,6 +212,75 @@ impl<T> FrameScheduler<T> {
         }
     }
 
+    /// Enqueues a `P1` interactive input frame, optionally coalescing `item` in-place into the
+    /// tail of `q_p1` when `try_merge_tail(penultimate, tail, &item)` returns `true`.
+    ///
+    /// Passing `penultimate` lets pointer-mouse coalescers preserve exact button-press /
+    /// button-release transition coordinates (only coalescing when `penultimate` and `tail`
+    /// already share the same mode & button mask), while keeping `q_p1` bounded during dense
+    /// 250–1000Hz drag/scroll bursts.
+    pub fn push_p1_coalescing<F>(&mut self, approx_bytes: usize, item: T, mut try_merge_tail: F)
+    where
+        F: FnMut(Option<&T>, &mut T, &T) -> bool,
+    {
+        let cost = approx_bytes.max(1);
+        let q_len = self.q_p1.len();
+        if q_len >= 1 {
+            let merged = if q_len >= 2 {
+                let (head_slice, tail_slice) = self.q_p1.as_mut_slices();
+                if tail_slice.len() >= 2 {
+                    let tlen = tail_slice.len();
+                    let (left, right) = tail_slice.split_at_mut(tlen - 1);
+                    try_merge_tail(Some(&left[tlen - 2].item), &mut right[0].item, &item)
+                } else if tail_slice.len() == 1 {
+                    let penult = head_slice.last().map(|f| &f.item);
+                    try_merge_tail(penult, &mut tail_slice[0].item, &item)
+                } else {
+                    let hlen = head_slice.len();
+                    let (left, right) = head_slice.split_at_mut(hlen - 1);
+                    try_merge_tail(Some(&left[hlen - 2].item), &mut right[0].item, &item)
+                }
+            } else if let Some(back) = self.q_p1.back_mut() {
+                try_merge_tail(None, &mut back.item, &item)
+            } else {
+                false
+            };
+            if merged {
+                if let Some(back) = self.q_p1.back_mut() {
+                    self.queued_bytes = self
+                        .queued_bytes
+                        .saturating_sub(back.approx_bytes)
+                        .saturating_add(cost);
+                    back.approx_bytes = cost;
+                }
+                return;
+            }
+        }
+        self.push(FramePriorityClass::P1InteractiveInput, cost, item);
+    }
+
+    /// Repeatedly inspects the front of `q_p1` and coalesces consecutive compatible `P1` frames
+    /// into `head` using `try_merge(head, next)`. Stops as soon as `q_p1` is empty or `try_merge`
+    /// returns `false`, preserving exact ordering of clicks, releases, keyboard events, and all
+    /// non-coalescible frames.
+    pub fn coalesce_p1_front_into<F>(&mut self, head: &mut T, mut try_merge: F) -> usize
+    where
+        F: FnMut(&mut T, &T) -> bool,
+    {
+        let mut merged = 0usize;
+        while let Some(front) = self.q_p1.front() {
+            if try_merge(head, &front.item) {
+                if let Some(popped) = self.q_p1.pop_front() {
+                    self.queued_bytes = self.queued_bytes.saturating_sub(popped.approx_bytes);
+                    merged += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        merged
+    }
+
     /// Stores or replaces the single-slot preemptible `P3` `KuKu-GFX` tile batch whenever `epoch`
     /// is newer than or equal to any unsent batch, preventing stale tile accumulation on slow links.
     pub fn set_preemptible_p3_tile(&mut self, epoch: u64, approx_bytes: usize, item: T) -> bool {
@@ -428,5 +497,97 @@ mod tests {
             classify_binary_frame(&wire),
             FramePriorityClass::P0Critical
         );
+    }
+
+    #[test]
+    fn p1_coalescing_preserves_button_transitions_keyboard_order_and_wheel_sum() {
+        let mk_mouse = |rel: u8, buttons: u8, x: i32, y: i32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(11);
+            b.push(OP_INPUT_POINTER_MOUSE);
+            b.push(rel);
+            b.push(buttons);
+            b.extend_from_slice(&x.to_le_bytes());
+            b.extend_from_slice(&y.to_le_bytes());
+            b
+        };
+        let mk_wheel = |line_units: u8, dx: f32, dy: f32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(11);
+            b.push(OP_INPUT_WHEEL_SCROLL);
+            b.push(line_units);
+            b.extend_from_slice(&dx.to_le_bytes());
+            b.extend_from_slice(&dy.to_le_bytes());
+            b.push(0);
+            b
+        };
+        let key_down = vec![OP_INPUT_HID_KEY, 0x04, 1];
+
+        let mut sched: FrameScheduler<Vec<u8>> = FrameScheduler::new();
+        let push_p1 = |s: &mut FrameScheduler<Vec<u8>>, pkt: Vec<u8>| {
+            let len = pkt.len();
+            s.push_p1_coalescing(len, pkt, |penult, tail, next| {
+                if tail.len() == 11
+                    && tail[0] == OP_INPUT_POINTER_MOUSE
+                    && penult.is_some_and(|p| {
+                        p.len() == 11
+                            && p[0] == OP_INPUT_POINTER_MOUSE
+                            && p[1] == tail[1]
+                            && p[2] == tail[2]
+                    })
+                {
+                    return crate::client::try_coalesce_pointer_mouse(tail, next);
+                }
+                if tail.first().copied() == Some(OP_INPUT_WHEEL_SCROLL) {
+                    return crate::client::try_coalesce_wheel_scroll(tail, next);
+                }
+                false
+            });
+        };
+
+        // Drag start (100,100) + 4 drag moves + keyboard press + 2 more drag moves + release.
+        push_p1(&mut sched, mk_mouse(0, 0, 50, 50));
+        push_p1(&mut sched, mk_mouse(0, 1, 100, 100)); // button down!
+        push_p1(&mut sched, mk_mouse(0, 1, 110, 100));
+        push_p1(&mut sched, mk_mouse(0, 1, 120, 100));
+        push_p1(&mut sched, mk_mouse(0, 1, 130, 100));
+        push_p1(&mut sched, mk_mouse(0, 1, 140, 100));
+        push_p1(&mut sched, key_down.clone());
+        push_p1(&mut sched, mk_mouse(0, 1, 150, 100));
+        push_p1(&mut sched, mk_mouse(0, 1, 160, 100));
+        push_p1(&mut sched, mk_mouse(0, 0, 160, 100)); // button up!
+        push_p1(&mut sched, mk_wheel(0, 0.0, -30.0));
+        push_p1(&mut sched, mk_wheel(0, 0.0, -45.0));
+        push_p1(&mut sched, mk_wheel(0, 0.0, -25.0));
+
+        let mut sent = Vec::new();
+        let mut last_state: Option<(u8, u8)> = None;
+        while let Some((_, mut pkt)) = sched.pop_next() {
+            if pkt.len() == 11 && pkt[0] == OP_INPUT_POINTER_MOUSE {
+                let st = (pkt[1], pkt[2]);
+                let coalescible = last_state == Some(st);
+                last_state = Some(st);
+                if coalescible {
+                    sched.coalesce_p1_front_into(&mut pkt, |head, next| {
+                        crate::client::try_coalesce_pointer_mouse(head, next)
+                    });
+                }
+            } else if pkt.first().copied() == Some(OP_INPUT_WHEEL_SCROLL) {
+                sched.coalesce_p1_front_into(&mut pkt, |head, next| {
+                    crate::client::try_coalesce_wheel_scroll(head, next)
+                });
+            }
+            sent.push(pkt);
+        }
+
+        assert_eq!(sched.queued_bytes(), 0);
+        // Exact sequence: hover(50,50), down(100,100), single coalesced drag(140,100),
+        // key_down, single coalesced drag(160,100), up(160,100), single coalesced wheel(-100.0).
+        assert_eq!(sent.len(), 7, "expected 7 frames, got {}", sent.len());
+        assert_eq!(sent[0], mk_mouse(0, 0, 50, 50));
+        assert_eq!(sent[1], mk_mouse(0, 1, 100, 100));
+        assert_eq!(sent[2], mk_mouse(0, 1, 140, 100));
+        assert_eq!(sent[3], key_down);
+        assert_eq!(sent[4], mk_mouse(0, 1, 160, 100));
+        assert_eq!(sent[5], mk_mouse(0, 0, 160, 100));
+        assert_eq!(sent[6], mk_wheel(0, 0.0, -100.0));
     }
 }

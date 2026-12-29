@@ -1,6 +1,6 @@
 import { ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { listenHostEvent, remoteApi } from "../api/remote";
 import type {
@@ -9,6 +9,10 @@ import type {
   PublicOAuthProviderBrief,
 } from "../types/remote";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
+
+export interface ControlCenterSsoSectionHandle {
+  startBrowserLogin: (providerHint?: string, authScope?: string) => void;
+}
 
 interface ControlCenterSsoSectionProps {
   t: (key: string, vars?: Record<string, string | number>) => string;
@@ -48,13 +52,14 @@ async function copyTextSafe(text: string): Promise<boolean> {
   return false;
 }
 
-export function ControlCenterSsoSection({
-  t,
-  cloudUrl,
-  showDivider = true,
-  onShowToast,
-  onSuccess,
-}: ControlCenterSsoSectionProps) {
+export const ControlCenterSsoSection = forwardRef<
+  ControlCenterSsoSectionHandle,
+  ControlCenterSsoSectionProps
+>(function ControlCenterSsoSection(
+  { t, cloudUrl, showDivider = true, onShowToast, onSuccess },
+  ref
+) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [providers, setProviders] = useState<PublicOAuthProviderBrief[]>([]);
   const [challenge, setChallenge] = useState<AppSsoChallengeView | null>(null);
   const [startingCode, setStartingCode] = useState<string | null>(null);
@@ -62,6 +67,8 @@ export function ControlCenterSsoSection({
 
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
   const pollInFlightRef = useRef(false);
   const completedTicketRef = useRef<string>("");
 
@@ -171,33 +178,48 @@ export function ControlCenterSsoSection({
     };
   }, [ticketId, ticketStatus]);
 
-  const handleStart = (providerHint?: string, authScope?: string) => {
-    const tag = authScope
-      ? `${authScope}:${providerHint || "__control__"}`
-      : providerHint || "__control__";
-    completedTicketRef.current = "";
-    setCopyConfirmOpen(false);
-    setStartingCode(tag);
-    void remoteApi
-      .startControlAppSsoLogin(providerHint ?? null, cloudUrl, authScope ?? null)
-      .then((res) => {
-        setChallenge(res);
-        if (res.oauth_providers && res.oauth_providers.length > 0 && !authScope) {
-          setProviders(res.oauth_providers);
-        }
-      })
-      .catch((err) => {
-        onShowToast(String(err));
-      })
-      .finally(() => {
-        setStartingCode(null);
-      });
-  };
+  const handleStart = useCallback(
+    (providerHint?: string, authScope?: string) => {
+      const tag = authScope
+        ? `${authScope}:${providerHint || "__control__"}`
+        : providerHint || "__control__";
+      completedTicketRef.current = "";
+      setCopyConfirmOpen(false);
+      setStartingCode(tag);
+      containerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      void remoteApi
+        .startControlAppSsoLogin(providerHint ?? null, cloudUrl, authScope ?? null)
+        .then((res) => {
+          setChallenge(res);
+          if (res.oauth_providers && res.oauth_providers.length > 0 && !authScope) {
+            setProviders(res.oauth_providers);
+          }
+        })
+        .catch((err) => {
+          onShowToastRef.current(String(err));
+        })
+        .finally(() => {
+          setStartingCode(null);
+        });
+    },
+    [cloudUrl]
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      startBrowserLogin: (providerHint?: string, authScope?: string) => {
+        handleStart(providerHint, authScope);
+      },
+    }),
+    [handleStart]
+  );
 
   if (challenge && challenge.status === "pending") {
     return (
       <>
         <div
+          ref={containerRef}
           style={{
             padding: "12px",
             borderRadius: 10,
@@ -362,7 +384,17 @@ export function ControlCenterSsoSection({
   }
 
   return (
-    <div className="ku-sso-options">
+    <div ref={containerRef} className="ku-sso-options">
+      <div
+        style={{
+          fontSize: 11.5,
+          fontWeight: 600,
+          color: "var(--text-secondary)",
+          lineHeight: 1.35,
+        }}
+      >
+        {t("desk.accountSSOTitle")}
+      </div>
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("desk.accountSSOTitle")}>
         <Button
           type="button"
@@ -373,7 +405,7 @@ export function ControlCenterSsoSection({
         >
           {startingCode === "__control__"
             ? t("app.ssoOpeningBrowser")
-            : <>{t("desk.accountConsole")}<ExternalLink aria-hidden="true" /></>}
+            : <>{t("app.ssoBrowserLoginBtn")}<ExternalLink aria-hidden="true" /></>}
         </Button>
 
         <Button
@@ -440,4 +472,4 @@ export function ControlCenterSsoSection({
       )}
     </div>
   );
-}
+});

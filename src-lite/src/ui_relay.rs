@@ -9,6 +9,22 @@ use kuku_remote_backend::ops;
 
 use crate::state::{Lang, LiteAppState, LiteMsg};
 
+#[cfg(feature = "cloud")]
+fn relay_pool_tag(node_id: &str, lang: Lang) -> (u8, &'static str) {
+    if let Some(meta) = kuku_remote::cached_official_relay_pool_meta(node_id) {
+        if meta.pool_tier.eq_ignore_ascii_case("premium") {
+            return (0, lang.pick("优质节点池", "Premium Pool"));
+        }
+        if meta.pool_kind.eq_ignore_ascii_case("community_contributed") {
+            if meta.pool_tier.eq_ignore_ascii_case("onboarding") {
+                return (3, lang.pick("新节点", "Onboarding"));
+            }
+            return (2, lang.pick("社区节点", "Community"));
+        }
+    }
+    (1, lang.pick("官方节点", "Official"))
+}
+
 fn format_rtt_suffix(rtts: &HashMap<String, Option<u32>>, id: &str, lang: Lang) -> String {
     match rtts.get(id) {
         Some(Some(ms)) => format!(" · {ms} ms"),
@@ -116,11 +132,18 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         )
                         .to_owned(),
                     )];
-                    for node in &state.official_relays {
+                    let mut sorted_relays = state.official_relays.clone();
+                    sorted_relays.sort_by(|a, b| {
+                        let oa = relay_pool_tag(&a.node_id, lang).0;
+                        let ob = relay_pool_tag(&b.node_id, lang).0;
+                        oa.cmp(&ob).then_with(|| a.display_name.cmp(&b.display_name))
+                    });
+                    for node in &sorted_relays {
+                        let (_, pool_lbl) = relay_pool_tag(&node.node_id, lang);
                         let suffix = format_rtt_suffix(&state.relay_rtts, &node.node_id, lang);
                         off_opts.push((
                             node.node_id.clone(),
-                            format!("{} ({}){suffix}", node.display_name, node.region),
+                            format!("[{pool_lbl}] {} ({}){suffix}", node.display_name, node.region),
                         ));
                     }
                     if !state.preferred_official_relay_id.is_empty()
@@ -932,8 +955,14 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     .text_sm()
                     .muted();
                 } else {
-                    let official_list = state.official_relays.clone();
+                    let mut official_list = state.official_relays.clone();
+                    official_list.sort_by(|a, b| {
+                        let oa = relay_pool_tag(&a.node_id, lang).0;
+                        let ob = relay_pool_tag(&b.node_id, lang).0;
+                        oa.cmp(&ob).then_with(|| a.display_name.cmp(&b.display_name))
+                    });
                     for node in official_list {
+                        let (pool_order, pool_lbl) = relay_pool_tag(&node.node_id, lang);
                         let is_selected = state.preferred_official_relay_id == node.node_id;
                         ui.row()
                             .w_fill()
@@ -944,6 +973,17 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .rounded_md()
                             .items_center()
                             .children(|ui| {
+                                match pool_order {
+                                    0 => {
+                                        ui.badge(pool_lbl).warning();
+                                    }
+                                    1 => {
+                                        ui.badge(pool_lbl).primary();
+                                    }
+                                    _ => {
+                                        ui.badge(pool_lbl);
+                                    }
+                                }
                                 ui.badge(&node.region);
                                 ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                                     ui.row().w_fill().min_w(0).gap(6).items_center().children(|ui| {

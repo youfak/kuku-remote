@@ -2074,11 +2074,412 @@ fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8],
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedXorgCmdline {
+    display: Option<String>,
+    auth_path: Option<String>,
+    vt: Option<u32>,
+    is_wrapper: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreloginXorgCandidate {
+    display: String,
+    auth_path: Option<String>,
+    auth_exists: bool,
+    vt: Option<u32>,
+    is_wrapper: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_active_vt_number(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || !trimmed[..3].eq_ignore_ascii_case("tty") {
+        return None;
+    }
+    let digits = &trimmed[3..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    (1..=63).contains(&n).then_some(n)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_display_arg(arg: &str) -> Option<String> {
+    let rest = arg.trim().strip_prefix(':')?;
+    let (num_part, screen_part) = match rest.split_once('.') {
+        Some((n, s)) => (n, Some(s)),
+        None => (rest, None),
+    };
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(scr) = screen_part
+        && (scr.is_empty() || !scr.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let n = num_part.parse::<u32>().ok()?;
+    (n <= 65_535).then(|| format!(":{n}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorg_vt_arg(arg: &str) -> Option<u32> {
+    let trimmed = arg.trim();
+    if trimmed.len() < 3 || !trimmed[..2].eq_ignore_ascii_case("vt") {
+        return None;
+    }
+    let digits = &trimmed[2..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    (1..=63).contains(&n).then_some(n)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_display_from_unix_socket_path(path: &str) -> Option<String> {
+    let normalized = path.trim().trim_start_matches('@');
+    let tail = normalized.strip_prefix("/tmp/.X11-unix/X")?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = tail.parse::<u32>().ok()?;
+    (n <= 65_535).then(|| format!(":{n}"))
+}
+
+/// Parses NUL-separated `/proc/<pid>/cmdline` bytes and matches standalone Xorg servers
+/// (`/Xorg`, `/Xorg.wrap`, `/X`), strictly excluding `Xwayland` / `-rootless` servers.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorg_cmdline_bytes(raw: &[u8]) -> Option<ParsedXorgCmdline> {
+    let args: Vec<&str> = raw
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .collect();
+    let exe = args.first()?.trim();
+    if exe.is_empty() || exe.to_ascii_lowercase().contains("xwayland") {
+        return None;
+    }
+    let basename = exe.rsplit('/').next().unwrap_or(exe);
+    let is_wrapper = match basename {
+        "Xorg" | "X" => false,
+        "Xorg.wrap" => true,
+        _ => return None,
+    };
+
+    let mut display: Option<String> = None;
+    let mut auth_path: Option<String> = None;
+    let mut vt: Option<u32> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if arg.eq_ignore_ascii_case("-rootless") || arg.to_ascii_lowercase().contains("xwayland") {
+            return None;
+        }
+        match arg {
+            "-auth" => {
+                if let Some(next) = args
+                    .get(i + 1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    auth_path = Some(next.to_owned());
+                }
+                i += 2;
+                continue;
+            }
+            "-displayfd" | "-seat" | "-config" | "-configdir" | "-logfile" | "-modulepath"
+            | "-fp" | "-verbose" | "-logverbose" | "-nolisten" | "-listen" | "-background"
+            | "-dpi" | "-layout" | "-screen" | "-depth" | "-fbbpp" | "-listenfd" | "-initfd" => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if display.is_none()
+            && let Some(parsed_disp) = parse_x11_display_arg(arg)
+        {
+            display = Some(parsed_disp);
+        } else if vt.is_none()
+            && let Some(parsed_vt) = parse_xorg_vt_arg(arg)
+        {
+            vt = Some(parsed_vt);
+        }
+        i += 1;
+    }
+
+    if display.is_none()
+        && let Some(ref auth) = auth_path
+        && let Some(tail) = auth.rsplit('/').next()
+        && let Some(parsed_disp) = parse_x11_display_arg(tail)
+    {
+        display = Some(parsed_disp);
+    }
+
+    Some(ParsedXorgCmdline {
+        display,
+        auth_path,
+        vt,
+        is_wrapper,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_best_prelogin_xorg_candidate(
+    mut candidates: Vec<PreloginXorgCandidate>,
+    active_vt: Option<u32>,
+) -> Option<(String, Option<String>)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        let a_vt_match = active_vt.is_some() && a.vt == active_vt;
+        let b_vt_match = active_vt.is_some() && b.vt == active_vt;
+        let a_disp_num = a
+            .display
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let b_disp_num = b
+            .display
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        b_vt_match
+            .cmp(&a_vt_match)
+            .then_with(|| b.auth_exists.cmp(&a.auth_exists))
+            .then_with(|| (!b.is_wrapper).cmp(&(!a.is_wrapper)))
+            .then_with(|| b.vt.is_some().cmp(&a.vt.is_some()))
+            .then_with(|| a_disp_num.cmp(&b_disp_num))
+    });
+    let best = candidates.into_iter().next()?;
+    Some((best.display, best.auth_path))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_activate_prelogin_x11_fallback(
+    zero_crtc_streak: u32,
+    zero_crtc_elapsed_ms: u64,
+) -> bool {
+    zero_crtc_streak >= 2 || zero_crtc_elapsed_ms >= 1_000
+}
+
 #[cfg(target_os = "linux")]
-fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
-    let disp_env = non_empty_env("DISPLAY")?;
-    let c_disp = CString::new(disp_env).ok()?;
+pub(crate) fn read_active_linux_vt() -> Option<String> {
+    let raw = std::fs::read_to_string("/sys/class/tty/tty0/active").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_xorg_display_via_proc_or_tmp(pid: u32) -> Option<String> {
+    let mut socket_inodes: Vec<u64> = Vec::new();
+    if let Ok(fd_entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for entry in fd_entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                let s = target.to_string_lossy();
+                if let Some(inner) = s.strip_prefix("socket:[").and_then(|v| v.strip_suffix(']'))
+                    && let Ok(inode) = inner.parse::<u64>()
+                {
+                    socket_inodes.push(inode);
+                }
+            }
+        }
+    }
+    if !socket_inodes.is_empty()
+        && let Ok(unix_table) = std::fs::read_to_string("/proc/net/unix")
+    {
+        for line in unix_table.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let Some(inode_str) = cols.nth(6) else {
+                continue;
+            };
+            let Some(path) = cols.next() else {
+                continue;
+            };
+            if let Ok(inode) = inode_str.parse::<u64>()
+                && socket_inodes.contains(&inode)
+                && let Some(disp) = parse_x11_display_from_unix_socket_path(path)
+            {
+                return Some(disp);
+            }
+        }
+    }
+    let mut best_n: Option<u32> = None;
+    if let Ok(entries) = std::fs::read_dir("/tmp/.X11-unix") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(tail) = fname.strip_prefix('X')
+                && !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = tail.parse::<u32>()
+            {
+                best_n = Some(best_n.map_or(n, |cur| cur.min(n)));
+            }
+        }
+    }
+    best_n.map(|n| format!(":{n}"))
+}
+
+#[cfg(target_os = "linux")]
+fn find_fallback_prelogin_xauthority(display: &str) -> Option<String> {
+    // 1. GDM on systemd-logind: `/run/user/*/gdm/Xauthority`
+    if let Ok(entries) = std::fs::read_dir("/run/user") {
+        let mut uid_dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        uid_dirs.sort();
+        for dir in uid_dirs {
+            let cand = dir.join("gdm/Xauthority");
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    // 2. Debian/Ubuntu legacy GDM3: `/var/run/gdm3/auth-for-gdm-*/database`
+    for gdm_dir in ["/var/run/gdm3", "/run/gdm3"] {
+        if let Ok(entries) = std::fs::read_dir(gdm_dir) {
+            let mut dirs: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("auth-for-gdm-"))
+                .map(|e| e.path())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let cand = dir.join("database");
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    // 3. LightDM: `/var/run/lightdm/root/:0` (or matching `:N`)
+    for lightdm_cand in [
+        format!("/var/run/lightdm/root/{display}"),
+        "/var/run/lightdm/root/:0".to_owned(),
+    ] {
+        if std::path::Path::new(&lightdm_cand).is_file() {
+            return Some(lightdm_cand);
+        }
+    }
+    // 4. SDDM: `/var/run/sddm/*`
+    for sddm_dir in ["/var/run/sddm", "/run/sddm"] {
+        if let Ok(entries) = std::fs::read_dir(sddm_dir) {
+            let mut files: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            files.sort();
+            if let Some(first) = files.into_iter().next() {
+                return Some(first.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Scans `/proc/<pid>/cmdline` for a live standalone Xorg server (`Xorg`, `Xorg.wrap`, `X` —
+/// strictly excluding `Xwayland`) and returns `(DISPLAY, XAUTHORITY)` weighted by active VT.
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_prelogin_xorg_display_auth() -> Option<(String, Option<String>)> {
+    let active_vt = read_active_linux_vt().and_then(|raw| parse_active_vt_number(&raw));
+    let rd = std::fs::read_dir("/proc").ok()?;
+    let mut candidates: Vec<PreloginXorgCandidate> = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(raw_cmd) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let Some(parsed) = parse_xorg_cmdline_bytes(&raw_cmd) else {
+            continue;
+        };
+        let Some(display) = parsed
+            .display
+            .or_else(|| resolve_xorg_display_via_proc_or_tmp(pid))
+        else {
+            continue;
+        };
+        let auth_path = parsed
+            .auth_path
+            .filter(|p| std::path::Path::new(p).is_file())
+            .or_else(|| find_fallback_prelogin_xauthority(&display));
+        let auth_exists = auth_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).is_file());
+        candidates.push(PreloginXorgCandidate {
+            display,
+            auth_path,
+            auth_exists,
+            vt: parsed.vt,
+            is_wrapper: parsed.is_wrapper,
+        });
+    }
+    select_best_prelogin_xorg_candidate(candidates, active_vt)
+}
+
+#[cfg(target_os = "linux")]
+static X11_AUTH_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn open_x11_display_with_auth(
+    x11: &X11Lib,
+    display: &str,
+    xauthority: Option<&str>,
+) -> Option<*mut c_void> {
+    let trimmed_disp = display.trim();
+    if trimmed_disp.is_empty() {
+        return None;
+    }
+    let c_disp = CString::new(trimmed_disp).ok()?;
+    let clean_auth = xauthority.map(str::trim).filter(|s| !s.is_empty());
+    let _auth_guard = clean_auth.map(|_| {
+        X11_AUTH_ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    });
+    let prev_xauth = if let Some(auth_path) = clean_auth {
+        let prev = std::env::var_os("XAUTHORITY");
+        // SAFETY: Only invoked with `xauthority = Some(...)` inside the single-purpose
+        // `--linux-prelogin-service` daemon (no concurrent GUI X11 threads) and serialized by
+        // `X11_AUTH_ENV_LOCK`, restoring the prior value immediately after `XOpenDisplay`.
+        unsafe {
+            std::env::set_var("XAUTHORITY", auth_path);
+        }
+        Some(prev)
+    } else {
+        None
+    };
+
     let (dpy, had_err) = x11.with_error_trap(|| unsafe { (x11.open_display)(c_disp.as_ptr()) });
+
+    if let Some(prev) = prev_xauth {
+        // SAFETY: Matching restore under `X11_AUTH_ENV_LOCK` right after `XOpenDisplay`.
+        unsafe {
+            match prev {
+                Some(val) => std::env::set_var("XAUTHORITY", val),
+                None => std::env::remove_var("XAUTHORITY"),
+            }
+        }
+    }
+
     if dpy.is_null() || had_err {
         if !dpy.is_null() {
             unsafe {
@@ -2088,6 +2489,50 @@ fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
         None
     } else {
         Some(dpy)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
+    let disp_env = non_empty_env("DISPLAY")?;
+    open_x11_display_with_auth(x11, &disp_env, None)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_prelogin_xorg_root_monitor() -> Vec<DesktopMonitorInfo> {
+    let Some((display, auth_path)) = discover_prelogin_xorg_display_auth() else {
+        return Vec::new();
+    };
+    let Some(x11) = X11Lib::get() else {
+        return Vec::new();
+    };
+    let Some(dpy) = open_x11_display_with_auth(x11, &display, auth_path.as_deref()) else {
+        return Vec::new();
+    };
+    let (dims, _) = x11.with_error_trap(|| unsafe {
+        let scr = (x11.default_screen)(dpy);
+        let w = (x11.display_width)(dpy, scr);
+        let h = (x11.display_height)(dpy, scr);
+        let _ = (x11.close_display)(dpy);
+        (w, h)
+    });
+    if dims.0 >= 160 && dims.1 >= 120 {
+        vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: format!("Display 1 · Xorg {display} [Pre-Login] (Primary)"),
+            width: dims.0 as u32,
+            height: dims.1 as u32,
+            pixel_width: 0,
+            pixel_height: 0,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: fnv1a_str_id(&format!("Xorg-Prelogin-{display}")),
+        }]
+    } else {
+        Vec::new()
     }
 }
 
@@ -2583,6 +3028,13 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
         if !drm.is_empty() {
             record_last_known_drm_monitors(&drm);
             return drm;
+        }
+        // fb_85d21253: Under Ubuntu + NVIDIA GDM running Xorg (`nvidia_drv.so`), DRM/KMS may
+        // expose 0 active CRTCs while a standalone Xorg server renders the login screen. Query its
+        // real root dimensions before falling back to sysfs or the 1080p placeholder.
+        let xorg_prelogin = probe_prelogin_xorg_root_monitor();
+        if !xorg_prelogin.is_empty() {
+            return xorg_prelogin;
         }
         // S17 / GH #60 & #61: Under Linux pre-login systemd service with DPMS Off,
         // `list_drm_monitors()` returns empty; probe DRM sysfs BEFORE `!has_gui_session()`
@@ -3850,6 +4302,16 @@ impl X11CaptureSession {
     fn open() -> Option<Self> {
         let x11 = X11Lib::get()?;
         let dpy = open_x11_display(x11)?;
+        Self::from_open_display(x11, dpy)
+    }
+
+    fn open_with_display_auth(display: &str, xauthority: Option<&str>) -> Option<Self> {
+        let x11 = X11Lib::get()?;
+        let dpy = open_x11_display_with_auth(x11, display, xauthority)?;
+        Self::from_open_display(x11, dpy)
+    }
+
+    fn from_open_display(x11: &'static X11Lib, dpy: *mut c_void) -> Option<Self> {
         let (meta, had_err) = x11.with_error_trap(|| unsafe {
             let scr = (x11.default_screen)(dpy);
             let root = (x11.root_window)(dpy, scr);
@@ -4401,6 +4863,12 @@ fn linux_capture_worker_loop() {
     let mut last_prelogin_drm_warn_at: Option<Instant> = None;
     let mut last_lock_drm_fallback_warn_at: Option<Instant> = None;
     let mut cached_session_locked = false;
+    let mut prelogin_drm_zero_crtc_streak: u32 = 0;
+    let mut prelogin_drm_zero_crtc_since: Option<Instant> = None;
+    let mut prelogin_x11_target: Option<(String, Option<String>)> = None;
+    let mut prelogin_last_drm_reprobe_at: Option<Instant> = None;
+    let mut prelogin_last_x11_retry_at: Option<Instant> = None;
+    let mut prelogin_last_x11_warn_at: Option<Instant> = None;
     ensure_linux_lockscreen_watcher();
 
     loop {
@@ -4445,6 +4913,11 @@ fn linux_capture_worker_loop() {
                     x11_sess = None;
                     x11_multi_sessions.clear();
                     x11_multi_sessions.shrink_to_fit();
+                    prelogin_drm_zero_crtc_streak = 0;
+                    prelogin_drm_zero_crtc_since = None;
+                    prelogin_x11_target = None;
+                    prelogin_last_drm_reprobe_at = None;
+                    prelogin_last_x11_retry_at = None;
                     multi_bufs.clear();
                     multi_bufs.shrink_to_fit();
                     scratch_rgba.clear();
@@ -4517,48 +4990,258 @@ fn linux_capture_worker_loop() {
         };
 
         if prelogin_mode {
-            x11_sess = None;
             x11_multi_sessions.clear();
-            if let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
-                &mon,
-                max_short,
-                include_cursor,
-                &mut scratch_rgba,
-            ) {
-                captured_dims = Some(d);
-                already_scaled = true;
-                ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
-            } else if last_prelogin_drm_warn_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            // When pre-login Xorg fallback is active, periodically re-probe DRM/KMS (and verify
+            // the Xorg server target) so switching to a Wayland session or KMS recovery smoothly
+            // hands capture back to DRM and releases the X11 connection without leaks.
+            if x11_sess.is_some()
+                && prelogin_last_drm_reprobe_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
             {
-                last_prelogin_drm_warn_at = Some(Instant::now());
-                let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
-                let egl_in_cooldown = crate::linux::egl_detile::is_egl_detile_in_cooldown();
-                let last_err =
-                    crate::linux::drm_capture::last_drm_capture_error().unwrap_or_default();
-                tracing::warn!(
-                    monitor_id = %mon.id,
-                    cards_found = drm_status.cards_found,
-                    active_crtcs = drm_status.active_crtcs,
-                    cap_sys_admin_ok = drm_status.cap_sys_admin_ok,
-                    egl_detile_available = drm_status.egl_detile_available,
-                    egl_detile_cooldown = egl_in_cooldown,
-                    nvidia_detected = drm_status.nvidia_detected,
-                    nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
-                    last_err = %last_err,
-                    "[video.prelogin_drm] capture_drm_monitor_into returned None"
-                );
-                if drm_status.cards_found > 0
-                    && (drm_status.active_crtcs == 0 || last_err.contains("no_primary_plane_fb"))
-                {
-                    if drm_status.active_crtcs == 0 {
-                        crate::linux::drm_capture::log_drm_zero_crtc_diagnostics();
+                prelogin_last_drm_reprobe_at = Some(Instant::now());
+                let fresh_drm = crate::linux::drm_capture::enumerate_drm_monitor_descs_fresh();
+                if !fresh_drm.is_empty() {
+                    tracing::info!(
+                        active_crtcs = fresh_drm.len(),
+                        "[video.prelogin_x11] DRM active CRTCs recovered; switching back from Xorg fallback to DRM/KMS"
+                    );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.prelogin_x11",
+                        &format!(
+                            "DRM active CRTCs recovered (count={}); switching back to DRM/KMS",
+                            fresh_drm.len()
+                        ),
+                    );
+                    x11_sess = None;
+                    prelogin_x11_target = None;
+                    prelogin_drm_zero_crtc_streak = 0;
+                    prelogin_drm_zero_crtc_since = None;
+                    invalidate_monitor_cache();
+                } else {
+                    let cur_xorg = discover_prelogin_xorg_display_auth();
+                    if cur_xorg != prelogin_x11_target {
+                        tracing::info!(
+                            prev = ?prelogin_x11_target.as_ref().map(|(d, _)| d.as_str()),
+                            next = ?cur_xorg.as_ref().map(|(d, _)| d.as_str()),
+                            "[video.prelogin_x11] active Xorg server changed or exited; releasing X11 session"
+                        );
+                        x11_sess = None;
+                        prelogin_x11_target = None;
+                        invalidate_monitor_cache();
                     }
-                    maybe_wake_linux_dpms_display(if last_err.contains("no_primary_plane_fb") {
-                        "prelogin_drm_no_primary_fb"
+                }
+            }
+
+            if let Some(ref mut sess) = x11_sess {
+                let x11_mon = if let Some((rw, rh)) = sess.root_dimensions() {
+                    if mon.id == super::ALL_MONITORS_TARGET_ID
+                        || mon.native_id == fnv1a_str_id("drm-dpms-off-0")
+                        || mon.width != rw
+                        || mon.height != rh
+                    {
+                        DesktopMonitorInfo {
+                            origin_x: 0,
+                            origin_y: 0,
+                            width: rw,
+                            height: rh,
+                            ..mon.clone()
+                        }
                     } else {
-                        "prelogin_drm_zero_crtc"
-                    });
+                        mon.clone()
+                    }
+                } else {
+                    mon.clone()
+                };
+                match sess.capture_monitor_into(
+                    &x11_mon,
+                    &mut scratch_rgba,
+                    allow_x11_unchanged_skip,
+                ) {
+                    X11CaptureOutcome::Changed(w, h) => {
+                        captured_dims = Some((w, h));
+                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                    }
+                    X11CaptureOutcome::Unchanged => {
+                        x11_unchanged = true;
+                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                    }
+                    X11CaptureOutcome::Failed => {
+                        tracing::warn!(
+                            "[video.prelogin_x11] Xorg capture failed; releasing X11 session and retrying DRM"
+                        );
+                        x11_sess = None;
+                        prelogin_x11_target = None;
+                        prelogin_last_x11_retry_at = Some(Instant::now());
+                    }
+                }
+            }
+
+            if x11_sess.is_none() && captured_dims.is_none() && !x11_unchanged {
+                if let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+                    &mon,
+                    max_short,
+                    include_cursor,
+                    &mut scratch_rgba,
+                ) {
+                    captured_dims = Some(d);
+                    already_scaled = true;
+                    prelogin_drm_zero_crtc_streak = 0;
+                    prelogin_drm_zero_crtc_since = None;
+                    ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
+                } else {
+                    let last_err =
+                        crate::linux::drm_capture::last_drm_capture_error().unwrap_or_default();
+                    if last_err.contains("no_active_crtcs") {
+                        prelogin_drm_zero_crtc_streak =
+                            prelogin_drm_zero_crtc_streak.saturating_add(1);
+                        let elapsed_ms = u64::try_from(
+                            prelogin_drm_zero_crtc_since
+                                .get_or_insert_with(Instant::now)
+                                .elapsed()
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        if should_activate_prelogin_x11_fallback(
+                            prelogin_drm_zero_crtc_streak,
+                            elapsed_ms,
+                        ) && prelogin_last_x11_retry_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        {
+                            prelogin_last_x11_retry_at = Some(Instant::now());
+                            if let Some((x_disp, x_auth)) = discover_prelogin_xorg_display_auth() {
+                                match X11CaptureSession::open_with_display_auth(
+                                    &x_disp,
+                                    x_auth.as_deref(),
+                                ) {
+                                    Some(mut sess) => {
+                                        let root_dims = sess.root_dimensions();
+                                        tracing::info!(
+                                            display = %x_disp,
+                                            has_auth = x_auth.is_some(),
+                                            root_w = root_dims.map(|d| d.0).unwrap_or(0),
+                                            root_h = root_dims.map(|d| d.1).unwrap_or(0),
+                                            zero_crtc_streak = prelogin_drm_zero_crtc_streak,
+                                            "[video.prelogin_x11] DRM returned no_active_crtcs; activated read-only Xorg pre-login capture fallback"
+                                        );
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "video.prelogin_x11",
+                                            &format!(
+                                                "activated read-only Xorg pre-login fallback display={x_disp} has_auth={} root={}x{}",
+                                                x_auth.is_some(),
+                                                root_dims.map(|d| d.0).unwrap_or(0),
+                                                root_dims.map(|d| d.1).unwrap_or(0),
+                                            ),
+                                        );
+                                        let x11_mon = if let Some((rw, rh)) = root_dims {
+                                            DesktopMonitorInfo {
+                                                origin_x: 0,
+                                                origin_y: 0,
+                                                width: rw,
+                                                height: rh,
+                                                ..mon.clone()
+                                            }
+                                        } else {
+                                            mon.clone()
+                                        };
+                                        match sess.capture_monitor_into(
+                                            &x11_mon,
+                                            &mut scratch_rgba,
+                                            false,
+                                        ) {
+                                            X11CaptureOutcome::Changed(w, h) => {
+                                                captured_dims = Some((w, h));
+                                                ACTIVE_CAPTURE_USING_DRM
+                                                    .store(false, Ordering::Release);
+                                                prelogin_x11_target = Some((x_disp, x_auth));
+                                                prelogin_last_drm_reprobe_at = Some(Instant::now());
+                                                x11_sess = Some(sess);
+                                                invalidate_monitor_cache();
+                                            }
+                                            X11CaptureOutcome::Unchanged => {
+                                                x11_unchanged = true;
+                                                ACTIVE_CAPTURE_USING_DRM
+                                                    .store(false, Ordering::Release);
+                                                prelogin_x11_target = Some((x_disp, x_auth));
+                                                prelogin_last_drm_reprobe_at = Some(Instant::now());
+                                                x11_sess = Some(sess);
+                                                invalidate_monitor_cache();
+                                            }
+                                            X11CaptureOutcome::Failed => {
+                                                tracing::warn!(
+                                                    display = %x_disp,
+                                                    has_auth = x_auth.is_some(),
+                                                    "[video.prelogin_x11] Xorg display opened but initial capture failed; dropping session"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if prelogin_last_x11_warn_at
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                        {
+                                            prelogin_last_x11_warn_at = Some(Instant::now());
+                                            tracing::warn!(
+                                                display = %x_disp,
+                                                has_auth = x_auth.is_some(),
+                                                "[video.prelogin_x11] detected standalone Xorg but XOpenDisplay failed (verify PrivateTmp=no and Xauthority)"
+                                            );
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "video.prelogin_x11",
+                                                &format!(
+                                                    "XOpenDisplay failed for pre-login Xorg display={x_disp} has_auth={}",
+                                                    x_auth.is_some()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        prelogin_drm_zero_crtc_streak = 0;
+                        prelogin_drm_zero_crtc_since = None;
+                    }
+
+                    if captured_dims.is_none()
+                        && !x11_unchanged
+                        && last_prelogin_drm_warn_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_prelogin_drm_warn_at = Some(Instant::now());
+                        let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
+                        let egl_in_cooldown =
+                            crate::linux::egl_detile::is_egl_detile_in_cooldown();
+                        tracing::warn!(
+                            monitor_id = %mon.id,
+                            cards_found = drm_status.cards_found,
+                            active_crtcs = drm_status.active_crtcs,
+                            cap_sys_admin_ok = drm_status.cap_sys_admin_ok,
+                            egl_detile_available = drm_status.egl_detile_available,
+                            egl_detile_cooldown = egl_in_cooldown,
+                            nvidia_detected = drm_status.nvidia_detected,
+                            nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
+                            last_err = %last_err,
+                            "[video.prelogin_drm] capture_drm_monitor_into returned None"
+                        );
+                        if drm_status.cards_found > 0
+                            && (drm_status.active_crtcs == 0
+                                || last_err.contains("no_primary_plane_fb"))
+                        {
+                            if drm_status.active_crtcs == 0 {
+                                crate::linux::drm_capture::log_drm_zero_crtc_diagnostics();
+                            }
+                            maybe_wake_linux_dpms_display(
+                                if last_err.contains("no_primary_plane_fb") {
+                                    "prelogin_drm_no_primary_fb"
+                                } else {
+                                    "prelogin_drm_zero_crtc"
+                                },
+                            );
+                        }
+                    }
                 }
             }
         } else if (prefer_drm || session_locked)
@@ -7904,13 +8587,26 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
 
 /// Returns the `KEY_LEFTSHIFT` tap duration (ms) for Linux `wake_screen`.
 ///
-/// Only tap `KEY_LEFTSHIFT` on pre-login or locked sessions (`prelogin || locked`),
-/// never inside an unlocked user desktop session (even when `prefer_drm` is enabled),
-/// so periodic DPMS wake nudges never toggle fcitx/fcitx5/ibus/Sogou IME state.
+/// Only tap `KEY_LEFTSHIFT` when the active graphical seat is actually at a pre-login greeter
+/// or lockscreen, never inside an unlocked user desktop session. When an unlocked user GUI
+/// delegates `wake_screen` via `helper_send_key_combo` to the root `kuku-remote.service`
+/// daemon, process-level `is_linux_prelogin_service_mode()` stays `true` even after yielding
+/// to the user session, so the root daemon must require fresh `logind` greeter/lock
+/// verification (`prelogin_or_lock_verified`) before tapping Shift.
 #[cfg(any(target_os = "linux", test))]
 #[inline]
-const fn linux_wake_screen_shift_tap_ms(prelogin: bool, locked: bool) -> u64 {
-    if prelogin || locked { 80 } else { 0 }
+const fn linux_wake_screen_shift_tap_ms(
+    prelogin_service_mode: bool,
+    prelogin_or_lock_verified: bool,
+    session_locked: bool,
+) -> u64 {
+    if prelogin_service_mode {
+        if prelogin_or_lock_verified { 80 } else { 0 }
+    } else if session_locked {
+        80
+    } else {
+        0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -8080,16 +8776,21 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             xset_ok = dpms_ok || reset_ok;
                         }
                         let wayland = is_wayland_session();
-                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let prelogin_service = crate::linux_service::is_linux_prelogin_service_mode();
                         let locked = is_session_locked_fast();
+                        let prelogin_or_lock_verified = if prelogin_service {
+                            verify_linux_lock_or_prelogin_fresh()
+                        } else {
+                            false
+                        };
                         let prefer_drm = super::is_linux_prefer_drm_capture();
-                        let escalate_wake = prelogin || locked || prefer_drm;
+                        let escalate_wake = prelogin_service || locked || prefer_drm;
                         let mut ok_steps = 0u32;
                         let mut errs: Vec<String> = Vec::new();
                         let mut attempted_input = false;
                         let mut detail = format!("xset_ok={xset_ok}");
                         if wayland
-                            || prelogin
+                            || prelogin_service
                             || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
                             || crate::linux::helper_ipc::is_helper_connected_or_available()
                         {
@@ -8156,10 +8857,15 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                 Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
                             }
                             // Tap harmless KEY_LEFTSHIFT (80ms) strictly on pre-login/lockscreen
-                            // sessions (`prelogin || locked`) so GDM/Mutter wakes reliably even if
-                            // it coalesces relative motion, without toggling fcitx/fcitx5/ibus/Sogou
-                            // IME inside unlocked user sessions (including `prefer_drm`).
-                            let shift_ms = linux_wake_screen_shift_tap_ms(prelogin, locked);
+                            // sessions (requiring fresh `logind` verification in the root daemon)
+                            // so GDM/Mutter wakes reliably even if it coalesces relative motion,
+                            // without toggling fcitx/fcitx5/ibus/Sogou IME inside unlocked user
+                            // sessions (including `prefer_drm` and root-helper IPC delegation).
+                            let shift_ms = linux_wake_screen_shift_tap_ms(
+                                prelogin_service,
+                                prelogin_or_lock_verified,
+                                locked,
+                            );
                             if shift_ms > 0 {
                                 match dispatch_input(
                                     &mon,
@@ -8193,8 +8899,12 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             }
                             detail = format!(
                                 "mode={} xset_ok={xset_ok} ok_steps={ok_steps} ptr=({dx1},{dy1})->({dx2},{dy2}) shift_ms={shift_ms} errs={}",
-                                if prelogin {
-                                    "prelogin"
+                                if prelogin_service {
+                                    if prelogin_or_lock_verified {
+                                        "prelogin_or_locked"
+                                    } else {
+                                        "helper_unlocked"
+                                    }
                                 } else if locked {
                                     "locked"
                                 } else if prefer_drm {
@@ -12198,10 +12908,14 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
 
     #[test]
     fn linux_wake_screen_only_taps_shift_on_prelogin_or_lockscreen() {
-        assert_eq!(linux_wake_screen_shift_tap_ms(false, false), 0);
-        assert_eq!(linux_wake_screen_shift_tap_ms(true, false), 80);
-        assert_eq!(linux_wake_screen_shift_tap_ms(false, true), 80);
-        assert_eq!(linux_wake_screen_shift_tap_ms(true, true), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false, true), 80);
+        // Root kuku-remote.service acting as helper for unlocked GUI or hosting an unlocked desktop
+        // must NEVER tap Shift unless fresh logind verification confirms greeter/lockscreen.
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false, true), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true, false), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true, true), 80);
     }
 
     #[test]
@@ -12242,5 +12956,163 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert_eq!(placeholder[0].width, 1920);
         assert_eq!(placeholder[0].height, 1080);
         assert!(placeholder[0].is_primary);
+    }
+
+    #[test]
+    fn parse_xorg_cmdline_extracts_display_auth_vt_and_rejects_xwayland() {
+        let nul_join = |parts: &[&str]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend_from_slice(p.as_bytes());
+                out.push(0);
+            }
+            out
+        };
+
+        // Ubuntu GDM3 Xorg with explicit `:0`, `vt1`, `-auth`
+        let gdm_cmd = nul_join(&[
+            "/usr/lib/xorg/Xorg",
+            ":0",
+            "vt1",
+            "-auth",
+            "/run/user/120/gdm/Xauthority",
+            "-nolisten",
+            "tcp",
+        ]);
+        let parsed = parse_xorg_cmdline_bytes(&gdm_cmd).expect("GDM Xorg must match");
+        assert_eq!(parsed.display.as_deref(), Some(":0"));
+        assert_eq!(
+            parsed.auth_path.as_deref(),
+            Some("/run/user/120/gdm/Xauthority")
+        );
+        assert_eq!(parsed.vt, Some(1));
+        assert!(!parsed.is_wrapper);
+
+        // Ubuntu GDM3 Xorg launched via `-displayfd` without explicit `:N`
+        let gdm_dfd = nul_join(&[
+            "/usr/lib/xorg/Xorg",
+            "vt1",
+            "-displayfd",
+            "3",
+            "-auth",
+            "/run/user/120/gdm/Xauthority",
+            "-noreset",
+        ]);
+        let parsed_dfd = parse_xorg_cmdline_bytes(&gdm_dfd).expect("GDM -displayfd Xorg must match");
+        assert_eq!(parsed_dfd.display, None);
+        assert_eq!(
+            parsed_dfd.auth_path.as_deref(),
+            Some("/run/user/120/gdm/Xauthority")
+        );
+        assert_eq!(parsed_dfd.vt, Some(1));
+
+        // LightDM Xorg with `/var/run/lightdm/root/:0` and `vt7`
+        let lightdm_cmd = nul_join(&[
+            "/usr/lib/xorg/Xorg",
+            "-core",
+            ":0",
+            "-seat",
+            "seat0",
+            "-auth",
+            "/var/run/lightdm/root/:0",
+            "vt7",
+        ]);
+        let parsed_ldm = parse_xorg_cmdline_bytes(&lightdm_cmd).expect("LightDM Xorg must match");
+        assert_eq!(parsed_ldm.display.as_deref(), Some(":0"));
+        assert_eq!(
+            parsed_ldm.auth_path.as_deref(),
+            Some("/var/run/lightdm/root/:0")
+        );
+        assert_eq!(parsed_ldm.vt, Some(7));
+
+        // SDDM `/usr/bin/X` and `Xorg.wrap`
+        let sddm_cmd = nul_join(&[
+            "/usr/bin/X",
+            "-nolisten",
+            "tcp",
+            "vt2",
+            "-auth",
+            "/var/run/sddm/abc",
+            ":1.0",
+        ]);
+        let parsed_sddm = parse_xorg_cmdline_bytes(&sddm_cmd).expect("SDDM /usr/bin/X must match");
+        assert_eq!(parsed_sddm.display.as_deref(), Some(":1"));
+        assert_eq!(parsed_sddm.vt, Some(2));
+        assert!(!parsed_sddm.is_wrapper);
+
+        let wrap_cmd = nul_join(&["/usr/lib/xorg/Xorg.wrap", ":0", "vt1"]);
+        let parsed_wrap = parse_xorg_cmdline_bytes(&wrap_cmd).expect("Xorg.wrap must match");
+        assert!(parsed_wrap.is_wrapper);
+
+        // Strictly exclude Xwayland, Xvfb, Xephyr, and -rootless
+        let xwayland = nul_join(&[
+            "/usr/bin/Xwayland",
+            ":0",
+            "-rootless",
+            "-auth",
+            "/run/user/1000/.mutter-Xwaylandauth.ABC",
+        ]);
+        assert!(parse_xorg_cmdline_bytes(&xwayland).is_none());
+        let xwayland_no_flag = nul_join(&["/usr/bin/Xwayland", ":1", "-displayfd", "6"]);
+        assert!(parse_xorg_cmdline_bytes(&xwayland_no_flag).is_none());
+        let xvfb = nul_join(&["/usr/bin/Xvfb", ":99", "-screen", "0", "1920x1080x24"]);
+        assert!(parse_xorg_cmdline_bytes(&xvfb).is_none());
+        let rootless_x = nul_join(&["/usr/bin/X", ":0", "-rootless"]);
+        assert!(parse_xorg_cmdline_bytes(&rootless_x).is_none());
+    }
+
+    #[test]
+    fn active_vt_socket_path_and_prelogin_xorg_candidate_ranking() {
+        assert_eq!(parse_active_vt_number("tty1\n"), Some(1));
+        assert_eq!(parse_active_vt_number("tty7"), Some(7));
+        assert_eq!(parse_active_vt_number("tty0"), None);
+        assert_eq!(parse_active_vt_number("pts/0"), None);
+
+        assert_eq!(
+            parse_x11_display_from_unix_socket_path("@/tmp/.X11-unix/X0").as_deref(),
+            Some(":0")
+        );
+        assert_eq!(
+            parse_x11_display_from_unix_socket_path("/tmp/.X11-unix/X1").as_deref(),
+            Some(":1")
+        );
+        assert_eq!(parse_x11_display_from_unix_socket_path("/run/wayland-0"), None);
+
+        // Active VT (`tty1` -> vt1) wins over vt2 even if vt2 is :0
+        let chosen = select_best_prelogin_xorg_candidate(
+            vec![
+                PreloginXorgCandidate {
+                    display: ":0".into(),
+                    auth_path: Some("/var/run/sddm/old".into()),
+                    auth_exists: true,
+                    vt: Some(2),
+                    is_wrapper: false,
+                },
+                PreloginXorgCandidate {
+                    display: ":1".into(),
+                    auth_path: Some("/run/user/120/gdm/Xauthority".into()),
+                    auth_exists: true,
+                    vt: Some(1),
+                    is_wrapper: false,
+                },
+                PreloginXorgCandidate {
+                    display: ":1".into(),
+                    auth_path: Some("/run/user/120/gdm/Xauthority".into()),
+                    auth_exists: true,
+                    vt: Some(1),
+                    is_wrapper: true,
+                },
+            ],
+            Some(1),
+        );
+        assert_eq!(
+            chosen,
+            Some((":1".into(), Some("/run/user/120/gdm/Xauthority".into())))
+        );
+
+        assert!(!should_activate_prelogin_x11_fallback(0, 0));
+        assert!(!should_activate_prelogin_x11_fallback(1, 500));
+        assert!(should_activate_prelogin_x11_fallback(2, 33));
+        assert!(should_activate_prelogin_x11_fallback(1, 1_000));
     }
 }

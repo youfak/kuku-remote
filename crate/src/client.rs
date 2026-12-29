@@ -2934,6 +2934,7 @@ pub struct KrpRemoteClient {
     pending_trailing_hover: Mutex<Option<(u64, Vec<u8>)>>,
     tcp_video_frames_rx: AtomicU64,
     last_tcp_video_rx_ms: AtomicU64,
+    last_legacy_udp_arq_video_warn_ms: AtomicU64,
     last_tile_rx_ms: AtomicU64,
     tcp_frames_at_udp_act: AtomicU64,
     latest_qos_telemetry: RwLock<QosPipelineTelemetry>,
@@ -3027,6 +3028,29 @@ fn is_reliable_stream_video_active(now_ms: u64, last_v_ms: u64, last_tcp_v_ms: u
 }
 
 #[inline]
+fn should_clear_udp_active_on_reliable_video_for_transport(
+    now_ms: u64,
+    act_ms: u64,
+    sub_ms: u64,
+    last_v_ms: u64,
+    via_relay: bool,
+    tcp_frames_rx: u64,
+    is_udp_control_transport: bool,
+) -> bool {
+    if !crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(is_udp_control_transport) {
+        return false;
+    }
+    should_clear_udp_active_on_reliable_video(
+        now_ms,
+        act_ms,
+        sub_ms,
+        last_v_ms,
+        via_relay,
+        tcp_frames_rx,
+    )
+}
+
+#[inline]
 fn should_clear_udp_active_on_reliable_video(
     now_ms: u64,
     act_ms: u64,
@@ -3081,6 +3105,35 @@ fn smooth_ws_pong_rtt_ms(prev: u32, sample_ms: u32) -> u32 {
         (prev.saturating_mul(3).saturating_add(sample_ms)) / 4
     };
     smoothed.max(1)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_activate_udp_on_packet_for_transport(
+    is_udp_video_pkt: bool,
+    now_ms: u64,
+    demoted_until_ms: u64,
+    act_ms: u64,
+    last_v_ms: u64,
+    last_tcp_v_ms: u64,
+    demote_round: u32,
+    is_udp_control_transport: bool,
+) -> bool {
+    if !crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(is_udp_control_transport) {
+        // Hard invariant (`C4.2`): on pure `udp://` sessions, a legacy peer that fell back to
+        // `UdpReliableStream` video MUST NOT permanently lock `udp_active = false`; any
+        // authenticated `PROBE_ACK` or UDP media datagram immediately restores `udp_active = true`.
+        return true;
+    }
+    can_activate_udp_on_packet(
+        is_udp_video_pkt,
+        now_ms,
+        demoted_until_ms,
+        act_ms,
+        last_v_ms,
+        last_tcp_v_ms,
+        demote_round,
+    )
 }
 
 #[inline]
@@ -4739,7 +4792,6 @@ impl KrpRemoteClient {
             let mut ping_interval = tokio::time::interval(PING_INTERVAL);
             ping_interval.tick().await;
             let mut first_ping_sent_ms: u64 = 0;
-            let mut stashed_high: Option<OutboundItem> = None;
             let mut frame_sched: crate::p2p::scheduler::FrameScheduler<OutboundItem> =
                 crate::p2p::scheduler::FrameScheduler::new();
             let enqueue_client_item =
@@ -4776,7 +4828,45 @@ impl KrpRemoteClient {
                         }
                         OutboundItem::Binary(b) => {
                             let cls = classify_binary_frame(&b);
-                            if cls == FramePriorityClass::P4BulkTransfer
+                            if cls == FramePriorityClass::P1InteractiveInput {
+                                let blen = b.len();
+                                sched.push_p1_coalescing(
+                                    blen,
+                                    OutboundItem::Binary(b),
+                                    |penult, tail, next| {
+                                        let (OutboundItem::Binary(tail_b), OutboundItem::Binary(next_b)) =
+                                            (tail, next)
+                                        else {
+                                            return false;
+                                        };
+                                        if tail_b.len() == 11
+                                            && tail_b[0] == OP_INPUT_POINTER_MOUSE
+                                        {
+                                            // Only coalesce in-place at push time when `penult`
+                                            // already carries the exact same `(relative, buttons)`
+                                            // state so the initial press/release coordinate is
+                                            // never overwritten.
+                                            let same_prev = matches!(
+                                                penult,
+                                                Some(OutboundItem::Binary(pb))
+                                                    if pb.len() == 11
+                                                        && pb[0] == OP_INPUT_POINTER_MOUSE
+                                                        && pb[1] == tail_b[1]
+                                                        && pb[2] == tail_b[2]
+                                            );
+                                            return same_prev
+                                                && try_coalesce_pointer_mouse(tail_b, next_b);
+                                        }
+                                        if (tail_b.len() == 10 || tail_b.len() == 11)
+                                            && tail_b[0] == kuku_proto::OP_INPUT_WHEEL_SCROLL
+                                            && (tail_b.len() == 10 || tail_b[10] == 0)
+                                        {
+                                            return try_coalesce_wheel_scroll(tail_b, next_b);
+                                        }
+                                        false
+                                    },
+                                );
+                            } else if cls == FramePriorityClass::P4BulkTransfer
                                 && b.first().copied() == Some(kuku_proto::OP_TUNNEL_DATA)
                                 && b.len() > 5 + MAX_FAIR_TUNNEL_QUANTUM_BYTES
                             {
@@ -4817,9 +4907,7 @@ impl KrpRemoteClient {
                 while let Ok(ready_hi) = high_rx.try_recv() {
                     enqueue_client_item(&mut frame_sched, ready_hi);
                 }
-                let next_item = if let Some(item) = stashed_high.take() {
-                    Some(item)
-                } else if let Some((_, scheduled)) = frame_sched.pop_next() {
+                let next_item = if let Some((_, scheduled)) = frame_sched.pop_next() {
                     Some(scheduled)
                 } else {
                     tokio::select! {
@@ -4912,7 +5000,7 @@ impl KrpRemoteClient {
                 };
                 if let Some(item) = next_item {
                     let item = match item {
-                        OutboundItem::Binary(mut b)
+                        OutboundItem::Binary(b)
                             if b.len() == 11 && b[0] == OP_INPUT_POINTER_MOUSE =>
                         {
                             // Never replace the coordinates on the first packet of a drag
@@ -4922,34 +5010,40 @@ impl KrpRemoteClient {
                             last_pointer_state = Some(state);
                             if coalescible {
                                 while let Ok(more) = high_rx.try_recv() {
-                                    match more {
-                                        OutboundItem::Binary(ref next_b)
-                                            if try_coalesce_pointer_mouse(&mut b, next_b) => {}
-                                        other => {
-                                            stashed_high = Some(other);
-                                            break;
-                                        }
-                                    }
+                                    enqueue_client_item(&mut frame_sched, more);
                                 }
+                                let mut head = OutboundItem::Binary(b);
+                                frame_sched.coalesce_p1_front_into(&mut head, |acc, next| {
+                                    let (OutboundItem::Binary(acc_b), OutboundItem::Binary(next_b)) =
+                                        (acc, next)
+                                    else {
+                                        return false;
+                                    };
+                                    try_coalesce_pointer_mouse(acc_b, next_b)
+                                });
+                                head
+                            } else {
+                                OutboundItem::Binary(b)
                             }
-                            OutboundItem::Binary(b)
                         }
-                        OutboundItem::Binary(mut b)
+                        OutboundItem::Binary(b)
                             if (b.len() == 10 || b.len() == 11)
                                 && b[0] == kuku_proto::OP_INPUT_WHEEL_SCROLL
                                 && (b.len() == 10 || b[10] == 0) =>
                         {
                             while let Ok(more) = high_rx.try_recv() {
-                                match more {
-                                    OutboundItem::Binary(ref next_b)
-                                        if try_coalesce_wheel_scroll(&mut b, next_b) => {}
-                                    other => {
-                                        stashed_high = Some(other);
-                                        break;
-                                    }
-                                }
+                                enqueue_client_item(&mut frame_sched, more);
                             }
-                            OutboundItem::Binary(b)
+                            let mut head = OutboundItem::Binary(b);
+                            frame_sched.coalesce_p1_front_into(&mut head, |acc, next| {
+                                let (OutboundItem::Binary(acc_b), OutboundItem::Binary(next_b)) =
+                                    (acc, next)
+                                else {
+                                    return false;
+                                };
+                                try_coalesce_wheel_scroll(acc_b, next_b)
+                            });
+                            head
                         }
                         other => {
                             if let OutboundItem::Binary(ref b) = other
@@ -5339,6 +5433,7 @@ impl KrpRemoteClient {
             pending_trailing_hover: Mutex::new(None),
             tcp_video_frames_rx: AtomicU64::new(0),
             last_tcp_video_rx_ms: AtomicU64::new(0),
+            last_legacy_udp_arq_video_warn_ms: AtomicU64::new(0),
             last_tile_rx_ms: AtomicU64::new(0),
             tcp_frames_at_udp_act: AtomicU64::new(0),
             latest_qos_telemetry: RwLock::new(QosPipelineTelemetry::default()),
@@ -6126,15 +6221,20 @@ impl KrpRemoteClient {
                     let act_ms = cli_udp.udp_activated_at_ms.load(Ordering::Relaxed);
                     let last_v_ms = cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
                     let last_tcp_v_ms = cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed);
+                    let is_udp_only_leg = cli_udp.active_addr().starts_with("udp://");
                     let demote_round = cli_udp.udp_demote_round.load(Ordering::Relaxed);
                     let burst_verified = mtu_burst_tracker
                         .lock()
                         .ok()
                         .is_some_and(|t| t.is_verified_for_round(demote_round));
-                    if demote_round > 0 && !is_confirmed_video_pkt && !burst_verified {
+                    if !is_udp_only_leg
+                        && demote_round > 0
+                        && !is_confirmed_video_pkt
+                        && !burst_verified
+                    {
                         return;
                     }
-                    let newly_activated = if can_activate_udp_on_packet(
+                    let newly_activated = if can_activate_udp_on_packet_for_transport(
                         is_confirmed_video_pkt,
                         cur_mono_ms,
                         demoted_until,
@@ -6142,6 +6242,7 @@ impl KrpRemoteClient {
                         last_v_ms,
                         last_tcp_v_ms,
                         demote_round,
+                        is_udp_only_leg,
                     ) {
                         !cli_udp.udp_active.swap(true, Ordering::Relaxed)
                     } else {
@@ -9183,18 +9284,58 @@ impl KrpRemoteClient {
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         let tcp_frames_rx = self.tcp_video_frames_rx.fetch_add(1, Ordering::Relaxed) + 1;
         self.last_tcp_video_rx_ms.store(now_ms, Ordering::Relaxed);
+        let is_udp_only_leg = self.active_addr().starts_with("udp://");
+        if !crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(is_udp_only_leg) {
+            // Cross-version `C4.2` guard: when running over `proto=udp` (`UdpReliableStream` on
+            // the same UDP 4-tuple) against an older pre-C4.2 host (e.g. `0.1.9.040`) that
+            // unilaterally fell back to ARQ video without `UdpStateSyncFrame`, NEVER lock
+            // `udp_active = false` or arm a long demotion cooldown — keep KRP-UDP control/probe
+            // active (`rx_ok = true`) so ACKs avoid ARQ HOL blocking and the host recovers back
+            // to fast KRP-UDP video immediately once its temporary fallback expires.
+            if self.udp_demote_round.load(Ordering::Relaxed) != 0 {
+                self.udp_demote_round.store(0, Ordering::Relaxed);
+            }
+            if self.udp_video_demoted_until_ms.load(Ordering::Relaxed) != 0 {
+                self.udp_video_demoted_until_ms.store(0, Ordering::Relaxed);
+            }
+            self.clear_all_stores_reasm_inflight();
+            let last_warn = self
+                .last_legacy_udp_arq_video_warn_ms
+                .load(Ordering::Relaxed);
+            if (last_warn == 0 || now_ms.saturating_sub(last_warn) >= 10_000)
+                && self
+                    .last_legacy_udp_arq_video_warn_ms
+                    .compare_exchange(last_warn, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let host_ver = self.host_app_version.as_deref().unwrap_or("unknown");
+                let supports_sync =
+                    (self.peer_welcome_flags & kuku_proto::KRP_HELLO_FLAG_INBAND_PATH_MIGRATION)
+                        != 0;
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "net.udp",
+                    &format!(
+                        "legacy peer sent OP_VIDEO_FRAME over UdpReliableStream on udp:// session without UdpStateSyncFrame (C4.2 compat: host_ver={host_ver} supports_sync={supports_sync} udp_active={} tcp_frames_rx={tcp_frames_rx} now_ms={now_ms}); keeping KRP-UDP active for fast recovery",
+                        self.udp_active.load(Ordering::Relaxed),
+                    ),
+                );
+            }
+            return;
+        }
         if self.udp_active.load(Ordering::Relaxed) {
             let act_ms = self.udp_activated_at_ms.load(Ordering::Relaxed);
             let sub_ms = self.last_stream_sub_ms.load(Ordering::Relaxed);
             let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
             let active_via_relay = self.active_via_relay();
-            if should_clear_udp_active_on_reliable_video(
+            if should_clear_udp_active_on_reliable_video_for_transport(
                 now_ms,
                 act_ms,
                 sub_ms,
                 last_v_ms,
                 active_via_relay,
                 tcp_frames_rx,
+                is_udp_only_leg,
             ) {
                 let was_active = self.udp_active.swap(false, Ordering::Relaxed);
                 let prev_round = self
@@ -17916,6 +18057,20 @@ mod tests {
         ));
         assert!(should_clear_udp_active_on_reliable_video(
             2_200, 150, 1_200, 0, false, 1
+        ));
+        // C4.2 cross-version compat: on pure `udp://` (`is_udp_control_transport=true`),
+        // legacy ARQ video frames NEVER clear `udp_active` or lock out PROBE_ACK reactivation!
+        assert!(!should_clear_udp_active_on_reliable_video_for_transport(
+            10_000, 150, 1_200, 2_000, false, 50, true
+        ));
+        assert!(should_clear_udp_active_on_reliable_video_for_transport(
+            10_000, 150, 1_200, 2_000, false, 50, false
+        ));
+        assert!(can_activate_udp_on_packet_for_transport(
+            false, 10_000, 30_000, 500, 1_000, 9_950, 1, true
+        ));
+        assert!(!can_activate_udp_on_packet_for_transport(
+            false, 10_000, 30_000, 500, 1_000, 9_950, 1, false
         ));
     }
 

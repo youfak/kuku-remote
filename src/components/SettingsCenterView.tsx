@@ -8,6 +8,13 @@ import {
   upsertCustomRemoteCombo,
   type RemoteComboModifiers,
 } from "../utils/customRemoteCombos";
+import {
+  classifyRelayPoolGroup,
+  groupRelayNodesByPool,
+  RELAY_POOL_GROUPS,
+  relayPoolShortTag,
+  sortRelayNodesByPool,
+} from "../utils/relayPoolTier";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { SessionPrefsCloudSyncCard } from "./SessionPrefsCloudSyncCard";
 import type { SessionPrefsSyncAuthMode } from "../utils/sessionPrefsCloudSync";
@@ -2113,6 +2120,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     {
       key: "display",
       label: t("plugins.coreTabDisplayNet"),
+    },
+    {
+      key: "private_net",
+      label: t("plugins.coreNetConnectionCardTitle"),
       badge: Boolean(privateCloud?.enabled),
     },
     {
@@ -2138,7 +2149,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   const navLabels: Record<SettingsMenuSection, string> = {
     account: t("plugins.coreTabAccountAbout"),
-    private_net: t("plugins.coreTabDisplayNet"),
+    private_net: t("plugins.coreNetConnectionCardTitle"),
     security: t("plugins.coreTabSecurityPerm"),
     permissions: t("plugins.coreTabSecurityPerm"),
     shortcuts: t("plugins.coreTabExtensions"),
@@ -3095,7 +3106,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         key: "display",
         icon: Monitor,
         title: t("plugins.coreTabDisplayNet"),
-        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : privateCloud?.enabled ? t("me.privateNetOn") : t("me.officialNet")}</>,
+        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : t("me.officialNet")}</>,
+      },
+      {
+        key: "private_net",
+        icon: Network,
+        title: t("plugins.coreNetConnectionCardTitle"),
+        detail: <>{privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0 ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet")}</>,
       },
       {
         key: "security",
@@ -5857,19 +5874,52 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   );
                 })()}
 
-                {cloudEnabled && (
+                {cloudEnabled && (() => {
+                  const sortedOfficialNodes = sortRelayNodesByPool(officialNodes);
+                  const groupedOfficialNodes = groupRelayNodesByPool(officialNodes);
+                  return (
                 <div
                   style={{
                     display: "flex",
                     flexDirection: "column",
-                    gap: 4,
-                    paddingTop: 6,
+                    gap: 8,
+                    paddingTop: 8,
                     borderTop: "1px solid var(--border-subtle)",
                   }}
                 >
-                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                    {t("hosts.officialNodeSelectLabel")}
-                  </span>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("hosts.officialNodeSelectLabel")}
+                    </span>
+                    {groupedOfficialNodes.length > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                        {groupedOfficialNodes.map(({ meta, nodes }) => (
+                          <span
+                            key={meta.key}
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              background: meta.badgeBg,
+                              border: `1px solid ${meta.badgeBorder}`,
+                              color: meta.badgeText,
+                            }}
+                          >
+                            {t(meta.shortTagKey)} {nodes.length}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                   <KrSelect
                     className="kr-input"
                     ariaLabel={t("hosts.officialNodeSelectLabel")}
@@ -5878,19 +5928,117 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     onOpen={() => onRefreshOfficialNodes?.()}
                     options={[
                       { value: "", label: t("hosts.officialNodeAuto") },
-                      ...officialNodes.map((node) => {
+                      ...sortedOfficialNodes.map((node) => {
                         const protoTag = node.supports_http_tunnel
                           ? "WSS + HTTPS"
                           : node.ws_url.toLowerCase().startsWith("wss://")
                             ? "WSS"
                             : "WS";
+                        const poolTag = relayPoolShortTag(node, t);
                         return {
                           value: node.node_id,
-                          label: `${node.display_name} (${node.region}) · ${protoTag}`,
+                          label: `[${poolTag}] ${node.display_name} (${node.region}) · ${protoTag}`,
                         };
                       }),
                     ]}
                   />
+                  {groupedOfficialNodes.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                        marginTop: 2,
+                      }}
+                    >
+                      {groupedOfficialNodes.map(({ meta, nodes }) => (
+                        <div
+                          key={meta.key}
+                          style={{
+                            borderRadius: 10,
+                            padding: "8px 10px",
+                            border: `1px solid ${meta.key === "premium" ? meta.badgeBorder : "var(--border-subtle)"}`,
+                            background:
+                              meta.key === "premium"
+                                ? "rgba(245, 158, 11, 0.06)"
+                                : "var(--bg-subtle, rgba(148, 163, 184, 0.06))",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 6,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: "1px 8px",
+                                  borderRadius: 999,
+                                  background: meta.badgeBg,
+                                  border: `1px solid ${meta.badgeBorder}`,
+                                  color: meta.badgeText,
+                                }}
+                              >
+                                {meta.key === "premium" ? "★ " : ""}
+                                {t(meta.labelKey)}
+                              </span>
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {t(meta.descKey)}
+                              </span>
+                            </div>
+                            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>
+                              {nodes.length}
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {nodes.map((node) => {
+                              const isPicked = selectedOfficialNodeId === node.node_id;
+                              return (
+                                <button
+                                  key={node.node_id}
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedOfficialNodeId(isPicked ? "" : node.node_id)
+                                  }
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    padding: "4px 9px",
+                                    borderRadius: 8,
+                                    fontSize: 11.5,
+                                    fontWeight: isPicked ? 700 : 500,
+                                    cursor: "pointer",
+                                    border: isPicked
+                                      ? `1px solid ${meta.key === "premium" ? "#d97706" : "var(--accent, #2563eb)"}`
+                                      : "1px solid var(--border-subtle)",
+                                    background: isPicked
+                                      ? meta.badgeBg
+                                      : "var(--bg-card, transparent)",
+                                    color: isPicked ? meta.badgeText : "var(--text-strong)",
+                                  }}
+                                >
+                                  <span>{node.display_name}</span>
+                                  <span style={{ fontSize: 10.5, opacity: 0.72 }}>
+                                    {node.region}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {isWebControllerRuntime() && officialNodes.length === 0 && (
                     <span style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
                       {t("hosts.officialNodeWebBuiltinHint")}
@@ -5902,6 +6050,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         (n) => n.node_id === selectedOfficialNodeId
                       );
                       if (!pickedOfficial) return null;
+                      const pickedMeta = RELAY_POOL_GROUPS[classifyRelayPoolGroup(pickedOfficial)];
                       const httpsEndpoint =
                         pickedOfficial.https_url ??
                         (pickedOfficial.ws_url.toLowerCase().startsWith("wss://")
@@ -5915,16 +6064,33 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             wordBreak: "break-all",
                             display: "flex",
                             flexDirection: "column",
-                            gap: 2,
+                            gap: 3,
                           }}
                         >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                padding: "1px 7px",
+                                borderRadius: 999,
+                                background: pickedMeta.badgeBg,
+                                border: `1px solid ${pickedMeta.badgeBorder}`,
+                                color: pickedMeta.badgeText,
+                              }}
+                            >
+                              {t(pickedMeta.labelKey)}
+                            </span>
+                            <span>{pickedOfficial.display_name} ({pickedOfficial.region})</span>
+                          </div>
                           <span>WS: {pickedOfficial.ws_url}</span>
                           {httpsEndpoint && <span>HTTPS: {httpsEndpoint}</span>}
                         </div>
                       );
                     })()}
                 </div>
-                )}
+                  );
+                })()}
 
                 <label
                   style={{
@@ -9726,15 +9892,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </div>
                   <span
                     className={`kr-status-pill ${
-                      keepAwakeStatus?.prevent_lid_sleep || keepAwakeStatus?.active ? "online" : ""
+                      !keepAwakeStatus?.paused_on_battery &&
+                      (keepAwakeStatus?.prevent_lid_sleep || keepAwakeStatus?.active)
+                        ? "online"
+                        : ""
                     }`}
                     style={{ fontSize: 10.5 }}
                   >
-                    {keepAwakeStatus?.prevent_lid_sleep
-                      ? t("keepAwake.statusLidActive")
-                      : keepAwakeStatus?.active
-                        ? t("keepAwake.statusActive")
-                        : t("keepAwake.statusOff")}
+                    {keepAwakeStatus?.paused_on_battery
+                      ? t("keepAwake.statusPausedOnBattery")
+                      : keepAwakeStatus?.prevent_lid_sleep
+                        ? t("keepAwake.statusLidActive")
+                        : keepAwakeStatus?.active
+                          ? t("keepAwake.statusActive")
+                          : t("keepAwake.statusOff")}
                   </span>
                 </div>
 
@@ -9768,6 +9939,57 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     }}
                   />
                 </label>
+
+                {(isMacDesktop ||
+                  keepAwakeStatus?.platform === "macos" ||
+                  typeof keepAwakeStatus?.on_ac_power === "boolean") && (
+                  <label style={desktopToggleTileStyle}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("keepAwake.onlyOnAcTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("keepAwake.onlyOnAcDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      disabled={keepAwakeBusy || !keepAwakeStatus}
+                      checked={Boolean(keepAwakeStatus?.only_on_ac_power)}
+                      onCheckedChange={(checked) => {
+                        setKeepAwakeBusy(true);
+                        setKeepAwakeMsg(null);
+                        void remoteApi
+                          .setKeepAwakePreferences({ onlyOnAcPower: checked })
+                          .then((st) => {
+                            setKeepAwakeStatus(st);
+                            onShowToast?.(
+                              t(checked ? "keepAwake.onlyOnAcOnToast" : "keepAwake.onlyOnAcOffToast")
+                            );
+                          })
+                          .catch((err: unknown) => {
+                            setKeepAwakeMsg(localizeRemoteError(err, t));
+                          })
+                          .finally(() => setKeepAwakeBusy(false));
+                      }}
+                    />
+                  </label>
+                )}
+
+                {keepAwakeStatus?.paused_on_battery && (
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--warning, #d97706)",
+                      lineHeight: 1.45,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "color-mix(in srgb, var(--warning, #d97706) 10%, transparent)",
+                      border: "1px solid color-mix(in srgb, var(--warning, #d97706) 28%, transparent)",
+                    }}
+                  >
+                    {t("keepAwake.pausedOnBatteryHint")}
+                  </div>
+                )}
 
                 {keepAwakeStatus?.lid_sleep_supported && (
                   <div
@@ -13156,46 +13378,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       />
                     </label>
                   )}
-                </div>
-              </SettingsDisclosure>
-
-              <SettingsDisclosure
-                id="sec-net-connection"
-                icon={Network}
-                title={t("plugins.coreNetConnectionCardTitle")}
-                hint={
-                  privateCloud?.enabled
-                    ? t("me.privateNetOn")
-                    : selfHostedNodes.length > 0
-                      ? t("me.relayCount", { count: selfHostedNodes.length })
-                      : t("me.officialNet")
-                }
-                open={Boolean(disclosureOpenMap["sec-net-connection"])}
-                onOpenChange={(next) => setDisclosureOpen("sec-net-connection", next)}
-                flashing={!isMobile && flashingAnchor === "sec-net-connection"}
-              >
-                <div className="flex flex-col gap-3 px-5 pb-4 text-xs text-muted-foreground">
-                  <p className="leading-relaxed">{t("plugins.coreNetConnectionHint")}</p>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setActiveMenu("private_net")}
-                    >
-                      {t("plugins.openAdvancedNetworkBtn")}
-                    </Button>
-                    {props.onOpenPlugins && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={props.onOpenPlugins}
-                      >
-                        {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
-                      </Button>
-                    )}
-                  </div>
                 </div>
               </SettingsDisclosure>
 

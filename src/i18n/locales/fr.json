@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "L'exportation des journaux est désactivée sur cet hôte distant. Activez-la dans le Centre de sécurité de l'hôte.",
     "fbRemoteHostUnsupportedErr": "Cette version de l'hôte distant ne prend pas encore en charge l'exportation des journaux de diagnostic.",
     "fbRemoteHostFetchFailedErr": "Échec de la récupération des journaux de l'hôte distant : {err}",
-    "fbDuplicateAlreadySubmittedToast": "Votre avis a déjà été envoyé ; ouverture de l'historique."
+    "fbDuplicateAlreadySubmittedToast": "Votre avis a déjà été envoyé ; ouverture de l'historique.",
+    "ssoBrowserLoginBtn": "Se connecter via le navigateur système",
+    "turnstileFallbackBrowserLoginBtn": "Utiliser le navigateur système"
   },
   "hosts": {
     "poolBindingKey": "Clé publique de liaison de cet appareil (Ed25519)",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "Appareils LAN restaurés",
     "copyBtn": "Copier",
     "selfHostedDisconnectOfficialBtn": "Déconnecter et passer au relais officiel",
-    "selfHostedSwitchedOfficialToast": "Relais auto-hébergé déconnecté. Retour au relais officiel."
+    "selfHostedSwitchedOfficialToast": "Relais auto-hébergé déconnecté. Retour au relais officiel.",
+    "relayPoolPremiumLabel": "Pool de relais Premium",
+    "relayPoolPremiumShort": "Pool Premium",
+    "relayPoolPremiumDesc": "Vérifié ≥ 30 Mbit/s · > 7j en ligne · SLA 7j > 90 %",
+    "relayPoolOfficialLabel": "Nœuds officiels",
+    "relayPoolOfficialShort": "Officiel",
+    "relayPoolOfficialDesc": "Relais dorsaux gérés par KuKu",
+    "relayPoolStandardLabel": "Nœuds communautaires standard",
+    "relayPoolStandardShort": "Communauté",
+    "relayPoolStandardDesc": "Relais partagés de la communauté",
+    "relayPoolOnboardingLabel": "Nouveaux nœuds (observation)",
+    "relayPoolOnboardingShort": "Nouveau",
+    "relayPoolOnboardingDesc": "Nouveaux nœuds isolés du pool Premium"
   },
   "stage": {
     "emptyTitle": "Aucun écran distant actif",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "Fermer l'avis",
     "resOrientationLandscape": "Paysage",
     "resOrientationPortrait": "Portrait",
-    "hostOtaCompletedToast": "Hôte mis à jour vers v{version}"
+    "hostOtaCompletedToast": "Hôte mis à jour vers v{version}",
+    "proViewOnlyShort": "Lecture seule",
+    "proControllingShort": "Contrôle actif",
+    "proViewOnlySwitchToControlTitle": "Mode lecture seule actif. Cliquez pour passer en mode contrôle.",
+    "proControllingSwitchToViewOnlyTitle": "Mode contrôle actif. Cliquez pour passer en mode lecture seule.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Échec d'initialisation de l'écran virtuel Windows 10 : le pilote compatible a été tenté automatiquement, mais Windows n'a exposé aucune sortie exploitable. Vérifiez Windows Update, mettez à jour le pilote graphique ou redémarrez avant de réessayer."
   },
   "drawer": {
     "targetDeviceLabel": "Appareil / VM cible",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "Définissez une phrase secrète avant de copier.",
     "copyEncryptedEnc1Btn": "Copier code chiffré (enc1/…)",
     "addAnotherBtn": "Ajouter un autre",
-    "doneBtn": "Terminé"
+    "doneBtn": "Terminé",
+    "reverseProxyTlsToggle": "Derrière un proxy inverse TLS 443 Nginx / Traefik / Caddy (domaine wss://)",
+    "reverseProxyHint": "Transférez HTTPS 443 depuis votre proxy inverse vers 127.0.0.1:{port} avec les en-têtes WebSocket (Upgrade / Connection) ; inutile d'exposer le port interne en clair."
   },
   "relaySync": {
     "importCodeBtn": "Importer code",
@@ -4122,14 +4143,20 @@
     "statusOff": "Désactivé",
     "statusActive": "Actif",
     "statusLidActive": "Capot fermé actif",
+    "statusPausedOnBattery": "En pause sur batterie",
     "enableTitle": "Empêcher la mise en veille (maintien éveillé)",
     "enableDesc": "Aucun droit administrateur requis. Maintient l’ordinateur éveillé pour rester joignable à distance.",
+    "onlyOnAcTitle": "Activer uniquement sur secteur",
+    "onlyOnAcDesc": "Maintient l’appareil éveillé uniquement lorsqu’il est branché ; se met automatiquement en pause sur batterie.",
+    "pausedOnBatteryHint": "Alimentation sur batterie — le maintien éveillé est en pause et reprendra dès le branchement sur secteur.",
     "lidTitle": "Ne pas mettre en veille capot fermé (MacBook)",
     "lidDesc": "Demande une fois l’autorisation administrateur afin de garder le MacBook en ligne écran fermé. Restaure automatiquement la veille normale sous 2 secondes à la désactivation ou à la fermeture de KuKu Remote.",
     "lidSafetyNote": "Conseil de sécurité : gardez le chargeur branché, assurez une bonne ventilation et ne rangez pas l’appareil dans un sac fermé.",
     "methodLabel": "Méthode : {method}",
     "toggledOnToast": "Maintien éveillé activé",
     "toggledOffToast": "Maintien éveillé désactivé",
+    "onlyOnAcOnToast": "Maintien éveillé limité à l’alimentation secteur",
+    "onlyOnAcOffToast": "Maintien éveillé autorisé sur batterie",
     "lidOnToast": "Maintien capot fermé activé",
     "lidOffToast": "Maintien capot fermé désactivé ; restauration de la veille par défaut"
   },

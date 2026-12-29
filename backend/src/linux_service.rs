@@ -83,7 +83,8 @@ StateDirectoryMode=0700\n\
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_SETUID CAP_SETGID\n\
 AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_SETUID CAP_SETGID\n\
 NoNewPrivileges=yes\n\
-PrivateTmp=yes\n\
+# Allow read-only access to /tmp/.X11-unix for NVIDIA Xorg GDM/SDDM/LightDM pre-login capture fallback.\n\
+PrivateTmp=no\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n"
@@ -1413,6 +1414,8 @@ mod tests {
         assert!(unit.contains(LINUX_SYSTEM_HOST_DATA_DIR));
         assert!(unit.contains("CAP_SYS_ADMIN"));
         assert!(unit.contains("NoNewPrivileges=yes"));
+        assert!(unit.contains("PrivateTmp=no"));
+        assert!(!unit.contains("PrivateTmp=yes"));
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("plymouth-quit.service plymouth-quit-wait.service"));
         assert!(unit.contains("StartLimitIntervalSec=0"));

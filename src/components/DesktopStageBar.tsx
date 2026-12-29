@@ -4113,13 +4113,59 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </Button>
               )}
 
-              {viewOnlyMode && (
-                <Button variant="ghost" size="xs"
+              {onToggleViewOnlyMode && (
+                <Button
+                  variant="ghost"
+                  size="xs"
                   type="button"
-                  className="kr-pro-badge-pill"
+                  className={`kr-pro-badge-pill${viewOnlyMode ? " accent" : ""}`}
+                  aria-pressed={viewOnlyMode}
+                  title={
+                    viewOnlyMode
+                      ? t("stage.proViewOnlySwitchToControlTitle")
+                      : t("stage.proControllingSwitchToViewOnlyTitle")
+                  }
+                  aria-label={
+                    viewOnlyMode
+                      ? t("stage.proViewOnlySwitchToControlTitle")
+                      : t("stage.proControllingSwitchToViewOnlyTitle")
+                  }
                   onClick={onToggleViewOnlyMode}
+                  style={{ gap: 4, flexShrink: 0 }}
                 >
-                  {t("stage.proViewOnly")}
+                  {viewOnlyMode ? (
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  ) : (
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="m4 4 7.07 17 2.51-7.39L21 11.07z" />
+                    </svg>
+                  )}
+                  <span className={viewOnlyMode ? undefined : "kr-pro-compact-hide"}>
+                    {viewOnlyMode ? t("stage.proViewOnlyShort") : t("stage.proControllingShort")}
+                  </span>
                 </Button>
               )}
 

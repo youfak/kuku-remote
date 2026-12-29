@@ -1873,6 +1873,25 @@ pub async fn probe_relay_nodes_rtt(endpoints: Vec<(String, String)>) -> Vec<(Str
 }
 
 #[cfg(feature = "cloud")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OfficialRelayNodeView {
+    #[serde(flatten)]
+    pub cert: OfficialRelayNodeCert,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_url: Option<String>,
+    #[serde(default)]
+    pub supports_http_tunnel: bool,
+    #[serde(default)]
+    pub tls_enabled: bool,
+    #[serde(default)]
+    pub pool_kind: String,
+    #[serde(default)]
+    pub pool_tier: String,
+    #[serde(default)]
+    pub max_parallel_lanes: u32,
+}
+
+#[cfg(feature = "cloud")]
 pub async fn list_official_relay_nodes(
     state: &RemoteAppState,
 ) -> Result<Vec<OfficialRelayNodeCert>, String> {
@@ -1891,6 +1910,47 @@ pub async fn list_official_relay_nodes(
         kuku_remote::warmup_nearest_official_relay_nodes(&warm_url, warm_certs).await;
     });
     Ok(verified)
+}
+
+#[cfg(feature = "cloud")]
+pub async fn list_official_relay_nodes_with_meta(
+    state: &RemoteAppState,
+) -> Result<Vec<OfficialRelayNodeView>, String> {
+    let certs = list_official_relay_nodes(state).await?;
+    Ok(certs
+        .into_iter()
+        .map(|cert| {
+            let meta = kuku_remote::cached_official_relay_pool_meta(&cert.node_id);
+            let derived_https = cert.https_base_url();
+            OfficialRelayNodeView {
+                https_url: meta
+                    .as_ref()
+                    .and_then(|m| m.https_url.clone())
+                    .or_else(|| derived_https.clone()),
+                supports_http_tunnel: meta.as_ref().is_some_and(|m| m.supports_http_tunnel),
+                tls_enabled: meta
+                    .as_ref()
+                    .map(|m| m.tls_enabled)
+                    .unwrap_or(derived_https.is_some()),
+                pool_kind: meta
+                    .as_ref()
+                    .map(|m| m.pool_kind.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "official_managed".to_owned()),
+                pool_tier: meta
+                    .as_ref()
+                    .map(|m| m.pool_tier.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "standard".to_owned()),
+                max_parallel_lanes: meta
+                    .as_ref()
+                    .map(|m| m.max_parallel_lanes)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(8),
+                cert,
+            }
+        })
+        .collect())
 }
 
 fn persist_self_hosted_relays_in_state(
@@ -5285,10 +5345,16 @@ pub async fn set_keep_awake_preferences(
     state: &RemoteAppState,
     enabled: Option<bool>,
     prevent_lid_sleep: Option<bool>,
+    only_on_ac_power: Option<bool>,
 ) -> Result<crate::keep_awake::KeepAwakeStatus, String> {
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        crate::keep_awake::set_preferences(&data_dir, enabled, prevent_lid_sleep)
+        crate::keep_awake::set_preferences(
+            &data_dir,
+            enabled,
+            prevent_lid_sleep,
+            only_on_ac_power,
+        )
     })
     .await
     .map_err(|e| e.to_string())?

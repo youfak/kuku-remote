@@ -319,22 +319,26 @@ cargo build --release -p kuku-remote-agent
 
 ## Agradecimentos
 
-Obrigado à comunidade **[LINUX DO](https://linux.do/)** e a todos que contribuem com código, relatos e ideias — incluindo [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395), [@ultraypy](https://github.com/ultraypy) e [@MonteNegroX](https://github.com/MonteNegroX).
-
 <!-- KUKU-CONTRIBUTORS:START -->
-### Contribuidores da comunidade
+Obrigado à comunidade **[LINUX DO](https://linux.do/)** e a todos os contribuidores que ajudam a melhorar o KuKu Remote com pull requests, relatos de problemas, traduções e nós relay auto-hospedados.
 
-Obrigado aos **4** contribuidores por código, feedback e nós relay.
+<p>
+  <a href="https://github.com/WilliamWang1721" title="@WilliamWang1721"><img src="https://avatars.githubusercontent.com/u/140129782?v=4&amp;s=96" width="44" height="44" alt="@WilliamWang1721" /></a>
+  <a href="https://github.com/Ryan119911" title="@Ryan119911"><img src="https://avatars.githubusercontent.com/u/94781150?v=4&amp;s=96" width="44" height="44" alt="@Ryan119911" /></a>
+  <a href="https://github.com/Sunakier" title="@Sunakier"><img src="https://avatars.githubusercontent.com/u/128236579?v=4&amp;s=96" width="44" height="44" alt="@Sunakier" /></a>
+  <a href="https://github.com/stevessr" title="@stevessr"><img src="https://avatars.githubusercontent.com/u/89645372?v=4&amp;s=96" width="44" height="44" alt="@stevessr" /></a>
+  <a href="https://github.com/ra9fael" title="@ra9fael"><img src="https://avatars.githubusercontent.com/u/42881610?v=4&amp;s=96" width="44" height="44" alt="@ra9fael" /></a>
+  <a href="https://github.com/ArtichoKaleyard" title="@ArtichoKaleyard"><img src="https://avatars.githubusercontent.com/u/148449486?v=4&amp;s=96" width="44" height="44" alt="@ArtichoKaleyard" /></a>
+  <a href="https://github.com/MonteNegroX" title="@MonteNegroX"><img src="https://avatars.githubusercontent.com/u/133212006?v=4&amp;s=96" width="44" height="44" alt="@MonteNegroX" /></a>
+  <a href="https://github.com/taogl88" title="@taogl88"><img src="https://avatars.githubusercontent.com/u/190446906?v=4&amp;s=96" width="44" height="44" alt="@taogl88" /></a>
+  <a href="https://github.com/r0n9" title="@r0n9"><img src="https://avatars.githubusercontent.com/u/11883963?v=4&amp;s=96" width="44" height="44" alt="@r0n9" /></a>
+  <a href="https://github.com/jtao1395" title="@jtao1395"><img src="https://avatars.githubusercontent.com/u/315632410?v=4&amp;s=96" width="44" height="44" alt="@jtao1395" /></a>
+  <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
+</p>
 
-<a href="https://remote.kukuvm.com/pt-br/contributors/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/contributors-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/contributors-light.png" />
-    <img alt="KuKu Remote Contributors" src="./assets/readme/contributors-light.png" />
-  </picture>
-</a>
+[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
 
-[Ver todos os contribuidores, rankings e pool Premium →](https://remote.kukuvm.com/pt-br/contributors/)
+[Ver os contribuidores da comunidade →](https://remote.kukuvm.com/pt-br/contributors/)
 <!-- KUKU-CONTRIBUTORS:END -->
 
 ---

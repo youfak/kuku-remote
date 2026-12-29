@@ -596,7 +596,9 @@
     "fbRemoteHostDisabledErr": "Diagnostic log export is disabled on this remote host. Enable it in the host Security Center and retry.",
     "fbRemoteHostUnsupportedErr": "This remote host version does not support remote diagnostic log export yet. Please upgrade the host.",
     "fbRemoteHostFetchFailedErr": "Failed to fetch remote host diagnostic logs: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Your feedback was already submitted; opening your feedback history."
+    "fbDuplicateAlreadySubmittedToast": "Your feedback was already submitted; opening your feedback history.",
+    "ssoBrowserLoginBtn": "Sign in with System Browser",
+    "turnstileFallbackBrowserLoginBtn": "Use System Browser Login"
   },
   "hosts": {
     "poolBindingKey": "Device binding public key (Ed25519)",
@@ -807,7 +809,19 @@
     "hiddenRestoredToast": "Restored hidden LAN devices",
     "copyBtn": "Copy",
     "selfHostedDisconnectOfficialBtn": "Disconnect & Switch to Official Relay",
-    "selfHostedSwitchedOfficialToast": "Disconnected self-hosted relay and switched back to official relay."
+    "selfHostedSwitchedOfficialToast": "Disconnected self-hosted relay and switched back to official relay.",
+    "relayPoolPremiumLabel": "Premium Relay Pool",
+    "relayPoolPremiumShort": "Premium Pool",
+    "relayPoolPremiumDesc": "Verified ≥ 30 Mbps · > 7d uptime · > 90% 7d SLA high-speed nodes",
+    "relayPoolOfficialLabel": "Official Managed",
+    "relayPoolOfficialShort": "Official",
+    "relayPoolOfficialDesc": "KuKu official managed backbone relays",
+    "relayPoolStandardLabel": "Standard Community",
+    "relayPoolStandardShort": "Community",
+    "relayPoolStandardDesc": "Verified community-contributed shared relays",
+    "relayPoolOnboardingLabel": "Onboarding Nodes",
+    "relayPoolOnboardingShort": "Onboarding",
+    "relayPoolOnboardingDesc": "Newly joined nodes isolated from the Premium Pool"
   },
   "stage": {
     "emptyTitle": "No Active Remote Display",
@@ -1399,7 +1413,12 @@
     "winKeyHookBlockedDismiss": "Dismiss notice",
     "resOrientationLandscape": "Landscape",
     "resOrientationPortrait": "Portrait",
-    "hostOtaCompletedToast": "Host updated to v{version}"
+    "hostOtaCompletedToast": "Host updated to v{version}",
+    "proViewOnlyShort": "View-Only",
+    "proControllingShort": "Controlling",
+    "proViewOnlySwitchToControlTitle": "Currently in View-Only mode. Click to switch to Control mode.",
+    "proControllingSwitchToViewOnlyTitle": "Currently in Control mode. Click to switch to View-Only mode.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 virtual display adapter failed to initialize: KuKu tried the compatible driver automatically, but Windows did not expose a usable virtual output. Check Windows Update, update your GPU driver, or reboot and retry."
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -3371,7 +3390,9 @@
     "postEncCodeHint": "Set a passphrase before copying; other devices must enter the same passphrase to decrypt the endpoint and access key.",
     "copyEncryptedEnc1Btn": "Copy Encrypted Code (kuku-relay://enc1/...)",
     "addAnotherBtn": "Add Another",
-    "doneBtn": "Done"
+    "doneBtn": "Done",
+    "reverseProxyTlsToggle": "Behind Nginx / Traefik / Caddy 443 TLS reverse proxy (wss:// domain)",
+    "reverseProxyHint": "Forward HTTPS 443 on your reverse proxy to 127.0.0.1:{port} with WebSocket headers (Upgrade / Connection); no need to expose the internal plaintext port publicly."
   },
   "relaySync": {
     "importCodeBtn": "Import Code",
@@ -4121,14 +4142,20 @@
     "statusOff": "Off",
     "statusActive": "Active",
     "statusLidActive": "Closed-lid active",
+    "statusPausedOnBattery": "Paused on battery",
     "enableTitle": "Prevent idle system sleep (Keep-Awake)",
     "enableDesc": "No administrator approval required. Keeps your computer awake so it stays online for remote access.",
+    "onlyOnAcTitle": "Only keep awake on AC power",
+    "onlyOnAcDesc": "Keep awake only while plugged into AC power; automatically pauses on battery to save charge.",
+    "pausedOnBatteryHint": "Running on battery — keep-awake is automatically paused and will resume once AC power is connected.",
     "lidTitle": "Prevent sleep when lid is closed (MacBook)",
     "lidDesc": "Prompts once for administrator approval to prevent clamshell sleep so your MacBook stays online with the lid closed. Automatically restores normal sleep within 2 seconds when turned off or when KuKu Remote exits.",
     "lidSafetyNote": "Safety tip: Keep AC power connected and ensure adequate ventilation while closed-lid keep-awake is active.",
     "methodLabel": "Method: {method}",
     "toggledOnToast": "Background keep-awake enabled",
     "toggledOffToast": "Background keep-awake disabled",
+    "onlyOnAcOnToast": "Keep-awake restricted to AC power",
+    "onlyOnAcOffToast": "Keep-awake allowed on battery power",
     "lidOnToast": "Closed-lid keep-awake enabled",
     "lidOffToast": "Closed-lid keep-awake disabled; restoring default sleep"
   },

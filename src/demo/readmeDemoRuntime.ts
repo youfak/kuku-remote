@@ -519,6 +519,9 @@ let keepAwakeState: KeepAwakeStatus = {
   active: false,
   prevent_lid_sleep: false,
   lid_sleep_supported: true,
+  only_on_ac_power: false,
+  on_ac_power: true,
+  paused_on_battery: false,
   platform: "macos",
   method: "idle",
   detail: "",
@@ -1063,6 +1066,38 @@ export async function demoInvoke<T>(
       const now = Date.now();
       const relays: OfficialRelayNodeCert[] = [
         {
+          node_id: "relay-hk-premium-01",
+          display_name: pick("Hong Kong BGP Premium #1", demoStrings.relays.hkPremium),
+          region: "ap-hk",
+          ws_url: "wss://hk-bgp-01.example.net:443",
+          https_url: "https://hk-bgp-01.example.net",
+          supports_http_tunnel: true,
+          tls_enabled: true,
+          pool_kind: "community_contributed",
+          pool_tier: "premium",
+          max_parallel_lanes: 16,
+          node_pubkey_hex: "11".repeat(32),
+          issued_at_ms: now - 3_600_000,
+          expires_at_ms: now + 86_400_000,
+          signature_hex: "1a".repeat(32),
+        },
+        {
+          node_id: "relay-jp-premium-02",
+          display_name: pick("Tokyo NTT Premium #2", demoStrings.relays.jpPremium),
+          region: "ap-jp",
+          ws_url: "wss://jp-ntt-02.example.net:443",
+          https_url: "https://jp-ntt-02.example.net",
+          supports_http_tunnel: true,
+          tls_enabled: true,
+          pool_kind: "community_contributed",
+          pool_tier: "premium",
+          max_parallel_lanes: 16,
+          node_pubkey_hex: "12".repeat(32),
+          issued_at_ms: now - 3_600_000,
+          expires_at_ms: now + 86_400_000,
+          signature_hex: "1b".repeat(32),
+        },
+        {
           node_id: "relay-sgp-01",
           display_name: pick("Singapore Edge 01", demoStrings.relays.sgp),
           region: "ap-southeast-1",
@@ -1071,6 +1106,7 @@ export async function demoInvoke<T>(
           supports_http_tunnel: true,
           tls_enabled: true,
           pool_kind: "official_managed",
+          pool_tier: "standard",
           max_parallel_lanes: 16,
           node_pubkey_hex: "01".repeat(32),
           issued_at_ms: now - 3_600_000,
@@ -1078,19 +1114,36 @@ export async function demoInvoke<T>(
           signature_hex: "ab".repeat(32),
         },
         {
+          node_id: "relay-sg-std-01",
+          display_name: pick("Singapore Community SG-01", demoStrings.relays.sgStd),
+          region: "ap-sg",
+          ws_url: "wss://sg-std-01.example.net:443",
+          https_url: "https://sg-std-01.example.net",
+          supports_http_tunnel: true,
+          tls_enabled: true,
+          pool_kind: "community_contributed",
+          pool_tier: "standard",
+          max_parallel_lanes: 8,
+          node_pubkey_hex: "02".repeat(32),
+          issued_at_ms: now - 3_600_000,
+          expires_at_ms: now + 86_400_000,
+          signature_hex: "cd".repeat(32),
+        },
+        {
           node_id: "relay-fra-01",
-          display_name: pick("Frankfurt Community 01", demoStrings.relays.fra),
+          display_name: pick("Frankfurt Community FRA-01", demoStrings.relays.fra),
           region: "eu-central-1",
           ws_url: "wss://relay-fra-01.example.net:443",
           https_url: "https://relay-fra-01.example.net",
           supports_http_tunnel: true,
           tls_enabled: true,
           pool_kind: "community_contributed",
+          pool_tier: "onboarding",
           max_parallel_lanes: 8,
-          node_pubkey_hex: "02".repeat(32),
+          node_pubkey_hex: "03".repeat(32),
           issued_at_ms: now - 3_600_000,
           expires_at_ms: now + 86_400_000,
-          signature_hex: "cd".repeat(32),
+          signature_hex: "ef".repeat(32),
         },
       ];
       return relays as unknown as T;
@@ -1485,22 +1538,33 @@ export async function demoInvoke<T>(
         typeof args.preventLidSleep === "boolean"
           ? args.preventLidSleep
           : keepAwakeState.prevent_lid_sleep;
-      const active = enabled || preventLidSleep;
+      const onlyOnAcPower =
+        typeof args.onlyOnAcPower === "boolean"
+          ? args.onlyOnAcPower
+          : Boolean(keepAwakeState.only_on_ac_power);
+      const onAcPower = keepAwakeState.on_ac_power ?? true;
+      const pausedOnBattery = (enabled || preventLidSleep) && onlyOnAcPower && !onAcPower;
+      const active = (enabled || preventLidSleep) && !pausedOnBattery;
       keepAwakeState = {
         ...keepAwakeState,
-        enabled,
-        prevent_lid_sleep: preventLidSleep,
+        enabled: enabled || preventLidSleep,
+        prevent_lid_sleep: pausedOnBattery ? false : preventLidSleep,
+        only_on_ac_power: onlyOnAcPower,
+        on_ac_power: onAcPower,
+        paused_on_battery: pausedOnBattery,
         active,
         method: !active
           ? "idle"
           : preventLidSleep
             ? "caffeinate+pmset_disablesleep"
             : "caffeinate",
-        detail: !active
-          ? ""
-          : preventLidSleep
-            ? "caffeinate active with session closed-lid sleep disabled"
-            : "caffeinate preventing idle and system sleep",
+        detail: pausedOnBattery
+          ? "paused while on battery power (only-on-AC enabled)"
+          : !active
+            ? ""
+            : preventLidSleep
+              ? "caffeinate active with session closed-lid sleep disabled"
+              : "caffeinate preventing idle and system sleep",
       };
       return { ...keepAwakeState } as unknown as T;
     }

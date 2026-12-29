@@ -1164,10 +1164,117 @@ fn should_emit_deduped_file_drop(window_label: &str, paths: &[String]) -> bool {
     true
 }
 
+#[cfg(target_os = "windows")]
+fn disable_windows_webview2_tracking_prevention(win: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::core::{GUID, HRESULT, Interface};
+
+    // `ICoreWebView2_13`: {f75f09a8-667e-4983-88d6-c8773f315e84}
+    const IID_ICOREWEBVIEW2_13: GUID =
+        GUID::from_u128(0xf75f09a8_667e_4983_88d6_c8773f315e84);
+    // `ICoreWebView2Profile3`: {b188e659-5685-4e05-bdba-fc640e0f1992}
+    const IID_ICOREWEBVIEW2_PROFILE3: GUID =
+        GUID::from_u128(0xb188e659_5685_4e05_bdba_fc640e0f1992);
+    // `COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE = 0`
+    const COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE: i32 = 0;
+    // Verified against `webview2-com-sys 0.39.1`:
+    // - `IUnknown`: QueryInterface = slot 0, Release = slot 2.
+    // - `ICoreWebView2_13::Profile` = slot 105.
+    // - `ICoreWebView2Profile3::SetPreferredTrackingPreventionLevel` = slot 14.
+    const IUNKNOWN_QI_SLOT: usize = 0;
+    const IUNKNOWN_RELEASE_SLOT: usize = 2;
+    const WV2_13_PROFILE_SLOT: usize = 105;
+    const PROFILE3_SET_TRACKING_PREVENTION_SLOT: usize = 14;
+
+    struct RawComGuard(*mut c_void);
+    impl Drop for RawComGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const usize);
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtbl.add(IUNKNOWN_RELEASE_SLOT));
+                    let _ = release(self.0);
+                }
+            }
+        }
+    }
+
+    static APPLIED_ONCE: AtomicBool = AtomicBool::new(false);
+    if APPLIED_ONCE.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let label = win.label().to_owned();
+    let _ = win.with_webview(move |platform_wv| unsafe {
+        let Ok(core_wv2) = platform_wv.controller().CoreWebView2() else {
+            return;
+        };
+        let mut wv13_raw: *mut c_void = std::ptr::null_mut();
+        if core_wv2
+            .query(&IID_ICOREWEBVIEW2_13, &mut wv13_raw)
+            .is_err()
+            || wv13_raw.is_null()
+        {
+            return;
+        }
+        let wv13 = RawComGuard(wv13_raw);
+
+        let wv13_vtbl = *(wv13.0 as *const *const usize);
+        let get_profile: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(*wv13_vtbl.add(WV2_13_PROFILE_SLOT));
+        let mut profile_raw: *mut c_void = std::ptr::null_mut();
+        if get_profile(wv13.0, &mut profile_raw).is_err() || profile_raw.is_null() {
+            return;
+        }
+        let profile = RawComGuard(profile_raw);
+
+        let profile_vtbl = *(profile.0 as *const *const usize);
+        let qi: unsafe extern "system" fn(
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(*profile_vtbl.add(IUNKNOWN_QI_SLOT));
+        let mut profile3_raw: *mut c_void = std::ptr::null_mut();
+        if qi(profile.0, &IID_ICOREWEBVIEW2_PROFILE3, &mut profile3_raw).is_err()
+            || profile3_raw.is_null()
+        {
+            return;
+        }
+        let profile3 = RawComGuard(profile3_raw);
+
+        let profile3_vtbl = *(profile3.0 as *const *const usize);
+        let set_level: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT =
+            std::mem::transmute(*profile3_vtbl.add(PROFILE3_SET_TRACKING_PREVENTION_SLOT));
+        let hr = set_level(profile3.0, COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE);
+        if hr.is_ok() {
+            if !APPLIED_ONCE.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    window = %label,
+                    "WebView2 isolated profile tracking prevention set to NONE"
+                );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "webview2.init",
+                    &format!("profile tracking_prevention=NONE applied window={label}"),
+                );
+            }
+        } else {
+            tracing::warn!(
+                window = %label,
+                hr = format_args!("{:#010x}", hr.0 as u32),
+                "WebView2 SetPreferredTrackingPreventionLevel(NONE) returned error"
+            );
+        }
+    });
+}
+
 #[cfg(not(mobile))]
 fn attach_window_uipi_file_drop(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
+        disable_windows_webview2_tracking_prevention(win);
         if let Ok(hwnd) = win.hwnd() {
             let hwnd_isize = hwnd.0 as isize;
             if hwnd_isize != 0
@@ -2126,6 +2233,10 @@ const WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS: &str =
     "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays";
 
 #[cfg(target_os = "windows")]
+static RESOLVED_WINDOWS_WV2_BROWSER_ARGS: std::sync::OnceLock<String> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
 fn is_windows_dcomp_disabled_by_env() -> bool {
     std::env::var("KUKU_DISABLE_DIRECT_COMPOSITION")
         .ok()
@@ -2135,12 +2246,49 @@ fn is_windows_dcomp_disabled_by_env() -> bool {
         })
 }
 
+/// Extracts a sanitized `--proxy-server=<scheme>://<host>:<port>` Chromium flag when the user
+/// explicitly enabled in-app `NetworkProxyMode::Custom` with a valid HTTP/HTTPS proxy.
+/// Returns `None` for `System` / `Direct` modes or any malformed/unsafe endpoint, and always
+/// strips embedded credentials so secrets never appear in browser args or process lists.
+#[cfg(any(target_os = "windows", test))]
+fn extract_windows_webview2_custom_proxy_arg(
+    settings: &kuku_remote::system_proxy::NetworkProxySettings,
+) -> Option<String> {
+    if settings.mode != kuku_remote::system_proxy::NetworkProxyMode::Custom {
+        return None;
+    }
+    let normalized =
+        kuku_remote::system_proxy::validate_custom_proxy_url(&settings.custom_url).ok()?;
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    let endpoint = format!("{scheme}://{host}:{port}");
+    if endpoint.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'"' | b'\'' | b'\\' | b';' | b'=')
+    }) {
+        return None;
+    }
+    Some(format!("--proxy-server={endpoint}"))
+}
+
 #[cfg(not(mobile))]
 pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
     builder: tauri::WebviewWindowBuilder<'a, R, M>,
 ) -> tauri::WebviewWindowBuilder<'a, R, M> {
     #[cfg(target_os = "windows")]
     {
+        if let Some(resolved) = RESOLVED_WINDOWS_WV2_BROWSER_ARGS.get() {
+            return builder.additional_browser_args(resolved);
+        }
         let args = if is_windows_dcomp_disabled_by_env() {
             WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS
         } else {
@@ -2159,8 +2307,17 @@ pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: taur
 /// `D3D11VideoDecoder` hardware decode) is enabled by default while keeping
 /// `--disable-direct-composition-video-overlays` for Win10 MPO cursor safety; set
 /// `KUKU_DISABLE_DIRECT_COMPOSITION=1` (`disable_dcomp == true`) only as an opt-in fallback.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn build_windows_webview2_browser_args(existing: Option<&str>, disable_dcomp: bool) -> String {
+    build_windows_webview2_browser_args_with_proxy(existing, disable_dcomp, None)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_webview2_browser_args_with_proxy(
+    existing: Option<&str>,
+    disable_dcomp: bool,
+    custom_proxy_arg: Option<&str>,
+) -> String {
     const BASE_FLAGS: [&str; 3] = [
         "--autoplay-policy=no-user-gesture-required",
         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter",
@@ -2189,6 +2346,22 @@ fn build_windows_webview2_browser_args(existing: Option<&str>, disable_dcomp: bo
     for &flag in required {
         if !tokens.contains(&flag) {
             tokens.push(flag);
+        }
+    }
+    if let Some(proxy_flag) = custom_proxy_arg.map(str::trim)
+        && proxy_flag.starts_with("--proxy-server=")
+        && !proxy_flag.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'\\' | b';')
+        })
+    {
+        let already_has_proxy = tokens.iter().any(|tok| {
+            let low = tok.to_ascii_lowercase();
+            low == "--proxy-server" || low.starts_with("--proxy-server=")
+        });
+        if !already_has_proxy {
+            tokens.push(proxy_flag);
         }
     }
     tokens.join(" ")
@@ -2957,12 +3130,20 @@ fn run_gui_app() {
             // minimized window (e.g. `main` sitting behind `remote-vm-*`) automatically enters
             // Chromium EcoQoS / background mode while visible foreground windows run at 60–144fps.
             let disable_dcomp = is_windows_dcomp_disabled_by_env();
+            let boot_proxy_settings =
+                kuku_remote::vault::load_network_proxy_settings(&boot_data_dir);
+            let custom_proxy_arg =
+                extract_windows_webview2_custom_proxy_arg(&boot_proxy_settings);
             let existing_args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
-            let merged_args =
-                build_windows_webview2_browser_args(existing_args.as_deref(), disable_dcomp);
+            let merged_args = build_windows_webview2_browser_args_with_proxy(
+                existing_args.as_deref(),
+                disable_dcomp,
+                custom_proxy_arg.as_deref(),
+            );
+            let _ = RESOLVED_WINDOWS_WV2_BROWSER_ARGS.set(merged_args.clone());
             // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
             unsafe {
-                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
+                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &merged_args);
             }
         }
         if !is_crash_dialog {
@@ -3036,11 +3217,14 @@ fn run_gui_app() {
                         std::env::var_os("WEBVIEW2_USER_DATA_FOLDER"),
                         desktop_host::is_process_elevated(),
                         is_windows_dcomp_disabled_by_env(),
-                        if is_windows_dcomp_disabled_by_env() {
-                            WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS
-                        } else {
-                            WINDOWS_WV2_DEFAULT_BROWSER_ARGS
-                        }
+                        RESOLVED_WINDOWS_WV2_BROWSER_ARGS
+                            .get()
+                            .map(String::as_str)
+                            .unwrap_or(if is_windows_dcomp_disabled_by_env() {
+                                WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS
+                            } else {
+                                WINDOWS_WV2_DEFAULT_BROWSER_ARGS
+                            })
                     ),
                 );
                 #[cfg(target_os = "windows")]
@@ -4779,6 +4963,65 @@ mod tests {
         assert!(without_dcomp.contains("DCompPresenter"));
         assert!(without_dcomp.contains("--disable-direct-composition"));
         assert!(without_dcomp.contains("--disable-direct-composition-video-overlays"));
+
+        // Custom proxy sync: only applied in Custom mode, strips creds, preserves existing flags,
+        // and never overrides an existing `--proxy-server` token.
+        let direct_proxy = kuku_remote::system_proxy::NetworkProxySettings {
+            mode: kuku_remote::system_proxy::NetworkProxyMode::Direct,
+            custom_url: "http://127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_windows_webview2_custom_proxy_arg(&direct_proxy),
+            None
+        );
+
+        let system_proxy = kuku_remote::system_proxy::NetworkProxySettings {
+            mode: kuku_remote::system_proxy::NetworkProxyMode::System,
+            custom_url: "http://127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_windows_webview2_custom_proxy_arg(&system_proxy),
+            None
+        );
+
+        let custom_proxy = kuku_remote::system_proxy::NetworkProxySettings {
+            mode: kuku_remote::system_proxy::NetworkProxyMode::Custom,
+            custom_url: "http://alice:secret@127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        let proxy_flag = extract_windows_webview2_custom_proxy_arg(&custom_proxy)
+            .expect("custom proxy flag");
+        assert_eq!(proxy_flag, "--proxy-server=http://127.0.0.1:7890");
+        assert!(!proxy_flag.contains("secret"));
+
+        let with_proxy = build_windows_webview2_browser_args_with_proxy(
+            None,
+            false,
+            Some(&proxy_flag),
+        );
+        assert_eq!(
+            with_proxy,
+            format!("{WINDOWS_WV2_DEFAULT_BROWSER_ARGS} --proxy-server=http://127.0.0.1:7890")
+        );
+
+        // Existing `--proxy-server` flag is preserved rather than duplicated
+        let already_proxied = build_windows_webview2_browser_args_with_proxy(
+            Some("--proxy-server=http://10.0.0.1:8080"),
+            false,
+            Some(&proxy_flag),
+        );
+        assert!(already_proxied.contains("--proxy-server=http://10.0.0.1:8080"));
+        assert!(!already_proxied.contains("127.0.0.1:7890"));
+
+        // Injection / whitespace / quote guard
+        let injected = build_windows_webview2_browser_args_with_proxy(
+            None,
+            false,
+            Some("--proxy-server=http://127.0.0.1:7890 --evil=\"1\""),
+        );
+        assert_eq!(injected, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
     }
 
     #[test]

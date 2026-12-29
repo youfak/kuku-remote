@@ -19,6 +19,8 @@ export interface ResolveStreamQualityOptions {
   isRelay?: boolean;
   isSelfHostedRelay?: boolean;
   isLan?: boolean;
+  isMobile?: boolean;
+  hwDecodeMaxHeightCapPx?: number | null;
   dataSaver?: boolean | null;
   yuv444?: boolean | null;
   viewerPhysicalShortPx?: number;
@@ -31,6 +33,9 @@ export interface ResolveStreamQualityOptions {
 }
 
 const AUTO_RES_TIERS = [720, 1080, 1260, 1440, 1800, 2160, 2880, 4320] as const;
+const MOBILE_HW_DECODE_MAX_PIXELS = 3840 * 2160;
+const MOBILE_HW_DECODE_MAX_SHORT_PX = 2160;
+const MOBILE_HW_DECODE_MAX_WIDTH_PX = 4096;
 
 function quantizeAutoShortPx(demandPx: number, maxPx: number): number {
   const clamped = Math.max(720, Math.min(maxPx, Math.round(demandPx)));
@@ -42,6 +47,34 @@ function quantizeAutoShortPx(demandPx: number, maxPx: number): number {
   return Math.max(720, Math.min(4320, maxPx));
 }
 
+function resolveMobileSafeMaxHeightPx(
+  tw: number,
+  th: number,
+  viewerPhysicalShortPx: number
+): number {
+  const pixelSafeMaxH = Math.floor(
+    Math.sqrt(MOBILE_HW_DECODE_MAX_PIXELS * (th / tw))
+  );
+  const widthSafeMaxH = Math.floor(MOBILE_HW_DECODE_MAX_WIDTH_PX * (th / tw));
+  const hwSafeCeiling = Math.max(
+    720,
+    Math.min(MOBILE_HW_DECODE_MAX_SHORT_PX, pixelSafeMaxH, widthSafeMaxH)
+  );
+  const mobileTarget =
+    viewerPhysicalShortPx > 1440
+      ? Math.min(hwSafeCeiling, quantizeAutoShortPx(viewerPhysicalShortPx, hwSafeCeiling))
+      : Math.min(1440, hwSafeCeiling);
+  return Math.max(720, Math.min(hwSafeCeiling, mobileTarget) & ~1);
+}
+
+function clampWithHardCap(
+  maxHeightPx: number | null,
+  capPx: number | null
+): number | null {
+  if (capPx === null) return maxHeightPx;
+  return maxHeightPx === null ? capPx : Math.min(maxHeightPx, capPx);
+}
+
 export function resolveStreamQualityWire(
   preset: StreamQualityPreset,
   options?: ResolveStreamQualityOptions
@@ -49,37 +82,34 @@ export function resolveStreamQualityWire(
   wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
   maxHeightPx: number | null;
 } {
+  const rawHwCap = options?.hwDecodeMaxHeightCapPx;
+  const runtimeHwCapPx =
+    typeof rawHwCap === "number" && Number.isFinite(rawHwCap) && rawHwCap >= 720
+      ? Math.round(rawHwCap)
+      : null;
+
   switch (preset) {
     case "p720":
     case "smooth":
     case "low":
     case "ultra_low":
-      return { wirePreset: "smooth", maxHeightPx: 720 };
+      return { wirePreset: "smooth", maxHeightPx: clampWithHardCap(720, runtimeHwCapPx) };
     case "p1080":
     case "balanced":
-      return { wirePreset: "balanced", maxHeightPx: 1080 };
+      return { wirePreset: "balanced", maxHeightPx: clampWithHardCap(1080, runtimeHwCapPx) };
     case "p15k":
-      return { wirePreset: "balanced", maxHeightPx: 1260 };
+      return { wirePreset: "balanced", maxHeightPx: clampWithHardCap(1260, runtimeHwCapPx) };
     case "p2k":
-      return { wirePreset: "ultra", maxHeightPx: 1440 };
+      return { wirePreset: "ultra", maxHeightPx: clampWithHardCap(1440, runtimeHwCapPx) };
     case "p3k":
-      return { wirePreset: "ultra", maxHeightPx: 1800 };
+      return { wirePreset: "ultra", maxHeightPx: clampWithHardCap(1800, runtimeHwCapPx) };
     case "p4k":
     case "ultra":
-      return { wirePreset: "ultra", maxHeightPx: 2160 };
+      return { wirePreset: "ultra", maxHeightPx: clampWithHardCap(2160, runtimeHwCapPx) };
     case "original":
-      return { wirePreset: "original", maxHeightPx: null };
+      return { wirePreset: "original", maxHeightPx: clampWithHardCap(null, runtimeHwCapPx) };
     case "auto":
     default: {
-      if (options?.dataSaver === true) {
-        return { wirePreset: "auto", maxHeightPx: 1080 };
-      }
-      if (options?.forceNative1To1) {
-        return { wirePreset: "auto", maxHeightPx: null };
-      }
-      if (options?.isLan === true) {
-        return { wirePreset: "auto", maxHeightPx: null };
-      }
       const tw = options?.targetWidthPx ?? 0;
       const th = options?.targetHeightPx ?? 0;
       const hostShort = tw > 0 && th > 0 ? Math.min(tw, th) : 0;
@@ -101,6 +131,28 @@ export function resolveStreamQualityWire(
         Number.isFinite(fallbackViewerShort) && fallbackViewerShort > 0
           ? fallbackViewerShort
           : 0;
+
+      // Mobile hardware decoders (Android MediaCodec / iOS VideoToolbox) commonly cap at
+      // H.264/HEVC Level 5.2 (3840x2160 = 8.29M px). Even over LAN or pinch-zoom 1:1,
+      // pushing Level 6.0 hosts (e.g. 3840x2560 = 9.83M px) hangs mobile hardware decoders.
+      const mobileSafeCapPx =
+        options?.isMobile === true &&
+        tw > 0 &&
+        th > 0 &&
+        (tw * th > MOBILE_HW_DECODE_MAX_PIXELS || hostShort > MOBILE_HW_DECODE_MAX_SHORT_PX)
+          ? resolveMobileSafeMaxHeightPx(tw, th, viewerPhysicalShortPx)
+          : null;
+      const effectiveHardCapPx = clampWithHardCap(mobileSafeCapPx, runtimeHwCapPx);
+
+      if (options?.dataSaver === true) {
+        return { wirePreset: "auto", maxHeightPx: clampWithHardCap(1080, effectiveHardCapPx) };
+      }
+      if (options?.forceNative1To1) {
+        return { wirePreset: "auto", maxHeightPx: effectiveHardCapPx };
+      }
+      if (options?.isLan === true) {
+        return { wirePreset: "auto", maxHeightPx: effectiveHardCapPx };
+      }
       const rawVpShort =
         options?.stageViewportShortPx && options.stageViewportShortPx > 0
           ? options.stageViewportShortPx
@@ -135,21 +187,30 @@ export function resolveStreamQualityWire(
             : rawFittedShort;
         const demandShort = Math.max(fittedShort, minShort);
         if (demandShort >= Math.round(cappedHostShort * 0.86)) {
-          return { wirePreset: "auto", maxHeightPx: cappedHostShort };
+          const resolved = cappedHostShort >= hostShort ? null : cappedHostShort;
+          return {
+            wirePreset: "auto",
+            maxHeightPx: clampWithHardCap(resolved, effectiveHardCapPx),
+          };
         }
+        const quantized = quantizeAutoShortPx(demandShort, cappedHostShort);
+        const resolved = quantized >= hostShort ? null : quantized;
         return {
           wirePreset: "auto",
-          maxHeightPx: quantizeAutoShortPx(demandShort, cappedHostShort),
+          maxHeightPx: clampWithHardCap(resolved, effectiveHardCapPx),
         };
       }
       if (vpShort > 0 || minShort > 0) {
         const fallbackDemand = Math.max(1080, vpShort, minShort);
         return {
           wirePreset: "auto",
-          maxHeightPx: quantizeAutoShortPx(fallbackDemand, 4320),
+          maxHeightPx: clampWithHardCap(
+            quantizeAutoShortPx(fallbackDemand, 4320),
+            effectiveHardCapPx
+          ),
         };
       }
-      return { wirePreset: "auto", maxHeightPx: null };
+      return { wirePreset: "auto", maxHeightPx: effectiveHardCapPx };
     }
   }
 }
@@ -251,6 +312,7 @@ export interface OfficialRelayNodeCert {
   supports_http_tunnel?: boolean;
   tls_enabled?: boolean;
   pool_kind?: "official_managed" | "community_contributed" | string;
+  pool_tier?: "premium" | "standard" | "onboarding" | string;
   max_parallel_lanes?: number;
   node_pubkey_hex: string;
   issued_at_ms: number;
@@ -2201,6 +2263,9 @@ export interface KeepAwakeStatus {
   active: boolean;
   prevent_lid_sleep: boolean;
   lid_sleep_supported: boolean;
+  only_on_ac_power?: boolean;
+  on_ac_power?: boolean | null;
+  paused_on_battery?: boolean;
   platform: string;
   method: string;
   detail: string;

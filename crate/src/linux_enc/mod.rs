@@ -846,4 +846,63 @@ mod tests {
 
         assert!(!demotions.is_demoted(1, true, t0 + IN_PROCESS_DEMOTION_COOLDOWN));
     }
+
+    #[test]
+    fn bug_d02_03_linux_ffmpeg_reconfig_debounce_and_probe_safety_invariants() {
+        use super::ffmpeg_cli::{
+            LinuxChildAction, decide_linux_child_action, linux_bitrate_changed_significantly,
+        };
+
+        // 1. Small bitrate jitter (<20%) across 10 consecutive QoS updates MUST NEVER trigger
+        //    FFmpeg child restart (prevents 0.5s ping-pong kill loop).
+        let base_bps = 6_000_000u32;
+        for delta_pct in [-18i32, -10, -5, 0, 5, 12, 19] {
+            let next_bps = ((base_bps as i64) * (100 + delta_pct as i64) / 100) as u32;
+            assert!(
+                !linux_bitrate_changed_significantly(base_bps, next_bps),
+                "BUG-D02-03 regression: small bitrate jitter {delta_pct}% must not trigger ffmpeg restart"
+            );
+            let action = decide_linux_child_action(
+                1920,
+                1080,
+                1920,
+                1080,
+                false,
+                true,
+                10,
+                linux_bitrate_changed_significantly(base_bps, next_bps),
+                true,
+                false,
+            );
+            assert_eq!(action, LinuxChildAction::Keep);
+        }
+
+        // 2. Before frame-0 is emitted (emitted_from_child == 0), force_keyframe MUST NOT kill
+        //    and restart the child process prematurely (prevents 0-frame death spiral).
+        let pre_frame0 = decide_linux_child_action(
+            1920, 1080, 1920, 1080, true, true, 0, true, true, false,
+        );
+        assert_eq!(
+            pre_frame0,
+            LinuxChildAction::Keep,
+            "BUG-D02-03 regression: force_keyframe before first emitted frame must not kill child"
+        );
+
+        // 3. EOF with 0 emitted frames returns FailEofBeforeOutput so caller falls back cleanly.
+        let eof_zero = decide_linux_child_action(
+            1920, 1080, 1920, 1080, false, false, 0, false, true, true,
+        );
+        assert_eq!(eof_zero, LinuxChildAction::FailEofBeforeOutput);
+
+        // 4. Static source check: ffmpeg_cli.rs probe uses >= 256x256 and avoids rawvideo `-fflags nobuffer`.
+        let ffmpeg_src = include_str!("ffmpeg_cli.rs");
+        assert!(
+            ffmpeg_src.contains("const PROBE_WIDTH: u32 = 256;"),
+            "BUG-D02-03 regression: NVENC/VAAPI probe width must be >= 256"
+        );
+        assert!(
+            ffmpeg_src.contains("Do NOT pass `-fflags nobuffer` before rawvideo stdin"),
+            "BUG-D02-03 regression: rawvideo stdin must not pass `-fflags nobuffer`"
+        );
+    }
 }

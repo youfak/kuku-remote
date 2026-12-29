@@ -1,5 +1,5 @@
 import { Button } from "@/components/ui/button";
-import { RefreshCw } from "lucide-react";
+import { ExternalLink, RefreshCw } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { normalizeLocaleCode } from "../i18n/localeUtils";
 
@@ -31,6 +31,8 @@ interface TurnstileEmbedWidgetProps {
   disabled?: boolean;
   t: (key: string, params?: Record<string, string | number>) => string;
   onTokenChange: (token: string) => void;
+  onFallbackBrowserLogin?: () => void;
+  fallbackBrowserLoginLabel?: string;
 }
 
 function parseSafeEmbedOrigin(rawUrl: string): string | null {
@@ -58,7 +60,18 @@ export const TurnstileEmbedWidget = forwardRef<
   TurnstileEmbedWidgetHandle,
   TurnstileEmbedWidgetProps
 >(function TurnstileEmbedWidget(
-  { embedUrl, action, theme, language, token, disabled = false, t, onTokenChange },
+  {
+    embedUrl,
+    action,
+    theme,
+    language,
+    token,
+    disabled = false,
+    t,
+    onTokenChange,
+    onFallbackBrowserLogin,
+    fallbackBrowserLoginLabel,
+  },
   ref
 ) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -160,7 +173,7 @@ export const TurnstileEmbedWidget = forwardRef<
         setLoading(false);
         setErrorMsg(tRef.current("app.turnstileLoadFailed"));
       }
-    }, 25_000);
+    }, 15_000);
 
     const onMessage = (ev: MessageEvent) => {
       if (ev.origin !== expectedOrigin) return;
@@ -188,7 +201,7 @@ export const TurnstileEmbedWidget = forwardRef<
               if (!verified) {
                 setHintKind((prev) => (prev === "expired" ? prev : "stalled"));
               }
-            }, 15_000);
+            }, 10_000);
           }
           break;
         case "resize":
@@ -297,9 +310,10 @@ export const TurnstileEmbedWidget = forwardRef<
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            flexWrap: "wrap",
             gap: 8,
             marginBottom: 8,
-            padding: "6px 10px",
+            padding: "8px 10px",
             borderRadius: 8,
             border: "1px solid color-mix(in srgb, #f59e0b 35%, var(--border))",
             background: "color-mix(in srgb, #f59e0b 8%, var(--background))",
@@ -307,21 +321,35 @@ export const TurnstileEmbedWidget = forwardRef<
             color: "var(--muted-foreground)",
           }}
         >
-          <span>
+          <span style={{ flex: "1 1 180px", lineHeight: 1.45 }}>
             {hintKind === "expired"
               ? t("app.turnstileExpiredHint")
               : t("app.turnstileStalledHint")}
           </span>
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="h-auto px-0 text-xs shrink-0"
-            disabled={disabled}
-            onClick={remount}
-          >
-            {t("app.turnstileRefresh")}
-          </Button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
+            {onFallbackBrowserLogin && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 px-2.5 text-xs gap-1.5"
+                disabled={disabled}
+                onClick={onFallbackBrowserLogin}
+              >
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                <span>{fallbackBrowserLoginLabel || t("app.turnstileFallbackBrowserLoginBtn")}</span>
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto px-0 text-xs shrink-0"
+              disabled={disabled}
+              onClick={remount}
+            >
+              {t("app.turnstileRefresh")}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -332,9 +360,10 @@ export const TurnstileEmbedWidget = forwardRef<
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            flexWrap: "wrap",
             gap: 8,
             marginBottom: 8,
-            padding: "6px 10px",
+            padding: "8px 10px",
             borderRadius: 8,
             border: "1px solid color-mix(in srgb, #ef4444 35%, var(--border))",
             background: "color-mix(in srgb, #ef4444 8%, var(--background))",
@@ -342,10 +371,24 @@ export const TurnstileEmbedWidget = forwardRef<
             color: "#ef4444",
           }}
         >
-          <span>{errorMsg}</span>
-          <Button type="button" variant="link" size="sm" className="h-auto px-0 text-xs" onClick={remount}>
-            {t("app.turnstileRetry")}
-          </Button>
+          <span style={{ flex: "1 1 180px", lineHeight: 1.45 }}>{errorMsg}</span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
+            {onFallbackBrowserLogin && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 px-2.5 text-xs gap-1.5"
+                disabled={disabled}
+                onClick={onFallbackBrowserLogin}
+              >
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                <span>{fallbackBrowserLoginLabel || t("app.turnstileFallbackBrowserLoginBtn")}</span>
+              </Button>
+            )}
+            <Button type="button" variant="link" size="sm" className="h-auto px-0 text-xs" onClick={remount}>
+              {t("app.turnstileRetry")}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -356,6 +399,11 @@ export const TurnstileEmbedWidget = forwardRef<
           src={iframeSrc}
           title={t("app.turnstileLabel")}
           referrerPolicy="strict-origin-when-cross-origin"
+          onError={() => {
+            setLoading(false);
+            setHintKind("");
+            setErrorMsg(tRef.current("app.turnstileLoadFailed"));
+          }}
           style={{
             width: "100%",
             height: `${frameHeight}px`,

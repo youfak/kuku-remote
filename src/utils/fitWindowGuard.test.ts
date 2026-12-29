@@ -20,6 +20,9 @@ const assert: NodeAssertStrict = (
 import {
   computeFullscreenTargetDimensions,
   FitOscillationGuard,
+  hasActiveFitWindowForSession,
+  resolveScaleModeWithActiveFitWindow,
+  shouldAcceptFitOscillationStreamSample,
 } from "./fitWindowGuard.ts";
 
 await describe("computeFullscreenTargetDimensions", async () => {
@@ -221,5 +224,75 @@ await describe("FitOscillationGuard", async () => {
       justTripped: false,
     });
     assert.equal(guard.isTripped(key), false);
+  });
+
+  await it("guards cross-host stream samples and preserves adaptive scaleMode when fitWindowMap is active (#116)", () => {
+    const guard = new FitOscillationGuard();
+    const hostAKey = "host-a::display-0";
+    const hostBKey = "host-b::display-0";
+
+    // Host A requests 1920x1080 fit-window
+    guard.recordApplied(hostAKey, 1920, 1080, 1_000);
+
+    // Switching from Host B to Host A before Host A delivers a live frame must NOT feed Host B's 2560x1440 sample
+    assert.equal(
+      shouldAcceptFitOscillationStreamSample({
+        activeSessionKey: hostAKey,
+        sampleSessionKey: hostBKey,
+        hasFirstFrame: true,
+        streamW: 2560,
+        streamH: 1440,
+      }),
+      false
+    );
+    // Cached tab snapshot (empty sampleSessionKey) or pre-first-frame must also be rejected
+    assert.equal(
+      shouldAcceptFitOscillationStreamSample({
+        activeSessionKey: hostAKey,
+        sampleSessionKey: "",
+        hasFirstFrame: true,
+        streamW: 2560,
+        streamH: 1440,
+      }),
+      false
+    );
+    assert.equal(
+      shouldAcceptFitOscillationStreamSample({
+        activeSessionKey: hostAKey,
+        sampleSessionKey: hostAKey,
+        hasFirstFrame: false,
+        streamW: 1920,
+        streamH: 1080,
+      }),
+      false
+    );
+    // Live frame belonging to Host A is accepted
+    assert.equal(
+      shouldAcceptFitOscillationStreamSample({
+        activeSessionKey: hostAKey,
+        sampleSessionKey: hostAKey,
+        hasFirstFrame: true,
+        streamW: 1920,
+        streamH: 1080,
+      }),
+      true
+    );
+    assert.equal(guard.isTripped(hostAKey), false);
+
+    // Lifted fitWindowMap preserves adaptive scaleMode when switching back to Host A
+    const fitWindowMap: Record<string, boolean> = {
+      [hostAKey]: true,
+      [hostBKey]: false,
+    };
+    assert.equal(hasActiveFitWindowForSession(fitWindowMap, "host-a", "display-0"), true);
+    assert.equal(hasActiveFitWindowForSession(fitWindowMap, "host-b", "display-0"), false);
+    assert.equal(
+      resolveScaleModeWithActiveFitWindow("actual_1_1", fitWindowMap, "host-a", "display-0"),
+      "adaptive"
+    );
+    assert.equal(
+      resolveScaleModeWithActiveFitWindow("actual_1_1", fitWindowMap, "host-b", "display-0"),
+      "actual_1_1"
+    );
   });
 });

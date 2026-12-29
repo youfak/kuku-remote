@@ -58,6 +58,7 @@ void describe("Clean Core 4-tab settings outline", () => {
     assert.deepEqual(CLEAN_CORE_SETTINGS_MENUS, [
       "general",
       "display",
+      "private_net",
       "security",
       "account",
     ]);
@@ -86,7 +87,6 @@ void describe("Clean Core 4-tab settings outline", () => {
         "sec-display-codec",
         "sec-general-network-profile",
         "sec-general-labs",
-        "sec-net-connection",
       ]
     );
     assert.deepEqual(
@@ -158,7 +158,7 @@ void describe("Clean Core 4-tab settings outline", () => {
   });
 
   void it("normalizes legacy 8-tab section deep-links into clean-core tabs", () => {
-    assert.equal(normalizeCleanSettingsMenu("private_net", false), "display");
+    assert.equal(normalizeCleanSettingsMenu("private_net", false), "private_net");
     assert.equal(normalizeCleanSettingsMenu("permissions", false), "security");
     assert.equal(normalizeCleanSettingsMenu("about", false), "account");
     assert.equal(normalizeCleanSettingsMenu("shortcuts", false), "general");
@@ -170,7 +170,7 @@ void describe("Clean Core 4-tab settings outline", () => {
   void it("returns clean-core disclosure id for private net", () => {
     assert.deepEqual(
       getPrivateNetDisclosureIds({ isWebRuntime: false, agentSupported: true }),
-      ["sec-net-connection"]
+      ["sec-net-relay", "sec-net-proxy", "sec-net-qos", "sec-net-p2p"]
     );
   });
 
@@ -277,7 +277,10 @@ void describe("Clean Core 4-tab settings outline", () => {
     const source = fs.default.readFileSync(srcPath, "utf8");
     const helperIdx = source.indexOf("const renderWindowsServiceBridgeRow");
     assert.ok(helperIdx >= 0, "missing renderWindowsServiceBridgeRow helper");
-    const helperBlock = source.slice(helperIdx, helperIdx + 2600);
+    // 按函数边界截取，避免 Windows 的 CRLF 使固定字符窗口截断安装调用。
+    const helperEnd = source.indexOf("\n  };", helperIdx);
+    assert.ok(helperEnd > helperIdx, "missing renderWindowsServiceBridgeRow terminator");
+    const helperBlock = source.slice(helperIdx, helperEnd);
     assert.ok(helperBlock.includes("isWinDesktop || !winPrelogin?.supported"));
     assert.ok(helperBlock.includes('t("kuku.winServiceBridgeTitle")'));
     assert.ok(helperBlock.includes("installWindowsPreloginService()"));
@@ -359,7 +362,7 @@ void describe("searchSettingsCatalog", () => {
     assert.ok(lockHits.some((r) => r.id === "sec-sec-app-lock"));
 
     const netHits = searchSettingsCatalog("relay", desktopNativeFlags, t);
-    assert.ok(netHits.some((r) => r.id === "sec-net-connection"));
+    assert.ok(netHits.some((r) => r.id === "sec-net-relay"));
 
     const totpHits = searchSettingsCatalog("TOTP", desktopNativeFlags, t);
     assert.ok(totpHits.some((r) => r.id === "sec-sec-host-totp"));

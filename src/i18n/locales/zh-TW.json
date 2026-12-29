@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "該被控端未開啟「允許主控端匯出診斷日誌」，請在被控端安全中心開啟後重試。",
     "fbRemoteHostUnsupportedErr": "該被控端版本暫不支援遠端擷取診斷日誌，請先升級被控端。",
     "fbRemoteHostFetchFailedErr": "擷取被控端診斷日誌失敗：{err}",
-    "fbDuplicateAlreadySubmittedToast": "您的意見回饋已提交成功，正在為您開啟回饋紀錄。"
+    "fbDuplicateAlreadySubmittedToast": "您的意見回饋已提交成功，正在為您開啟回饋紀錄。",
+    "ssoBrowserLoginBtn": "使用系統瀏覽器登入",
+    "turnstileFallbackBrowserLoginBtn": "改用系統瀏覽器登入"
   },
   "hosts": {
     "poolBindingKey": "本機裝置綁定公鑰（Ed25519）",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "已恢復隱藏的區域網路裝置",
     "copyBtn": "複製",
     "selfHostedDisconnectOfficialBtn": "中斷並切回官方中繼",
-    "selfHostedSwitchedOfficialToast": "已中斷自建中繼並切回官方中繼。"
+    "selfHostedSwitchedOfficialToast": "已中斷自建中繼並切回官方中繼。",
+    "relayPoolPremiumLabel": "優質節點池",
+    "relayPoolPremiumShort": "優質節點池",
+    "relayPoolPremiumDesc": "實測頻寬 ≥ 30M · 連續在線 > 7 天 · SLA > 90% 的高速穩定節點",
+    "relayPoolOfficialLabel": "官方節點",
+    "relayPoolOfficialShort": "官方節點",
+    "relayPoolOfficialDesc": "KuKu 官方直管骨幹中繼線路",
+    "relayPoolStandardLabel": "普通社群節點",
+    "relayPoolStandardShort": "社群節點",
+    "relayPoolStandardDesc": "社群成員共享的常規中繼節點",
+    "relayPoolOnboardingLabel": "新入網節點（觀察期）",
+    "relayPoolOnboardingShort": "新節點",
+    "relayPoolOnboardingDesc": "新加入的社群節點，與優質節點池嚴格隔離"
   },
   "stage": {
     "emptyTitle": "目前暫無活動遠控畫面",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "關閉提示",
     "resOrientationLandscape": "橫向",
     "resOrientationPortrait": "直向",
-    "hostOtaCompletedToast": "被控端已升級至 v{version}"
+    "hostOtaCompletedToast": "被控端已升級至 v{version}",
+    "proViewOnlyShort": "僅觀看",
+    "proControllingShort": "操控中",
+    "proViewOnlySwitchToControlTitle": "目前為僅觀看模式，點擊切換為操控模式",
+    "proControllingSwitchToViewOnlyTitle": "目前為操控模式，點擊切換為僅觀看模式",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 虛擬顯示器初始化失敗：已自動嘗試相容驅動，但系統未能顯示可用的虛擬輸出。請檢查 Windows Update、更新顯示卡驅動或重新啟動後重試。"
   },
   "drawer": {
     "targetDeviceLabel": "目標裝置 / 虛擬機",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "輸入自訂保護密碼片語後複製，接收裝置必須輸入相同密碼片語才能解密節點位址與存取金鑰。",
     "copyEncryptedEnc1Btn": "複製加密匯入編碼 (kuku-relay://enc1/...)",
     "addAnotherBtn": "繼續新增",
-    "doneBtn": "完成"
+    "doneBtn": "完成",
+    "reverseProxyTlsToggle": "透過 Nginx / Traefik / Caddy 443 反向代理 TLS（使用 wss:// 網域）",
+    "reverseProxyHint": "請在反向代理中將網域 443（TLS）轉發至 127.0.0.1:{port} 並啟用 WebSocket（Upgrade / Connection），無需直接暴露內部明文連接埠。"
   },
   "relaySync": {
     "importCodeBtn": "匯入編碼",
@@ -4122,14 +4143,20 @@
     "statusOff": "未開啟",
     "statusActive": "防休眠保活中",
     "statusLidActive": "合蓋不休眠中",
+    "statusPausedOnBattery": "電池供電已暫停",
     "enableTitle": "防止系統閒置休眠（背景保活）",
     "enableDesc": "開啟後無需管理員權限，自動保持系統清醒與被控常駐在線，避免長時間無人操作後離線。",
+    "onlyOnAcTitle": "僅在連接電源時開啟",
+    "onlyOnAcDesc": "僅在接上電源轉接器時保持喚醒，使用電池時自動暫停以防耗盡電量。",
+    "pausedOnBatteryHint": "目前使用電池供電，防休眠已自動暫停，接上電源後將自動恢復。",
     "lidTitle": "合蓋不休眠（Mac 筆記型電腦專用）",
     "lidDesc": "開啟時將請求一次管理員授權並設定系統防合蓋休眠，MacBook 合上螢幕後仍可保持在線與遠控連線；關閉開關或結束用戶端後將在 2 秒內自動恢復系統預設休眠。",
     "lidSafetyNote": "安全提示：合蓋保活期間建議接上電源並留意機身散熱，切勿放入密閉背包。",
     "methodLabel": "目前機制：{method}",
     "toggledOnToast": "已開啟背景防休眠保活",
     "toggledOffToast": "已關閉背景防休眠保活",
+    "onlyOnAcOnToast": "已設為僅在連接電源時開啟防休眠",
+    "onlyOnAcOffToast": "已允許使用電池時保持防休眠",
     "lidOnToast": "已開啟 Mac 合蓋不休眠保活",
     "lidOffToast": "已關閉合蓋不休眠，正在自動恢復系統休眠策略"
   },

@@ -3066,7 +3066,9 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
         }
         return;
     }
-    let effective_listening = listening || crate::keep_awake::is_keep_awake_forced();
+    let paused_on_battery = crate::keep_awake::is_keep_awake_paused_on_battery();
+    let effective_listening =
+        (listening && !paused_on_battery) || crate::keep_awake::is_keep_awake_forced();
     let active_i32 = active_controllers.min(i32::MAX as usize) as i32;
     unsafe {
         kuku_macos_sync_power_assertion(i32::from(effective_listening), active_i32);

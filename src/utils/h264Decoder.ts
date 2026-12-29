@@ -2543,6 +2543,80 @@ export function buildHvcCDecoderConfig(
 
 export type ActiveVideoCodecKind = "h264" | "hevc" | "av1" | "vp9";
 
+export interface HardwareDecodeCapExceededInfo {
+  width: number;
+  height: number;
+  codec: string;
+  streak: number;
+}
+
+export const HW_DECODE_CAP_EXCEEDED_COOLDOWN_MS = 4000;
+
+/**
+ * Steps down the dynamic hardware-decode height ceiling by one safe tier when a mobile
+ * hardware decoder stalls repeatedly at an unsupported resolution (e.g. Android 3840x2560
+ * Level 6.0 -> 1440 -> 1080 -> 720).
+ */
+export function computeNextHardwareDecodeCapHeight(
+  currentHeight: number,
+  existingCapPx?: number | null
+): number | null {
+  const baseline =
+    typeof existingCapPx === "number" &&
+    Number.isFinite(existingCapPx) &&
+    existingCapPx > 0
+      ? Math.min(currentHeight > 0 ? currentHeight : existingCapPx, existingCapPx)
+      : currentHeight;
+  if (!Number.isFinite(baseline) || baseline <= 720) {
+    return null;
+  }
+  if (baseline > 1440) return 1440;
+  if (baseline > 1080) return 1080;
+  return 720;
+}
+
+/**
+ * Decides whether a `reopen_same` silent stall indicates a hardware-decode resolution cap
+ * breach that requires requesting a host-side downscale instead of looping indefinitely.
+ */
+export function shouldTriggerHardwareDecodeCapExceeded(input: {
+  action: string;
+  streak: number;
+  width: number;
+  height: number;
+  allowSoftwareFallback: boolean;
+  isAndroid: boolean;
+  hardwareAcceleration: HardwareAcceleration;
+  lastKey: string;
+  lastEmittedAtMs: number;
+  nowMs: number;
+}): { trigger: boolean; nextKey: string } {
+  const key = `${input.width}x${input.height}`;
+  if (
+    input.action !== "reopen_same" ||
+    input.streak < 2 ||
+    input.width <= 0 ||
+    input.height <= 720
+  ) {
+    return { trigger: false, nextKey: key };
+  }
+  const highResHwStall =
+    !input.allowSoftwareFallback ||
+    (input.isAndroid &&
+      input.hardwareAcceleration !== "prefer-software" &&
+      input.height > 1080);
+  if (!highResHwStall) {
+    return { trigger: false, nextKey: key };
+  }
+  if (
+    key === input.lastKey &&
+    input.nowMs - input.lastEmittedAtMs < HW_DECODE_CAP_EXCEEDED_COOLDOWN_MS
+  ) {
+    return { trigger: false, nextKey: key };
+  }
+  return { trigger: true, nextKey: key };
+}
+
 export class HardwareH264StreamDecoder {
   private fallbackCodec: string;
   private hevcFallbackCodec: string | null;
@@ -2681,6 +2755,9 @@ export class HardwareH264StreamDecoder {
   public onYuv444StateChange?: (active: boolean) => void;
   public onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
   public onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
+  public onHardwareDecodeCapExceeded?: (info: HardwareDecodeCapExceededInfo) => void;
+  private lastHwCapExceededKey = "";
+  private lastHwCapExceededAt = 0;
   private onNeedKeyframe: () => void;
   private onFatalFallback: () => void;
   private onHevcFallback?: () => void;
@@ -2707,6 +2784,7 @@ export class HardwareH264StreamDecoder {
       decoderMode?: VideoDecoderMode;
       onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
       onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
+      onHardwareDecodeCapExceeded?: (info: HardwareDecodeCapExceededInfo) => void;
     }
   ) {
     this.fallbackCodec = codec;
@@ -2725,6 +2803,7 @@ export class HardwareH264StreamDecoder {
     this.onHevcFallback = onHevcFallback;
     this.onActiveCodecChange = extraOptions?.onActiveCodecChange;
     this.onCodecFallback = extraOptions?.onCodecFallback;
+    this.onHardwareDecodeCapExceeded = extraOptions?.onHardwareDecodeCapExceeded;
   }
 
   public setAlternativeCodecs(
@@ -2928,7 +3007,26 @@ export class HardwareH264StreamDecoder {
         this.waitingForKey = true;
         this.requestKeyframeThrottled();
         return false;
-      case "reopen_same":
+      case "reopen_same": {
+        const stalledW = this.configuredW;
+        const stalledH = this.configuredH;
+        const stallStreak = this.consecutiveSilentStalls;
+        const nowMs =
+          typeof performance !== "undefined" && typeof performance.now === "function"
+            ? performance.now()
+            : Date.now();
+        const hwCapDecision = shouldTriggerHardwareDecodeCapExceeded({
+          action,
+          streak: stallStreak,
+          width: stalledW,
+          height: stalledH,
+          allowSoftwareFallback,
+          isAndroid,
+          hardwareAcceleration: this.hardwareAcceleration,
+          lastKey: this.lastHwCapExceededKey,
+          lastEmittedAtMs: this.lastHwCapExceededAt,
+          nowMs,
+        });
         if (
           this.hasDecodedAnyFrame &&
           codecKind === "h264" &&
@@ -2942,8 +3040,24 @@ export class HardwareH264StreamDecoder {
         }
         this.closeDecoder();
         this.waitingForKey = true;
+        if (hwCapDecision.trigger) {
+          this.lastHwCapExceededKey = hwCapDecision.nextKey;
+          this.lastHwCapExceededAt = nowMs;
+          logDiag(
+            "warn",
+            "video.decoder",
+            `hardware decode cap exceeded; requesting host downscale (${stalledW}x${stalledH} codec=${codecKind} streak=${stallStreak})`
+          );
+          this.onHardwareDecodeCapExceeded?.({
+            width: stalledW,
+            height: stalledH,
+            codec: codecKind,
+            streak: stallStreak,
+          });
+        }
         this.requestKeyframeThrottled();
         return false;
+      }
       case "fatal_fallback":
         this.closeDecoder();
         this.onFatalFallback();

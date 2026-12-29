@@ -4452,11 +4452,16 @@ export const remoteApi = {
   setKeepAwakePreferences(opts: {
     enabled?: boolean | null;
     preventLidSleep?: boolean | null;
+    onlyOnAcPower?: boolean | null;
   }): Promise<KeepAwakeStatus> {
-    return invoke<KeepAwakeStatus>("set_keep_awake_preferences", {
+    const payload: Record<string, boolean | null> = {
       enabled: opts.enabled ?? null,
       preventLidSleep: opts.preventLidSleep ?? null,
-    });
+    };
+    if (opts.onlyOnAcPower !== undefined) {
+      payload.onlyOnAcPower = opts.onlyOnAcPower;
+    }
+    return invoke<KeepAwakeStatus>("set_keep_awake_preferences", payload);
   },
 
   installMacosPreloginService(): Promise<import("../types/remote").MacosPreloginStatus> {

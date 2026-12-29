@@ -47,7 +47,10 @@
     "music": "随身音悦"
   },
   "relays": {
+    "hkPremium": "香港 BGP 优质节点 #1",
+    "jpPremium": "东京 NTT 优质节点 #2",
     "sgp": "新加坡节点 01",
+    "sgStd": "新加坡社区节点 SG-01",
     "fra": "法兰克福社区节点 01"
   },
   "transfer": {

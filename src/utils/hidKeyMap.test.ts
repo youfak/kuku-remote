@@ -21,6 +21,7 @@ import {
   isClipboardCopyPollChord,
   isPrimaryClipboardChord,
   modifierBitForDomCode,
+  modifierMaskForDomCodes,
   normalizeModifiersForKeyUp,
   reconcileStaleHeldModifiers,
   resolveKeyboardEventHid,
@@ -678,5 +679,25 @@ describe("hidKeyMap modifier reconciliation & anti-sticky guards", () => {
       }),
       false
     );
+  });
+
+  it("computes modifierMaskForDomCodes and preserves natively swallowed modifiers during DOM reconciliation", () => {
+    assert.equal(modifierMaskForDomCodes([]), 0);
+    assert.equal(modifierMaskForDomCodes(["KeyA", "Space"]), 0);
+    assert.equal(modifierMaskForDomCodes(["ShiftLeft", "AltRight"]), 0x06);
+    assert.equal(modifierMaskForDomCodes(["ControlRight", "MetaLeft", "KeyC"]), 0x09);
+
+    const held = new Map<string, number>([
+      ["ShiftLeft", 0xe1],
+      ["AltLeft", 0xe2],
+    ]);
+    const stale = reconcileStaleHeldModifiers(
+      held,
+      { ctrl: false, shift: false, alt: false, meta: false },
+      { exemptCode: "ControlLeft", nativeSwallowedMask: modifierMaskForDomCodes(["ShiftLeft"]) }
+    );
+    assert.deepEqual(stale, [0xe2]);
+    assert.equal(held.has("ShiftLeft"), true);
+    assert.equal(held.has("AltLeft"), false);
   });
 });

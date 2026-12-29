@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "このホストでは診断ログのエクスポートが無効です。ホストのセキュリティセンターで有効にしてください。",
     "fbRemoteHostUnsupportedErr": "このホストのバージョンはリモート診断ログ取得に未対応です。更新してからお試しください。",
     "fbRemoteHostFetchFailedErr": "リモートホストの診断ログ取得に失敗しました: {err}",
-    "fbDuplicateAlreadySubmittedToast": "フィードバックはすでに送信されています。履歴を開いています。"
+    "fbDuplicateAlreadySubmittedToast": "フィードバックはすでに送信されています。履歴を開いています。",
+    "ssoBrowserLoginBtn": "システムブラウザでログイン",
+    "turnstileFallbackBrowserLoginBtn": "システムブラウザでログイン"
   },
   "hosts": {
     "poolBindingKey": "端末の紐付け用公開鍵（Ed25519）",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "非表示LANデバイスを復元しました",
     "copyBtn": "コピー",
     "selfHostedDisconnectOfficialBtn": "切断して公式リレーに切り替え",
-    "selfHostedSwitchedOfficialToast": "セルフホストリレーを切断し、公式リレーに戻しました。"
+    "selfHostedSwitchedOfficialToast": "セルフホストリレーを切断し、公式リレーに戻しました。",
+    "relayPoolPremiumLabel": "プレミアム中継プール",
+    "relayPoolPremiumShort": "プレミアム",
+    "relayPoolPremiumDesc": "実測帯域 ≥ 30 Mbps・連続稼働 > 7日・7日 SLA > 90% の高速安定ノード",
+    "relayPoolOfficialLabel": "公式ノード",
+    "relayPoolOfficialShort": "公式",
+    "relayPoolOfficialDesc": "KuKu 公式管理バックボーン中継",
+    "relayPoolStandardLabel": "標準コミュニティノード",
+    "relayPoolStandardShort": "コミュニティ",
+    "relayPoolStandardDesc": "コミュニティ共有の通常中継ノード",
+    "relayPoolOnboardingLabel": "新規参加ノード（観察期間）",
+    "relayPoolOnboardingShort": "新規",
+    "relayPoolOnboardingDesc": "プレミアムプールとは分離された新規参加ノード"
   },
   "stage": {
     "emptyTitle": "接続中の画面はありません",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "通知を閉じる",
     "resOrientationLandscape": "横向き",
     "resOrientationPortrait": "縦向き",
-    "hostOtaCompletedToast": "ホストが v{version} に更新されました"
+    "hostOtaCompletedToast": "ホストが v{version} に更新されました",
+    "proViewOnlyShort": "閲覧のみ",
+    "proControllingShort": "操作中",
+    "proViewOnlySwitchToControlTitle": "現在は閲覧のみモードです。クリックして操作モードに切り替えます",
+    "proControllingSwitchToViewOnlyTitle": "現在は操作モードです。クリックして閲覧のみモードに切り替えます",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 仮想ディスプレイの初期化に失敗しました：互換ドライバを自動適用しましたが、システムに仮想出力が表示されませんでした。Windows Update や GPU ドライバの更新、再起動後に再試行してください。"
   },
   "drawer": {
     "targetDeviceLabel": "対象デバイス / VM",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "パスフレーズ設定後にコピーしてください。他端末で同じパスフレーズで復号できます。",
     "copyEncryptedEnc1Btn": "暗号化コードコピー (kuku-relay://enc1/...)",
     "addAnotherBtn": "続けて追加",
-    "doneBtn": "完了"
+    "doneBtn": "完了",
+    "reverseProxyTlsToggle": "Nginx / Traefik / Caddy 443 リバースプロキシ TLS 経由（wss:// ドメイン）",
+    "reverseProxyHint": "リバースプロキシの 443（TLS）を WebSocket ヘッダー（Upgrade / Connection）付きで 127.0.0.1:{port} に転送してください。内部の平文ポートを公開する必要はありません。"
   },
   "relaySync": {
     "importCodeBtn": "コード読込",
@@ -4122,14 +4143,20 @@
     "statusOff": "オフ",
     "statusActive": "スリープ防止中",
     "statusLidActive": "クラムシェルスリープ防止中",
+    "statusPausedOnBattery": "バッテリー駆動のため一時停止中",
     "enableTitle": "アイドル時のスリープを防止（常時オンライン）",
     "enableDesc": "管理者権限は不要です。コンピュータのスリープを抑止し、リモートアクセス用のオンライン状態を保ちます。",
+    "onlyOnAcTitle": "電源アダプター接続時のみ有効にする",
+    "onlyOnAcDesc": "AC 電源に接続している間のみスリープを防止し、バッテリー駆動時は自動で一時停止して消耗を防ぎます。",
+    "pausedOnBatteryHint": "現在バッテリーで駆動しているためスリープ防止は一時停止中です。電源に接続すると自動で再開します。",
     "lidTitle": "蓋を閉じてもスリープしない（MacBook 専用）",
     "lidDesc": "有効時に一度だけ管理者認証を求め、画面を閉じても MacBook がオンラインのままリモート接続できるようにします。オフにするかアプリを終了すると 2 秒以内に通常設定へ戻ります。",
     "lidSafetyNote": "安全上の注意：蓋を閉じて運用する際は電源を接続し、放熱を確保して密閉されたバッグに入れないでください。",
     "methodLabel": "方式：{method}",
     "toggledOnToast": "バックグラウンドスリープ防止を有効にしました",
     "toggledOffToast": "バックグラウンドスリープ防止を無効にしました",
+    "onlyOnAcOnToast": "スリープ防止を電源接続時のみに制限しました",
+    "onlyOnAcOffToast": "バッテリー駆動時でもスリープ防止を許可しました",
     "lidOnToast": "MacBook の蓋閉じスリープ防止を有効にしました",
     "lidOffToast": "蓋閉じスリープ防止を無効化し、通常のスリープ設定に戻しています"
   },

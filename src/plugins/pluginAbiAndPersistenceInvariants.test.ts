@@ -318,7 +318,8 @@ void describe("Issue #110 Refactor Invariants: Persistence, ABI v1.6.0, Sandbox 
           );
         }
       }
-      assert.equal(normalizeCleanSettingsMenu("private_net", hasPlugins), "display");
+      assert.equal(normalizeCleanSettingsMenu("private_net", hasPlugins), "private_net");
+      assert.equal(normalizeCleanSettingsMenu("shortcuts", hasPlugins), "general");
       assert.equal(normalizeCleanSettingsMenu("permissions", hasPlugins), "security");
       assert.equal(normalizeCleanSettingsMenu("about", hasPlugins), "account");
       assert.equal(normalizeCleanSettingsMenu("", hasPlugins), "general");

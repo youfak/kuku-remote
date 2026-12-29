@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "이 원격 호스트에서 진단 로그 내보내기가 꺼져 있습니다. 호스트 보안 센터에서 활성화한 후 다시 시도하세요.",
     "fbRemoteHostUnsupportedErr": "이 원격 호스트 버전은 원격 진단 로그 내보내기를 아직 지원하지 않습니다.",
     "fbRemoteHostFetchFailedErr": "원격 호스트 진단 로그 가져오기 실패: {err}",
-    "fbDuplicateAlreadySubmittedToast": "피드백이 이미 제출되었습니다. 기록을 여는 중입니다."
+    "fbDuplicateAlreadySubmittedToast": "피드백이 이미 제출되었습니다. 기록을 여는 중입니다.",
+    "ssoBrowserLoginBtn": "시스템 브라우저로 로그인",
+    "turnstileFallbackBrowserLoginBtn": "시스템 브라우저로 로그인"
   },
   "hosts": {
     "poolBindingKey": "기기 바인딩 공개 키(Ed25519)",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "숨긴 LAN 기기를 복원했습니다",
     "copyBtn": "복사",
     "selfHostedDisconnectOfficialBtn": "연결 해제 및 공식 릴레이로 전환",
-    "selfHostedSwitchedOfficialToast": "자체 호스팅 릴레이 연결을 해제하고 공식 릴레이로 전환했습니다."
+    "selfHostedSwitchedOfficialToast": "자체 호스팅 릴레이 연결을 해제하고 공식 릴레이로 전환했습니다.",
+    "relayPoolPremiumLabel": "프리미엄 릴레이 풀",
+    "relayPoolPremiumShort": "프리미엄 풀",
+    "relayPoolPremiumDesc": "실측 대역폭 ≥ 30 Mbps · 연속 가동 > 7일 · 7일 SLA > 90% 고속 안정 노드",
+    "relayPoolOfficialLabel": "공식 노드",
+    "relayPoolOfficialShort": "공식",
+    "relayPoolOfficialDesc": "KuKu 공식 직영 백본 릴레이",
+    "relayPoolStandardLabel": "일반 커뮤니티 노드",
+    "relayPoolStandardShort": "커뮤니티",
+    "relayPoolStandardDesc": "커뮤니티 공유 일반 릴레이 노드",
+    "relayPoolOnboardingLabel": "신규 참여 노드 (관찰 기간)",
+    "relayPoolOnboardingShort": "신규",
+    "relayPoolOnboardingDesc": "프리미엄 풀과 분리된 신규 커뮤니티 노드"
   },
   "stage": {
     "emptyTitle": "활성 원격 디스플레이 없음",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "알림 닫기",
     "resOrientationLandscape": "가로",
     "resOrientationPortrait": "세로",
-    "hostOtaCompletedToast": "호스트가 v{version}(으)로 업데이트되었습니다"
+    "hostOtaCompletedToast": "호스트가 v{version}(으)로 업데이트되었습니다",
+    "proViewOnlyShort": "보기 전용",
+    "proControllingShort": "제어 중",
+    "proViewOnlySwitchToControlTitle": "현재 보기 전용 모드입니다. 클릭하여 제어 모드로 전환",
+    "proControllingSwitchToViewOnlyTitle": "현재 제어 모드입니다. 클릭하여 보기 전용 모드로 전환",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 가상 디스플레이 어댑터 초기화 실패: 호환 드라이버를 자동으로 시도했으나 Windows가 가상 출력을 노출하지 못했습니다. Windows 업데이트, 그래픽 드라이버 업데이트 또는 재부팅 후 다시 시도하세요."
   },
   "drawer": {
     "targetDeviceLabel": "대상 기기 / VM",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "복사 전에 암호문구를 설정하세요. 다른 기기에서도 엔드포인트와 액세스 키를 복호화하려면 동일한 암호문구를 입력해야 합니다.",
     "copyEncryptedEnc1Btn": "암호화 코드 복사 (kuku-relay://enc1/...)",
     "addAnotherBtn": "다른 노드 추가",
-    "doneBtn": "완료"
+    "doneBtn": "완료",
+    "reverseProxyTlsToggle": "Nginx / Traefik / Caddy 443 리버스 프록시 TLS 사용 (wss:// 도메인)",
+    "reverseProxyHint": "리버스 프록시에서 443(TLS)을 WebSocket 헤더(Upgrade / Connection)와 함께 127.0.0.1:{port}로 전달하세요. 내부 평문 포트를 외부에 노출할 필요가 없습니다."
   },
   "relaySync": {
     "importCodeBtn": "코드 가져오기",
@@ -4122,14 +4143,20 @@
     "statusOff": "꺼짐",
     "statusActive": "활성",
     "statusLidActive": "덮개 닫힘 유지 중",
+    "statusPausedOnBattery": "배터리 사용 중 일시 중지됨",
     "enableTitle": "유휴 시스템 절전 방지 (절전 해제 유지)",
     "enableDesc": "관리자 권한이 필요하지 않습니다. 원격 접속을 위해 컴퓨터를 온라인 상태로 깨워 둡니다.",
+    "onlyOnAcTitle": "전원 연결 시에만 켜기",
+    "onlyOnAcDesc": "전원 어댑터에 연결된 경우에만 깨어 있기를 유지하고, 배터리 사용 시 자동으로 일시 중지하여 배터리 소모를 방지합니다.",
+    "pausedOnBatteryHint": "현재 배터리로 동작 중이어서 절전 방지가 자동 일시 중지되었습니다. 전원을 연결하면 자동으로 다시 활성화됩니다.",
     "lidTitle": "덮개를 닫아도 절전 안 함 (MacBook 전용)",
     "lidDesc": "활성화 시 한 번만 관리자 권한을 요청하여 화면을 닫아도 MacBook이 온라인으로 유지됩니다. 끄거나 앱을 종료하면 2초 이내에 기본 절전 설정으로 복원됩니다.",
     "lidSafetyNote": "안전 팁: 전원을 연결하고 통풍이 잘 되도록 유지하며 밀폐된 가방에 넣지 마세요.",
     "methodLabel": "방식: {method}",
     "toggledOnToast": "백그라운드 절전 방지가 켜졌습니다",
     "toggledOffToast": "백그라운드 절전 방지가 꺼졌습니다",
+    "onlyOnAcOnToast": "전원 연결 시에만 절전 방지가 동작하도록 설정했습니다",
+    "onlyOnAcOffToast": "배터리 사용 중에도 절전 방지가 유지되도록 설정했습니다",
     "lidOnToast": "덮개 닫힘 절전 방지가 켜졌습니다",
     "lidOffToast": "덮개 닫힘 절전 방지가 꺼졌습니다. 기본 절전 정책을 복원합니다"
   },

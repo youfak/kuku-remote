@@ -396,11 +396,11 @@ impl WinSystemKeyFilter {
     }
 
     /// Reconciles unswallowed modifier state against `GetAsyncKeyState` without ever resurrecting
-    /// `Alt` / `Win` bits after a swallowed release:
+    /// `Alt` / `Win` / `Shift` bits after a swallowed release:
     /// 1. For every modifier NOT currently in `swallowed_vks`, if the OS reports it UP, clear its
     ///    stale bit from `phys_mods` and `held_vks` (downward self-healing).
-    /// 2. Only passive modifiers (`Ctrl` / `Shift`, which `WH_KEYBOARD_LL` never swallows alone)
-    ///    are upward-synced when `!self.has_any_swallowed()`.
+    /// 2. Only passive modifiers (`Ctrl`, which `WH_KEYBOARD_LL` never swallows alone unless
+    ///    `capture_bare_modifiers` is enabled) are upward-synced when `!self.has_any_swallowed()`.
     pub(crate) fn reconcile_os_modifiers(&mut self, os_mods: u8) {
         for &(vk, bit) in &Self::MOD_VK_BITS {
             if Self::is_bit_set(&self.swallowed_vks, vk) {
@@ -412,7 +412,7 @@ impl WinSystemKeyFilter {
             }
         }
         if !self.has_any_swallowed() && !self.capture_bare_modifiers {
-            const PASSIVE_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LSHIFT | MOD_RSHIFT;
+            const PASSIVE_MASK: u8 = MOD_LCTRL | MOD_RCTRL;
             let passive_up = os_mods & PASSIVE_MASK;
             self.phys_mods |= passive_up;
             for &(vk, bit) in &Self::MOD_VK_BITS {
@@ -526,6 +526,16 @@ impl WinSystemKeyFilter {
             != 0
     }
 
+    pub(crate) fn swallowed_modifier_bits(&self) -> u8 {
+        let mut bits = 0u8;
+        for &(vk, bit) in &Self::MOD_VK_BITS {
+            if Self::is_bit_set(&self.swallowed_vks, vk) {
+                bits |= bit;
+            }
+        }
+        bits
+    }
+
     #[inline]
     fn is_bit_set(words: &[u64; 4], vk: usize) -> bool {
         (words[vk >> 6] & (1u64 << (vk & 63))) != 0
@@ -555,12 +565,16 @@ impl WinSystemKeyFilter {
         let any_win = (mods & (MOD_LWIN | MOD_RWIN)) != 0;
         let any_alt = (mods & (MOD_LALT | MOD_RALT)) != 0;
         let any_ctrl = (mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
-        let bare_ctrl_or_shift_or_caps =
-            capture_bare_modifiers && matches!(canon_vk, 0xA0..=0xA3 | 0x10 | 0x11 | 0x14);
-        matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
-            || any_win
+        let any_shift = (mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0;
+        let bare_ctrl_or_caps =
+            capture_bare_modifiers && matches!(canon_vk, 0xA2 | 0xA3 | 0x11 | 0x14);
+        matches!(
+            canon_vk,
+            0x5B | 0x5C | 0xA4 | 0xA5 | 0xA0 | 0xA1 | 0x10 | 0x2C | 0x70..=0x7B
+        ) || any_win
             || any_alt
-            || bare_ctrl_or_shift_or_caps
+            || any_shift
+            || bare_ctrl_or_caps
             || (any_ctrl && !Self::is_modifier_vk(canon_vk))
     }
 
@@ -2018,10 +2032,13 @@ mod imp {
         let fg_hwnd = active_armed_foreground_hwnd();
         if fg_hwnd.is_some() && (kb.flags & crate::system_key_hook::LLKHF_INJECTED) == 0 {
             let os_mods = query_async_os_modifiers();
-            let boss_mods = u8::from((os_mods & (MOD_LCTRL | MOD_RCTRL)) != 0)
-                | (u8::from((os_mods & (MOD_LALT | MOD_RALT)) != 0) << 1)
-                | (u8::from((os_mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0) << 2)
-                | (u8::from((os_mods & (MOD_LWIN | MOD_RWIN)) != 0) << 3);
+            let swallowed_mods =
+                unsafe { (*ptr::addr_of!(THREAD_LOCAL_FILTER)).swallowed_modifier_bits() };
+            let combined_mods = os_mods | swallowed_mods;
+            let boss_mods = u8::from((combined_mods & (MOD_LCTRL | MOD_RCTRL)) != 0)
+                | (u8::from((combined_mods & (MOD_LALT | MOD_RALT)) != 0) << 1)
+                | (u8::from((combined_mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0) << 2)
+                | (u8::from((combined_mods & (MOD_LWIN | MOD_RWIN)) != 0) << 3);
             if crate::boss_key::check_win_vk_boss_key(canon_vk, boss_mods, is_down)
                 || crate::boss_key::check_win_vk_boss_key(kb.vk_code, boss_mods, is_down)
             {
@@ -3290,11 +3307,17 @@ impl MacSystemKeyFilter {
         let any_cmd = (next_mods & (MOD_LMETA_ALIAS | MOD_RMETA_ALIAS)) != 0;
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
         let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
+        let any_swallowed_shift = Self::is_bit_set(&self.swallowed_kcs, 0x38)
+            || Self::is_bit_set(&self.swallowed_kcs, 0x3C);
+        let any_swallowed_ctrl = Self::is_bit_set(&self.swallowed_kcs, 0x3B)
+            || Self::is_bit_set(&self.swallowed_kcs, 0x3E);
         let bare_ctrl_or_shift =
             self.capture_bare_modifiers && matches!(keycode, 0x3B | 0x3E | 0x38 | 0x3C);
 
         let should_swallow = was_swallowed
             || bare_ctrl_or_shift
+            || any_swallowed_shift
+            || any_swallowed_ctrl
             || matches!(
                 keycode,
                 0x36
@@ -4077,8 +4100,11 @@ mod tests {
     #[test]
     fn alt_plus_tab_multi_cycle_and_shift_before_alt_stay_paired() {
         let mut f = WinSystemKeyFilter::new();
-        // Shift pressed first -> goes to WebView2 (not swallowed), tracked passively
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        // Shift pressed first -> swallowed so local IME cannot toggle on bare Shift
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
         // Alt pressed -> swallowed
         assert_eq!(
             f.process_key(0xA4, 0x38, 0, 0, true, true),
@@ -4102,8 +4128,12 @@ mod tests {
             f.process_key(0xA4, 0x38, 0, 0, false, true),
             (true, Some(("AltLeft", false, MOD_LSHIFT)))
         );
-        // Shift released -> goes to WebView2 (not swallowed) so WebView2 keydown/keyup stay paired!
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        // Shift released -> swallowed & paired 1-to-1
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
         assert_eq!(f.phys_mods, 0);
     }
 
@@ -4118,10 +4148,17 @@ mod tests {
         assert_eq!(f.process_key(0x56, 0x2F, 0, 0, true, true), (false, None));
         assert_eq!(f.process_key(0x56, 0x2F, 0, 0, false, true), (false, None));
 
-        // Bare LCtrl and LShift pass through locally (double-tap Ctrl unlock & IME toggle)
+        // Bare LCtrl passes through locally (double-tap Ctrl unlock), while bare LShift is
+        // swallowed by default so local IME never toggles alongside the remote host.
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, MOD_LCTRL)))
+        );
 
         // PixPin Ctrl+1 (0x31) is swallowed down+up so local RegisterHotKey cannot hijack it
         assert_eq!(
@@ -4144,7 +4181,10 @@ mod tests {
         );
 
         // WeChat Ctrl+Shift+A (0x41) is swallowed down+up; Ctrl+Shift+Esc (0x1B) also swallowed
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
         assert_eq!(
             f.process_key(0x41, 0x1E, 0, 0, true, true),
             (true, Some(("KeyA", false, MOD_LCTRL | MOD_LSHIFT)))
@@ -4161,7 +4201,10 @@ mod tests {
             f.process_key(0x1B, 0x01, 0, 0, false, true),
             (true, Some(("Escape", false, MOD_LCTRL | MOD_LSHIFT)))
         );
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, MOD_LCTRL)))
+        );
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
         assert!(!f.has_any_swallowed());
         assert_eq!(f.phys_mods, 0);
@@ -4348,7 +4391,10 @@ mod tests {
         );
 
         // Adding Shift -> Ctrl+Shift+Del is also swallowed down+up when armed
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
         assert!(f.is_system_key_candidate(0x2E, 0x53, LLKHF_EXTENDED, 0));
         assert_eq!(
             f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, true, true),
@@ -4358,7 +4404,10 @@ mod tests {
             f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, false, true),
             (true, Some(("Delete", false, MOD_LCTRL | MOD_LSHIFT)))
         );
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, MOD_LCTRL)))
+        );
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
         assert!(!f.has_any_swallowed());
 
@@ -4688,17 +4737,24 @@ mod tests {
 
     #[test]
     fn win_capture_bare_modifiers_option_controls_ctrl_and_shift_interception() {
-        // Default (`capture_bare_modifiers == false`) lets bare Ctrl, Shift, and CapsLock pass through locally.
+        // Default (`capture_bare_modifiers == false`) lets bare Ctrl and CapsLock pass through
+        // locally, while bare Shift is swallowed by default to isolate IME toggles.
         let mut f = WinSystemKeyFilter::new();
         assert!(!f.is_system_key_candidate(0xA2, 0x1D, 0, 0));
         assert!(!f.is_system_key_candidate(0xA3, 0x1D, LLKHF_EXTENDED, 0));
-        assert!(!f.is_system_key_candidate(0xA0, 0x2A, 0, 0));
-        assert!(!f.is_system_key_candidate(0xA1, 0x36, 0, 0));
+        assert!(f.is_system_key_candidate(0xA0, 0x2A, 0, 0));
+        assert!(f.is_system_key_candidate(0xA1, 0x36, 0, 0));
         assert!(!f.is_system_key_candidate(0x14, 0x3A, 0, 0));
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
         assert_eq!(f.process_key(0x14, 0x3A, 0, 0, true, true), (false, None));
         assert_eq!(f.process_key(0x14, 0x3A, 0, 0, false, true), (false, None));
         assert!(!f.has_any_swallowed());
@@ -4772,6 +4828,77 @@ mod tests {
     }
 
     #[test]
+    fn win_shift_and_shift_chords_are_swallowed_without_stale_resurrection() {
+        let mut f = WinSystemKeyFilter::new();
+        // Bare ShiftLeft / ShiftRight are swallowed even when `capture_bare_modifiers == false`.
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(f.swallowed_modifier_bits(), MOD_LSHIFT);
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+        assert_eq!(f.swallowed_modifier_bits(), 0);
+        assert_eq!(
+            f.process_key(0xA1, 0x36, 0, 0, true, true),
+            (true, Some(("ShiftRight", false, MOD_RSHIFT)))
+        );
+        assert_eq!(f.swallowed_modifier_bits(), MOD_RSHIFT);
+        assert_eq!(
+            f.process_key(0xA1, 0x36, 0, 0, false, true),
+            (true, Some(("ShiftRight", false, 0)))
+        );
+        assert_eq!(f.swallowed_modifier_bits(), 0);
+
+        // ShiftLeft + KeyA / Space / ControlLeft stay swallowed on the native channel so DOM
+        // never observes `e.shiftKey == false` and prematurely releases ShiftLeft.
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x41, 0x1E, 0, 0, true, true),
+            (true, Some(("KeyA", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x41, 0x1E, 0, 0, false, true),
+            (true, Some(("KeyA", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x20, 0x39, 0, 0, true, true),
+            (true, Some(("Space", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x20, 0x39, 0, 0, false, true),
+            (true, Some(("Space", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA2, 0x1D, 0, 0, true, true),
+            (true, Some(("ControlLeft", false, MOD_LSHIFT | MOD_LCTRL)))
+        );
+        assert_eq!(f.swallowed_modifier_bits(), MOD_LSHIFT | MOD_LCTRL);
+        assert_eq!(
+            f.process_key(0xA2, 0x1D, 0, 0, false, true),
+            (true, Some(("ControlLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.swallowed_modifier_bits(), 0);
+
+        // Stale GetAsyncKeyState reporting Shift down after a swallowed release must NOT resurrect
+        // MOD_LSHIFT or swallow a subsequent plain KeyF.
+        f.reconcile_os_modifiers(MOD_LSHIFT);
+        assert_eq!(f.phys_mods, 0);
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, false, true), (false, None));
+    }
+
+    #[test]
     fn mac_capture_bare_modifiers_option_controls_ctrl_shift_and_capslock_passthrough() {
         let mut f = MacSystemKeyFilter::new();
         // Default: bare ControlLeft (0x3B), ShiftLeft (0x38), and CapsLock (0x39) pass through locally.
@@ -4807,6 +4934,39 @@ mod tests {
         assert_eq!(
             f.process_key(0x39, 0, false, false, true),
             (true, Some(("CapsLock", false, 0)))
+        );
+        // Companion keys while swallowed Shift/Ctrl are held stay on the native channel.
+        assert_eq!(
+            f.process_key(0x38, 0x0002_0000, true, false, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x00, 0x0002_0000, true, false, true),
+            (true, Some(("KeyA", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x00, 0x0002_0000, false, false, true),
+            (true, Some(("KeyA", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x38, 0, false, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x3B, 0x0004_0000, true, false, true),
+            (true, Some(("ControlLeft", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x08, 0x0004_0000, true, false, true),
+            (true, Some(("KeyC", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x08, 0x0004_0000, false, false, true),
+            (true, Some(("KeyC", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x3B, 0, false, false, true),
+            (true, Some(("ControlLeft", false, 0)))
         );
         assert!(!f.has_any_swallowed());
     }

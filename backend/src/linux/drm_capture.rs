@@ -795,12 +795,26 @@ fn collect_single_card_zero_crtc_diag(card_idx: u32, card_path: &str) -> String 
     format!("card={card_path} driver={driver} {ioctl_detail} sysfs=[{sysfs_str}]")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn format_zero_crtc_vt_xorg_suffix(
+    active_vt: Option<&str>,
+    xorg: Option<(&str, bool)>,
+) -> String {
+    let vt_str = active_vt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let (xorg_disp, has_auth) = xorg.unwrap_or(("none", false));
+    format!("active_vt={vt_str} xorg_display={xorg_disp} has_auth={has_auth}")
+}
+
 /// Emits throttled (10s/card) per-card DRM ioctl + sysfs diagnostic lines when `active_crtcs == 0`.
 #[cfg(target_os = "linux")]
 pub fn log_drm_zero_crtc_diagnostics() {
     static LAST_LOG: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     const PER_CARD_COOLDOWN: Duration = Duration::from_secs(10);
 
+    let mut vt_xorg_suffix: Option<String> = None;
     for idx in 0..8u32 {
         let path = format!("/dev/dri/card{idx}");
         if !std::path::Path::new(&path).exists() {
@@ -823,7 +837,15 @@ pub fn log_drm_zero_crtc_diagnostics() {
         if !should_log {
             continue;
         }
-        let line = collect_single_card_zero_crtc_diag(idx, &path);
+        let suffix = vt_xorg_suffix.get_or_insert_with(|| {
+            let active_vt = crate::desktop_host::platform::read_active_linux_vt();
+            let xorg = crate::desktop_host::platform::discover_prelogin_xorg_display_auth();
+            format_zero_crtc_vt_xorg_suffix(
+                active_vt.as_deref(),
+                xorg.as_ref().map(|(d, a)| (d.as_str(), a.is_some())),
+            )
+        });
+        let line = format!("{} {suffix}", collect_single_card_zero_crtc_diag(idx, &path));
         tracing::warn!("[video.prelogin_drm.diag] {line}");
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
@@ -1378,5 +1400,17 @@ mod tests {
         assert_eq!(mons[0].refresh_rate, 144);
         assert_eq!(mons[1].id, "display-1");
         assert_eq!(mons[1].origin_x, 2560);
+    }
+
+    #[test]
+    fn zero_crtc_vt_xorg_suffix_formats_present_and_absent_states() {
+        assert_eq!(
+            format_zero_crtc_vt_xorg_suffix(Some("tty1"), Some((":0", true))),
+            "active_vt=tty1 xorg_display=:0 has_auth=true"
+        );
+        assert_eq!(
+            format_zero_crtc_vt_xorg_suffix(None, None),
+            "active_vt=unknown xorg_display=none has_auth=false"
+        );
     }
 }

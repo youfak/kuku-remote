@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "La exportación de registros está desactivada en este host remoto. Actívala en el Centro de seguridad del host.",
     "fbRemoteHostUnsupportedErr": "Esta versión del host remoto aún no admite la exportación remota de registros de diagnóstico.",
     "fbRemoteHostFetchFailedErr": "Error al obtener los registros del host remoto: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Tu opinión ya fue enviada; abriendo tu historial."
+    "fbDuplicateAlreadySubmittedToast": "Tu opinión ya fue enviada; abriendo tu historial.",
+    "ssoBrowserLoginBtn": "Iniciar sesión en el navegador del sistema",
+    "turnstileFallbackBrowserLoginBtn": "Usar el navegador del sistema"
   },
   "hosts": {
     "poolBindingKey": "Clave pública del dispositivo (Ed25519)",
@@ -808,7 +810,19 @@
     "hiddenRestoredToast": "Equipos LAN restaurados",
     "copyBtn": "Copiar",
     "selfHostedDisconnectOfficialBtn": "Desconectar y cambiar al relé oficial",
-    "selfHostedSwitchedOfficialToast": "Relé propio desconectado. Se volvió al relé oficial."
+    "selfHostedSwitchedOfficialToast": "Relé propio desconectado. Se volvió al relé oficial.",
+    "relayPoolPremiumLabel": "Grupo de nodos Premium",
+    "relayPoolPremiumShort": "Grupo Premium",
+    "relayPoolPremiumDesc": "Verificado ≥ 30 Mbps · > 7d activo · SLA 7d > 90%",
+    "relayPoolOfficialLabel": "Nodos oficiales",
+    "relayPoolOfficialShort": "Oficial",
+    "relayPoolOfficialDesc": "Relés troncales gestionados por KuKu",
+    "relayPoolStandardLabel": "Nodos comunitarios estándar",
+    "relayPoolStandardShort": "Comunidad",
+    "relayPoolStandardDesc": "Relés compartidos de la comunidad",
+    "relayPoolOnboardingLabel": "Nodos nuevos (observación)",
+    "relayPoolOnboardingShort": "Nuevo",
+    "relayPoolOnboardingDesc": "Nodos recién incorporados separados del grupo Premium"
   },
   "stage": {
     "emptyTitle": "Sin pantalla remota activa",
@@ -1400,7 +1414,12 @@
     "winKeyHookBlockedDismiss": "Cerrar aviso",
     "resOrientationLandscape": "Horizontal",
     "resOrientationPortrait": "Vertical",
-    "hostOtaCompletedToast": "Host actualizado a v{version}"
+    "hostOtaCompletedToast": "Host actualizado a v{version}",
+    "proViewOnlyShort": "Solo vista",
+    "proControllingShort": "Controlando",
+    "proViewOnlySwitchToControlTitle": "Actualmente en modo Solo vista. Haz clic para cambiar al modo Control.",
+    "proControllingSwitchToViewOnlyTitle": "Actualmente en modo Control. Haz clic para cambiar al modo Solo vista.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Error al inicializar el adaptador de pantalla virtual en Windows 10: se probó automáticamente el controlador compatible, pero Windows no expuso ninguna salida utilizable. Revisa Windows Update, actualiza el controlador de gráficos o reinicia e inténtalo de nuevo."
   },
   "drawer": {
     "targetDeviceLabel": "Equipo / VM destino",
@@ -3372,7 +3391,9 @@
     "postEncCodeHint": "Define una frase clave para descifrar en otros equipos.",
     "copyEncryptedEnc1Btn": "Copiar cifrado (enc1)",
     "addAnotherBtn": "Añadir otro",
-    "doneBtn": "Listo"
+    "doneBtn": "Listo",
+    "reverseProxyTlsToggle": "Detrás de proxy inverso TLS 443 de Nginx / Traefik / Caddy (dominio wss://)",
+    "reverseProxyHint": "Reenvía HTTPS 443 en tu proxy inverso a 127.0.0.1:{port} con cabeceras WebSocket (Upgrade / Connection); no es necesario exponer el puerto interno sin cifrar."
   },
   "relaySync": {
     "importCodeBtn": "Importar",
@@ -4122,14 +4143,20 @@
     "statusOff": "Desactivado",
     "statusActive": "Activo",
     "statusLidActive": "Tapa cerrada activa",
+    "statusPausedOnBattery": "Pausado con batería",
     "enableTitle": "Evitar suspensión por inactividad",
     "enableDesc": "No requiere permisos de administrador. Mantiene el equipo despierto para acceso remoto continuo.",
+    "onlyOnAcTitle": "Activar solo con corriente alterna",
+    "onlyOnAcDesc": "Mantiene el equipo despierto solo conectado a la corriente; se pausa automáticamente con batería para ahorrar energía.",
+    "pausedOnBatteryHint": "Usando batería: la prevención de suspensión está pausada y se reanudará al conectar el cargador.",
     "lidTitle": "No suspender al cerrar la tapa (MacBook)",
     "lidDesc": "Solicita permiso de administrador una sola vez para evitar la suspensión con la tapa cerrada y mantener el MacBook en línea. Se restaura automáticamente en 2 segundos al desactivarlo o cerrar KuKu Remote.",
     "lidSafetyNote": "Consejo de seguridad: mantén el cargador conectado y buena ventilación; no guardes el equipo en una mochila cerrada.",
     "methodLabel": "Método: {method}",
     "toggledOnToast": "Prevención de suspensión activada",
     "toggledOffToast": "Prevención de suspensión desactivada",
+    "onlyOnAcOnToast": "Prevención de suspensión limitada a corriente alterna",
+    "onlyOnAcOffToast": "Prevención de suspensión permitida con batería",
     "lidOnToast": "Modo tapa cerrada activado",
     "lidOffToast": "Modo tapa cerrada desactivado; restaurando la suspensión predeterminada"
   },

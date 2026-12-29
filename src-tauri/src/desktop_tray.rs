@@ -637,7 +637,7 @@ fn build_tray_menu(
     );
 
     let autostart_on = crate::autostart::is_autostart_enabled();
-    let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_forced();
+    let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_enabled();
 
     let (status_label, tooltip) = if active_count > 0 {
         (
@@ -919,12 +919,13 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                 "tray_keep_awake" => {
                     if let Some(st) = app_handle.try_state::<crate::RemoteAppState>() {
                         let data_dir = st.data_dir.clone();
-                        let next = !kuku_remote_backend::keep_awake::is_keep_awake_forced();
+                        let next = !kuku_remote_backend::keep_awake::is_keep_awake_enabled();
                         let app_clone = app_handle.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             let status = kuku_remote_backend::keep_awake::set_preferences(
                                 &data_dir,
                                 Some(next),
+                                None,
                                 None,
                             )
                             .unwrap_or_else(|_| {
@@ -1011,6 +1012,12 @@ pub fn setup_desktop_tray(app: &AppHandle) {
 
         #[cfg(target_os = "macos")]
         {
+            let app_for_power = app.clone();
+            kuku_remote_backend::keep_awake::set_status_change_callback(move |status| {
+                let _ = app_for_power.emit("keep-awake-updated", &status);
+                invalidate_tray_menu_cache();
+                refresh_desktop_tray_and_guard(&app_for_power);
+            });
             if let Some(icon) = macos_tray_template_icon() {
                 builder = builder.icon(icon).icon_as_template(true);
             } else if let Some(icon) = app.default_window_icon().cloned() {
@@ -1141,7 +1148,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             }
 
             let autostart_on = crate::autostart::is_autostart_enabled();
-            let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_forced();
+            let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_enabled();
             let boss_hidden = crate::boss_key::is_boss_hidden();
             let ui_prefs = app_clone
                 .try_state::<crate::RemoteAppState>()
