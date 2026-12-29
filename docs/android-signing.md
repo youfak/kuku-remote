@@ -5,6 +5,30 @@
 不要重新生成。旧 `*-test.apk` 的一次性密钥没有保留，首次切换时先备份应用数据，
 再卸载旧测试包并安装同版本类型的社区包。这里的密钥与官方发行无关。
 
+## Windows 快速配置（仅首次创建本分支的签名）
+
+以下命令针对 `youfak/kuku-remote`，需要 PowerShell 7.2+、JDK 17+、GitHub CLI 和仓库管理权限。
+如已有正式签名或希望另选密钥库，请跳过此节，按后文使用原证书。不要把密码、验证码、令牌或私钥发送到聊天。
+
+```powershell
+gh auth login --hostname github.com --web --git-protocol https
+# 先核对 GitHub 仓库，无同名签名项才创建；指定仓库外的备份路径（父目录需存在）。
+.\scripts\setup-android-signing.ps1 -Create -BackupPath 'D:\私有备份\kuku-android.p12' -Configure -VerifyBuild
+```
+
+- 请先把示例备份路径换成自己可写、未同步到公共云盘的独立位置。按提示给备份设置独立强密码，
+  在另一台可信电脑用 `keytool -list -v -keystore 备份路径` 核对证书 SHA-256 并保管密码。
+- 主密钥库位于 `%LOCALAPPDATA%\KuKuRemote\signing\community.p12`。其随机密码由当前用户的 Windows DPAPI 保护。
+  仅复制 `community.dpapi` 到新电脑不能恢复，请在更换系统前完成备份。无参数运行脚本可查看本机证书指纹和到期日。
+- `-Configure` 写入三个仓库 Secrets、`OSS_ANDROID_CERT_SHA256` 及 `REQUIRE_ANDROID_SIGNING=true`。
+  提交中断时去掉 `-Create` 和已有备份路径，以同一证书重试。不同指纹、未知旧密钥、单独的旧私钥密码均会阻止写入。
+  Secret 只能回读名称；需检查构建产物才可确认签名数据正确。
+- `-VerifyBuild` 只触发 `main` 的三个 Android Artifacts，**不发布 Release**。在 Actions 中按第 3 节核验。
+  已有测试包不会被重新签名。
+- 默认不向自动上游同步提供签名凭据。在严格模式下，这类任务将拒绝生成测试 APK。
+  审查后可手动在 `main` 上执行，或在确认信任同步代码后显式加 `-SignSync` 允许自动同步使用签名。
+  具体风险见下文。后续章节的手动创建和上述自动创建二选一，切勿重复生成。
+
 ## 1. 仅首次创建
 
 在自己受信任的电脑上使用 JDK 17 的 `keytool`。下面是 PowerShell 示例；
