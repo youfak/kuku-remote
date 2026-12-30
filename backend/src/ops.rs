@@ -2007,6 +2007,7 @@ pub fn upsert_bookmark(
         g.clone()
     };
     crate::piv_auth::record_bookmark_timestamp(state, &hid, now_ms);
+    reset_saved_endpoint_probe_backoff_for_host(&hid);
     crate::persist_bookmarks_in_state(state)?;
     Ok(list)
 }
@@ -2053,6 +2054,7 @@ pub fn record_connected_host_bookmark_with_candidates(
     if clean_hid.is_empty() {
         return list_bookmarks(state);
     }
+    reset_saved_endpoint_probe_backoff_for_host(clean_hid);
     let clean_addr = addr.trim().to_owned();
     let clean_name = host_name.trim().to_owned();
     let incoming_pin = security_pin
@@ -2163,6 +2165,7 @@ pub fn update_saved_host_endpoints_inner(
     if clean_hid.is_empty() {
         return Err("host_id is required".to_owned());
     }
+    reset_saved_endpoint_probe_backoff_for_host(clean_hid);
     let add_norm = match add_addr.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let norm = kuku_remote::vault::normalize_direct_endpoint_candidate(raw)
@@ -2379,6 +2382,32 @@ fn normalize_tcp_probe_addr(raw: &str, default_port: u16) -> Option<(String, u16
     None
 }
 
+static SAVED_ENDPOINT_PROBE_BACKOFF: std::sync::OnceLock<
+    std::sync::Mutex<kuku_remote::ws::SavedEndpointProbeBackoffTracker>,
+> = std::sync::OnceLock::new();
+
+fn saved_endpoint_probe_backoff()
+-> &'static std::sync::Mutex<kuku_remote::ws::SavedEndpointProbeBackoffTracker> {
+    SAVED_ENDPOINT_PROBE_BACKOFF.get_or_init(|| {
+        std::sync::Mutex::new(kuku_remote::ws::SavedEndpointProbeBackoffTracker::new())
+    })
+}
+
+/// Clears background TCP liveness probe failure backoff for `host_id` (e.g. after a manual
+/// connect or bookmark update).
+pub fn reset_saved_endpoint_probe_backoff_for_host(host_id: &str) {
+    if let Ok(mut guard) = saved_endpoint_probe_backoff().lock() {
+        guard.clear_host(host_id);
+    }
+}
+
+/// Clears all background TCP liveness probe failure backoff entries.
+pub fn reset_all_saved_endpoint_probe_backoff() {
+    if let Ok(mut guard) = saved_endpoint_probe_backoff().lock() {
+        guard.clear_all();
+    }
+}
+
 /// Concurrently probes user-configured bookmark endpoints over OS-routed TCP (no physical-NIC
 /// TUN bypass) so hosts reachable across enterprise VPNs like Sangfor ATrust / EasyConnect
 /// (where UDP 17583/17584 discovery probes are blocked) automatically appear online (#65).
@@ -2389,6 +2418,8 @@ pub async fn probe_saved_custom_endpoints_tcp(
 ) -> Vec<kuku_remote::DiscoveredPeer> {
     const MAX_CUSTOM_TCP_PROBES: usize = 36;
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
+    let net_epoch = kuku_remote::p2p::env::NetworkEnvManager::global().current_epoch();
+    let probe_now = std::time::Instant::now();
     let mut candidates: Vec<(String, String, bool, String, u16)> = Vec::new();
     let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     if let Ok(bms) = state.bookmarks.read() {
@@ -2415,6 +2446,13 @@ pub async fn probe_saved_custom_endpoints_tcp(
                     normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
                     && seen_pairs.insert((hid.to_owned(), addr.clone()))
                 {
+                    let eligible = saved_endpoint_probe_backoff()
+                        .lock()
+                        .map(|mut t| t.should_probe(net_epoch, hid, &addr, probe_now))
+                        .unwrap_or(true);
+                    if !eligible {
+                        return;
+                    }
                     candidates.push((
                         hid.to_owned(),
                         bm.host_name.clone(),
@@ -2483,6 +2521,13 @@ pub async fn probe_saved_custom_endpoints_tcp(
                         .is_ok_and(|sa| kuku_remote::ws::is_fake_tun_ipv4(sa.ip()))
                     && seen_pairs.insert((hid.to_owned(), addr.clone()))
                 {
+                    let eligible = saved_endpoint_probe_backoff()
+                        .lock()
+                        .map(|mut t| t.should_probe(net_epoch, hid, &addr, probe_now))
+                        .unwrap_or(true);
+                    if !eligible {
+                        continue;
+                    }
                     candidates.push((
                         hid.to_owned(),
                         node.display_name.clone(),
@@ -2503,18 +2548,25 @@ pub async fn probe_saved_custom_endpoints_tcp(
     for (host_id, host_name, requires_pin, addr, port) in candidates {
         join_set.spawn(async move {
             let ok =
-                kuku_remote::ws::probe_krp_endpoint_alive(&addr, Some(&host_id), dur).await;
-            if ok {
-                Some((host_id, host_name, requires_pin, addr, port))
-            } else {
-                None
-            }
+                kuku_remote::ws::probe_krp_endpoint_alive_os_default(&addr, Some(&host_id), dur)
+                    .await;
+            (ok, host_id, host_name, requires_pin, addr, port)
         });
     }
     let mut by_host: std::collections::HashMap<String, kuku_remote::DiscoveredPeer> =
         std::collections::HashMap::new();
     while let Some(res) = join_set.join_next().await {
-        if let Ok(Some((host_id, host_name, requires_pin, addr, port))) = res {
+        if let Ok((ok, host_id, host_name, requires_pin, addr, port)) = res {
+            if let Ok(mut guard) = saved_endpoint_probe_backoff().lock() {
+                if ok {
+                    guard.record_success(net_epoch, &host_id, &addr);
+                } else {
+                    guard.record_failure(net_epoch, &host_id, &addr, std::time::Instant::now());
+                }
+            }
+            if !ok {
+                continue;
+            }
             if let Some(existing) = by_host.get_mut(&host_id) {
                 if kuku_remote::is_overlay_peer_desc(&existing.addr)
                     && !kuku_remote::is_overlay_peer_desc(&addr)

@@ -103,6 +103,73 @@ pub const fn select_vdd_driver_variant_for_build(os_build: u32) -> VddDriverVari
     }
 }
 
+/// Resolves the effective `MttVDD` driver variant for the host, honoring a persisted or in-session
+/// Win11-to-`24.12.24` fallback flag so subsequent restarts and XML syncs remain on `24.12.24`
+/// instead of reverting back to a failing `26.12.3` driver (`fb_a780dd4a`).
+pub const fn effective_vdd_driver_variant(
+    os_build: u32,
+    win11_fallback_to_2412: bool,
+) -> VddDriverVariant {
+    if is_windows_10_build(os_build) || win11_fallback_to_2412 {
+        VddDriverVariant::Win10Legacy2412
+    } else {
+        VddDriverVariant::Win11IddCx111
+    }
+}
+
+/// Returns `true` when a Windows 11 host (`os_build == 0 || os_build >= 22000`) running
+/// `MttVDD 26.12.3` (`Win11IddCx111`) still reports `0` usable display adapters after
+/// safe-XML (`d3d12=false`) + PnP bounce recovery and should automatically purge `26.12.3`
+/// and fall back to the offline-bundled `MttVDD 24.12.24` (`Win10Legacy2412`) (`fb_a780dd4a`).
+pub fn should_fallback_win11_vdd_to_2412(
+    os_build: u32,
+    active_variant: VddDriverVariant,
+    usable_mtt_adapters: u32,
+    already_fell_back_to_2412: bool,
+) -> bool {
+    !is_windows_10_build(os_build)
+        && active_variant == VddDriverVariant::Win11IddCx111
+        && usable_mtt_adapters == 0
+        && !already_fell_back_to_2412
+}
+
+/// Decodes a diagnostic response returned by `\\.\pipe\MTTVirtualDisplayPipe` (UTF-16LE or UTF-8),
+/// stripping NUL padding and control characters and capping length for safe telemetry logging.
+#[cfg(any(target_os = "windows", test))]
+pub fn decode_mtt_pipe_response(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let looks_utf16le = bytes.len() >= 2
+        && bytes.len().is_multiple_of(2)
+        && bytes.iter().skip(1).step_by(2).any(|&hi| hi == 0);
+    let raw = if looks_utf16le {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    };
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' || ch == '\t' { ' ' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= 256 {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().take(256).collect()
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub fn bundled_vdd_archive_bytes_for_variant(
     arch: WindowsDriverArch,
@@ -337,7 +404,6 @@ pub const fn should_enable_d3d12_swapchain_for_build(os_build: u32) -> bool {
 /// - Never loops once `driver_variant` or `version` already matches `Win10Legacy2412`.
 /// - Never clobbers a working external user-installed driver (`mtt_adapter_count > 0` with no
 ///   KuKu-managed record).
-#[cfg(any(target_os = "windows", test))]
 pub fn should_force_vdd_variant_reinstall(
     target_variant: VddDriverVariant,
     recorded_variant: Option<&str>,
@@ -782,6 +848,10 @@ pub fn is_win10_legacy_2412_vdd_xml_incompatible(xml: &str) -> bool {
         "<colour>",
         "<cursor>",
         "<edid>",
+        "<edid_integration>",
+        "<hdr_advanced>",
+        "<auto_resolutions>",
+        "<color_advanced>",
         "<SendLogsThroughPipe>",
     ] {
         if xml.contains(forbidden) {
@@ -966,7 +1036,7 @@ pub fn render_vdd_settings_xml(
     gpu_friendly_name: Option<&str>,
 ) -> String {
     #[cfg(target_os = "windows")]
-    let variant = select_vdd_driver_variant_for_build(imp::detect_windows_os_build());
+    let variant = imp::current_target_vdd_variant();
     #[cfg(not(target_os = "windows"))]
     let variant = VddDriverVariant::Win11IddCx111;
     render_vdd_settings_xml_for_variant(count, custom_modes, gpu_friendly_name, variant)
@@ -978,6 +1048,8 @@ pub fn render_vdd_settings_xml_with_swapchain(
     gpu_friendly_name: Option<&str>,
     d3d12_swapchain: bool,
 ) -> String {
+    const WIN11_PER_RES_BASE_HZ: u32 = 60;
+
     let clamped_count = effective_vdd_xml_monitor_count(count);
     let gpu_name = gpu_friendly_name
         .map(str::trim)
@@ -985,39 +1057,49 @@ pub fn render_vdd_settings_xml_with_swapchain(
         .map(escape_xml_text)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "default".to_owned());
-    let mut global_rates: Vec<u32> = vec![30, 60, 90, 120, 144];
-    let mut modes: Vec<(u32, u32, u32)> = vec![
-        (1280, 720, 60),
-        (1280, 800, 60),
-        (1366, 768, 60),
-        (1440, 900, 60),
-        (1600, 900, 60),
-        (1680, 1050, 60),
-        (1920, 1080, 60),
-        (1920, 1200, 60),
-        (2048, 1152, 60),
-        (2048, 1280, 60),
-        (2160, 1440, 60),
-        (2240, 1400, 60),
-        (2304, 1440, 60),
-        (2560, 1080, 60),
-        (2560, 1440, 60),
-        (2560, 1600, 60),
-        (2880, 1800, 60),
-        (3000, 2000, 60),
-        (3440, 1440, 60),
-        (3840, 2160, 60),
-    ];
+
+    // Keep `<resolution>` base rate (`60Hz`) strictly disjoint from `<global>` `<g_refresh_rate>`
+    // so `MttVDD 26.12.3` never expands duplicate `60Hz` modes or 120+ bloated mode entries
+    // (`fb_a780dd4a`). Safe-fallback mode (`d3d12_swapchain == false`) uses an ultra-compact preset
+    // set matching the official `26.12.3` minimal config.
+    let mut global_rates: Vec<u32> = if d3d12_swapchain {
+        vec![90, 120, 144]
+    } else {
+        vec![90, 120]
+    };
+    let mut resolutions: Vec<(u32, u32)> = if d3d12_swapchain {
+        vec![
+            (1280, 720),
+            (1366, 768),
+            (1600, 900),
+            (1920, 1080),
+            (1920, 1200),
+            (2048, 1280),
+            (2160, 1440),
+            (2560, 1440),
+            (2560, 1600),
+            (2880, 1800),
+            (3440, 1440),
+            (3840, 2160),
+        ]
+    } else {
+        vec![
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ]
+    };
 
     for &(w, h, hz) in custom_modes {
         let cw = w.clamp(800, 7680);
         let ch = h.clamp(600, 4320);
         let chz = hz.clamp(24, 240);
-        if !global_rates.contains(&chz) {
-            global_rates.push(chz);
+        if !resolutions.contains(&(cw, ch)) {
+            resolutions.push((cw, ch));
         }
-        if !modes.contains(&(cw, ch, chz)) {
-            modes.push((cw, ch, chz));
+        if chz != WIN11_PER_RES_BASE_HZ && !global_rates.contains(&chz) {
+            global_rates.push(chz);
         }
     }
     global_rates.sort_unstable();
@@ -1028,9 +1110,9 @@ pub fn render_vdd_settings_xml_with_swapchain(
     }
 
     let mut res_xml = String::new();
-    for (w, h, hz) in modes {
+    for (w, h) in resolutions {
         res_xml.push_str(&format!(
-            "        <resolution>\n            <width>{w}</width>\n            <height>{h}</height>\n            <refresh_rate>{hz}</refresh_rate>\n        </resolution>\n"
+            "        <resolution>\n            <width>{w}</width>\n            <height>{h}</height>\n            <refresh_rate>{WIN11_PER_RES_BASE_HZ}</refresh_rate>\n        </resolution>\n"
         ));
     }
 
@@ -1090,6 +1172,68 @@ pub fn render_vdd_settings_xml_with_swapchain(
         <VirtualI2c>false</VirtualI2c>\n\
         <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n\
     </iddcx>\n\
+    <edid_integration>\n\
+        <enabled>false</enabled>\n\
+        <auto_configure_from_edid>false</auto_configure_from_edid>\n\
+        <edid_profile_path>EDID/monitor_profile.xml</edid_profile_path>\n\
+        <override_manual_settings>false</override_manual_settings>\n\
+        <fallback_on_error>true</fallback_on_error>\n\
+    </edid_integration>\n\
+    <hdr_advanced>\n\
+        <hdr10_static_metadata>\n\
+            <enabled>false</enabled>\n\
+            <max_display_mastering_luminance>1000.0</max_display_mastering_luminance>\n\
+            <min_display_mastering_luminance>0.05</min_display_mastering_luminance>\n\
+            <max_content_light_level>1000</max_content_light_level>\n\
+            <max_frame_avg_light_level>400</max_frame_avg_light_level>\n\
+        </hdr10_static_metadata>\n\
+        <color_primaries>\n\
+            <enabled>false</enabled>\n\
+            <red_x>0.640</red_x>\n\
+            <red_y>0.330</red_y>\n\
+            <green_x>0.300</green_x>\n\
+            <green_y>0.600</green_y>\n\
+            <blue_x>0.150</blue_x>\n\
+            <blue_y>0.060</blue_y>\n\
+            <white_x>0.3127</white_x>\n\
+            <white_y>0.3290</white_y>\n\
+        </color_primaries>\n\
+        <color_space>\n\
+            <enabled>false</enabled>\n\
+            <gamma_correction>2.2</gamma_correction>\n\
+            <primary_color_space>sRGB</primary_color_space>\n\
+            <enable_matrix_transform>false</enable_matrix_transform>\n\
+        </color_space>\n\
+    </hdr_advanced>\n\
+    <auto_resolutions>\n\
+        <enabled>false</enabled>\n\
+        <source_priority>manual</source_priority>\n\
+        <edid_mode_filtering>\n\
+            <min_refresh_rate>24</min_refresh_rate>\n\
+            <max_refresh_rate>240</max_refresh_rate>\n\
+            <exclude_fractional_rates>false</exclude_fractional_rates>\n\
+            <min_resolution_width>640</min_resolution_width>\n\
+            <min_resolution_height>480</min_resolution_height>\n\
+            <max_resolution_width>7680</max_resolution_width>\n\
+            <max_resolution_height>4320</max_resolution_height>\n\
+        </edid_mode_filtering>\n\
+        <preferred_mode>\n\
+            <use_edid_preferred>false</use_edid_preferred>\n\
+            <fallback_width>1920</fallback_width>\n\
+            <fallback_height>1080</fallback_height>\n\
+            <fallback_refresh>60</fallback_refresh>\n\
+        </preferred_mode>\n\
+    </auto_resolutions>\n\
+    <color_advanced>\n\
+        <bit_depth_management>\n\
+            <auto_select_from_color_space>false</auto_select_from_color_space>\n\
+            <force_bit_depth>8</force_bit_depth>\n\
+            <fp16_surface_support>true</fp16_surface_support>\n\
+        </bit_depth_management>\n\
+        <color_format_extended>\n\
+            <sdr_white_level>80.0</sdr_white_level>\n\
+        </color_format_extended>\n\
+    </color_advanced>\n\
 {legacy_options_xml}</vdd_settings>\n"
     )
 }
@@ -1380,9 +1524,12 @@ mod imp {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     static VDD_PROVISION_LOCK: Mutex<()> = Mutex::new(());
+    static WIN11_VDD_FALLBACK_TO_2412: AtomicBool = AtomicBool::new(false);
+    static VDD_DIR_ACL_APPLIED: AtomicBool = AtomicBool::new(false);
 
     #[derive(serde::Serialize, serde::Deserialize, Default)]
     struct KukuManagedVddState {
@@ -1390,18 +1537,82 @@ mod imp {
         version: String,
         #[serde(default)]
         driver_variant: String,
+        #[serde(default)]
+        fallback_to_2412: bool,
         arch: String,
         custom_modes: Vec<(u32, u32, u32)>,
     }
 
-    fn current_target_vdd_variant() -> VddDriverVariant {
-        select_vdd_driver_variant_for_build(detect_windows_os_build())
+    fn is_win11_fallback_to_2412_active() -> bool {
+        if WIN11_VDD_FALLBACK_TO_2412.load(Ordering::Relaxed) {
+            return true;
+        }
+        if load_kuku_managed_state().is_some_and(|s| s.fallback_to_2412) {
+            WIN11_VDD_FALLBACK_TO_2412.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
-    fn current_target_vdd_spec() -> VddArchiveSpec {
-        let arch = detect_windows_native_driver_arch();
-        let variant = current_target_vdd_variant();
-        vdd_archive_spec_for_variant(arch, variant)
+    pub(super) fn current_target_vdd_variant() -> VddDriverVariant {
+        effective_vdd_driver_variant(
+            detect_windows_os_build(),
+            is_win11_fallback_to_2412_active(),
+        )
+    }
+
+    /// Grants locale-independent Read+Traverse (`(OI)(CI)(RX)`) ACLs to `NT AUTHORITY\LOCAL SERVICE`
+    /// (`*S-1-5-19`, the security principal hosting `WUDFHost.exe` / `MttVDD.dll`) and `BUILTIN\Users`
+    /// (`*S-1-5-32-545`) on `C:\ProgramData\KuKuRemote\vdd` so built-in `Administrator` or hardened
+    /// ProgramData ACLs never prevent `MttVDD.dll` from reading `vdd_settings.xml` (`fb_a780dd4a`).
+    fn ensure_vdd_dir_local_service_read_acl(dir: &Path) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir_str = dir.to_string_lossy();
+        match std::process::Command::new("icacls")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                dir_str.as_ref(),
+                "/grant",
+                "*S-1-5-19:(OI)(CI)(RX)",
+                "/grant",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+                "/T",
+                "/C",
+                "/Q",
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                VDD_DIR_ACL_APPLIED.store(true, Ordering::Relaxed);
+            }
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.vdd",
+                    &format!(
+                        "ensure_vdd_dir_local_service_read_acl icacls exit={:?} path={} out={} err={}",
+                        out.status.code(),
+                        dir.display(),
+                        stdout.trim(),
+                        stderr.trim()
+                    ),
+                );
+            }
+            Err(e) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.vdd",
+                    &format!(
+                        "ensure_vdd_dir_local_service_read_acl icacls spawn failed path={}: {e}",
+                        dir.display()
+                    ),
+                );
+            }
+        }
     }
 
     fn mark_kuku_managed_vdd_installed(spec: &VddArchiveSpec) {
@@ -1492,8 +1703,14 @@ mod imp {
     const INSTALLFLAG_NONINTERACTIVE: u32 = 0x0000_0004;
 
     const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED: u32 = 1 << 8;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
     const CERT_QUERY_CONTENT_FLAG_ALL: u32 = 0x3FFE;
     const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0x000E;
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CMSG_CERT_COUNT_PARAM: u32 = 11;
+    const CMSG_CERT_PARAM: u32 = 12;
     const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
     const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
     const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3;
@@ -1707,6 +1924,18 @@ mod imp {
         ) -> i32;
         fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
         fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+        fn CryptMsgGetParam(
+            h_crypt_msg: *mut c_void,
+            dw_param_type: u32,
+            dw_index: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CertCreateCertificateContext(
+            dw_cert_encoding_type: u32,
+            pb_cert_encoded: *const u8,
+            cb_cert_encoded: u32,
+        ) -> *const CertContextRaw;
     }
 
     fn wide_z(s: &str) -> Vec<u16> {
@@ -1905,6 +2134,123 @@ mod imp {
             }
         }
         false
+    }
+
+    /// Sends a single bounded overlapped diagnostic command (e.g. `GETASSIGNEDGPU` or
+    /// `GETIDDCXFEATURES`) over `\\.\pipe\MTTVirtualDisplayPipe` without retrying or blocking,
+    /// returning the decoded response string if the pipe answered within `timeout_ms`.
+    fn query_mtt_vdd_pipe_diagnostic(cmd: &str, timeout_ms: u32) -> Option<String> {
+        let pipe_w = wide_z(MTT_VDD_PIPE_PATH);
+        let payload = encode_mtt_pipe_command_utf16le(cmd);
+        unsafe {
+            let h_raw = CreateFileW(
+                pipe_w.as_ptr(),
+                GENERIC_READ_ACCESS | GENERIC_WRITE_ACCESS,
+                0,
+                ptr::null_mut(),
+                OPEN_EXISTING_DISP,
+                FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            );
+            if h_raw.is_null() || (h_raw as isize) == INVALID_HANDLE_ISIZE {
+                return None;
+            }
+            let h = WinHandle(h_raw);
+
+            let write_ev_raw = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            if write_ev_raw.is_null() {
+                return None;
+            }
+            let write_ev = WinHandle(write_ev_raw);
+
+            let mut ov_write: Overlapped = zeroed();
+            ov_write.h_event = write_ev.0;
+            let mut written: u32 = 0;
+            let write_ok = if WriteFile(
+                h.0,
+                payload.as_ptr().cast(),
+                payload.len() as u32,
+                &mut written,
+                (&raw mut ov_write).cast(),
+            ) != 0
+            {
+                written as usize == payload.len()
+            } else if GetLastError() == ERROR_IO_PENDING {
+                if WaitForSingleObject(write_ev.0, timeout_ms) == WAIT_OBJECT_0 {
+                    let mut xfer: u32 = 0;
+                    GetOverlappedResult(h.0, &raw mut ov_write, &mut xfer, 0) != 0
+                        && xfer as usize == payload.len()
+                } else {
+                    let _ = CancelIoEx(h.0, ptr::null_mut());
+                    let mut xfer: u32 = 0;
+                    let _ = GetOverlappedResult(h.0, &raw mut ov_write, &mut xfer, 1);
+                    false
+                }
+            } else {
+                false
+            };
+            if !write_ok {
+                return None;
+            }
+
+            let read_ev_raw = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            if read_ev_raw.is_null() {
+                return None;
+            }
+            let read_ev = WinHandle(read_ev_raw);
+
+            let mut ov_read: Overlapped = zeroed();
+            ov_read.h_event = read_ev.0;
+            let mut buf = [0u8; 1024];
+            let mut n_read: u32 = 0;
+            let got_bytes = if ReadFile(
+                h.0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut n_read,
+                (&raw mut ov_read).cast(),
+            ) != 0
+            {
+                n_read as usize
+            } else if GetLastError() == ERROR_IO_PENDING {
+                if WaitForSingleObject(read_ev.0, timeout_ms) == WAIT_OBJECT_0 {
+                    let mut xfer: u32 = 0;
+                    if GetOverlappedResult(h.0, &raw mut ov_read, &mut xfer, 0) != 0 {
+                        xfer as usize
+                    } else {
+                        0
+                    }
+                } else {
+                    let _ = CancelIoEx(h.0, ptr::null_mut());
+                    let mut xfer: u32 = 0;
+                    let _ = GetOverlappedResult(h.0, &raw mut ov_read, &mut xfer, 1);
+                    0
+                }
+            } else {
+                0
+            };
+            let decoded = decode_mtt_pipe_response(&buf[..got_bytes.min(buf.len())]);
+            Some(decoded)
+        }
+    }
+
+    fn probe_and_log_mtt_vdd_pipe_diagnostics(context: &str) {
+        if !is_mtt_vdd_pipe_reachable() {
+            return;
+        }
+        let assigned_gpu = query_mtt_vdd_pipe_diagnostic("GETASSIGNEDGPU", 500)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "<empty>".to_owned());
+        let iddcx_features = query_mtt_vdd_pipe_diagnostic("GETIDDCXFEATURES", 500)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "<empty>".to_owned());
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "win.vdd",
+            &format!(
+                "pipe_diag context={context} assigned_gpu=\"{assigned_gpu}\" iddcx_features=\"{iddcx_features}\""
+            ),
+        );
     }
 
     fn read_hklm_vdd_path() -> Option<PathBuf> {
@@ -2121,7 +2467,7 @@ mod imp {
 
     pub fn probe_windows_vdd_environment() -> WindowsVddEnvProbe {
         let os_build = detect_windows_os_build();
-        let driver_variant = select_vdd_driver_variant_for_build(os_build);
+        let driver_variant = current_target_vdd_variant();
         let iddcx_present = is_windows_iddcx_present();
         // `IddCx0102` requires Windows 10 1809+ (build >= 17763) and `IddCx.dll`.
         let os_compatible = (os_build == 0 || os_build >= 17_763) && iddcx_present;
@@ -2281,7 +2627,7 @@ mod imp {
 
     pub fn format_vdd_env_telemetry_fields() -> String {
         let os_build = detect_windows_os_build();
-        let variant_slug = select_vdd_driver_variant_for_build(os_build).slug();
+        let variant_slug = current_target_vdd_variant().slug();
         let iddcx_present = is_windows_iddcx_present();
         let pipe_reachable = is_mtt_vdd_pipe_reachable();
         let (mtt_adapter_count, usable_mtt_adapters) = count_mtt_display_adapter_counts();
@@ -2307,6 +2653,7 @@ mod imp {
             kuku_managed: true,
             version: String::new(),
             driver_variant: String::new(),
+            fallback_to_2412: is_win11_fallback_to_2412_active(),
             arch: match detect_windows_native_driver_arch() {
                 WindowsDriverArch::X64 => "x64".to_owned(),
                 WindowsDriverArch::Arm64 => "arm64".to_owned(),
@@ -2341,7 +2688,9 @@ mod imp {
                 false,
             ),
         };
-        std::fs::write(&xml_path, fallback_xml).is_ok()
+        let wrote = std::fs::write(&xml_path, fallback_xml).is_ok();
+        ensure_vdd_dir_local_service_read_acl(&kuku_root);
+        wrote
     }
 
     /// Ensures `vdd_settings.xml` reflects the requested `count` and custom `(width, height, hz)`.
@@ -2397,6 +2746,7 @@ mod imp {
             kuku_managed: true,
             version: String::new(),
             driver_variant: String::new(),
+            fallback_to_2412: is_win11_fallback_to_2412_active(),
             arch: match detect_windows_native_driver_arch() {
                 WindowsDriverArch::X64 => "x64".to_owned(),
                 WindowsDriverArch::Arm64 => "arm64".to_owned(),
@@ -2432,12 +2782,16 @@ mod imp {
             variant,
         );
         if !should_rewrite_vdd_settings_xml(old_xml.as_deref(), &new_xml, variant) {
+            if !VDD_DIR_ACL_APPLIED.load(Ordering::Relaxed) {
+                ensure_vdd_dir_local_service_read_acl(&kuku_root);
+            }
             return MttVddXmlSyncOutcome {
                 xml_changed: false,
                 count_changed: false,
             };
         }
         let xml_changed = std::fs::write(&xml_path, new_xml).is_ok();
+        ensure_vdd_dir_local_service_read_acl(&kuku_root);
         MttVddXmlSyncOutcome {
             xml_changed,
             count_changed: xml_changed && count_changed,
@@ -2468,6 +2822,54 @@ mod imp {
     /// on an interactive "Would you like to install this device software?" prompt.
     /// Never modifies `LocalMachine\Root` (GlobalSign Code Signing Root R45 is natively trusted by Windows).
     fn trust_catalog_authenticode_publisher(cat_path: &Path) {
+        unsafe fn add_cert_to_machine_stores(
+            cur: *const CertContextRaw,
+            h_pub_store: *mut c_void,
+            h_ca_store: *mut c_void,
+            pub_added: &mut u32,
+            ca_added: &mut u32,
+            add_err: &mut u32,
+        ) {
+            let subject = cert_simple_name(cur, 0);
+            let issuer = cert_simple_name(cur, CERT_NAME_ISSUER_FLAG);
+            if subject.is_empty() || subject.eq_ignore_ascii_case(&issuer) {
+                // Skip self-issued Root CA (already in Microsoft Trusted Root Program).
+                return;
+            }
+            let sub_low = subject.to_ascii_lowercase();
+            if sub_low.contains("codesigning ca") || sub_low.contains("code signing ca") {
+                if !h_ca_store.is_null() {
+                    if unsafe {
+                        CertAddCertificateContextToStore(
+                            h_ca_store,
+                            cur,
+                            CERT_STORE_ADD_REPLACE_EXISTING,
+                            ptr::null_mut(),
+                        )
+                    } != 0
+                    {
+                        *ca_added += 1;
+                    } else if *add_err == 0 {
+                        *add_err = unsafe { GetLastError() };
+                    }
+                }
+            } else if !h_pub_store.is_null() {
+                if unsafe {
+                    CertAddCertificateContextToStore(
+                        h_pub_store,
+                        cur,
+                        CERT_STORE_ADD_REPLACE_EXISTING,
+                        ptr::null_mut(),
+                    )
+                } != 0
+                {
+                    *pub_added += 1;
+                } else if *add_err == 0 {
+                    *add_err = unsafe { GetLastError() };
+                }
+            }
+        }
+
         let cat_w = wide_z(&cat_path.to_string_lossy());
         unsafe {
             let mut enc_type: u32 = 0;
@@ -2476,10 +2878,12 @@ mod imp {
             let mut h_cat_store: *mut c_void = ptr::null_mut();
             let mut h_msg: *mut c_void = ptr::null_mut();
 
-            let ok = CryptQueryObject(
+            // Prefer explicit PKCS#7 SignedData query first so `.cat` catalogs populate `h_msg`
+            // reliably; fall back to `CERT_QUERY_CONTENT_FLAG_ALL` if needed (`fb_a780dd4a`).
+            let mut ok = CryptQueryObject(
                 CERT_QUERY_OBJECT_FILE,
                 cat_w.as_ptr().cast(),
-                CERT_QUERY_CONTENT_FLAG_ALL,
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
                 CERT_QUERY_FORMAT_FLAG_ALL,
                 0,
                 &mut enc_type,
@@ -2489,7 +2893,30 @@ mod imp {
                 &mut h_msg,
                 ptr::null_mut(),
             );
-            if ok == 0 || h_cat_store.is_null() {
+            if ok == 0 || (h_cat_store.is_null() && h_msg.is_null()) {
+                if !h_cat_store.is_null() {
+                    let _ = CertCloseStore(h_cat_store, 0);
+                    h_cat_store = ptr::null_mut();
+                }
+                if !h_msg.is_null() {
+                    let _ = CryptMsgClose(h_msg);
+                    h_msg = ptr::null_mut();
+                }
+                ok = CryptQueryObject(
+                    CERT_QUERY_OBJECT_FILE,
+                    cat_w.as_ptr().cast(),
+                    CERT_QUERY_CONTENT_FLAG_ALL,
+                    CERT_QUERY_FORMAT_FLAG_ALL,
+                    0,
+                    &mut enc_type,
+                    &mut content_type,
+                    &mut format_type,
+                    &mut h_cat_store,
+                    &mut h_msg,
+                    ptr::null_mut(),
+                );
+            }
+            if ok == 0 || (h_cat_store.is_null() && h_msg.is_null()) {
                 let err = GetLastError();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
@@ -2499,6 +2926,9 @@ mod imp {
                         cat_path.display()
                     ),
                 );
+                if !h_cat_store.is_null() {
+                    let _ = CertCloseStore(h_cat_store, 0);
+                }
                 if !h_msg.is_null() {
                     let _ = CryptMsgClose(h_msg);
                 }
@@ -2527,55 +2957,97 @@ mod imp {
             let mut pub_added: u32 = 0;
             let mut ca_added: u32 = 0;
             let mut add_err: u32 = 0;
-            let mut cur: *const CertContextRaw = ptr::null();
-            loop {
-                cur = CertEnumCertificatesInStore(h_cat_store, cur);
-                if cur.is_null() {
-                    break;
-                }
-                let subject = cert_simple_name(cur, 0);
-                let issuer = cert_simple_name(cur, CERT_NAME_ISSUER_FLAG);
-                if subject.is_empty() || subject.eq_ignore_ascii_case(&issuer) {
-                    // Skip self-issued Root CA (already in Microsoft Trusted Root Program).
-                    continue;
-                }
-                let sub_low = subject.to_ascii_lowercase();
-                if sub_low.contains("codesigning ca") || sub_low.contains("code signing ca") {
-                    if !h_ca_store.is_null() {
-                        if CertAddCertificateContextToStore(
-                            h_ca_store,
-                            cur,
-                            CERT_STORE_ADD_REPLACE_EXISTING,
-                            ptr::null_mut(),
-                        ) != 0
-                        {
-                            ca_added += 1;
-                        } else if add_err == 0 {
-                            add_err = GetLastError();
-                        }
+            let mut store_certs_seen: u32 = 0;
+            let mut msg_certs_seen: u32 = 0;
+
+            if !h_cat_store.is_null() {
+                let mut cur: *const CertContextRaw = ptr::null();
+                loop {
+                    cur = CertEnumCertificatesInStore(h_cat_store, cur);
+                    if cur.is_null() {
+                        break;
                     }
-                } else if !h_pub_store.is_null() {
-                    if CertAddCertificateContextToStore(
-                        h_pub_store,
+                    store_certs_seen += 1;
+                    add_cert_to_machine_stores(
                         cur,
-                        CERT_STORE_ADD_REPLACE_EXISTING,
-                        ptr::null_mut(),
-                    ) != 0
-                    {
-                        pub_added += 1;
-                    } else if add_err == 0 {
-                        add_err = GetLastError();
+                        h_pub_store,
+                        h_ca_store,
+                        &mut pub_added,
+                        &mut ca_added,
+                        &mut add_err,
+                    );
+                }
+                let _ = CertFreeCertificateContext(cur);
+            }
+
+            // Fallback: on Win11 `CryptQueryObject` can return an empty `h_cat_store` for `.cat`
+            // catalogs while the embedded SignPath/GlobalSign certs are exposed via `h_msg`
+            // (`CMSG_CERT_COUNT_PARAM` / `CMSG_CERT_PARAM`) (`fb_a780dd4a`).
+            if (store_certs_seen == 0 || (pub_added == 0 && ca_added == 0)) && !h_msg.is_null() {
+                let mut cert_count: u32 = 0;
+                let mut cb_count: u32 = size_of::<u32>() as u32;
+                if CryptMsgGetParam(
+                    h_msg,
+                    CMSG_CERT_COUNT_PARAM,
+                    0,
+                    (&raw mut cert_count).cast(),
+                    &mut cb_count,
+                ) != 0
+                {
+                    for idx in 0..cert_count {
+                        let mut cb_cert: u32 = 0;
+                        if CryptMsgGetParam(
+                            h_msg,
+                            CMSG_CERT_PARAM,
+                            idx,
+                            ptr::null_mut(),
+                            &mut cb_cert,
+                        ) == 0
+                            || cb_cert == 0
+                        {
+                            continue;
+                        }
+                        let mut raw_cert = vec![0u8; cb_cert as usize];
+                        if CryptMsgGetParam(
+                            h_msg,
+                            CMSG_CERT_PARAM,
+                            idx,
+                            raw_cert.as_mut_ptr().cast(),
+                            &mut cb_cert,
+                        ) == 0
+                        {
+                            continue;
+                        }
+                        let ctx = CertCreateCertificateContext(
+                            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                            raw_cert.as_ptr(),
+                            cb_cert,
+                        );
+                        if !ctx.is_null() {
+                            msg_certs_seen += 1;
+                            add_cert_to_machine_stores(
+                                ctx,
+                                h_pub_store,
+                                h_ca_store,
+                                &mut pub_added,
+                                &mut ca_added,
+                                &mut add_err,
+                            );
+                            let _ = CertFreeCertificateContext(ctx);
+                        }
                     }
                 }
             }
-            let _ = CertFreeCertificateContext(cur);
+
             if !h_pub_store.is_null() {
                 let _ = CertCloseStore(h_pub_store, 0);
             }
             if !h_ca_store.is_null() {
                 let _ = CertCloseStore(h_ca_store, 0);
             }
-            let _ = CertCloseStore(h_cat_store, 0);
+            if !h_cat_store.is_null() {
+                let _ = CertCloseStore(h_cat_store, 0);
+            }
             if !h_msg.is_null() {
                 let _ = CryptMsgClose(h_msg);
             }
@@ -2587,7 +3059,7 @@ mod imp {
                 },
                 "win.vdd",
                 &format!(
-                    "trust_catalog pub_added={pub_added} ca_added={ca_added} pub_store_err={pub_store_err:#010x} ca_store_err={ca_store_err:#010x} add_err={add_err:#010x}"
+                    "trust_catalog content_type={content_type} store_certs={store_certs_seen} msg_certs={msg_certs_seen} pub_added={pub_added} ca_added={ca_added} pub_store_err={pub_store_err:#010x} ca_store_err={ca_store_err:#010x} add_err={add_err:#010x}"
                 ),
             );
         }
@@ -2815,10 +3287,10 @@ mod imp {
         }
     }
 
-    /// Removes incompatible `MttVDD` driver packages (e.g. `26.12.3.103`, which requires IddCx 1.11)
-    /// from the Windows Driver Store on Windows 10 so Windows PnP does not reject or roll back the
-    /// downgrade to `MttVDD 24.12.24` (`11.30.4.434` / `11.34.52.718`).
-    fn purge_incompatible_mttvdd_driver_packages_on_win10() -> Vec<String> {
+    /// Removes `MttVDD 26.12.3` (`major >= 12`) driver packages from the Windows Driver Store so
+    /// Windows PnP does not reject or roll back a downgrade/fallback to `MttVDD 24.12.24`
+    /// (`11.30.4.434` / `11.34.52.718`).
+    fn purge_2612_mttvdd_driver_packages() -> Vec<String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -2845,7 +3317,7 @@ mod imp {
                     kuku_proto::DiagLevel::Warn
                 },
                 "win.vdd",
-                &format!("win10_downgrade pnputil_delete_driver oem={oem} ok={ok}"),
+                &format!("vdd_downgrade pnputil_delete_driver oem={oem} ok={ok}"),
             );
             if ok {
                 removed.push(oem.clone());
@@ -2902,6 +3374,26 @@ mod imp {
         refresh_rate: u32,
         initial_count: u32,
     ) -> Result<(), String> {
+        apply_extracted_vdd_install_elevated_for_variant(
+            extracted_driver_dir,
+            current_target_vdd_variant(),
+            width,
+            height,
+            refresh_rate,
+            initial_count,
+            false,
+        )
+    }
+
+    fn apply_extracted_vdd_install_elevated_for_variant(
+        extracted_driver_dir: &Path,
+        target_variant: VddDriverVariant,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        initial_count: u32,
+        force_purge_2612: bool,
+    ) -> Result<(), String> {
         let Some(inf_src) = find_vdd_file_case_insensitive(extracted_driver_dir, "MttVDD.inf")
         else {
             return Err(format!(
@@ -2926,7 +3418,8 @@ mod imp {
 
         // Copy driver files into permanent variant-isolated
         // `C:\ProgramData\KuKuRemote\vdd\driver\<variant>\<arch>\` if staged elsewhere.
-        let spec = current_target_vdd_spec();
+        let arch = detect_windows_native_driver_arch();
+        let spec = vdd_archive_spec_for_variant(arch, target_variant);
         let perm_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
             .join("driver")
             .join(spec.variant_slug)
@@ -2959,12 +3452,13 @@ mod imp {
             .unwrap_or_else(|| perm_dir.join("MttVDD.cat"));
 
         let prev_state = load_kuku_managed_state();
-        let force_variant_reinstall = should_force_vdd_variant_reinstall(
-            spec.variant,
-            prev_state.as_ref().map(|s| s.driver_variant.as_str()),
-            prev_state.as_ref().map(|s| s.version.as_str()),
-            count_usable_mtt_display_adapters(),
-        );
+        let force_variant_reinstall = force_purge_2612
+            || should_force_vdd_variant_reinstall(
+                spec.variant,
+                prev_state.as_ref().map(|s| s.driver_variant.as_str()),
+                prev_state.as_ref().map(|s| s.version.as_str()),
+                count_usable_mtt_display_adapters(),
+            );
 
         let xml_count = effective_vdd_xml_monitor_count(initial_count);
         let sync = sync_mtt_vdd_settings_on_disk(
@@ -2977,12 +3471,12 @@ mod imp {
         if force_variant_reinstall {
             let _ = disable_existing_mttvdd_device_node();
             let pipe_stopped = wait_for_mtt_vdd_pipe_stopped(2_500);
-            let purged = purge_incompatible_mttvdd_driver_packages_on_win10();
+            let purged = purge_2612_mttvdd_driver_packages();
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "win.vdd",
                 &format!(
-                    "apply_vdd_install win10_downgrade_prep driver_variant={} pipe_stopped={pipe_stopped} purged_oems={purged:?}",
+                    "apply_vdd_install variant_downgrade_prep driver_variant={} pipe_stopped={pipe_stopped} purged_oems={purged:?}",
                     spec.variant_slug,
                 ),
             );
@@ -3325,10 +3819,14 @@ mod imp {
 
         let (final_mtt_count, final_usable_count) = poll_usable_mtt_display_adapters(10, 150);
         let os_build = detect_windows_os_build();
-        let variant = select_vdd_driver_variant_for_build(os_build);
+        let variant = current_target_vdd_variant();
         let iddcx_present = is_windows_iddcx_present();
         let pipe_reachable = is_mtt_vdd_pipe_reachable();
         let xml_summary = current_vdd_xml_diag_summary();
+
+        if final_usable_count == 0 && pipe_reachable {
+            probe_and_log_mtt_vdd_pipe_diagnostics("zero_output_after_pnp_recovery");
+        }
 
         kuku_proto::record_diag(
             if final_usable_count > 0 {
@@ -3344,6 +3842,115 @@ mod imp {
                 variant.slug(),
             ),
         );
+
+        // Win11 automatic fallback (`fb_a780dd4a`): if `MttVDD 26.12.3` STILL produces 0 usable
+        // adapters after minimal-XML + `d3d12=false` PnP bounce, automatically purge the `26.12.3`
+        // OEM INF and install the offline-bundled `MttVDD 24.12.24` (`Win10Legacy2412` + pure
+        // 5-block XML), persisting `fallback_to_2412 = true` so subsequent syncs/restarts do not
+        // revert back to the broken `26.12.3` driver.
+        if elevated
+            && should_fallback_win11_vdd_to_2412(
+                os_build,
+                variant,
+                final_usable_count,
+                is_win11_fallback_to_2412_active(),
+            )
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "win.vdd",
+                &format!(
+                    "ensure_vdd win11_2612_zero_output_falling_back_to_2412 elapsed_ms={} os_build={os_build} desired_count={desired_xml_count}",
+                    started_at.elapsed().as_millis(),
+                ),
+            );
+            WIN11_VDD_FALLBACK_TO_2412.store(true, Ordering::SeqCst);
+            let mut st = load_kuku_managed_state().unwrap_or_else(|| KukuManagedVddState {
+                kuku_managed: true,
+                version: String::new(),
+                driver_variant: String::new(),
+                fallback_to_2412: true,
+                arch: match detect_windows_native_driver_arch() {
+                    WindowsDriverArch::X64 => "x64".to_owned(),
+                    WindowsDriverArch::Arm64 => "arm64".to_owned(),
+                },
+                custom_modes: Vec::new(),
+            });
+            st.kuku_managed = true;
+            st.fallback_to_2412 = true;
+            save_kuku_managed_state(&st);
+
+            let arch = detect_windows_native_driver_arch();
+            let fallback_spec =
+                vdd_archive_spec_for_variant(arch, VddDriverVariant::Win10Legacy2412);
+            let fallback_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
+                .join("driver")
+                .join(fallback_spec.variant_slug)
+                .join(fallback_spec.arch_slug);
+            let bundled_2412 =
+                bundled_vdd_archive_bytes_for_variant(arch, VddDriverVariant::Win10Legacy2412);
+            match extract_vdd_driver_zip_verified(
+                bundled_2412,
+                Some(fallback_spec.sha256_hex),
+                &fallback_dir,
+            ) {
+                Ok(()) => {
+                    match apply_extracted_vdd_install_elevated_for_variant(
+                        &fallback_dir,
+                        VddDriverVariant::Win10Legacy2412,
+                        width,
+                        height,
+                        refresh_rate,
+                        desired_xml_count,
+                        true,
+                    ) {
+                        Ok(()) => {
+                            let (fb_mtt, fb_usable) = poll_usable_mtt_display_adapters(12, 150);
+                            let fb_pipe = is_mtt_vdd_pipe_reachable();
+                            let fb_xml = current_vdd_xml_diag_summary();
+                            if fb_usable == 0 && fb_pipe {
+                                probe_and_log_mtt_vdd_pipe_diagnostics(
+                                    "zero_output_after_win11_2412_fallback",
+                                );
+                            }
+                            kuku_proto::record_diag(
+                                if fb_usable > 0 {
+                                    kuku_proto::DiagLevel::Info
+                                } else {
+                                    kuku_proto::DiagLevel::Warn
+                                },
+                                "win.vdd",
+                                &format!(
+                                    "ensure_vdd win11_fallback_to_2412_done elapsed_ms={} os_build={os_build} pipe_reachable={fb_pipe} mtt_adapter_count={fb_mtt} usable_mtt_adapters={fb_usable} xml=({fb_xml})",
+                                    started_at.elapsed().as_millis(),
+                                ),
+                            );
+                            return Ok(fb_usable);
+                        }
+                        Err(e) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Error,
+                                "win.vdd",
+                                &format!(
+                                    "ensure_vdd win11_fallback_to_2412_install_failed elapsed_ms={}: {e}",
+                                    started_at.elapsed().as_millis(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd win11_fallback_to_2412_extract_failed elapsed_ms={}: {e}",
+                            started_at.elapsed().as_millis(),
+                        ),
+                    );
+                }
+            }
+        }
 
         if final_usable_count == 0 && is_windows_10_build(os_build) {
             let msg = format!(
@@ -3392,8 +3999,7 @@ mod imp {
         let _guard = VDD_PROVISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let elevated = crate::desktop_host::is_process_elevated();
         let arch = detect_windows_native_driver_arch();
-        let os_build = detect_windows_os_build();
-        let target_variant = select_vdd_driver_variant_for_build(os_build);
+        let target_variant = current_target_vdd_variant();
         let spec = vdd_archive_spec_for_variant(arch, target_variant);
 
         let managed_state = load_kuku_managed_state();
@@ -4136,14 +4742,36 @@ mod tests {
         assert!(xml.contains("<D3D12SwapChain>true</D3D12SwapChain>"));
         assert!(xml.contains("<width>2360</width>"));
         assert!(xml.contains("<height>1640</height>"));
-        assert!(xml.contains("<refresh_rate>120</refresh_rate>"));
+        assert!(xml.contains("<g_refresh_rate>120</g_refresh_rate>"));
+        // Zero duplicate 60Hz modes between <resolution> and <g_refresh_rate> (`fb_a780dd4a`)
+        assert!(!xml.contains("<g_refresh_rate>60</g_refresh_rate>"));
+        let expanded = expand_mtt_vdd_2412_modes(&xml);
+        let unique: std::collections::HashSet<_> = expanded.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            expanded.len(),
+            "Win11 26.12.3 XML must have 0 duplicate Cartesian modes"
+        );
+        assert!(expanded.contains(&(2360, 1640, 60)));
+        assert!(expanded.contains(&(2360, 1640, 120)));
+        assert!(expanded.len() <= 64, "Win11 26.12.3 XML should stay compact, got {} modes", expanded.len());
+        // Must include all 4 official 26.12.3 sections
+        for section in [
+            "<edid_integration>",
+            "<hdr_advanced>",
+            "<auto_resolutions>",
+            "<color_advanced>",
+        ] {
+            assert!(xml.contains(section), "missing official 26.12.3 section {section}");
+        }
         for (w, h) in [
-            (2048, 1152),
+            (1920, 1080),
+            (1920, 1200),
             (2048, 1280),
-            (2240, 1400),
-            (2304, 1440),
-            (2560, 1080),
-            (3000, 2000),
+            (2160, 1440),
+            (2560, 1440),
+            (2880, 1800),
+            (3840, 2160),
         ] {
             assert!(
                 xml.contains(&format!("<width>{w}</width>\n            <height>{h}</height>")),
@@ -4168,6 +4796,9 @@ mod tests {
         assert!(legacy_xml.contains("<friendlyname>default</friendlyname>"));
         assert!(legacy_xml.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
         assert!(legacy_xml.contains("<options>"));
+        assert!(!legacy_xml.contains("<g_refresh_rate>60</g_refresh_rate>"));
+        let safe_expanded = expand_mtt_vdd_2412_modes(&legacy_xml);
+        assert!(safe_expanded.len() <= 20, "safe fallback XML should stay minimal, got {} modes", safe_expanded.len());
 
         // Duplicate mode injection (custom or built-in preset like 2160x1440) should be a no-op (`None`)
         assert!(inject_custom_mode_into_existing_vdd_xml(&xml, 2360, 1640, 120).is_none());
@@ -4177,6 +4808,70 @@ mod tests {
         let updated = inject_custom_mode_into_existing_vdd_xml(&xml, 2480, 2200, 90).unwrap();
         assert!(updated.contains("<width>2480</width>"));
         assert!(updated.contains("<height>2200</height>"));
+    }
+
+    #[test]
+    fn fb_a780dd4a_win11_fallback_to_2412_and_pipe_response_decoding() {
+        // Win11 + 26.12.3 + 0 usable adapters + not yet fallen back -> trigger fallback
+        assert!(should_fallback_win11_vdd_to_2412(
+            26_100,
+            VddDriverVariant::Win11IddCx111,
+            0,
+            false
+        ));
+        // Already has usable adapters -> do NOT fall back
+        assert!(!should_fallback_win11_vdd_to_2412(
+            26_100,
+            VddDriverVariant::Win11IddCx111,
+            1,
+            false
+        ));
+        // Already fell back once -> do NOT loop
+        assert!(!should_fallback_win11_vdd_to_2412(
+            26_100,
+            VddDriverVariant::Win11IddCx111,
+            0,
+            true
+        ));
+        // Already running 24.12.24 -> do NOT trigger Win11 26.12.3 fallback
+        assert!(!should_fallback_win11_vdd_to_2412(
+            26_100,
+            VddDriverVariant::Win10Legacy2412,
+            0,
+            false
+        ));
+        // Win10 -> handled by Win10 path, not Win11 fallback
+        assert!(!should_fallback_win11_vdd_to_2412(
+            19_045,
+            VddDriverVariant::Win11IddCx111,
+            0,
+            false
+        ));
+
+        // Persisted fallback flag keeps Win11 pinned on Win10Legacy2412 (never reverts to 26.12.3)
+        assert_eq!(
+            effective_vdd_driver_variant(26_100, false),
+            VddDriverVariant::Win11IddCx111
+        );
+        assert_eq!(
+            effective_vdd_driver_variant(26_100, true),
+            VddDriverVariant::Win10Legacy2412
+        );
+        assert!(!should_force_vdd_variant_reinstall(
+            effective_vdd_driver_variant(26_100, true),
+            Some("win10_24.12.24"),
+            Some("24.12.24"),
+            1,
+        ));
+
+        // Pipe response decoder handles UTF-16LE and UTF-8 cleanly
+        let utf16 = encode_mtt_pipe_command_utf16le("NVIDIA GeForce RTX 4070\r\n");
+        assert_eq!(decode_mtt_pipe_response(&utf16), "NVIDIA GeForce RTX 4070");
+        assert_eq!(
+            decode_mtt_pipe_response(b"IddCx 1.11 D3D12=true\0\0"),
+            "IddCx 1.11 D3D12=true"
+        );
+        assert_eq!(decode_mtt_pipe_response(&[]), "");
     }
 
     #[test]

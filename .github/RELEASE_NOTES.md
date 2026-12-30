@@ -1,22 +1,20 @@
-# KuKu Remote `v0.1.9.057` (2026-12-30)
+# KuKu Remote `v0.1.9.060` (2026-12-30)
 
-**Fix Windows NVENC connect crash (0xC0000005) and iOS tao AppState panic**  
-*根治 Windows NVENC 连接闪退与 iOS tao 状态机崩溃*
+**Unlock Direct LAN H.264 clarity bitrate, fix Haswell Intel QSV macroblocks & Windows OTA boot-guard race**  
+*解锁直连局域网与低延迟 H.264 清晰度码率，根治老 Intel QSV 宏块涂抹与 Windows OTA 启动守卫误杀*
 
 ### 🐛 Bug Fixes
-- **`crash-resilience`**: Added isolated out-of-process Windows NVENC probe (--probe-nvenc) and driver-fingerprint persistent crash circuit breaker (auto-fallback to MFT/CPU with zero host crashes and auto-recovery on driver update), fixed shared D3D11 synchronization, TDR pre-checks, Frame-0 reconfigure and dynamic resize state machine; blocked iOS ExitRequested/exit calls to work around upstream tao AppState bug, eliminated synchronous UIKit/PiP/biometric re-entrancy, and preserved the first panic record in crash guard.
+- **`win-qsv-lan-qos-ota`**: 1) Fix Direct LAN cold-start, Wi-Fi (srtt<=15ms), and clean TCP sessions being throttled to 4.88 Mbps by is_abundant_network, and upgrade low-RTT direct/overlay H.264 clarity floor with FPS scaling (1080p >= 5.0 Mbps @ 30fps / >= 6.5 Mbps @ 60fps) while preserving OfficialRelay/data_saver caps; 2) Fix Haswell Intel HD 4600 QSV mid-frame macroblock smearing & static-refinement freeze via crisp desktop-text init bounds (Quality>=82, MinQP<=15, MaxQP<=30), 1.8x peak / 250ms VBV headroom, honoring <=35fps OutputType, and safe bitrate-only static refinement (zero MEError); 3) Fix Windows OTA 15s Boot Guardian kill race & false abnormal_exit(exit_code=1) reports on slow elevated WebView2 laptops by spawning the 6s health confirm before synchronous window build, widening Windows grace to 30s, and clearing active_<pid>.json before guard termination.
 
 ### 📋 中文更新说明
-- **[修复 · `crash-resilience`]** Windows 端新增子进程 NVENC 隔离预检（--probe-nvenc）与基于驱动 DLL 指纹的持久化熔断器（故障驱动零主进程闪退自动降级 MFT/CPU，升级驱动后自动恢复），并修复 D3D11 共享上下文并发锁、TDR 前置检查、第 0 帧误重配及动态分辨率重建；iOS 端拦截 RunEvent::ExitRequested 与退出调用避开上游 tao 状态机缺陷，清除安全区/布局/PiP/生物识别同步重入并在崩溃守卫中保留首个 panic 现场。
+- **[修复 · `win-qsv-lan-qos-ota`]** 1) 修复直连局域网在冷启动未探测、Wi-Fi（srtt<=15ms）与干净 TCP 下被 is_abundant_network 误限速至 4.88 Mbps 的问题，并按帧率提升低延迟直连/虚拟组网 H.264 清晰度底线（1080p 30fps >= 5.0 Mbps / 60fps >= 6.5 Mbps），同时保持官方中继与省流模式窄带保护不变；2) 根治 Haswell Intel HD 4600 QSV 编码白底 PDF 出现帧内巨型 16x16 宏块且停滚不回锐的问题：初始化锁定文字高清晰度下界（Quality>=82, MinQP<=15, MaxQP<=30）、峰均比扩至 1.8x 与 250ms VBV 缓冲、<=35fps 时遵循原生帧率不再强锁 60fps，并改为纯码率静态精修冲刺（零 MEError）；3) 修复 Windows 老本 OTA 升级后因提权 WebView2 冷启超 15s 被启动守卫误杀并上报假 abnormal_exit(exit_code=1) 的竞态：提前启动 6s 核心健康确认、Windows 守卫宽限扩至 30s 并在超时强杀前清理 active_<pid>.json。
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.057.exe.gz`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.057-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.057.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.057-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.057.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.057.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.060-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.060-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
-- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.057.tar.gz`
-- **Web Remote Controller (`web-remote.kukuvm.com`)**: `web-remote-dist-0.1.9.057.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

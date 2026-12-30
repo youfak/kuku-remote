@@ -684,6 +684,7 @@
     "targetsCount": "{count} destinos",
     "pinNeededBadge": "PIN",
     "nodeOffline": "Sin red",
+    "presenceUnknown": "Estado desconocido",
     "pathLanDirect": "LAN directo",
     "pathDirectP2p": "P2P directo",
     "pathSelfHosted": "Relé propio",

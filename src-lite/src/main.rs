@@ -54,6 +54,7 @@ struct KuKuLiteApp {
     last_tray_has_remote: Option<bool>,
     last_tray_lang: Option<Lang>,
     pending_hide_main: bool,
+    pending_minimize_main: bool,
     pending_reveal_main: bool,
     pending_reveal_prefer_hub: bool,
     pending_reopen_main: bool,
@@ -223,13 +224,16 @@ enum WindowAction {
 
 impl KuKuLiteApp {
     fn new(
-        state: LiteAppState,
+        mut state: LiteAppState,
         rx: UnboundedReceiver<LiteMsg>,
         instance: Option<SingleInstance>,
         started_hidden: bool,
     ) -> Self {
         let initial_tab = state.tab;
         let now_ms = kuku_remote::now_epoch_ms();
+        let synced_hide = state.lite_hide_to_tray || state.backend.agent_backend.close_to_tray();
+        state.lite_hide_to_tray = synced_hide;
+        state.close_to_tray_toggle = synced_hide;
         Self {
             state,
             rx,
@@ -242,6 +246,7 @@ impl KuKuLiteApp {
             last_tray_has_remote: None,
             last_tray_lang: None,
             pending_hide_main: false,
+            pending_minimize_main: false,
             pending_reveal_main: false,
             pending_reveal_prefer_hub: false,
             pending_reopen_main: false,
@@ -328,7 +333,9 @@ impl KuKuLiteApp {
         self.state.direct_encryption_mode = ui_prefs.direct_encryption_mode.clone();
         self.state.allow_wan_p2p_unencrypted_toggle = ui_prefs.allow_wan_p2p_unencrypted;
         self.state.host_min_direct_encryption_mode = ui_prefs.host_min_direct_encryption_mode.clone();
-        self.state.lite_hide_to_tray = ui_prefs.lite_hide_to_tray;
+        self.state.lite_hide_to_tray =
+            ui_prefs.lite_hide_to_tray || self.state.backend.agent_backend.close_to_tray();
+        self.state.close_to_tray_toggle = self.state.lite_hide_to_tray;
         self.state.sync_relay_prefs_from_ui_prefs(&ui_prefs);
     }
 
@@ -1539,8 +1546,16 @@ impl KuKuLiteApp {
                         self.tray = Some(tray);
                         self.tray_retry_attempts = 0;
                     }
-                    Err(_) => {
+                    Err(err) => {
                         self.tray_retry_attempts = self.tray_retry_attempts.saturating_add(1);
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "lite.tray",
+                            &format!(
+                                "Tray::new failed (attempt {}/6): {err:?}",
+                                self.tray_retry_attempts
+                            ),
+                        );
                     }
                 }
             }
@@ -2519,25 +2534,47 @@ impl App for KuKuLiteApp {
             );
             return true;
         }
-        if self.state.has_any_remote() {
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "lite.window",
-                &format!(
-                    "close_requested while {} remote session(s) connected (hide_to_tray={}, allow_quit={}, tray_ready={})",
-                    self.state.remote_sessions.len(),
-                    self.state.lite_hide_to_tray,
-                    self.allow_quit,
-                    self.tray.is_some()
-                ),
-            );
-        }
-        if !self.allow_quit && self.state.lite_hide_to_tray && self.tray.is_some() {
-            self.pending_hide_main = true;
-            if let Some(ref w) = self.state.waker {
-                w.wake();
+        let hide_to_tray = self.state.lite_hide_to_tray;
+        let backend_close_to_tray = self.state.backend.agent_backend.close_to_tray();
+        let tray_ready = self.tray.is_some();
+        let listening =
+            self.state.host_status.listening && !self.state.host_status.shield_paused;
+        let has_remote = self.state.has_any_remote();
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.window",
+            &format!(
+                "close_requested hide_to_tray={hide_to_tray} backend_close_to_tray={backend_close_to_tray} tray_ready={tray_ready} listening={listening} has_remote={has_remote} remote_count={} allow_quit={}",
+                self.state.remote_sessions.len(),
+                self.allow_quit,
+            ),
+        );
+        match decide_lite_close_action(
+            self.allow_quit,
+            hide_to_tray,
+            backend_close_to_tray,
+            tray_ready,
+        ) {
+            LiteCloseAction::HideToTray => {
+                self.pending_hide_main = true;
+                if let Some(ref w) = self.state.waker {
+                    w.wake();
+                }
+                return false;
             }
-            return false;
+            LiteCloseAction::MinimizeToTaskbar => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.tray",
+                    "tray unavailable; minimizing main window to taskbar to keep host online",
+                );
+                self.pending_minimize_main = true;
+                if let Some(ref w) = self.state.waker {
+                    w.wake();
+                }
+                return false;
+            }
+            LiteCloseAction::Quit => {}
         }
         self.state.shutdown_all_remotes();
         self.user_closed_main_to_quit = true;
@@ -2557,6 +2594,11 @@ impl App for KuKuLiteApp {
         }
         if let Some(ref instance) = self.instance {
             instance.wake_with(app.waker());
+        }
+        if self.pending_minimize_main {
+            self.pending_minimize_main = false;
+            self.pending_focus_ticks = 0;
+            app.minimize_window(Window::MAIN);
         }
         if self.pending_hide_main {
             self.pending_hide_main = false;
@@ -3673,6 +3715,30 @@ fn main() -> Result<(), cpui::Error> {
     run_res
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiteCloseAction {
+    HideToTray,
+    MinimizeToTaskbar,
+    Quit,
+}
+
+fn decide_lite_close_action(
+    allow_quit: bool,
+    lite_hide_to_tray: bool,
+    backend_close_to_tray: bool,
+    tray_ready: bool,
+) -> LiteCloseAction {
+    if !allow_quit && (lite_hide_to_tray || backend_close_to_tray) {
+        if tray_ready {
+            LiteCloseAction::HideToTray
+        } else {
+            LiteCloseAction::MinimizeToTaskbar
+        }
+    } else {
+        LiteCloseAction::Quit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3731,6 +3797,31 @@ mod tests {
         assert!(!is_wayland_compositor_session_from_env(
             None, None, None, None, None,
         ));
+    }
+
+    #[test]
+    fn fb_d7980769_close_action_minimizes_when_tray_unavailable_instead_of_killing_host() {
+        use super::{LiteCloseAction, decide_lite_close_action};
+        assert_eq!(
+            decide_lite_close_action(false, true, true, true),
+            LiteCloseAction::HideToTray
+        );
+        assert_eq!(
+            decide_lite_close_action(false, true, false, false),
+            LiteCloseAction::MinimizeToTaskbar
+        );
+        assert_eq!(
+            decide_lite_close_action(false, false, true, false),
+            LiteCloseAction::MinimizeToTaskbar
+        );
+        assert_eq!(
+            decide_lite_close_action(false, false, false, false),
+            LiteCloseAction::Quit
+        );
+        assert_eq!(
+            decide_lite_close_action(true, true, true, false),
+            LiteCloseAction::Quit
+        );
     }
 
     #[test]

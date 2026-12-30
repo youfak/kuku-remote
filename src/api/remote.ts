@@ -1514,6 +1514,10 @@ export const remoteApi = {
     return invoke<SelfHostedRelayNode[]>("remove_self_hosted_relay", { id });
   },
 
+  savedHostPresence(hostId: string): Promise<boolean | null> {
+    return invoke<boolean | null>("saved_host_presence", { hostId });
+  },
+
   probeSelfHostedRelay(params: {
     id?: string | null;
     wsUrl?: string | null;

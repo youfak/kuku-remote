@@ -439,3 +439,124 @@ export function shouldShowAutoClipSyncedToast(
 ): boolean {
   return !(prev.sig === sig && prev.atMs > 0 && nowMs - prev.atMs < cooldownMs);
 }
+
+/**
+ * Cooldown windows guarding against GNOME Wayland (`wl-paste` / `wl-copy` invisible helper surface)
+ * focus/blur oscillation loops when Smart Clipboard reads or writes the local OS clipboard
+ * (GitHub Issue #133).
+ */
+export const LINUX_WAYLAND_CLIPBOARD_FOCUS_COOLDOWN_MS = 1200;
+export const LINUX_BLUR_CLIPBOARD_COOLDOWN_MS = 1500;
+export const DEFAULT_CLIPBOARD_FOCUS_COOLDOWN_MS = 250;
+
+/**
+ * Detects whether the current client is running on a Linux desktop OS while excluding
+ * Android, HarmonyOS, iOS, ChromeOS, and other mobile user agents (whose `navigator.platform`
+ * often contains `"Linux armv8l"` / `"Linux aarch64"`).
+ */
+export function isLinuxDesktopClient(platform?: string, userAgent?: string): boolean {
+  const rawPlatform = (
+    platform !== undefined
+      ? platform
+      : typeof navigator !== "undefined"
+        ? (navigator.platform ?? "")
+        : ""
+  )
+    .trim()
+    .toLowerCase();
+  const rawUa = (
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== "undefined"
+        ? (navigator.userAgent ?? "")
+        : ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const mobileOrNonLinuxDesktopRe =
+    /android|iphone|ipad|ipod|ios|mobile|openharmony|harmonyos|ohos|cros|chromebook/;
+  if (mobileOrNonLinuxDesktopRe.test(rawPlatform) || mobileOrNonLinuxDesktopRe.test(rawUa)) {
+    return false;
+  }
+
+  if (
+    rawPlatform &&
+    /(win|mac|darwin|ios|android|ohos|harmony)/.test(rawPlatform) &&
+    !rawPlatform.includes("linux")
+  ) {
+    return false;
+  }
+
+  return rawPlatform.includes("linux") || rawUa.includes("linux");
+}
+
+export interface StageBlurClipboardGuardParams {
+  isLinuxDesktop: boolean;
+  isMobile: boolean;
+  remoteIsLinuxDesktop: boolean;
+  nowMs: number;
+  lastClipIoDoneAtMs: number;
+  clipIoInFlight: boolean;
+}
+
+/**
+ * Decides whether the stage window `blur` / `visibilitychange(hidden)` handler is allowed to
+ * read the local OS clipboard.
+ *
+ * On Linux desktop (especially GNOME Wayland where `wl-paste` spawns a transient focus-stealing
+ * surface):
+ * - When controlling a non-Linux host (Windows/macOS), reading local clipboard on blur only
+ *   snapshots stale state while risking a `blur -> wl-paste -> focus -> blur` infinite loop, so
+ *   blur reads are skipped unconditionally (`false`).
+ * - When controlling another Linux desktop host, blur pull is still supported once at least
+ *   `LINUX_BLUR_CLIPBOARD_COOLDOWN_MS` has elapsed since the last local clipboard I/O.
+ * - On macOS/Windows desktop, existing behavior is preserved whenever `!clipIoInFlight`.
+ */
+export function shouldReadLocalClipboardOnStageBlur(
+  params: StageBlurClipboardGuardParams
+): boolean {
+  if (params.isMobile || params.clipIoInFlight) {
+    return false;
+  }
+  if (params.isLinuxDesktop) {
+    if (!params.remoteIsLinuxDesktop) {
+      return false;
+    }
+    if (
+      params.lastClipIoDoneAtMs > 0 &&
+      params.nowMs - params.lastClipIoDoneAtMs < LINUX_BLUR_CLIPBOARD_COOLDOWN_MS
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+export interface FocusClipboardReconcileGuardParams {
+  isLinuxDesktop: boolean;
+  nowMs: number;
+  lastClipIoDoneAtMs: number;
+  clipIoInFlight: boolean;
+}
+
+/**
+ * Decides whether a stage window `focus` / `visibilitychange(visible)` event may trigger
+ * `reconcileSmartClipboard()`. Suppresses self-oscillation caused by local clipboard I/O
+ * momentarily bouncing Wayland window focus.
+ */
+export function shouldRunFocusSmartClipboardReconcile(
+  params: FocusClipboardReconcileGuardParams
+): boolean {
+  if (params.clipIoInFlight) {
+    return false;
+  }
+  if (params.lastClipIoDoneAtMs <= 0) {
+    return true;
+  }
+  const cooldownMs = params.isLinuxDesktop
+    ? LINUX_WAYLAND_CLIPBOARD_FOCUS_COOLDOWN_MS
+    : DEFAULT_CLIPBOARD_FOCUS_COOLDOWN_MS;
+  return params.nowMs - params.lastClipIoDoneAtMs >= cooldownMs;
+}

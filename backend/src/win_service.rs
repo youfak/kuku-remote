@@ -3345,6 +3345,7 @@ unsafe extern "system" {
     fn FlushFileBuffers(h_file: *mut std::ffi::c_void) -> i32;
     fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
     fn GetNamedPipeServerProcessId(pipe: *mut std::ffi::c_void, pid: *mut u32) -> i32;
+    fn GetNamedPipeServerSessionId(pipe: *mut std::ffi::c_void, session: *mut u32) -> i32;
     fn GetNamedPipeClientProcessId(
         pipe: *mut std::ffi::c_void,
         client_process_id: *mut u32,
@@ -3518,20 +3519,22 @@ fn inspect_pipe_client_process_win32(
     if unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut client_pid) } == 0 || client_pid == 0 {
         return Err("pipe_client_pid_unavailable");
     }
-    inspect_pipe_process_win32(client_pid)
+    let mut caller_sid = 0;
+    if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0 {
+        return Err("pipe_caller_session_unavailable");
+    }
+    inspect_pipe_process_win32(client_pid, caller_sid)
 }
 
 #[cfg(target_os = "windows")]
-fn inspect_pipe_process_win32(client_pid: u32) -> Result<InspectedPipeClient, &'static str> {
+fn inspect_pipe_process_win32(
+    client_pid: u32,
+    caller_sid: u32,
+) -> Result<InspectedPipeClient, &'static str> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION_CLASS: u32 = 20;
-
-    let mut caller_sid: u32 = 0;
-    if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0 {
-        return Err("pipe_caller_session_unavailable");
-    }
 
     let proc_handle =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }
@@ -4910,6 +4913,85 @@ fn spawn_uac_control_pipe_server(console_sid: u32) {
         });
 }
 
+/// The interactive client must verify the new SYSTEM worker's image after each desktop switch.
+/// Grant only metadata queries to this logon SID, preserving the process's existing DACL.
+#[cfg(target_os = "windows")]
+fn allow_worker_image_query(
+    worker: windows::Win32::Foundation::HANDLE,
+    session: u32,
+) -> Result<(), &'static str> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, ERROR_SUCCESS};
+    use windows::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_W,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, TOKEN_GROUPS, TokenLogonSid,
+    };
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows::core::PWSTR;
+
+    // TokenLogonSid returns one SID_AND_ATTRIBUTES and its SID (at most 68 bytes).
+    let mut buffer = [0usize; 32];
+    let mut len = 0;
+    let mut user = std::ptr::null_mut();
+    unsafe {
+        if WTSQueryUserToken(session, &mut user) == 0 || user.is_null() {
+            return Err("logon_unavailable");
+        }
+        let ok = GetTokenInformation(
+            user,
+            TokenLogonSid.0 as u32,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(HANDLE(user));
+        if ok == 0 || (len as usize) < std::mem::size_of::<TOKEN_GROUPS>() {
+            return Err("logon_sid_unavailable");
+        }
+        let group = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        if group.GroupCount != 1 || group.Groups[0].Sid.0.is_null() {
+            return Err("logon_sid_invalid");
+        }
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: PROCESS_QUERY_LIMITED_INFORMATION.0,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_GROUP,
+                ptstrName: PWSTR(group.Groups[0].Sid.0.cast()),
+                ..Default::default()
+            },
+        };
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut original = std::ptr::null_mut();
+        if GetSecurityInfo(
+            worker, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, Some(&mut original), None, Some(&mut descriptor),
+        ) != ERROR_SUCCESS {
+            return Err("worker_dacl_read");
+        }
+        let mut updated = std::ptr::null_mut();
+        let merged = !original.is_null()
+            && SetEntriesInAclW(Some(&[entry]), Some(original), &mut updated) == ERROR_SUCCESS;
+        let _ = LocalFree(descriptor.0);
+        if !merged || updated.is_null() {
+            return Err("worker_dacl_merge");
+        }
+        let status = SetSecurityInfo(
+            worker, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, Some(updated), None,
+        );
+        let _ = LocalFree(updated.cast());
+        if status != ERROR_SUCCESS {
+            return Err("worker_dacl_write");
+        }
+    }
+    Ok(())
+}
+
 /// Interactive console-session supervisor (`--uac-helper`): keeps a dedicated child worker process
 /// (`--uac-desktop-worker <desktop> <supervisor_pid>`) pre-warmed and bound at process creation
 /// (`STARTUPINFOW.lpDesktop = "winsta0\\Winlogon"`) with `winlogon.exe`'s `SYSTEM` token, and
@@ -5063,6 +5145,9 @@ pub fn run_windows_uac_helper() {
             if let Some((h, child_pid)) =
                 spawn_console_system_worker_on_desktop(resolved_sid, &desired_desk, &cli)
             {
+                if let Err(reason) = allow_worker_image_query(h, resolved_sid) {
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.unlock", reason);
+                }
                 ACTIVE_UAC_WORKER_PID.store(child_pid, std::sync::atomic::Ordering::Release);
                 active_worker = Some((h, child_pid, desired_desk));
             }
@@ -5819,7 +5904,17 @@ pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlock
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
         return None;
     }
-    let worker = inspect_pipe_process_win32(pid).ok()?;
+    // Obtain the session from the same pipe. ProcessIdToSessionId can require broader rights.
+    let mut worker_sid = 0;
+    if unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut worker_sid) } == 0
+        || worker_sid != sid
+    {
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.unlock", "worker_session_unverified");
+        return None;
+    }
+    let worker = inspect_pipe_process_win32(pid, worker_sid)
+        .map_err(|reason| kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.unlock", reason))
+        .ok()?;
     let exe = std::env::current_exe().ok()?;
     let roots = win_protected_install_roots();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
@@ -5831,6 +5926,7 @@ pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlock
         worker.elevated,
         &root_refs,
     ) {
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.unlock", "worker_identity_rejected");
         return None;
     }
     let data = password.unwrap_or_default().as_bytes();

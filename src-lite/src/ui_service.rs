@@ -74,6 +74,12 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .changed()
                         {
                             let hide_to_tray = state.lite_hide_to_tray;
+                            state.close_to_tray_toggle = hide_to_tray;
+                            backend.agent_backend.set_host_preferences(
+                                None,
+                                Some(hide_to_tray),
+                                None,
+                            );
                             ops::sync_ui_preferences_patch(
                                 kuku_remote_backend::UiPreferencesPatch {
                                     lite_hide_to_tray: Some(hide_to_tray),
@@ -81,6 +87,10 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 },
                                 &backend,
                             );
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostStatus(Ok(ops::get_agent_host_status_inner(&b)))
+                            });
                         }
                     });
 

@@ -3848,3 +3848,41 @@ mod android_topology_jni {
         }
     }
 }
+
+/// Objective-C -> Rust diagnostic bridge for iOS `ios_bridge.m` (e.g., `WKWebView`
+/// `webViewWebContentProcessDidTerminate:` crash telemetry persisted to `kuku-diag.log`).
+///
+/// # Safety
+/// Both `tag` and `msg` must be either null or valid NUL-terminated C strings that remain
+/// readable for the duration of this call.
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kuku_ios_record_webview_diag(
+    tag: *const std::ffi::c_char,
+    msg: *const std::ffi::c_char,
+) {
+    let tag_str = if tag.is_null() {
+        "ios.webview".to_owned()
+    } else {
+        let s = unsafe { std::ffi::CStr::from_ptr(tag) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        if s.is_empty() {
+            "ios.webview".to_owned()
+        } else {
+            s
+        }
+    };
+    let msg_str = if msg.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .trim()
+            .to_owned()
+    };
+    if !msg_str.is_empty() {
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, &tag_str, &msg_str);
+    }
+}

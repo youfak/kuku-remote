@@ -694,6 +694,40 @@ pub fn merge_bookmark_endpoints(
     selected
 }
 
+/// Returns `true` when `raw` is a legacy `udp://` endpoint that violates S06 (public WAN /
+/// `Custom` scope OR ephemeral non-default UDP port such as `:59664`). Bare TCP endpoints
+/// (including user-configured public port-forwards) always return `false`.
+fn is_legacy_invalid_udp_bookmark_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("udp://") {
+        return false;
+    }
+    let stripped = trimmed[6..].trim();
+    if classify_endpoint_scope(stripped) == SavedHostEndpointScope::Custom {
+        return true;
+    }
+    stripped
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|sa| sa.port() != kuku_proto::DEFAULT_KRP_PORT)
+}
+
+/// Prunes legacy S06-rejected `udp://` ephemeral/public endpoints persisted in older `hosts.json`
+/// files while conservatively preserving all user-configured bare TCP endpoints (including custom
+/// public port-forwards). Returns `true` if `bm` was modified.
+pub fn prune_legacy_udp_bookmark_endpoints(bm: &mut SavedHostBookmark) -> bool {
+    let before_len = bm.endpoints.len();
+    bm.endpoints
+        .retain(|ep| !is_legacy_invalid_udp_bookmark_endpoint(&ep.addr));
+    let mut changed = bm.endpoints.len() != before_len;
+    if is_legacy_invalid_udp_bookmark_endpoint(&bm.addr)
+        && let Some(replacement) = bm.endpoints.first().map(|ep| ep.addr.clone())
+    {
+        bm.addr = replacement;
+        changed = true;
+    }
+    changed
+}
+
 /// Normalizes `bm.peer_code` when present, or backfills it deterministically from `bm.host_id`
 /// whenever `host_id` is a persistent device ID (not empty and not `"direct-*"` / `"peer-*"`).
 pub fn backfill_saved_host_bookmark_peer_code(bm: &mut SavedHostBookmark) {
@@ -1037,6 +1071,9 @@ pub fn load_saved_host_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
     let mut needs_migration = false;
     for bm in &mut list {
         backfill_saved_host_bookmark_peer_code(bm);
+        if prune_legacy_udp_bookmark_endpoints(bm) {
+            needs_migration = true;
+        }
         if let Some(raw_pin) = bm.security_pin.as_deref() {
             let trimmed = raw_pin.trim();
             if trimmed.is_empty() {

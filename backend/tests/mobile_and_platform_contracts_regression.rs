@@ -688,3 +688,164 @@ fn pr_128_windows_default_lockapp_curtain_and_i18n_windows_path_contracts() {
         "PR #128 regression: i18n.mjs must normalize Windows backslashes before checking startsWith(\"i18n/\")"
     );
 }
+
+#[test]
+fn issue_127_ios16_v057_dynamic_island_specificity_and_fast_annexb_contracts() {
+    let root = repo_root();
+
+    // 1. styles.css: CSS rotated safe-area remapping must outrank (0,4,0) immersive-stage
+    //    defaults via (0,6,0) selector, top-hud reveal tab adds +6px gutter, and mobile
+    //    landscape pages include --kuku-safe-left / --kuku-safe-right.
+    let styles_css =
+        fs::read_to_string(root.join("kuku-remote/src/styles.css")).expect("read styles.css");
+    assert!(
+        styles_css.contains(
+            ".kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90"
+        ) && styles_css.contains(
+            ".kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90"
+        ),
+        "Issue #127 v0.1.9.057 regression: .kr-css-rotated-90 / -neg-90 must use (0,6,0) specificity so --kr-stage-safe-left is never overridden by (0,4,0) immersive-stage rule"
+    );
+    assert!(
+        styles_css.contains(
+            "left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 6px);"
+        ),
+        "Issue #127 v0.1.9.057 regression: .kr-kuku-top-hud-reveal-tab must offset by + 6px past --kr-stage-safe-left"
+    );
+    assert!(
+        styles_css.contains("padding-left: max(20px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));")
+            && styles_css.contains("max(12px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))"),
+        "Issue #127 v0.1.9.057 regression: .kr-dashboard & .kr-transfer-scroll must respect --kuku-safe-left in landscape"
+    );
+
+    // 2. touchKeymap.css & workspace.css: use --kuku-safe-left / --kr-stage-safe-left everywhere.
+    let tkm_css = fs::read_to_string(root.join("kuku-remote/src/styles/touchKeymap.css"))
+        .expect("read touchKeymap.css");
+    assert!(
+        tkm_css.contains(
+            "left: max(12px, var(--kr-stage-safe-left, 0px), var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));"
+        ) && tkm_css.contains(
+            "padding-left: max(var(--kr-stage-safe-left, 0px), var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));"
+        ),
+        "Issue #127 v0.1.9.057 regression: touchKeymap.css must clear Dynamic Island via --kr-stage-safe-left and --kuku-safe-left"
+    );
+    let workspace_css =
+        fs::read_to_string(root.join("kuku-remote/src/workspace.css")).expect("read workspace.css");
+    assert!(
+        workspace_css.contains("max(12px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))"),
+        "Issue #127 v0.1.9.057 regression: workspace.css .ku-plugins-page must clear Dynamic Island via --kuku-safe-left"
+    );
+
+    // 3. ios_bridge.m: boot swizzle inside full-bleed setup, 3-tap orientation resync (120/350/650ms),
+    //    MAX(win, webView) safeAreaInsets, and Dynamic Island / FaceID landscape safety floor.
+    let ios_bridge = fs::read_to_string(root.join("kuku-remote/backend/src/ios_bridge.m"))
+        .expect("read ios_bridge.m");
+    let full_bleed_start = ios_bridge
+        .find("static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {")
+        .expect("kuku_ios_configure_webview_full_bleed_on_main");
+    let sync_start = ios_bridge
+        .find("static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs) {")
+        .expect("kuku_ios_schedule_webview_viewport_sync_on_main");
+    let full_bleed_body = &ios_bridge[full_bleed_start..sync_start];
+    assert!(
+        full_bleed_body.contains("kuku_ios_install_vc_swizzle_on_main(win.rootViewController)"),
+        "Issue #127 v0.1.9.057 regression: kuku_ios_configure_webview_full_bleed_on_main must install VC swizzle at boot"
+    );
+    assert!(
+        ios_bridge.contains("{ 120, 350, 650 }")
+            && ios_bridge.contains("g_kuku_max_portrait_top_inset")
+            && ios_bridge.contains("UIUserInterfaceIdiomPhone")
+            && ios_bridge.contains("MAX(winInsets.left, wvInsets.left)"),
+        "Issue #127 v0.1.9.057 regression: ios_bridge.m must schedule 120/350/650ms orientation resyncs, MAX win/webView insets, and enforce Dynamic Island landscape floor"
+    );
+
+    // 4. h264Decoder.ts: Round 16 (#127) locks iOS < 17 WebKit on optimizeForLatency=true + avcC +
+    //    native SPS, blocks prefer-software & Annex-B fallback, gates keyframes on decodeQueueSize,
+    //    and enforces strict H.264 IDR (NAL 5) verification.
+    let h264_ts = fs::read_to_string(root.join("kuku-remote/src/utils/h264Decoder.ts"))
+        .expect("read h264Decoder.ts");
+    assert!(
+        h264_ts.contains("!this.legacyIosWebKit &&")
+            && h264_ts.contains("this.recentH264ErrorTimestamps.length >= 3")
+            && h264_ts.contains("keeping avcC + native SPS, toggling hwAccel")
+            && h264_ts.contains("resetting decoder before IDR")
+            && h264_ts.contains("without IDR NAL 5; downgrading to delta"),
+        "Issue #127 Round 16 regression: h264Decoder.ts must keep optimizeForLatency=true & avcC on iOS < 17, block prefer-software/Annex-B, guard IDR queue depth, and verify NAL 5"
+    );
+}
+
+#[test]
+fn issue_127_ios_webcontent_process_termination_diag_logging_contracts() {
+    let root = repo_root();
+
+    let ios_bridge = fs::read_to_string(root.join("kuku-remote/backend/src/ios_bridge.m"))
+        .expect("read ios_bridge.m");
+    let rec_start = ios_bridge
+        .find("static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) {")
+        .expect("kuku_ios_schedule_webcontent_recovery_on_main definition");
+    let del_start = ios_bridge[rec_start..]
+        .find("@interface KukuIosWebViewRecoveryDelegate")
+        .expect("KukuIosWebViewRecoveryDelegate interface");
+    let rec_body = &ios_bridge[rec_start..rec_start + del_start];
+    assert!(
+        ios_bridge.contains("extern void kuku_ios_record_webview_diag(const char *tag, const char *msg);")
+            && rec_body.contains("kuku_ios_record_webview_diag(\"ios.webview\"")
+            && rec_body.contains("webViewWebContentProcessDidTerminate"),
+        "Issue #127 Round 16 regression: ios_bridge.m must log webViewWebContentProcessDidTerminate to kuku-diag.log via kuku_ios_record_webview_diag"
+    );
+
+    let backend_lib = fs::read_to_string(root.join("kuku-remote/backend/src/lib.rs"))
+        .expect("read backend/src/lib.rs");
+    let diag_start = backend_lib
+        .find("pub unsafe extern \"C\" fn kuku_ios_record_webview_diag(")
+        .expect("kuku_ios_record_webview_diag export in backend/src/lib.rs");
+    let diag_tail = &backend_lib[diag_start..];
+    assert!(
+        backend_lib.contains("#[cfg(target_os = \"ios\")]")
+            && diag_tail.contains("kuku_proto::record_diag(kuku_proto::DiagLevel::Warn"),
+        "Issue #127 Round 16 regression: backend/src/lib.rs must export #[cfg(target_os = \"ios\")] kuku_ios_record_webview_diag calling kuku_proto::record_diag(Warn, ...)"
+    );
+}
+
+#[test]
+fn issue_131_view_only_mode_embedded_remote_cursor_contracts() {
+    let root = repo_root();
+
+    let app_tsx =
+        fs::read_to_string(root.join("kuku-remote/src/App.tsx")).expect("read App.tsx");
+    assert!(
+        app_tsx.contains("const wantEmbeddedRemoteCursor = Boolean(")
+            && app_tsx.contains("(relativeMouseLocked || viewOnlyMode)")
+            && app_tsx.contains("remoteApi.setRemoteCursorCapture(hid, tid, true)")
+            && app_tsx.contains("remoteApi.setRemoteCursorCapture(hid, tid, false)"),
+        "Issue #131 regression: App.tsx must enable setRemoteCursorCapture(..., true) when View-Only mode is active on desktop stage and clean up with false"
+    );
+
+    let exit_start = app_tsx
+        .find("const exitRelativeMouseLock = useCallback(")
+        .expect("exitRelativeMouseLock definition");
+    let enter_start = app_tsx[exit_start..]
+        .find("const enterRelativeMouseLock = useCallback(")
+        .expect("enterRelativeMouseLock definition");
+    let exit_body = &app_tsx[exit_start..exit_start + enter_start];
+    assert!(
+        exit_body.contains("if (!viewOnlyModeRef.current)")
+            && exit_body.contains("setRemoteCursorCapture(hid, tid, false)"),
+        "Issue #131 regression: exitRelativeMouseLock must NOT disable setRemoteCursorCapture while viewOnlyModeRef.current is true"
+    );
+
+    let stage_tsx = fs::read_to_string(root.join("kuku-remote/src/components/RemoteStageView.tsx"))
+        .expect("read RemoteStageView.tsx");
+    let cursor_start = stage_tsx
+        .find("const desktopCanvasCursor =")
+        .expect("desktopCanvasCursor definition");
+    let cursor_end = stage_tsx[cursor_start..]
+        .find("const desktopRemoteCursorActive =")
+        .expect("desktopRemoteCursorActive definition");
+    let cursor_block = &stage_tsx[cursor_start..cursor_start + cursor_end];
+    assert!(
+        cursor_block.contains("viewOnlyMode && !isMobile")
+            && cursor_block.contains("\"default\""),
+        "Issue #131 regression: RemoteStageView.tsx must keep desktopCanvasCursor = \"default\" in desktop viewOnlyMode"
+    );
+}

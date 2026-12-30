@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use kuku_proto::{
     P2pCandidateMetaV2, P2pCandidateOriginWire, P2pCandidateProtocolWire, P2pIceEnvelopeV2,
@@ -130,16 +130,158 @@ impl VerifiedUdpPath {
     }
 }
 
+/// Exclusive RAII lease over a single hole-punched `Arc<UdpSocket>` inside a
+/// [`VerifiedUdpPathStore`].
+///
+/// Guarantees that at most ONE in-flight handshake probe can call `recv_from()` on a given
+/// punched `UdpSocket` at any moment, preventing concurrent probes with different `conn_id`s
+/// from stealing and dropping each other's `SYN_ACK` packets.
+/// - Dropping the lease without calling [`Self::promote_to_stream`] releases the socket back to
+///   the store so subsequent sequential probes can reuse it.
+/// - Calling [`Self::promote_to_stream`] permanently retires the socket from the store so no
+///   future probe can contend with the established `UdpReliableStream` reader task.
+#[derive(Debug)]
+pub struct ClaimedVerifiedUdpPath {
+    state: Arc<Mutex<VerifiedUdpPathsState>>,
+    path: Option<VerifiedUdpPath>,
+    promoted: bool,
+}
+
+impl ClaimedVerifiedUdpPath {
+    pub fn path(&self) -> &VerifiedUdpPath {
+        self.path
+            .as_ref()
+            .expect("ClaimedVerifiedUdpPath always holds path until promoted")
+    }
+
+    pub fn path_mut(&mut self) -> &mut VerifiedUdpPath {
+        self.path
+            .as_mut()
+            .expect("ClaimedVerifiedUdpPath always holds path until promoted")
+    }
+
+    /// Permanently transfers ownership of the leased `UdpSocket` to an established
+    /// `UdpReliableStream`, removing all entries referencing that socket from the store.
+    pub fn promote_to_stream(mut self) -> VerifiedUdpPath {
+        let path = self
+            .path
+            .take()
+            .expect("ClaimedVerifiedUdpPath already promoted");
+        self.promoted = true;
+        if let Ok(mut g) = self.state.lock() {
+            g.prune_dead();
+            g.claimed_sockets.retain(|w| {
+                w.upgrade()
+                    .is_some_and(|a| !Arc::ptr_eq(&a, &path.local_socket))
+            });
+            if !g.is_socket_consumed(&path.local_socket) {
+                g.consumed_sockets.push(Arc::downgrade(&path.local_socket));
+            }
+            g.entries
+                .retain(|e| !Arc::ptr_eq(&e.local_socket, &path.local_socket));
+        }
+        path
+    }
+}
+
+impl Drop for ClaimedVerifiedUdpPath {
+    fn drop(&mut self) {
+        if self.promoted {
+            return;
+        }
+        if let Some(ref path) = self.path
+            && let Ok(mut g) = self.state.lock()
+        {
+            g.claimed_sockets.retain(|w| {
+                w.upgrade()
+                    .is_some_and(|a| !Arc::ptr_eq(&a, &path.local_socket))
+            });
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct VerifiedUdpPathsState {
+    entries: Vec<VerifiedUdpPath>,
+    /// Sockets currently exclusively leased by an in-flight handshake probe.
+    claimed_sockets: Vec<Weak<UdpSocket>>,
+    /// Sockets permanently promoted to an established stream.
+    consumed_sockets: Vec<Weak<UdpSocket>>,
+}
+
+impl VerifiedUdpPathsState {
+    fn prune_dead(&mut self) {
+        self.claimed_sockets.retain(|w| w.strong_count() > 0);
+        self.consumed_sockets.retain(|w| w.strong_count() > 0);
+    }
+
+    fn is_socket_claimed(&self, sock: &Arc<UdpSocket>) -> bool {
+        self.claimed_sockets
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, sock)))
+    }
+
+    fn is_socket_consumed(&self, sock: &Arc<UdpSocket>) -> bool {
+        self.consumed_sockets
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, sock)))
+    }
+
+    fn is_socket_available(&self, sock: &Arc<UdpSocket>) -> bool {
+        !self.is_socket_claimed(sock) && !self.is_socket_consumed(sock)
+    }
+
+    fn find_best_available_idx(&self, peer: SocketAddr) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|p| p.remote_addr == peer && self.is_socket_available(&p.local_socket))
+            .or_else(|| {
+                self.entries.iter().rposition(|p| {
+                    p.sibling_addrs.contains(&peer) && self.is_socket_available(&p.local_socket)
+                })
+            })
+            .or_else(|| {
+                (!peer.ip().is_loopback())
+                    .then(|| {
+                        self.entries.iter().rposition(|p| {
+                            p.remote_addr.ip() == peer.ip()
+                                && self.is_socket_available(&p.local_socket)
+                        })
+                    })
+                    .flatten()
+            })
+    }
+
+    fn build_resolved(&self, base_idx: usize, peer: SocketAddr) -> VerifiedUdpPath {
+        let mut resolved = self.entries[base_idx].clone();
+        if resolved.remote_addr != peer && !resolved.sibling_addrs.contains(&resolved.remote_addr) {
+            resolved.sibling_addrs.push(resolved.remote_addr);
+        }
+        resolved.remote_addr = peer;
+        for (idx, other) in self.entries.iter().enumerate() {
+            if idx != base_idx
+                && Arc::ptr_eq(&other.local_socket, &resolved.local_socket)
+                && other.remote_addr != peer
+                && !resolved.sibling_addrs.contains(&other.remote_addr)
+            {
+                resolved.sibling_addrs.push(other.remote_addr);
+            }
+        }
+        resolved.sibling_addrs.retain(|&sa| sa != peer);
+        resolved
+    }
+}
+
 /// Session-scoped store of hole-punched [`VerifiedUdpPath`] sockets (and optional `HostUdpMux`
 /// pinholes) isolated to a single connection attempt, eliminating cross-session global-table
-/// socket stealing while allowing concurrent sibling probes within the same attempt to share the
-/// exact NAT-punched `Arc<UdpSocket>`.
+/// socket stealing while enforcing exclusive per-socket handshake leasing via
+/// [`Self::try_claim_verified_path_for_peer`] so concurrent probes never compete on `recv_from()`.
 type VerifiedMuxPathEntry = (SocketAddr, Arc<crate::udp_fast::HostUdpMux>, Option<u64>);
 
 #[derive(Default)]
 pub struct VerifiedUdpPathStore {
-    paths: std::sync::Mutex<Vec<VerifiedUdpPath>>,
-    mux_paths: std::sync::Mutex<Vec<VerifiedMuxPathEntry>>,
+    paths: Arc<Mutex<VerifiedUdpPathsState>>,
+    mux_paths: Mutex<Vec<VerifiedMuxPathEntry>>,
 }
 
 impl VerifiedUdpPathStore {
@@ -155,11 +297,44 @@ impl VerifiedUdpPathStore {
 
     pub fn insert_path(&self, path: VerifiedUdpPath) {
         if let Ok(mut g) = self.paths.lock() {
-            g.retain(|existing| existing.remote_addr != path.remote_addr);
-            if g.len() >= 64 {
-                g.remove(0);
+            g.prune_dead();
+            if g.is_socket_consumed(&path.local_socket) {
+                return;
             }
-            g.push(path);
+            if let Some(existing) = g
+                .entries
+                .iter_mut()
+                .find(|existing| existing.remote_addr == path.remote_addr)
+            {
+                if Arc::ptr_eq(&existing.local_socket, &path.local_socket) {
+                    for sib in path.sibling_addrs {
+                        if sib != existing.remote_addr && !existing.sibling_addrs.contains(&sib) {
+                            existing.sibling_addrs.push(sib);
+                        }
+                    }
+                    if existing.punch_token.is_none() {
+                        existing.punch_token = path.punch_token;
+                    }
+                    if existing.peer_nat_stride.is_none() {
+                        existing.peer_nat_stride = path.peer_nat_stride;
+                    }
+                }
+                // Never silently overwrite an already-verified entry for the same `remote_addr`
+                // with a different socket (e.g. `rx_abort_guard` vs `role1_birthday_guard` race).
+                return;
+            }
+            if g.entries.len() >= 64 {
+                if let Some(evict_idx) = g
+                    .entries
+                    .iter()
+                    .position(|e| g.is_socket_available(&e.local_socket))
+                {
+                    g.entries.remove(evict_idx);
+                } else {
+                    g.entries.remove(0);
+                }
+            }
+            g.entries.push(path);
         }
     }
 
@@ -194,33 +369,33 @@ impl VerifiedUdpPathStore {
         None
     }
 
+    /// Exclusively leases an available [`VerifiedUdpPath`] matching `peer` (exact match, sibling
+    /// match, or non-loopback IP match), aggregating all sibling targets that share the same
+    /// underlying punched `Arc<UdpSocket>` so one sole reader probes all of them without
+    /// concurrent `recv_from()` packet-stealing.
+    pub fn try_claim_verified_path_for_peer(
+        &self,
+        peer: SocketAddr,
+    ) -> Option<ClaimedVerifiedUdpPath> {
+        let mut g = self.paths.lock().ok()?;
+        g.prune_dead();
+        let base_idx = g.find_best_available_idx(peer)?;
+        let resolved = g.build_resolved(base_idx, peer);
+        g.claimed_sockets.push(Arc::downgrade(&resolved.local_socket));
+        Some(ClaimedVerifiedUdpPath {
+            state: Arc::clone(&self.paths),
+            path: Some(resolved),
+            promoted: false,
+        })
+    }
+
+    /// Non-claiming peek for an available [`VerifiedUdpPath`] matching `peer`. Returns `None` if
+    /// all matching sockets are currently leased or promoted to an active stream.
     pub fn resolve_verified_path_for_peer(&self, peer: SocketAddr) -> Option<VerifiedUdpPath> {
-        let g = self.paths.lock().ok()?;
-        let base_idx = g
-            .iter()
-            .rposition(|p| p.remote_addr == peer)
-            .or_else(|| g.iter().rposition(|p| p.sibling_addrs.contains(&peer)))
-            .or_else(|| {
-                (!peer.ip().is_loopback())
-                    .then(|| g.iter().rposition(|p| p.remote_addr.ip() == peer.ip()))
-                    .flatten()
-            })?;
-        let mut resolved = g[base_idx].clone();
-        if resolved.remote_addr != peer && !resolved.sibling_addrs.contains(&resolved.remote_addr) {
-            resolved.sibling_addrs.push(resolved.remote_addr);
-        }
-        resolved.remote_addr = peer;
-        for (idx, other) in g.iter().enumerate() {
-            if idx != base_idx
-                && Arc::ptr_eq(&other.local_socket, &resolved.local_socket)
-                && other.remote_addr != peer
-                && !resolved.sibling_addrs.contains(&other.remote_addr)
-            {
-                resolved.sibling_addrs.push(other.remote_addr);
-            }
-        }
-        resolved.sibling_addrs.retain(|&sa| sa != peer);
-        Some(resolved)
+        let mut g = self.paths.lock().ok()?;
+        g.prune_dead();
+        let base_idx = g.find_best_available_idx(peer)?;
+        Some(g.build_resolved(base_idx, peer))
     }
 }
 

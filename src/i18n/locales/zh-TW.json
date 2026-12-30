@@ -684,6 +684,7 @@
     "targetsCount": "{count} 個目標",
     "pinNeededBadge": "需安全碼",
     "nodeOffline": "離線",
+    "presenceUnknown": "狀態未知",
     "pathLanDirect": "區域網路直連",
     "pathDirectP2p": "P2P 直連",
     "pathSelfHosted": "自建節點轉送",

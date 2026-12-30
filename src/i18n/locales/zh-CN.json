@@ -683,6 +683,7 @@
     "targetsCount": "{count} 个目标",
     "pinNeededBadge": "需安全码",
     "nodeOffline": "离线",
+    "presenceUnknown": "状态未知",
     "pathLanDirect": "局域网直连",
     "pathDirectP2p": "P2P 直连",
     "pathSelfHosted": "自建节点中转",

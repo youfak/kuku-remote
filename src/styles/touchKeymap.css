@@ -3,10 +3,10 @@
  */
 
 .kr-tkm-overlay-root {
-  --tkm-sat: var(--kr-stage-safe-top, env(safe-area-inset-top, 0px));
-  --tkm-sar: var(--kr-stage-safe-right, env(safe-area-inset-right, 0px));
-  --tkm-sab: var(--kr-stage-safe-bottom, env(safe-area-inset-bottom, 0px));
-  --tkm-sal: var(--kr-stage-safe-left, env(safe-area-inset-left, 0px));
+  --tkm-sat: var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)));
+  --tkm-sar: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+  --tkm-sab: var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  --tkm-sal: var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
   position: absolute;
   top: 0;
   right: 0;
@@ -510,9 +510,9 @@
 
 .kr-tkm-editor-inspector {
   position: absolute;
-  bottom: max(10px, env(safe-area-inset-bottom));
-  left: 12px;
-  right: 12px;
+  bottom: max(10px, var(--kr-stage-safe-bottom, 0px), var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  left: max(12px, var(--kr-stage-safe-left, 0px), var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
+  right: max(12px, var(--kr-stage-safe-right, 0px), var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
   max-height: 44vh;
   z-index: 97;
   overflow-y: auto;
@@ -591,8 +591,8 @@
 /* Split Floating Editor Top Bar */
 .kr-tkm-editor-name-pill {
   position: absolute;
-  top: max(10px, env(safe-area-inset-top));
-  left: max(12px, env(safe-area-inset-left));
+  top: max(10px, var(--kr-stage-safe-top, 0px), var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px));
+  left: max(12px, var(--kr-stage-safe-left, 0px), var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
   z-index: 98;
   height: 36px;
   padding: 0 12px;
@@ -620,8 +620,8 @@
 
 .kr-tkm-editor-action-wrap {
   position: absolute;
-  top: max(10px, env(safe-area-inset-top));
-  right: max(12px, env(safe-area-inset-right));
+  top: max(10px, var(--kr-stage-safe-top, 0px), var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px));
+  right: max(12px, var(--kr-stage-safe-right, 0px), var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
   z-index: 98;
   display: flex;
   flex-direction: column;
@@ -863,10 +863,10 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  padding-left: env(safe-area-inset-left, 0px);
-  padding-right: env(safe-area-inset-right, 0px);
+  padding-top: max(var(--kr-stage-safe-top, 0px), var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px));
+  padding-bottom: max(var(--kr-stage-safe-bottom, 0px), var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  padding-left: max(var(--kr-stage-safe-left, 0px), var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--kr-stage-safe-right, 0px), var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
 }
 
 .kr-tkm-plans-header {
@@ -883,7 +883,7 @@
 
 .kr-tkm-plans-close {
   position: absolute;
-  left: 12px;
+  left: max(12px, var(--kr-stage-safe-left, 0px), var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
   width: 34px;
   height: 34px;
   border-radius: 10px;

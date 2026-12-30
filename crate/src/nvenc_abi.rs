@@ -339,6 +339,67 @@ pub(crate) const NV_ENC_RC_AQ_STRENGTH_MASK: u32 = 0xF << NV_ENC_RC_AQ_STRENGTH_
 pub(crate) const NV_ENC_RECONFIG_FLAG_RESET_ENCODER: u32 = 1 << 0;
 pub(crate) const NV_ENC_RECONFIG_FLAG_FORCE_IDR: u32 = 1 << 1;
 
+pub(crate) const NV_ENC_LEVEL_AUTOSELECT: u32 = 0;
+pub(crate) const NV_ENC_LEVEL_H264_41: u32 = 41;
+pub(crate) const NV_ENC_LEVEL_H264_42: u32 = 42;
+pub(crate) const NV_ENC_LEVEL_H264_50: u32 = 50;
+pub(crate) const NV_ENC_LEVEL_H264_51: u32 = 51;
+pub(crate) const NV_ENC_LEVEL_H264_52: u32 = 52;
+
+/// Returns a pinned H.264 `NV_ENC_LEVEL` for `NV_ENC_CONFIG_H264.level` (`words[1]`) so NVENC
+/// never leaves `level = NV_ENC_LEVEL_AUTOSELECT (0)` and churns SPS `level_idc`
+/// (`0x33 <-> 0x2a <-> 0x28`) across dynamic bitrate/FPS QoS changes (`fb_7b04c0e6` / `#127`,
+/// which triggers Safari / iOS 16.4 WebKit `VideoDecoder` `Decoder failure`).
+#[inline]
+pub fn nvenc_pinned_h264_level(width: u32, height: u32, max_fps: u32) -> u32 {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels <= 1920 * 1080 {
+        if max_fps <= 64 {
+            NV_ENC_LEVEL_H264_42
+        } else {
+            NV_ENC_LEVEL_H264_51
+        }
+    } else if pixels <= 3840 * 2160 && max_fps <= 60 {
+        NV_ENC_LEVEL_H264_51
+    } else {
+        NV_ENC_LEVEL_H264_52
+    }
+}
+
+/// Preserves an existing pinned H.264 `NV_ENC_LEVEL` across live `set_fps`/`set_bitrate`
+/// reconfigures: never drops down (e.g. L4.2 -> L4.0 or L5.1 -> L4.2), and only raises when
+/// `fps` or dimensions exceed what `current_pinned` allows.
+#[inline]
+pub fn nvenc_effective_pinned_h264_level(
+    current_pinned: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> u32 {
+    let needed = nvenc_pinned_h264_level(width, height, fps);
+    if current_pinned == NV_ENC_LEVEL_AUTOSELECT {
+        needed
+    } else {
+        current_pinned.max(needed)
+    }
+}
+
+/// Computes `NV_ENC_RECONFIGURE_PARAMS.flags` for live NVENC reconfiguration:
+/// - Dimension / encoder reset: `NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR`.
+/// - Live FPS change (alters SPS VUI timing / HRD parameters): `NV_ENC_RECONFIG_FLAG_FORCE_IDR`
+///   (`1 << 1`) so decoders never observe a mid-GOP VUI/HRD change without an IDR + SPS/PPS.
+/// - Pure bitrate / QP update (`fps_changed == false`): `0` (seamless, zero extra IDR spike).
+#[inline]
+pub(crate) const fn nvenc_reconfig_flags(force_reset_with_idr: bool, fps_changed: bool) -> u32 {
+    if force_reset_with_idr {
+        NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR
+    } else if fps_changed {
+        NV_ENC_RECONFIG_FLAG_FORCE_IDR
+    } else {
+        0
+    }
+}
+
 /// Canonical low-latency CBR/VBV/60s-GOP/zero-reorder-delay rate-control and BT.709/sRGB VUI
 /// configurator shared by Linux CUDA NVENC and Windows Direct3D 11 NVENC.
 pub(crate) fn apply_nvenc_rc_and_codec_params(
@@ -465,6 +526,60 @@ pub(crate) fn apply_nvenc_rc_and_codec_params_ex(
     }
 }
 
+/// Variant of [`apply_nvenc_rc_and_codec_params_ex`] that also pins `NV_ENC_CONFIG_H264.level`
+/// (`words[1]`) when encoding `VideoFrameCodec::H264AnnexB` (leaving HEVC/AV1 `words[1]` tier
+/// fields untouched).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_nvenc_rc_and_codec_params_with_h264_level(
+    profile: NvencApiProfile,
+    codec: kuku_proto::VideoFrameCodec,
+    fps: u32,
+    bitrate_bps: u32,
+    qp_bounds: Option<(u8, u8)>,
+    enhanced_rc: bool,
+    h264_level: u32,
+    cfg: &mut NvEncConfig,
+) {
+    apply_nvenc_rc_and_codec_params_ex(
+        profile,
+        codec,
+        fps,
+        bitrate_bps,
+        qp_bounds,
+        enhanced_rc,
+        cfg,
+    );
+    if codec == kuku_proto::VideoFrameCodec::H264AnnexB && h264_level != NV_ENC_LEVEL_AUTOSELECT {
+        cfg.encode_codec_config.set_h264_level(h264_level);
+    }
+}
+
+/// Builds an initialized `NvEncConfig` for H.264 encoding with a pinned `NV_ENC_CONFIG_H264.level`
+/// (`words[1]`) computed via [`nvenc_pinned_h264_level`] instead of `NV_ENC_LEVEL_AUTOSELECT (0)`.
+pub(crate) fn build_h264_init_config(
+    profile: NvencApiProfile,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    qp_bounds: Option<(u8, u8)>,
+    enhanced_rc: bool,
+) -> NvEncConfig {
+    let mut cfg = NvEncConfig::default();
+    let pinned_level = nvenc_pinned_h264_level(width, height, fps);
+    apply_nvenc_rc_and_codec_params_with_h264_level(
+        profile,
+        kuku_proto::VideoFrameCodec::H264AnnexB,
+        fps,
+        bitrate_bps,
+        qp_bounds,
+        enhanced_rc,
+        pinned_level,
+        &mut cfg,
+    );
+    cfg
+}
+
 // ============================================================================
 // NVENC C ABI Structs (LP64 Verified)
 // ============================================================================
@@ -564,6 +679,13 @@ impl Default for NvEncCodecConfigRaw {
 }
 
 impl NvEncCodecConfigRaw {
+    /// Sets `NV_ENC_CONFIG_H264.level` (`words[1]` @ byte offset 4) to a pinned `NV_ENC_LEVEL_H264_*`
+    /// constant so NVENC does not dynamically churn `level_idc` across QoS bitrate/FPS changes.
+    #[inline]
+    pub(crate) fn set_h264_level(&mut self, level: u32) {
+        self.words[1] = level; // level @ offset 4
+    }
+
     /// Applies low-latency H.264 parameters (`outputAUD=1`, `repeatSPSPPS=1`, `disableSPSPPS=0`,
     /// `idrPeriod=gop_len`, `maxNumRefFrames=2`, `chromaFormatIDC=1`, BT.709 Video-Range VUI).
     pub(crate) fn configure_h264_low_latency(&mut self, gop_len: u32) {
@@ -585,6 +707,12 @@ impl NvEncCodecConfigRaw {
         self.words[24] = 1; // colourPrimaries = BT.709 @ 96
         self.words[25] = 13; // transferCharacteristics = IEC 61966-2-1 (sRGB) @ 100
         self.words[26] = 1; // colourMatrix = BT.709 @ 104
+    }
+
+    /// Applies low-latency H.264 parameters and pins `NV_ENC_CONFIG_H264.level` (`words[1]`).
+    pub(crate) fn configure_h264_low_latency_with_level(&mut self, gop_len: u32, level: u32) {
+        self.configure_h264_low_latency(gop_len);
+        self.set_h264_level(level);
     }
 
     /// Applies low-latency HEVC parameters (`outputAUD=1`, `repeatSPSPPS=1`, `disableSPSPPS=0`,
@@ -1546,5 +1674,103 @@ mod tests {
         assert_eq!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
         assert_eq!(cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK, 0);
         assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, 0);
+    }
+
+    #[test]
+    fn fb_7b04c0e6_nvenc_pinned_h264_level_and_reconfig_force_idr_flags() {
+        // 1. Pinned H.264 level matrix (`NV_ENC_CONFIG_H264.level` @ words[1]):
+        assert_eq!(nvenc_pinned_h264_level(1280, 720, 30), NV_ENC_LEVEL_H264_42);
+        assert_eq!(nvenc_pinned_h264_level(1920, 1080, 30), NV_ENC_LEVEL_H264_42);
+        assert_eq!(nvenc_pinned_h264_level(1920, 1080, 60), NV_ENC_LEVEL_H264_42);
+        assert_eq!(nvenc_pinned_h264_level(1920, 1080, 64), NV_ENC_LEVEL_H264_42);
+        assert_eq!(nvenc_pinned_h264_level(1920, 1080, 120), NV_ENC_LEVEL_H264_51);
+        assert_eq!(nvenc_pinned_h264_level(1920, 1080, 144), NV_ENC_LEVEL_H264_51);
+        assert_eq!(nvenc_pinned_h264_level(2560, 1440, 60), NV_ENC_LEVEL_H264_51);
+        assert_eq!(nvenc_pinned_h264_level(3840, 2160, 60), NV_ENC_LEVEL_H264_51);
+        assert_eq!(nvenc_pinned_h264_level(3840, 2160, 120), NV_ENC_LEVEL_H264_52);
+        assert_eq!(nvenc_pinned_h264_level(5120, 2880, 60), NV_ENC_LEVEL_H264_52);
+
+        // 2. Monotonic pinned level across live FPS/bitrate changes: never drops down (e.g. L5.1 -> L4.2
+        //    or L4.2 -> L4.0), and raises only if FPS/resolution exceeds the current pinned ceiling.
+        assert_eq!(
+            nvenc_effective_pinned_h264_level(NV_ENC_LEVEL_H264_42, 1920, 1080, 15),
+            NV_ENC_LEVEL_H264_42
+        );
+        assert_eq!(
+            nvenc_effective_pinned_h264_level(NV_ENC_LEVEL_H264_51, 1920, 1080, 30),
+            NV_ENC_LEVEL_H264_51
+        );
+        assert_eq!(
+            nvenc_effective_pinned_h264_level(NV_ENC_LEVEL_H264_42, 1920, 1080, 120),
+            NV_ENC_LEVEL_H264_51
+        );
+        assert_eq!(
+            nvenc_effective_pinned_h264_level(NV_ENC_LEVEL_AUTOSELECT, 1920, 1080, 60),
+            NV_ENC_LEVEL_H264_42
+        );
+
+        // 3. `build_h264_init_config` populates `words[1]` with the pinned level (never AUTOSELECT 0)
+        //    while keeping all other NV_ENC_CONFIG_H264 word offsets intact.
+        let cfg_1080p60 = build_h264_init_config(
+            NvencApiProfile::V12_0,
+            1920,
+            1080,
+            60,
+            6_000_000,
+            Some((14, 34)),
+            true,
+        );
+        assert_eq!(cfg_1080p60.encode_codec_config.words[1], NV_ENC_LEVEL_H264_42);
+        assert_ne!(
+            cfg_1080p60.encode_codec_config.words[1],
+            NV_ENC_LEVEL_AUTOSELECT
+        );
+        assert_eq!(cfg_1080p60.encode_codec_config.words[2], 3600);
+        assert_eq!(cfg_1080p60.encode_codec_config.words[15], 2);
+        assert_eq!(cfg_1080p60.encode_codec_config.words[48], 1);
+
+        let cfg_4k120 = build_h264_init_config(
+            NvencApiProfile::V12_0,
+            3840,
+            2160,
+            120,
+            20_000_000,
+            None,
+            true,
+        );
+        assert_eq!(cfg_4k120.encode_codec_config.words[1], NV_ENC_LEVEL_H264_52);
+
+        // 4. HEVC/AV1 `words[1]` (tier field) must NOT be clobbered by H.264 level pinning.
+        let mut hevc_cfg = NvEncConfig::default();
+        hevc_cfg.encode_codec_config.words[1] = 0;
+        apply_nvenc_rc_and_codec_params_with_h264_level(
+            NvencApiProfile::V12_0,
+            kuku_proto::VideoFrameCodec::HevcAnnexB,
+            60,
+            8_000_000,
+            None,
+            true,
+            NV_ENC_LEVEL_H264_42,
+            &mut hevc_cfg,
+        );
+        assert_eq!(hevc_cfg.encode_codec_config.words[1], 0);
+
+        // 5. NVENC reconfigure flags: FPS change forces IDR (`1 << 1`), pure bitrate/QP stays `0`,
+        //    dimension reset sets `RESET_ENCODER | FORCE_IDR`.
+        assert_eq!(nvenc_reconfig_flags(false, false), 0);
+        assert_eq!(
+            nvenc_reconfig_flags(false, true),
+            NV_ENC_RECONFIG_FLAG_FORCE_IDR
+        );
+        assert_eq!(NV_ENC_RECONFIG_FLAG_RESET_ENCODER, 1 << 0);
+        assert_eq!(NV_ENC_RECONFIG_FLAG_FORCE_IDR, 1 << 1);
+        assert_eq!(
+            nvenc_reconfig_flags(true, false),
+            NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR
+        );
+        assert_eq!(
+            nvenc_reconfig_flags(true, true),
+            NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR
+        );
     }
 }

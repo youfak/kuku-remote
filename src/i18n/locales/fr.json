@@ -684,6 +684,7 @@
     "targetsCount": "{count} cibles",
     "pinNeededBadge": "PIN",
     "nodeOffline": "Hors ligne",
+    "presenceUnknown": "État inconnu",
     "pathLanDirect": "LAN direct",
     "pathDirectP2p": "P2P direct",
     "pathSelfHosted": "Relais privé",

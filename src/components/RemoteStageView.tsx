@@ -5182,6 +5182,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             ? handDragging
               ? "grabbing"
               : "grab"
+            : viewOnlyMode && !isMobile
+            ? "default"
             : desktopLockedPointerActive || relativeMouseLocked
             ? "none"
             : !hostCursorHidden && remoteCursorCss === "none"
@@ -5192,6 +5194,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           const desktopRemoteCursorActive =
             isDesktopTarget &&
             !isMobile &&
+            !viewOnlyMode &&
             !handPanActive &&
             !desktopLockedPointerActive &&
             !relativeMouseLocked;

@@ -1404,11 +1404,11 @@ pub(crate) fn resolve_scoped_verified_mux_path(
         .flatten()
 }
 
-pub(crate) fn resolve_scoped_verified_udp_path(
+pub(crate) fn claim_scoped_verified_udp_path(
     peer_addr: SocketAddr,
-) -> Option<crate::p2p::candidate::VerifiedUdpPath> {
+) -> Option<crate::p2p::candidate::ClaimedVerifiedUdpPath> {
     SCOPED_VERIFIED_UDP_STORE
-        .try_with(|store| store.resolve_verified_path_for_peer(peer_addr))
+        .try_with(|store| store.try_claim_verified_path_for_peer(peer_addr))
         .ok()
         .flatten()
 }
@@ -1430,11 +1430,11 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         )
         .await;
     }
-    if let Some(mut vpath) = resolve_scoped_verified_udp_path(peer_addr) {
-        if vpath.peer_nat_stride.is_none() {
-            vpath.peer_nat_stride = host_nat_stride;
+    if let Some(mut claimed) = claim_scoped_verified_udp_path(peer_addr) {
+        if claimed.path().peer_nat_stride.is_none() {
+            claimed.path_mut().peer_nat_stride = host_nat_stride;
         }
-        return connect_udp_reliable_stream_with_verified_path(vpath, timeout).await;
+        return connect_udp_reliable_stream_with_claimed_verified_path(claimed, timeout).await;
     }
     if let Some((mux, punch_tok)) = take_punched_mux_client(peer_addr) {
         return connect_udp_reliable_stream_over_mux_with_nat_stride(
@@ -1447,7 +1447,31 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         .await;
     }
     let pre_punched = take_punched_client_socket_with_siblings(peer_addr);
-    connect_udp_reliable_stream_inner(peer_addr, timeout, host_nat_stride, pre_punched).await
+    connect_udp_reliable_stream_inner(peer_addr, timeout, host_nat_stride, pre_punched, None).await
+}
+
+/// Dials a cookie-authenticated `UdpReliableStream` over an exclusively leased
+/// [`crate::p2p::candidate::ClaimedVerifiedUdpPath`], releasing the socket lease on handshake
+/// failure and permanently retiring it from the store upon stream establishment.
+pub async fn connect_udp_reliable_stream_with_claimed_verified_path(
+    claimed: crate::p2p::candidate::ClaimedVerifiedUdpPath,
+    timeout: Duration,
+) -> io::Result<UdpReliableStream> {
+    let remote_addr = claimed.path().remote_addr;
+    let peer_nat_stride = claimed.path().peer_nat_stride;
+    let pre_punched = (
+        Arc::clone(&claimed.path().local_socket),
+        claimed.path().punch_token,
+        claimed.path().sibling_addrs.clone(),
+    );
+    connect_udp_reliable_stream_inner(
+        remote_addr,
+        timeout,
+        peer_nat_stride,
+        Some(pre_punched),
+        Some(claimed),
+    )
+    .await
 }
 
 /// Dials a cookie-authenticated `UdpReliableStream` directly over a pre-verified
@@ -1461,6 +1485,7 @@ pub async fn connect_udp_reliable_stream_with_verified_path(
         timeout,
         path.peer_nat_stride,
         Some((path.local_socket, path.punch_token, path.sibling_addrs)),
+        None,
     )
     .await
 }
@@ -1470,6 +1495,7 @@ async fn connect_udp_reliable_stream_inner(
     timeout: Duration,
     host_nat_stride: Option<i16>,
     pre_punched: Option<(Arc<UdpSocket>, Option<u64>, Vec<SocketAddr>)>,
+    claimed_lease: Option<crate::p2p::candidate::ClaimedVerifiedUdpPath>,
 ) -> io::Result<UdpReliableStream> {
     let (sock, used_punched_sock, expected_punch_token, sibling_peers) =
         if let Some((punched, punch_tok, siblings)) = pre_punched {
@@ -1653,7 +1679,10 @@ async fn connect_udp_reliable_stream_inner(
             if let Some(pkt_tok) = parse_hole_punch_probe_token(&buf[..n]) {
                 let tok_ok = match (pkt_tok, expected_punch_token) {
                     (tok, Some(exp)) if tok != 0 => tok == exp,
-                    (0, _) => src.ip() == peer_addr.ip(),
+                    (0, _) => {
+                        src.ip() == peer_addr.ip()
+                            || sibling_peers.iter().any(|s| s.ip() == src.ip())
+                    }
                     _ => false,
                 };
                 if tok_ok && (!prflx_latched || latched_peer != src) {
@@ -1714,6 +1743,9 @@ async fn connect_udp_reliable_stream_inner(
             io::ErrorKind::TimedOut,
             format!("UDP P2P stream handshake timed out ({peer_addr})"),
         ));
+    }
+    if let Some(lease) = claimed_lease {
+        let _ = lease.promote_to_stream();
     }
 
     // Keep the client UDP socket UNCONNECTED (Tailscale `magicsock` style) so mid-session peer

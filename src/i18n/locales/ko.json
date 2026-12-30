@@ -684,6 +684,7 @@
     "targetsCount": "대상 {count}개",
     "pinNeededBadge": "PIN",
     "nodeOffline": "오프라인",
+    "presenceUnknown": "상태 알 수 없음",
     "pathLanDirect": "LAN 직접",
     "pathDirectP2p": "P2P 직접",
     "pathSelfHosted": "자체 호스팅 릴레이",

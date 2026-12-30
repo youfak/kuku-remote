@@ -46,6 +46,12 @@ pub const FULL_MTU_BURST_PROBE_COUNT: u8 = 4;
 pub const FULL_MTU_BURST_MIN_ACKS: u8 = 3;
 /// Post-activation demotion strikes within a single `NetworkSnapshot.epoch` that trip the circuit breaker.
 pub const MAX_UDP_DEMOTIONS_PER_EPOCH: u8 = 2;
+/// Unified Strike-1 `KRP-UDP -> TCP` demotion cooldown (`30s`) shared between Host
+/// (`server.rs`) and Client (`client.rs`) so both peers leave Strike-1 cooldown in lockstep
+/// instead of the Host prematurely resuming UDP at +20s and tripping Strike 2 (`fb_7b04c0e6`).
+pub const UDP_DEMOTE_STRIKE1_COOLDOWN_SECS: u64 = 30;
+/// Millisecond form of [`UDP_DEMOTE_STRIKE1_COOLDOWN_SECS`] (`30_000ms`).
+pub const UDP_DEMOTE_STRIKE1_COOLDOWN_MS: u64 = UDP_DEMOTE_STRIKE1_COOLDOWN_SECS * 1_000;
 
 /// Hard invariant (`C4.2`): NEVER demote `KRP-UDP` video into the reliable stream when the reliable
 /// stream itself is `UdpReliableStream` (`WsStream::Udp` over `udp://`) sharing the exact same

@@ -540,36 +540,51 @@ pub(crate) fn bind_physical_or_any_v4_udp_socket(local_port: u16) -> Option<toki
     crate::discovery::disable_windows_udp_connreset_raw(&sref);
     let _ = s.set_reuse_address(true);
 
-    let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
-        &sref,
-        None,
-        Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
-        true,
-    );
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    let has_android_net = !crate::p2p::android_net::current_android_networks().is_empty();
+    let allow_phys_pin = !cfg!(target_os = "android") || has_android_net || !tun_active;
+    let allow_os_if_pin = !cfg!(target_os = "android") || !tun_active;
+    let wan_probe_v4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
     let mut bound = false;
-    if let Some((local_ip, if_idx)) = crate::discovery::find_primary_physical_egress_v4_if_tun_active() {
-        let allow_if_pin = !cfg!(target_os = "android")
-            || android_net_bound
-            || !crate::discovery::is_any_tun_adapter_active();
-        if allow_if_pin && !android_net_bound {
-            crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-        }
-        if local_port > 0 {
-            let exact: SocketAddr = (local_ip, local_port).into();
-            if s.bind(&exact.into()).is_ok() {
-                bound = true;
+    if allow_phys_pin
+        && let Some((local_ip, if_idx)) =
+            crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+    {
+        let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+            &sref,
+            Some(IpAddr::V4(local_ip)),
+            Some(wan_probe_v4),
+            true,
+        );
+        if !cfg!(target_os = "android") || !tun_active || android_net_bound {
+            if allow_os_if_pin && !android_net_bound {
+                crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+            }
+            if local_port > 0 {
+                let exact: SocketAddr = (local_ip, local_port).into();
+                if s.bind(&exact.into()).is_ok() {
+                    bound = true;
+                }
+            }
+            if !bound {
+                let ephem: SocketAddr = (local_ip, 0).into();
+                if s.bind(&ephem.into()).is_ok() {
+                    bound = true;
+                }
+            }
+            if !bound && allow_os_if_pin && !android_net_bound {
+                crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
             }
         }
-        if !bound {
-            let ephem: SocketAddr = (local_ip, 0).into();
-            if s.bind(&ephem.into()).is_ok() {
-                bound = true;
-            }
-        }
-        if !bound && !android_net_bound {
-            crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
-        }
+    }
+    if !bound && cfg!(target_os = "android") && has_android_net {
+        let _ = crate::p2p::android_net::bind_sockref_to_android_network(
+            &sref,
+            None,
+            Some(wan_probe_v4),
+            true,
+        );
     }
     if !bound && local_port > 0 {
         let any_port: SocketAddr = ([0, 0, 0, 0], local_port).into();

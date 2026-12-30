@@ -563,6 +563,147 @@ pub async fn probe_krp_endpoint_alive(
     expected_host_id: Option<&str>,
     timeout: Duration,
 ) -> bool {
+    probe_krp_endpoint_alive_with_route_mode(addr, expected_host_id, timeout, WsDialRouteMode::Auto)
+        .await
+}
+
+/// Like [`probe_krp_endpoint_alive`], but strictly uses OS/VPN default routing (`OsTunOnly`)
+/// without running the physical-NIC TUN-bypass race (`fb_eb94befc`). Intended for background
+/// bookmark liveness probes so dead/stale saved endpoints never spam `phys_sock exceeded 250ms
+/// headstart; OS/VPN fallback won` every 30s on Android VPN/TUN devices.
+pub async fn probe_krp_endpoint_alive_os_default(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    probe_krp_endpoint_alive_with_route_mode(
+        addr,
+        expected_host_id,
+        timeout,
+        WsDialRouteMode::OsTunOnly,
+    )
+    .await
+}
+
+/// Exponential failure backoff schedule for periodic background bookmark TCP liveness probes
+/// (`fb_eb94befc`): `30s -> 120s -> 300s -> 900s`, preventing dead/stale bookmarks from being
+/// hammered every 30s indefinitely.
+#[inline]
+pub fn compute_saved_endpoint_probe_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(30),
+        2 => Duration::from_secs(120),
+        3 => Duration::from_secs(300),
+        _ => Duration::from_secs(900),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedEndpointProbeBackoffEntry {
+    consecutive_failures: u32,
+    next_probe_at: Instant,
+}
+
+/// Per-endpoint failure cooldown tracker for background saved-bookmark TCP probes (`fb_eb94befc`).
+/// Automatically clears all entries whenever the host network environment epoch changes, and
+/// supports per-host resets on manual connect or bookmark edits.
+#[derive(Debug, Default)]
+pub struct SavedEndpointProbeBackoffTracker {
+    last_net_epoch: u64,
+    entries: HashMap<(String, String), SavedEndpointProbeBackoffEntry>,
+}
+
+impl SavedEndpointProbeBackoffTracker {
+    const MAX_ENTRIES: usize = 512;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(host_id: &str, addr: &str) -> (String, String) {
+        (
+            host_id.trim().to_ascii_lowercase(),
+            addr.trim().to_ascii_lowercase(),
+        )
+    }
+
+    fn sync_epoch(&mut self, net_epoch: u64) {
+        if self.last_net_epoch != net_epoch {
+            self.entries.clear();
+            self.last_net_epoch = net_epoch;
+        }
+    }
+
+    /// Returns `true` when `(host_id, addr)` is eligible to be probed at `now`.
+    pub fn should_probe(&mut self, net_epoch: u64, host_id: &str, addr: &str, now: Instant) -> bool {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        match self.entries.get(&key) {
+            Some(entry) => now >= entry.next_probe_at,
+            None => true,
+        }
+    }
+
+    /// Clears failure backoff for `(host_id, addr)` upon a successful probe.
+    pub fn record_success(&mut self, net_epoch: u64, host_id: &str, addr: &str) {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        self.entries.remove(&key);
+    }
+
+    /// Records a failed probe for `(host_id, addr)` and returns the applied backoff duration.
+    pub fn record_failure(
+        &mut self,
+        net_epoch: u64,
+        host_id: &str,
+        addr: &str,
+        now: Instant,
+    ) -> Duration {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        let next_failures = self
+            .entries
+            .get(&key)
+            .map_or(1, |e| e.consecutive_failures.saturating_add(1));
+        let backoff = compute_saved_endpoint_probe_backoff(next_failures);
+        if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, e| now < e.next_probe_at);
+            if self.entries.len() >= Self::MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(
+            key,
+            SavedEndpointProbeBackoffEntry {
+                consecutive_failures: next_failures,
+                next_probe_at: now + backoff,
+            },
+        );
+        backoff
+    }
+
+    /// Clears all backoff entries belonging to `host_id` (e.g. on manual connect or bookmark edit).
+    pub fn clear_host(&mut self, host_id: &str) {
+        let needle = host_id.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        self.entries.retain(|(hid, _), _| hid != &needle);
+    }
+
+    /// Clears all backoff entries immediately.
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+}
+
+async fn probe_krp_endpoint_alive_with_route_mode(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+    route_mode: WsDialRouteMode,
+) -> bool {
     let addr = addr.trim().to_owned();
     let expected_host_id = expected_host_id
         .map(str::trim)
@@ -578,7 +719,11 @@ pub async fn probe_krp_endpoint_alive(
         } else {
             format!("{host}:{port}")
         };
-        let Ok(stream) = connect_topology_aware_tcp(&connect_addr, timeout).await else {
+        let tcp_res = match route_mode {
+            WsDialRouteMode::OsTunOnly => connect_os_default_tcp(&connect_addr, timeout).await,
+            _ => connect_topology_aware_tcp(&connect_addr, timeout).await,
+        };
+        let Ok(stream) = tcp_res else {
             return false;
         };
         configure_low_latency_tcp(&stream);
@@ -1407,6 +1552,25 @@ pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, via_relay: 
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
     let _ = sock_ref.set_tcp_keepalive(&ka);
+}
+
+/// Dials a TCP endpoint strictly through OS/VPN default routing (`WsDialRouteMode::OsTunOnly`)
+/// without running the physical-NIC TUN-bypass race (`fb_eb94befc`).
+async fn connect_os_default_tcp(tcp_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    if let Ok(sa) = tcp_addr.parse::<SocketAddr>() {
+        if sa.ip().is_loopback() {
+            return tokio::time::timeout(timeout, TcpStream::connect(sa))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback connect timed out"))?;
+        }
+        return tokio::time::timeout(
+            timeout,
+            connect_single_tuned_tcp_addr_with_mode(sa, WsDialRouteMode::OsTunOnly),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp connect timed out"))?;
+    }
+    fast_tcp_connect_opts_with_mode(tcp_addr, timeout, false, WsDialRouteMode::OsTunOnly).await
 }
 
 /// Dials a TCP endpoint using `NetworkEnvManager` 4-class route selection (physical LAN NIC pin /
@@ -3031,14 +3195,14 @@ pub(crate) async fn client_ws_connect_with_route(
                     host_nat_stride,
                 )
                 .await?
-            } else if let Some(mut vpath) =
-                crate::udp_stream::resolve_scoped_verified_udp_path(peer_sock)
+            } else if let Some(mut claimed) =
+                crate::udp_stream::claim_scoped_verified_udp_path(peer_sock)
             {
-                if vpath.peer_nat_stride.is_none() {
-                    vpath.peer_nat_stride = host_nat_stride;
+                if claimed.path().peer_nat_stride.is_none() {
+                    claimed.path_mut().peer_nat_stride = host_nat_stride;
                 }
-                crate::udp_stream::connect_udp_reliable_stream_with_verified_path(
-                    vpath,
+                crate::udp_stream::connect_udp_reliable_stream_with_claimed_verified_path(
+                    claimed,
                     Duration::from_millis(2200),
                 )
                 .await?

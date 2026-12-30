@@ -684,6 +684,7 @@
     "targetsCount": "{count} 台",
     "pinNeededBadge": "PIN",
     "nodeOffline": "オフライン",
+    "presenceUnknown": "状態不明",
     "pathLanDirect": "LAN直接接続",
     "pathDirectP2p": "P2P直接接続",
     "pathSelfHosted": "自前の中継サーバー",

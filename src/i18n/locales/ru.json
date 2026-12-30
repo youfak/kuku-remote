@@ -684,6 +684,7 @@
     "targetsCount": "целей: {count}",
     "pinNeededBadge": "PIN",
     "nodeOffline": "Офлайн",
+    "presenceUnknown": "Статус неизвестен",
     "pathLanDirect": "LAN напрямую",
     "pathDirectP2p": "P2P напрямую",
     "pathSelfHosted": "Свой узел",

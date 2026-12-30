@@ -120,6 +120,7 @@ import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible }
 export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | string;
 
 interface DeviceDashboardProps {
+  presenceRelayId?: string | null;
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
   cloudEnabled?: boolean;
@@ -358,6 +359,49 @@ function transportBadgeText(
   return `${lbl} · ${ms}ms`;
 }
 
+function useSavedHostPresence(relayId: string | null, hostIds: string[]) {
+  const [refresh, setRefresh] = useState(0);
+  const [presence, setPresence] = useState(new Map<string, boolean>());
+  const targets = JSON.stringify([...hostIds].sort());
+  useEffect(() => {
+    setPresence(new Map());
+    if (!relayId || targets === "[]") return;
+    const ids: string[] = JSON.parse(targets);
+    let generation = 0;
+    let timer: number | undefined;
+    const update = async () => {
+      const current = ++generation;
+      window.clearTimeout(timer);
+      if (document.hidden || !navigator.onLine) {
+        setPresence(new Map());
+        return;
+      }
+      const next = new Map<string, boolean>();
+      for (let i = 0; i < ids.length; i += 3) {
+        await Promise.all(ids.slice(i, i + 3).map(async (id) => {
+          const online = await remoteApi.savedHostPresence(id).catch(() => null);
+          if (typeof online === "boolean") next.set(id, online);
+        }));
+        if (generation !== current) return;
+        setPresence(new Map(next));
+      }
+      timer = window.setTimeout(update, 30_000);
+    };
+    void update();
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      generation++;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, [relayId, targets, refresh]);
+  return { presence, refreshPresence: () => setRefresh((n) => n + 1) };
+}
+
 export function DeviceDashboard(props: DeviceDashboardProps) {
   const {
     t,
@@ -383,7 +427,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     activeHostId,
     activeTargetId,
     onScanLan: _onScanLan,
-    onRefreshSync,
+    onRefreshSync: refreshSources,
     onOpenAddModal,
     onOpenAuthModal,
     onOpenRelaySettings,
@@ -874,10 +918,24 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     )
     .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
   const unconnectedDiscoveredIds = new Set(unconnectedDiscovered.map((p) => p.beacon.host_id));
+  const relayId = agentHostStatus?.lan_only_mode ? null : props.presenceRelayId ?? null;
+  const hasLanRoute = (id: string) => {
+    const peer = discoveredById.get(id);
+    return Boolean(peer && peer.beacon.krp_port > 0 && peer.addr.trim());
+  };
+  const { presence, refreshPresence } = useSavedHostPresence(
+    relayId,
+    relayId ? unconnectedBookmarks.map((bm) => bm.host_id).filter((id) => !hasLanRoute(id)) : []
+  );
+  const bookmarkOnline = (id: string) =>
+    hasLanRoute(id) || connectedIds.has(id) || (relayId ? presence.get(id) : false);
+  const onRefreshSync = () => {
+    refreshSources();
+    if (relayId) refreshPresence();
+  };
   const onlineBookmarkCount = unconnectedBookmarks.filter((bm) => {
     if (unconnectedDiscoveredIds.has(bm.host_id)) return false;
-    const p = discoveredById.get(bm.host_id);
-    return Boolean(p && p.beacon.krp_port > 0);
+    return bookmarkOnline(bm.host_id);
   }).length;
 
   const totalVms = vmHostEntries.reduce(
@@ -2528,26 +2586,26 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
         {/* Section 3: Recent / Saved Bookmarks (including Peer-ID connections) */}
         {showHistorySection && filteredUnconnectedBookmarks.length > 0 && (() => {
-          const { online: onlineBookmarks, offline: offlineBookmarks } = partitionOnlineOffline(
+          const { online: onlineBookmarks, offline: remainingBookmarks } = partitionOnlineOffline(
             filteredUnconnectedBookmarks,
             (bm) => {
-              const lanPeer = discoveredById.get(bm.host_id);
-              const isBmOnline = Boolean(lanPeer && lanPeer.beacon.krp_port > 0);
               return {
-                online: isBmOnline,
+                online: bookmarkOnline(bm.host_id) === true,
                 lastSeenMs: bm.updated_at_ms,
                 title: resolveDisplayName(bm.host_id, bm.host_name),
               };
             }
           );
+          const offlineBookmarks = remainingBookmarks.filter((bm) => bookmarkOnline(bm.host_id) === false);
+          const unknownBookmarks = remainingBookmarks.filter((bm) => bookmarkOnline(bm.host_id) === undefined);
           const renderBookmarkCard = (bm: SavedHostBookmark) => {
                 const bmRowKey = `bm:${bm.host_id}`;
                 const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
                 const openTransfer = () => connectSavedBookmark(bm, displayBmName, "transfer");
                 const lanPeer = discoveredById.get(bm.host_id);
                 const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
-                const isBmOnline = Boolean(lanPeerAddr);
-                const isBmOverlay = isBmOnline
+                const isBmOnline = bookmarkOnline(bm.host_id);
+                const isBmOverlay = lanPeerAddr
                   ? isOverlayMeshAddr(lanPeerAddr)
                   : isOverlayMeshAddr(bm.addr) ||
                     Boolean(bm.endpoints?.some((ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)));
@@ -2588,8 +2646,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {isBmOverlay && (
                             <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
                           )}
-                          <span className={`kr-status-pill ${isBmOnline ? "online" : "offline"}`}>
-                            {isBmOnline ? t("hosts.onlineLabel") : t("hosts.bookmarksLabel")}
+                          <span className={`kr-status-pill ${isBmOnline ? "online" : isBmOnline === false ? "offline" : ""}`}>
+                            {isBmOnline ? t("hosts.onlineLabel") : !relayId ? t("hosts.bookmarksLabel")
+                              : isBmOnline === false ? t("hosts.nodeOffline") : t("hosts.presenceUnknown")}
                           </span>
                           <Button variant="ghost" size="sm"
                             type="button"
@@ -2640,6 +2699,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   <span>{t("hosts.subgroupOnline", { count: onlineBookmarks.length })}</span>
                 </div>
                 <div className="kr-phone-grid">{onlineBookmarks.map(renderBookmarkCard)}</div>
+              </div>
+            )}
+            {unknownBookmarks.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs font-semibold text-muted-foreground">
+                  {t("hosts.presenceUnknown")} ({unknownBookmarks.length})
+                </span>
+                <div className="kr-phone-grid">{unknownBookmarks.map(renderBookmarkCard)}</div>
               </div>
             )}
             {offlineBookmarks.length > 0 && (
@@ -2748,7 +2815,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               ? Boolean(liveConnectedForCloud?.connected || liveNode?.online)
               : d.kind === "discovered"
               ? true
-              : Boolean(bookmarkLanAddr);
+              : bookmarkOnline(d.bookmark.host_id);
           const canControl =
             d.kind === "connected"
               ? true
@@ -2809,7 +2876,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     <DialogTitle className="truncate text-base" title={displayTitle}>{displayTitle}</DialogTitle>
                     <DialogDescription className="flex flex-wrap items-center gap-x-2 text-xs">
                       <span className={isOnline ? "text-emerald-700 dark:text-emerald-400" : undefined}>
-                        {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                        {isOnline ? t("hosts.onlineLabel") : isOnline === false ? t("hosts.nodeOffline") : t("hosts.presenceUnknown")}
                       </span>
                       <span className="min-w-0 break-all">{subline}</span>
                       {d.kind === "connected" && (() => {

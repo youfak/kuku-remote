@@ -38,7 +38,16 @@ const PENDING_FEEDBACK_FILE_NAME: &str = "pending_feedback.json";
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 const MAX_SUPPRESSED_VERSIONS: usize = 16;
-const BOOT_GUARD_GRACE_MS: u64 = 15_000;
+/// Windows elevated WebView2 cold-start after OTA can take 15-25s on lower-RAM laptops
+/// (`crash_ec407d25`); give Windows boot-guard a 30s grace window while keeping 15s elsewhere.
+pub const WINDOWS_BOOT_GUARD_GRACE_MS: u64 = 30_000;
+pub const NON_WINDOWS_BOOT_GUARD_GRACE_MS: u64 = 15_000;
+
+#[cfg(target_os = "windows")]
+pub const BOOT_GUARD_GRACE_MS: u64 = WINDOWS_BOOT_GUARD_GRACE_MS;
+#[cfg(not(target_os = "windows"))]
+pub const BOOT_GUARD_GRACE_MS: u64 = NON_WINDOWS_BOOT_GUARD_GRACE_MS;
+
 const BOOT_GUARD_POLL_MS: u64 = 250;
 
 #[cfg(not(any(
@@ -1517,6 +1526,21 @@ fn is_pid_alive_pure_std(pid: u32) -> Option<Option<i32>> {
     }
 }
 
+/// Removes `crash_guard/active_<pid>.json` before `--ota-boot-guard` intentionally terminates a
+/// timed-out child so `--crash-watchdog` does not misreport `TerminateProcess(h, 1)` / `SIGKILL`
+/// as an `abnormal_exit (exit_code=1)` crash (`crash_ec407d25`). Real panic/SEH markers
+/// (`crash_<pid>.json`, `signal_<pid>.txt`) are deliberately left untouched.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn clear_crash_guard_active_marker_for_pid(data_dir: &Path, pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let active_marker = data_dir
+        .join("crash_guard")
+        .join(format!("active_{pid}.json"));
+    let _ = fs::remove_file(active_marker);
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn terminate_pid_best_effort(pid: u32) {
     if pid == 0 {
@@ -1625,8 +1649,9 @@ fn watch_boot_attempt_until_healthy_or_failed(
         }
 
         if std::time::Instant::now() >= deadline {
+            let timeout_secs = grace_ms.div_ceil(1000).max(1);
             return Err((
-                "boot_health_timeout_15s".into(),
+                format!("boot_health_timeout_{timeout_secs}s"),
                 if tracked_pid != 0 {
                     Some(tracked_pid)
                 } else {
@@ -1685,6 +1710,7 @@ pub fn run_ota_boot_guard_with_timeouts(
         }
         let (s1_reason, s1_hung_pid) = strike1.unwrap_err();
         if let Some(pid) = s1_hung_pid {
+            clear_crash_guard_active_marker_for_pid(data_dir, pid);
             terminate_pid_best_effort(pid);
         }
 
@@ -1743,6 +1769,7 @@ pub fn run_ota_boot_guard_with_timeouts(
         }
         let (s2_reason, s2_hung_pid) = strike2.unwrap_err();
         if let Some(pid) = s2_hung_pid {
+            clear_crash_guard_active_marker_for_pid(data_dir, pid);
             terminate_pid_best_effort(pid);
         }
 
@@ -2236,5 +2263,51 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_boot_guard_grace_ms_is_at_least_30s() {
+        const {
+            assert!(WINDOWS_BOOT_GUARD_GRACE_MS >= 30_000);
+        }
+        #[cfg(target_os = "windows")]
+        const {
+            assert!(BOOT_GUARD_GRACE_MS >= 30_000);
+        }
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(BOOT_GUARD_GRACE_MS, NON_WINDOWS_BOOT_GUARD_GRACE_MS);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn clear_crash_guard_active_marker_for_pid_removes_only_target_pid() {
+        let dir = std::env::temp_dir().join(format!("kuku-rb-cg-{}", uuid::Uuid::new_v4()));
+        let crash_dir = dir.join("crash_guard");
+        fs::create_dir_all(&crash_dir).unwrap();
+
+        let target_active = crash_dir.join("active_4242.json");
+        let other_active = crash_dir.join("active_9999.json");
+        let target_panic = crash_dir.join("crash_4242.json");
+        fs::write(&target_active, br#"{"pid":4242}"#).unwrap();
+        fs::write(&other_active, br#"{"pid":9999}"#).unwrap();
+        fs::write(&target_panic, br#"{"crash_kind":"rust_panic"}"#).unwrap();
+
+        // PID 0 is a safe no-op
+        clear_crash_guard_active_marker_for_pid(&dir, 0);
+        assert!(target_active.is_file());
+        assert!(other_active.is_file());
+        assert!(target_panic.is_file());
+
+        // Clearing PID 4242 removes only active_4242.json while preserving sibling PIDs & real panic files
+        clear_crash_guard_active_marker_for_pid(&dir, 4242);
+        assert!(!target_active.exists());
+        assert!(other_active.is_file());
+        assert!(target_panic.is_file());
+
+        // Idempotent when called again on already-removed marker
+        clear_crash_guard_active_marker_for_pid(&dir, 4242);
+        assert!(other_active.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

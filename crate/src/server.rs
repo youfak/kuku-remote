@@ -1849,12 +1849,17 @@ impl Drop for ActiveControllerDisconnectGuard {
         } else {
             false
         };
+        let (removed_cursor_req, cursor_still_enabled) =
+            self.hub.remove_session_cursor_capture(&self.session_id);
         // S26: Offload potentially blocking backend disconnect hooks (e.g. macOS SCStream / virtual
         // display teardown, PTY cleanup, cursor/mic reset) off the 4-worker `kuku-krp-session`
         // Tokio runtime so rapid disconnect/reconnect bursts never starve other sessions.
         let cleanup = move || {
             if let Some(mgr) = backend.pty_manager() {
                 mgr.on_connection_disconnected(&session_id);
+            }
+            if removed_cursor_req || hub_became_empty {
+                backend.set_cursor_capture("all", cursor_still_enabled);
             }
             if active {
                 backend.on_controller_disconnected(&session_id);
@@ -3853,6 +3858,11 @@ fn handle_inband_migration_ice_v2_rpc(
         && (net_prof.enable_krp_udp_lan || net_prof.enable_krp_udp_wan);
     let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
 
+    let (host_nat_behavior, host_nat_stride) = direct_mux
+        .as_ref()
+        .map(|m| m.cached_nat_behavior())
+        .unwrap_or_else(crate::udp_fast::active_host_nat_behavior);
+
     let same_phys_lan = offer
         .ice
         .as_ref()
@@ -3875,8 +3885,8 @@ fn handle_inband_migration_ice_v2_rpc(
             let local_ice = crate::p2p::candidate::build_ice_envelope_v2(
                 &snap,
                 peer_ice.punch_token,
-                crate::preflight::NatBehaviorKind::Unknown,
-                0,
+                host_nat_behavior,
+                host_nat_stride,
                 crate::preflight::HairpinSupport::Unknown,
                 &local_cands,
             );
@@ -3939,8 +3949,8 @@ fn handle_inband_migration_ice_v2_rpc(
     let host_ice = crate::p2p::candidate::build_ice_envelope_v2(
         &snap,
         punch_token,
-        crate::preflight::NatBehaviorKind::Unknown,
-        0,
+        host_nat_behavior,
+        host_nat_stride,
         crate::preflight::HairpinSupport::Unknown,
         &cands,
     );
@@ -4141,8 +4151,9 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
     .map_err(|e| format!("relay KRP session ended: {e}"))
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostUdpDemotion {
+pub enum HostUdpDemotion {
     Active,
     Until(Instant),
     /// S19: Replaces unbounded `Permanent` lockup with an epoch-scoped lock + 5-min self-heal bound.
@@ -4161,7 +4172,7 @@ impl HostUdpDemotion {
     }
 
     #[inline]
-    fn is_udp_allowed_for_epoch(self, now: Instant, cur_epoch: u64) -> bool {
+    pub fn is_udp_allowed_for_epoch(self, now: Instant, cur_epoch: u64) -> bool {
         match self {
             Self::Active => true,
             Self::Until(until) => now >= until,
@@ -4170,19 +4181,27 @@ impl HostUdpDemotion {
     }
 }
 
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-fn apply_host_writer_udp_demotion(
+pub fn apply_host_writer_udp_demotion(
     now: Instant,
     duration: Option<Duration>,
     record_breaker_and_sync: bool,
     cur_net_epoch: u64,
     circuit_breaker: &crate::p2p::subtransport::UdpEpochCircuitBreaker,
+    active_udp_handle: Option<&crate::udp_fast::HostUdpSessionHandle>,
     udp_video_demotion: &mut HostUdpDemotion,
     writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
     writer_first_udp_seq: &std::sync::atomic::AtomicU32,
     first_udp_sent_at: &mut Option<Instant>,
     rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
 ) -> Option<Vec<u8>> {
+    // S20 / fb_7b04c0e6 Poka-Yoke: ALWAYS clear `rx_confirmed` on every host UDP demotion so the
+    // host NEVER blindly blasts UDP video when its cooldown expires before the controller also
+    // exits cooldown and completes a fresh `MtuBurstProbe` confirmation!
+    if let Some(uh) = active_udp_handle {
+        uh.reset_rx_confirmed_on_demote();
+    }
     let sync_wire = if record_breaker_and_sync {
         let (tripped, wire) = circuit_breaker.record_demotion_and_encode_sync(
             cur_net_epoch,
@@ -4214,6 +4233,63 @@ fn apply_host_writer_udp_demotion(
     *first_udp_sent_at = None;
     *rolling_udp_unacked = None;
     sync_wire
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn trigger_autonomous_udp_demotion(
+    now: Instant,
+    active_udp_handle: Option<&crate::udp_fast::HostUdpSessionHandle>,
+    first_udp_sent_at: &mut Option<Instant>,
+    rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
+    writer_any_udp_acked: &std::sync::atomic::AtomicBool,
+    writer_first_udp_seq: &std::sync::atomic::AtomicU32,
+    writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
+    udp_video_demotion: &mut HostUdpDemotion,
+    writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
+    writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
+    reason: &str,
+) -> Duration {
+    // S20 / fb_7b04c0e6 Poka-Yoke: ALWAYS clear `rx_confirmed` on every autonomous host UDP
+    // demotion so the host cannot unilaterally resume UDP video before the client finishes its
+    // matching 30s cooldown and re-confirms readiness via `PROBE(rx_confirmed=true)`.
+    if let Some(uh) = active_udp_handle {
+        uh.reset_rx_confirmed_on_demote();
+    }
+    let elapsed_ms = if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
+        rolling_udp_unacked
+            .map(|(t0, _, _)| t0.elapsed().as_millis())
+            .or_else(|| first_udp_sent_at.map(|t0| t0.elapsed().as_millis()))
+            .unwrap_or(0)
+    } else {
+        first_udp_sent_at
+            .map(|t0| t0.elapsed().as_millis())
+            .or_else(|| rolling_udp_unacked.map(|(t0, _, _)| t0.elapsed().as_millis()))
+            .unwrap_or(0)
+    };
+    *first_udp_sent_at = None;
+    *rolling_udp_unacked = None;
+    writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+    let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
+    // Align Strike-1 cooldown (`30s`) with Client `UDP_DEMOTE_STRIKE1_COOLDOWN_MS` (`30_000ms`)
+    // so the Host never exits cooldown 10s early and trips Strike 2 (`fb_7b04c0e6`).
+    let cooldown = host_udp_demote_cooldown(
+        strikes,
+        crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+    );
+    *udp_video_demotion = HostUdpDemotion::Until(now + cooldown);
+    writer_transport_switch_udp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Warn,
+        "net.udp",
+        &format!(
+            "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP for {}s (strikes={strikes}) and requesting IDR",
+            cooldown.as_secs()
+        ),
+    );
+    cooldown
 }
 
 #[derive(Default)]
@@ -4471,7 +4547,10 @@ fn process_inbound_video_ack(
             any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
             first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
             let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-            let cooldown = host_udp_demote_cooldown(next_strikes, 30);
+            let cooldown = host_udp_demote_cooldown(
+                next_strikes,
+                crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+            );
             // S19: Client initiated this demotion (and already sent UdpStateSyncFrame if modern);
             // set `record_breaker_and_sync: false` so host does NOT bounce back a second strike!
             let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
@@ -4506,7 +4585,10 @@ fn process_inbound_video_ack(
                 any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                 first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                 let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-                let cooldown = host_udp_demote_cooldown(next_strikes, 30);
+                let cooldown = host_udp_demote_cooldown(
+                    next_strikes,
+                    crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+                );
                 let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
                     duration: Some(cooldown),
                     record_breaker_and_sync: true,
@@ -4524,7 +4606,10 @@ fn process_inbound_video_ack(
         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
         let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-        let cooldown = host_udp_demote_cooldown(next_strikes, 25);
+        let cooldown = host_udp_demote_cooldown(
+            next_strikes,
+            crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+        );
         let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
             duration: Some(cooldown),
             record_breaker_and_sync: true,
@@ -4855,7 +4940,7 @@ const ABUNDANT_RELAX_HOLD: Duration = Duration::from_secs(8);
 /// - On verified abundant networks (`abundant_network = true`), relaxes the ceiling by `2.6x`
 ///   (up to `100 Mbps`) to trade spare bandwidth for ultra-low latency and maximum fidelity.
 #[inline]
-pub(crate) fn compute_perceptual_bitrate_cap_bps(
+pub fn compute_perceptual_bitrate_cap_bps(
     coded_pixels: u64,
     fps: u32,
     codec: VideoFrameCodec,
@@ -4876,22 +4961,25 @@ pub(crate) fn compute_perceptual_bitrate_cap_bps(
 }
 
 /// Minimum perceptual bitrate ceiling floor for `>= 1080p`-class displays on verified low-RTT
-/// (`< 45ms`), uncongested `WanP2pDirect` / Overlay (EasyTier / Tailscale / ZeroTier) sessions
-/// (`!data_saver`, `!relay`) so desktop text stays crisp (`~4.3–4.5 Mbps` H.264 / `~3.0–3.15 Mbps`
-/// HEVC at `1920x1020`–`1920x1080`) even when FPS temporarily runs at `20–30 FPS` (`fb_df9c2f06`).
+/// (`< 45ms`), uncongested `LanDirect` / `WanP2pDirect` / Overlay (EasyTier / Tailscale /
+/// ZeroTier) sessions (`!data_saver`, `!relay`) so desktop text stays crisp (`~5.1–5.4 Mbps`
+/// at `30 FPS` and `~7.2–7.6 Mbps` at `60 FPS` H.264 for `1920x1020`–`1920x1080`) instead of
+/// smearing white text PDFs (`fb_df9c2f06`).
 /// Note: callers still bound the output by BBR `raw_bps`, so tight links are never overshot.
 #[inline]
-pub(crate) fn compute_low_rtt_direct_clarity_floor_bps(
+pub fn compute_low_rtt_direct_clarity_floor_bps(
     coded_pixels: u64,
+    fps: u32,
     codec: VideoFrameCodec,
 ) -> u32 {
     if coded_pixels < 1_500_000 {
         return 0;
     }
     let area_vs_1080 = (coded_pixels as f64) / (1920.0 * 1080.0);
+    let fps_scale = (f64::from(fps.clamp(30, 144)) / 60.0).powf(0.50);
     let codec_factor = codec.efficiency_factor_vs_h264().clamp(0.58, 1.40);
-    ((4_500_000.0 * area_vs_1080.powf(0.85) * codec_factor).round() as u32)
-        .clamp(2_200_000, 12_000_000)
+    ((7_600_000.0 * area_vs_1080.powf(0.85) * fps_scale * codec_factor).round() as u32)
+        .clamp(2_200_000, 18_000_000)
 }
 
 /// Scales and caps a target bitrate using `(resolution, fps, codec)` perceptual budgets:
@@ -4900,9 +4988,11 @@ pub(crate) fn compute_low_rtt_direct_clarity_floor_bps(
 /// - When `!abundant_network`, preserves available bandwidth below `perceptual_cap` (zero
 ///   self-starvation on tight links) while strictly capping excess traffic at `perceptual_cap`.
 /// - When `abundant_network`, applies incremental codec scaling capped at the relaxed `2.6x` ceiling.
-/// - `already_hevc_scaled` prevents double-discounting `AV1`/`VP9` on top of an already HEVC-scaled `raw_bps`.
+/// - `already_hevc_scaled` prevents double-discounting `AV1`/`VP9` on top of an already HEVC-scaled
+///   `raw_bps`, and restores the H.264 equivalent budget (`raw_bps / 0.70`) when an H.264-only host
+///   (e.g. legacy Intel QSV, `fb_df9c2f06`) serves an HEVC-capable controller.
 #[inline]
-pub(crate) fn compute_codec_scaled_bitrate_bps(
+pub fn compute_codec_scaled_bitrate_bps(
     raw_bps: u32,
     codec: VideoFrameCodec,
     coded_pixels: u64,
@@ -4913,6 +5003,13 @@ pub(crate) fn compute_codec_scaled_bitrate_bps(
 ) -> u32 {
     let perceptual_cap =
         compute_perceptual_bitrate_cap_bps(coded_pixels, fps, codec, abundant_network);
+    let eff_raw_bps = if already_hevc_scaled && codec == VideoFrameCodec::H264AnnexB {
+        (f64::from(raw_bps) / VideoFrameCodec::HevcAnnexB.efficiency_factor_vs_h264())
+            .round()
+            .clamp(180_000.0, 100_000_000.0) as u32
+    } else {
+        raw_bps
+    };
     let inc_factor = if !matches!(
         codec,
         VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1 | VideoFrameCodec::Vp9
@@ -4925,14 +5022,14 @@ pub(crate) fn compute_codec_scaled_bitrate_bps(
         codec.efficiency_factor_vs_h264().clamp(0.58, 0.90)
     };
     if data_saver {
-        let discounted = (f64::from(raw_bps) * inc_factor).round() as u32;
+        let discounted = (f64::from(eff_raw_bps) * inc_factor).round() as u32;
         let ds_cap = ((f64::from(perceptual_cap) * 0.75).round() as u32).max(220_000);
         return discounted.min(ds_cap).clamp(180_000, 80_000_000);
     }
     if !abundant_network {
-        return raw_bps.min(perceptual_cap).clamp(180_000, 80_000_000);
+        return eff_raw_bps.min(perceptual_cap).clamp(180_000, 80_000_000);
     }
-    let scaled = (f64::from(raw_bps) * inc_factor).round() as u32;
+    let scaled = (f64::from(eff_raw_bps) * inc_factor).round() as u32;
     scaled.min(perceptual_cap).clamp(180_000, 100_000_000)
 }
 
@@ -5233,11 +5330,154 @@ impl TargetSharedStreamState {
     }
 }
 
+/// Per-session cursor capture OR-aggregator (`Issue #131`): tracks which active sessions
+/// currently request OS cursor compositing (`capture_cursor == true`) so a second viewer
+/// connecting in absolute mode (`capture_cursor == false`) or disconnecting never strips the
+/// remote cursor from a View-Only / relative-mouse viewer.
+#[derive(Default)]
+pub struct SessionCursorCaptureAggregator {
+    requesters: Mutex<HashSet<String>>,
+}
+
+impl SessionCursorCaptureAggregator {
+    pub fn set_session(&self, session_id: &str, capture_cursor: bool) -> bool {
+        let mut guard = self.requesters.lock().unwrap_or_else(|e| e.into_inner());
+        if capture_cursor {
+            guard.insert(session_id.to_owned());
+        } else {
+            guard.remove(session_id);
+        }
+        !guard.is_empty()
+    }
+
+    pub fn remove_session(&self, session_id: &str) -> (bool, bool) {
+        let mut guard = self.requesters.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.remove(session_id);
+        (removed, !guard.is_empty())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.requesters
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
+}
+
+/// Computes cold-start `(h264_bps, hevc_bps)` for a low-RTT overlay peer (`EasyTier`/`Tailscale`)
+/// right after `SubscribeStream` (`ack_count == 0`, `fb_df9c2f06`).
+pub fn compute_overlay_cold_start_initial_bitrates(
+    width: u32,
+    height: u32,
+    udp_active: bool,
+) -> (u32, u32) {
+    let mut ov = VideoQosController::new_for_link(false);
+    ov.set_link_profile(QosLinkProfile::WanP2pDirect);
+    ov.set_overlay_peer(true);
+    ov.set_h264_mode(true);
+    ov.set_fps_cap(60);
+    ov.update_source_resolution(width, height);
+    ov.arm_wan_p2p_or_overlay_slow_start(udp_active);
+    (
+        ov.target_h264_bitrate_bps(false, false, false),
+        ov.target_h264_bitrate_bps(false, false, true),
+    )
+}
+
+/// End-to-end probe result of `VideoQosController` + `SharedStreamHub` auto-bitrate scaling for an
+/// H.264-only host (`fb_df9c2f06` regression coverage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkH264StreamHubProbeResult {
+    pub stream_hub_abundant: bool,
+    pub qos_target_bps: u32,
+    pub stream_hub_h264_bps: u32,
+}
+
+/// Evaluates `VideoQosController::is_abundant_network_for_stream_hub()`,
+/// `VideoQosController::target_h264_bitrate_bps_for_mode()`, and `SharedStreamHub`'s
+/// `scale_auto_bps_for_codec` pipeline for an H.264-only host (`VideoFrameCodec::H264AnnexB`).
+#[allow(clippy::too_many_arguments)]
+pub fn probe_link_h264_stream_hub_budget(
+    is_relay: bool,
+    is_lan: bool,
+    is_overlay_peer: bool,
+    srtt_ms: f64,
+    tcp_video_active: bool,
+    data_saver: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    live_target_bps: Option<u32>,
+    client_accepts_hevc: bool,
+) -> LinkH264StreamHubProbeResult {
+    let mut qos = VideoQosController::new_for_link(is_relay);
+    let profile = if is_relay {
+        QosLinkProfile::OfficialRelay
+    } else if is_lan {
+        QosLinkProfile::LanDirect
+    } else {
+        QosLinkProfile::WanP2pDirect
+    };
+    qos.set_link_profile(profile);
+    qos.set_overlay_peer(is_overlay_peer);
+    qos.set_h264_mode(true);
+    qos.set_fps_cap(fps);
+    qos.update_source_resolution(width, height);
+    qos.set_data_saver(Some(data_saver));
+    qos.set_tcp_video_active(tcp_video_active);
+    if srtt_ms > 0.0 {
+        qos.peer_supports_ack = true;
+        qos.ack_count = 8;
+        qos.srtt_ms = srtt_ms;
+        qos.srtt_fast_ms = srtt_ms;
+    }
+    if let Some(tbps) = live_target_bps {
+        qos.has_live_rate_control = true;
+        qos.target_bps = f64::from(tbps);
+    }
+    let stream_hub_abundant = qos.is_abundant_network_for_stream_hub();
+    let qos_target_bps =
+        qos.target_h264_bitrate_bps_for_mode(is_relay, is_lan, client_accepts_hevc, false);
+    let coded_px = u64::from(width.max(640)) * u64::from(height.max(360));
+    let scaled = compute_codec_scaled_bitrate_bps(
+        qos_target_bps,
+        VideoFrameCodec::H264AnnexB,
+        coded_px,
+        fps,
+        data_saver,
+        stream_hub_abundant,
+        client_accepts_hevc,
+    );
+    let stream_hub_h264_bps = if !is_relay && !data_saver && !stream_hub_abundant {
+        let eff_bps_for_floor = if client_accepts_hevc {
+            (f64::from(qos_target_bps) / VideoFrameCodec::HevcAnnexB.efficiency_factor_vs_h264())
+                .round()
+                .clamp(180_000.0, 100_000_000.0) as u32
+        } else {
+            qos_target_bps
+        };
+        let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
+            coded_px,
+            fps,
+            VideoFrameCodec::H264AnnexB,
+        );
+        scaled.max(eff_bps_for_floor.min(clarity_floor))
+    } else {
+        scaled
+    };
+    LinkH264StreamHubProbeResult {
+        stream_hub_abundant,
+        qos_target_bps,
+        stream_hub_h264_bps,
+    }
+}
+
 struct SharedStreamHub {
     backend_key: usize,
     backend_weak: std::sync::Weak<dyn RemoteHostBackend>,
     targets: Mutex<HashMap<String, TargetSharedStreamState>>,
     active_sessions: Mutex<HashSet<String>>,
+    cursor_capture: SessionCursorCaptureAggregator,
     frame_notify: tokio::sync::Notify,
     worker_notify: tokio::sync::Notify,
 }
@@ -5369,11 +5609,12 @@ pub(crate) fn compute_sw_enc_caps_for_mode(
 
 /// Link-aware `(sw_fps_cap, sw_bps_cap)` wrapper used by `SharedStreamHub::spawn_shared_encode_worker`.
 /// Keeps cold-start SW encoding (`ewma_sw_encode_ms <= 0.0` or `< 10` measured frames) conservatively
-/// capped at `<= 30 FPS / <= 10 Mbps`, unlocking `60 FPS / 20 Mbps` only after `>= 10` measured SW
-/// frames prove `ewma_sw_encode_ms <= 12.0 ms`.
+/// capped at `<= 30 FPS` across ALL link speeds (including mid-session HW MFT `MEError` fallback on
+/// `< 8 Mbps` overlay/WAN links, `fb_df9c2f06`), unlocking `> 30 FPS` only after `>= 10` measured SW
+/// frames prove the host CPU can sustain it.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_sw_enc_caps_for_link_with_samples(
+pub fn compute_sw_enc_caps_for_link_with_samples(
     has_explicit_override: bool,
     is_auto_bps: bool,
     sw_max_h: u32,
@@ -5410,14 +5651,18 @@ pub(crate) fn compute_sw_enc_caps_for_link_with_samples(
         };
         return (sw_fps_cap, sw_bps_cap);
     }
-    compute_sw_enc_caps_for_mode(
+    let (mut sw_fps_cap, sw_bps_cap) = compute_sw_enc_caps_for_mode(
         has_explicit_override,
         is_auto_bps,
         sw_max_h,
         ewma_sw_encode_ms,
         preserve_native_2k,
         data_saver,
-    )
+    );
+    if ewma_sw_encode_ms <= 0.0 || measured_sw_frames < 10 {
+        sw_fps_cap = sw_fps_cap.min(30);
+    }
+    (sw_fps_cap, sw_bps_cap)
 }
 
 #[inline]
@@ -5745,11 +5990,20 @@ impl SharedStreamHub {
             backend_weak: Arc::downgrade(backend),
             targets: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashSet::new()),
+            cursor_capture: SessionCursorCaptureAggregator::default(),
             frame_notify: tokio::sync::Notify::new(),
             worker_notify: tokio::sync::Notify::new(),
         });
         map.insert(key, Arc::clone(&hub));
         hub
+    }
+
+    fn set_session_cursor_capture(&self, session_id: &str, capture_cursor: bool) -> bool {
+        self.cursor_capture.set_session(session_id, capture_cursor)
+    }
+
+    fn remove_session_cursor_capture(&self, session_id: &str) -> (bool, bool) {
+        self.cursor_capture.remove_session(session_id)
     }
 
     fn add_active_session(&self, session_id: &str) {
@@ -6157,28 +6411,26 @@ impl SharedStreamHub {
         decode_overload: bool,
         is_abundant_network: bool,
     ) {
-        if let Ok(mut guard) = self.targets.lock()
-            && let Some(st) = guard.get_mut(target_id)
-        {
-            let slot_prefix = format!("{session_id}#slot");
-            if is_relay {
-                st.subscriber_is_relay.insert(session_id.to_owned());
-            } else {
-                st.subscriber_is_relay
-                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
-            }
-            if decode_overload {
-                st.subscriber_decode_overload.insert(session_id.to_owned());
-            } else {
-                st.subscriber_decode_overload
-                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
-            }
-            if is_abundant_network {
-                st.subscriber_abundant_network.insert(session_id.to_owned());
-            } else {
-                st.subscriber_abundant_network
-                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
-            }
+        let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.entry(target_id.to_owned()).or_default();
+        let slot_prefix = format!("{session_id}#slot");
+        if is_relay {
+            st.subscriber_is_relay.insert(session_id.to_owned());
+        } else {
+            st.subscriber_is_relay
+                .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
+        }
+        if decode_overload {
+            st.subscriber_decode_overload.insert(session_id.to_owned());
+        } else {
+            st.subscriber_decode_overload
+                .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
+        }
+        if is_abundant_network {
+            st.subscriber_abundant_network.insert(session_id.to_owned());
+        } else {
+            st.subscriber_abundant_network
+                .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
         }
     }
 
@@ -6957,10 +7209,26 @@ impl SharedStreamHub {
                                 );
                                 if !any_relay_sub && !any_data_saver && !all_abundant_network {
                                     // Preserve low-RTT direct P2P / Overlay clarity floor already
-                                    // permitted by `VideoQosController` (never exceeding BBR `bps`).
-                                    let clarity_floor =
-                                        compute_low_rtt_direct_clarity_floor_bps(coded_px, codec);
-                                    scaled.max(bps.min(clarity_floor))
+                                    // permitted by `VideoQosController` (never exceeding BBR `bps`,
+                                    // un-scaling HEVC back to H.264 on H.264-only hosts).
+                                    let eff_bps_for_floor = if prefer_hevc
+                                        && codec == VideoFrameCodec::H264AnnexB
+                                    {
+                                        (f64::from(bps)
+                                            / VideoFrameCodec::HevcAnnexB
+                                                .efficiency_factor_vs_h264())
+                                        .round()
+                                        .clamp(180_000.0, 100_000_000.0)
+                                            as u32
+                                    } else {
+                                        bps
+                                    };
+                                    let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
+                                        coded_px,
+                                        step_fps,
+                                        codec,
+                                    );
+                                    scaled.max(eff_bps_for_floor.min(clarity_floor))
                                 } else {
                                     scaled
                                 }
@@ -8906,49 +9174,6 @@ async fn serve_krp_ws_stream(
     let writer_video_sent_tx = video_sent_tx.clone();
     let writer_handle = tokio::spawn(async move {
         #[allow(clippy::too_many_arguments)]
-        fn trigger_autonomous_udp_demotion(
-            now: Instant,
-            first_udp_sent_at: &mut Option<Instant>,
-            rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
-            writer_any_udp_acked: &std::sync::atomic::AtomicBool,
-            writer_first_udp_seq: &std::sync::atomic::AtomicU32,
-            writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
-            udp_video_demotion: &mut HostUdpDemotion,
-            writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
-            writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
-            reason: &str,
-        ) {
-            let elapsed_ms = if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
-                rolling_udp_unacked
-                    .map(|(t0, _, _)| t0.elapsed().as_millis())
-                    .or_else(|| first_udp_sent_at.map(|t0| t0.elapsed().as_millis()))
-                    .unwrap_or(0)
-            } else {
-                first_udp_sent_at
-                    .map(|t0| t0.elapsed().as_millis())
-                    .or_else(|| rolling_udp_unacked.map(|(t0, _, _)| t0.elapsed().as_millis()))
-                    .unwrap_or(0)
-            };
-            *first_udp_sent_at = None;
-            *rolling_udp_unacked = None;
-            writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
-            writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
-            let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
-            let cooldown = host_udp_demote_cooldown(strikes, 20);
-            *udp_video_demotion = HostUdpDemotion::Until(now + cooldown);
-            writer_transport_switch_udp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
-            writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
-                "net.udp",
-                &format!(
-                    "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP for {}s (strikes={strikes}) and requesting IDR",
-                    cooldown.as_secs()
-                ),
-            );
-        }
-
-        #[allow(clippy::too_many_arguments)]
         async fn dispatch_video_to_media_pool(
             seq: u32,
             shared_payload: &Arc<Vec<u8>>,
@@ -9378,31 +9603,26 @@ async fn serve_krp_ws_stream(
                     duration,
                     record_breaker_and_sync,
                 }) => {
-                    if allow_reliable_udp_demote {
-                        // S20: Reset `rx_confirmed = false` when demoting so the host never blindly
-                        // blasts UDP frames before the controller finishes its cooldown and sends
-                        // a fresh `MtuBurstProbe` confirmation!
-                        if let Some(ref uh) = active_udp_handle {
-                            uh.reset_rx_confirmed_on_demote();
-                        }
-                        if let Some(sync_wire) = apply_host_writer_udp_demotion(
+                    if allow_reliable_udp_demote
+                        && let Some(sync_wire) = apply_host_writer_udp_demotion(
                             Instant::now(),
                             duration,
                             record_breaker_and_sync,
                             cur_net_epoch,
                             &writer_udp_circuit_breaker,
+                            active_udp_handle.as_deref(),
                             &mut udp_video_demotion,
                             &writer_transport_switch_udp_kf,
                             &writer_first_udp_seq,
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
-                        ) && active_tx_cipher.is_some()
-                        {
-                            enqueue_ctrl_into_sched(
-                                &mut frame_sched,
-                                ServerCtrlOutbound::Binary(sync_wire),
-                            );
-                        }
+                        )
+                        && active_tx_cipher.is_some()
+                    {
+                        enqueue_ctrl_into_sched(
+                            &mut frame_sched,
+                            ServerCtrlOutbound::Binary(sync_wire),
+                        );
                     }
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
@@ -9652,6 +9872,7 @@ async fn serve_krp_ws_stream(
                         }
                         trigger_autonomous_udp_demotion(
                             t_send,
+                            active_udp_handle.as_deref(),
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
                             &writer_any_udp_acked,
@@ -9683,6 +9904,7 @@ async fn serve_krp_ws_stream(
                         }
                         trigger_autonomous_udp_demotion(
                             t_send,
+                            active_udp_handle.as_deref(),
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
                             &writer_any_udp_acked,
@@ -9868,6 +10090,7 @@ async fn serve_krp_ws_stream(
                             }
                             trigger_autonomous_udp_demotion(
                                 now,
+                                active_udp_handle.as_deref(),
                                 &mut first_udp_sent_at,
                                 &mut rolling_udp_unacked,
                                 &writer_any_udp_acked,
@@ -9900,6 +10123,7 @@ async fn serve_krp_ws_stream(
                         }
                         trigger_autonomous_udp_demotion(
                             now,
+                            active_udp_handle.as_deref(),
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
                             &writer_any_udp_acked,
@@ -9940,6 +10164,7 @@ async fn serve_krp_ws_stream(
                             }
                             trigger_autonomous_udp_demotion(
                                 t_send,
+                                active_udp_handle.as_deref(),
                                 &mut first_udp_sent_at,
                                 &mut rolling_udp_unacked,
                                 &writer_any_udp_acked,
@@ -9971,6 +10196,7 @@ async fn serve_krp_ws_stream(
                             }
                             trigger_autonomous_udp_demotion(
                                 t_send,
+                                active_udp_handle.as_deref(),
                                 &mut first_udp_sent_at,
                                 &mut rolling_udp_unacked,
                                 &writer_any_udp_acked,
@@ -10269,6 +10495,34 @@ async fn serve_krp_ws_stream(
                 qos.set_fps_cap(target_stream_fps);
                 if link_profile == QosLinkProfile::WanP2pDirect && !saved_saver {
                     qos.arm_wan_p2p_or_overlay_slow_start(leg_udp_active);
+                }
+                // Push updated slow-start bitrate/FPS/QP ceiling into SharedStreamHub BEFORE
+                // emitting the post-migration Frame-0 IDR so WAN P2P legs obey slow-start pacing
+                // instead of blasting uncapped bitrate on Frame 0 (`fb_eb94befc`).
+                if let Some(ref sub_tid) = subscribed_target {
+                    let effective_policy = policy_override
+                        .clone()
+                        .unwrap_or_else(|| backend.entitlement_policy());
+                    sync_qos_to_stream_hub_and_backend(
+                        &session_id,
+                        sub_tid,
+                        &backend,
+                        &stream_hub,
+                        &qos,
+                        &effective_policy,
+                        policy_override.as_ref(),
+                        is_lan,
+                        mask_outbound,
+                        client_accepts_h264,
+                        client_accepts_hevc,
+                        client_accepts_yuv444,
+                        target_supports_yuv444,
+                        target_stream_fps,
+                        &mut frame_interval,
+                        &mut next_frame_at,
+                        &mut extra_stream_slots,
+                        true,
+                    );
                 }
                 qos.force_keyframe = true;
                 next_frame_at = tokio::time::Instant::now();
@@ -10996,13 +11250,29 @@ async fn serve_krp_ws_stream(
                                                         // S20: Align host cooldown with client's 30s
                                                         // demotion window (not 5s!) to eliminate 2.5s
                                                         // blind-send ping-pong oscillation.
-                                                        Some(Duration::from_secs(30))
+                                                        Some(Duration::from_secs(
+                                                            crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+                                                        ))
                                                     },
                                                     record_breaker_and_sync: false,
                                                 },
                                             );
                                         }
                                     }
+                                } else if ext_pkt.ext_id
+                                    == kuku_proto::wire::EXT_ID_KEEPALIVE_PING_V1
+                                    && authenticated
+                                    && frame_is_full_aead
+                                    && let Ok(ping) =
+                                        kuku_proto::wire::KeepalivePingFrame::decode_payload(
+                                            &ext_pkt.payload,
+                                        )
+                                {
+                                    let pong_wire = kuku_proto::wire::KeepalivePongFrame {
+                                        sent_mono_ms: ping.sent_mono_ms,
+                                    }
+                                    .encode_ext_packet();
+                                    let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(pong_wire));
                                 } else if ext_pkt.ext_id == kuku_proto::EXT_ID_PATH_COMMIT_V1
                                     && authenticated
                                     && frame_is_full_aead
@@ -15585,6 +15855,55 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
     }
 }
 
+/// Resets per-link QoS state for an in-band host leg switch and arms WAN P2P / overlay slow-start
+/// when migrating onto a `WanP2pDirect` leg without data-saver active. Returns `true` if slow-start
+/// was armed.
+fn apply_host_inband_leg_switch_qos(
+    qos: &mut VideoQosController,
+    link_profile: QosLinkProfile,
+    mask_outbound: bool,
+    is_overlay: bool,
+    target_stream_fps: u32,
+    leg_udp_active: bool,
+) -> bool {
+    let saved_saver = qos.is_data_saver();
+    qos.reset_for_link(mask_outbound);
+    qos.set_link_profile(link_profile);
+    qos.set_overlay_peer(is_overlay);
+    qos.set_data_saver(Some(saved_saver));
+    qos.set_fps_cap(target_stream_fps);
+    if link_profile == QosLinkProfile::WanP2pDirect && !saved_saver {
+        qos.arm_wan_p2p_or_overlay_slow_start(leg_udp_active);
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure helper mirroring the Host in-band leg switch QoS sync into `SharedStreamHub`, returning
+/// `(slow_start_armed, paced_fps, target_bitrate_bps)` for a `WanP2pDirect` leg switch.
+pub fn compute_host_inband_wan_leg_switch_sync_params(
+    target_stream_fps: u32,
+    leg_udp_active: bool,
+    data_saver: bool,
+    is_overlay: bool,
+    client_accepts_hevc: bool,
+) -> (bool, u32, u32) {
+    let mut qos = VideoQosController::new();
+    qos.set_data_saver(Some(data_saver));
+    let armed = apply_host_inband_leg_switch_qos(
+        &mut qos,
+        QosLinkProfile::WanP2pDirect,
+        false,
+        is_overlay,
+        target_stream_fps,
+        leg_udp_active,
+    );
+    let paced_fps = qos.effective_stream_fps(target_stream_fps, true);
+    let bps = qos.target_h264_bitrate_bps_for_mode(false, false, client_accepts_hevc, false);
+    (armed, paced_fps, bps)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_qos_to_stream_hub_and_backend(
     session_id: &str,
@@ -15655,7 +15974,7 @@ fn sync_qos_to_stream_hub_and_backend(
         target_id,
         eff_is_relay,
         qos.is_decode_overloaded(),
-        qos.is_abundant_network(),
+        qos.is_abundant_network_for_stream_hub(),
     );
     let (
         eff_hub_max_h,
@@ -17357,7 +17676,9 @@ async fn handle_rpc_text(
             target_id,
             capture_cursor,
         } => {
-            backend.set_cursor_capture(&target_id, capture_cursor);
+            let aggregated_cursor_capture =
+                stream_hub.set_session_cursor_capture(session_id, capture_cursor);
+            backend.set_cursor_capture(&target_id, aggregated_cursor_capture);
             backend.update_controller_session_state(
                 session_id,
                 authenticated_client_id.as_deref(),
@@ -17503,6 +17824,7 @@ async fn handle_rpc_text(
                     let saved_origin_lan = qos.origin_is_lan_direct;
                     let saved_relay_cap = qos.relay_session_cap_kbps();
                     let saved_data_saver = qos.is_data_saver();
+                    let saved_srtt_ms = qos.srtt_ms;
                     if is_same_session_target_switch {
                         qos.clear_in_flight_for_target_switch();
                     } else {
@@ -17517,6 +17839,11 @@ async fn handle_rpc_text(
                         }
                         qos.set_relay_session_cap_kbps(saved_relay_cap);
                         qos.set_data_saver(Some(saved_data_saver));
+                        if saved_srtt_ms > 0.0 {
+                            qos.seed_initial_rtt_ms(
+                                saved_srtt_ms.round().clamp(1.0, 5000.0) as u32,
+                            );
+                        }
                     }
                     cadence.set_data_saver(saved_data_saver);
                     cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
@@ -23112,19 +23439,30 @@ impl VideoQosController {
         profile: QosLinkProfile,
         user_cap: Option<u32>,
     ) -> bool {
-        profile == QosLinkProfile::WanP2pDirect
-            && !self.data_saver
-            && user_cap.is_none()
-            && self.peer_supports_ack
-            && self.srtt_ms > 0.0
-            && self.srtt_ms < 45.0
-            && !self.in_active_congestion
-            && !self.tcp_demoted
-            && !self.tcp_video_active
-            && self.congested_streak == 0
-            && self.mild_overuse_streak == 0
-            && self.last_queue_delay_ms < 12.0
-            && self.last_render_bloat_ms < 25.0
+        if !matches!(profile, QosLinkProfile::LanDirect | QosLinkProfile::WanP2pDirect)
+            || self.data_saver
+            || user_cap.is_some()
+            || self.in_active_congestion
+            || self.tcp_demoted
+            || self.congested_streak > 0
+            || self.mild_overuse_streak > 0
+            || self.congestion_scale < 0.95
+            || self.last_queue_delay_ms >= 12.0
+            || self.last_render_bloat_ms >= 25.0
+            || self.fec.is_active()
+        {
+            return false;
+        }
+        let is_lan_or_overlay = profile == QosLinkProfile::LanDirect || self.is_overlay_peer;
+        let cold_start_bootstrap = is_lan_or_overlay && self.ack_count == 0;
+        let tcp_ok = !self.tcp_video_active || cold_start_bootstrap || is_lan_or_overlay;
+        let ack_ok = self.peer_supports_ack || cold_start_bootstrap;
+        let rtt_ok = if cold_start_bootstrap {
+            self.srtt_ms < 45.0
+        } else {
+            self.srtt_ms > 0.0 && self.srtt_ms < 45.0
+        };
+        tcp_ok && ack_ok && rtt_ok
     }
 
     /// Returns `true` ONLY when the current link is verified abundant, low-RTT, and uncongested
@@ -23177,9 +23515,72 @@ impl VideoQosController {
         }
     }
 
+    #[cfg(test)]
     pub fn is_abundant_network(&self) -> bool {
         let user_cap = self.effective_user_bitrate_cap_bps_for_profile(self.link_profile);
         self.is_abundant_network_for_profile(self.link_profile, user_cap)
+    }
+
+    /// Returns `true` when `SharedStreamHub` and `target_h264_bitrate_bps_for_mode` should apply
+    /// the relaxed `2.6x` abundant perceptual ceiling instead of the narrowband WAN/Relay cap.
+    ///
+    /// Extends [`Self::is_abundant_network_for_profile`] to include:
+    /// - Unprobed Direct LAN cold-start (`srtt_ms == 0.0`, including initial TCP leg before UDP
+    ///   pinhole completes at `SubscribeStream`), preventing `4.88 Mbps` encoder init starvation;
+    /// - Clean Wi-Fi Direct LAN (`srtt_ms <= 15.0`) and clean TCP Direct LAN (`tcp_video_active`,
+    ///   `srtt_ms <= 15.0`, zero active loss/congestion, `congestion_scale >= 0.95`), while
+    ///   `unthrottled_fast_link` stays strictly `< 5ms` UDP-only so BBR `target_bps` still governs
+    ///   Wi-Fi / TCP rate (`fb_df9c2f06`);
+    /// - Unprobed `PrivateCloudRelay` cold-start parity.
+    ///
+    /// `OfficialRelay`, `data_saver == true`, user bitrate caps, active loss/congestion, and
+    /// non-abundant `WanP2pDirect` strictly return `false`.
+    fn is_abundant_network_for_stream_hub_for_profile(
+        &self,
+        profile: QosLinkProfile,
+        user_cap: Option<u32>,
+    ) -> bool {
+        if self.is_abundant_network_for_profile(profile, user_cap) {
+            return true;
+        }
+        if self.data_saver
+            || user_cap.is_some()
+            || self.in_active_congestion
+            || self.congested_streak > 0
+            || self.mild_overuse_streak > 0
+            || self.congestion_scale < 0.95
+            || self.last_queue_delay_ms >= 12.0
+            || self.last_render_bloat_ms >= 25.0
+            || self.fec.is_active()
+        {
+            return false;
+        }
+        match profile {
+            QosLinkProfile::LanDirect => {
+                let rtt_ok = self.srtt_ms >= 0.0 && self.srtt_ms <= 15.0;
+                let bw_ok = !self.has_saturated_btl_bw || self.btl_bw_bps >= 25_000_000.0;
+                let tcp_clean = !self.tcp_demoted
+                    || (!self.in_slow_start
+                        && self.srtt_ms > 0.0
+                        && self.srtt_ms <= 15.0
+                        && self.last_queue_delay_ms < 8.0);
+                rtt_ok && bw_ok && tcp_clean
+            }
+            QosLinkProfile::PrivateCloudRelay => {
+                !self.peer_supports_ack
+                    && !self.has_live_rate_control
+                    && !self.in_slow_start
+                    && !self.tcp_demoted
+                    && !self.tcp_video_active
+                    && self.srtt_ms == 0.0
+            }
+            QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay => false,
+        }
+    }
+
+    pub fn is_abundant_network_for_stream_hub(&self) -> bool {
+        let user_cap = self.effective_user_bitrate_cap_bps_for_profile(self.link_profile);
+        self.is_abundant_network_for_stream_hub_for_profile(self.link_profile, user_cap)
     }
 
     fn initial_auto_bps_for_profile_with_override(
@@ -26132,20 +26533,8 @@ impl VideoQosController {
         let allow_low_floor =
             is_auto || self.data_saver || (is_smooth && self.in_active_congestion);
         let min_floor = if allow_low_floor { 220_000 } else { 3_000_000 };
-        let abundant_net = self.is_abundant_network_for_profile(eff_profile, user_cap);
-        let unprobed_fast_bootstrap = !self.data_saver
-            && user_cap.is_none()
-            && !self.peer_supports_ack
-            && !self.has_live_rate_control
-            && !self.in_slow_start
-            && !self.tcp_demoted
-            && !self.tcp_video_active
-            && self.srtt_ms == 0.0
-            && matches!(
-                eff_profile,
-                QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
-            );
-        let eff_abundant = abundant_net || unprobed_fast_bootstrap;
+        let eff_abundant =
+            self.is_abundant_network_for_stream_hub_for_profile(eff_profile, user_cap);
         let low_rtt_direct_clarity =
             !eff_abundant && self.is_low_rtt_direct_clarity_eligible(eff_profile, user_cap);
         let has_known_source = self.source_width > 0 && self.source_height > 0;
@@ -26176,6 +26565,7 @@ impl VideoQosController {
                 if low_rtt_direct_clarity {
                     let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
                         coded_px,
+                        eff_fps,
                         VideoFrameCodec::HevcAnnexB,
                     );
                     scaled = scaled.max(raw_bps.min(clarity_floor));
@@ -26221,6 +26611,7 @@ impl VideoQosController {
             if low_rtt_direct_clarity {
                 eff_cap = eff_cap.max(compute_low_rtt_direct_clarity_floor_bps(
                     coded_px,
+                    eff_fps,
                     VideoFrameCodec::H264AnnexB,
                 ));
             }
@@ -40288,10 +40679,13 @@ mod tests {
         //    with `REASON_SUSTAINED_LOSS_DEMOTE` without tripping the breaker yet.
         let sync1_wire = apply_host_writer_udp_demotion(
             t0,
-            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(
+                crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+            )),
             true,
             epoch,
             &breaker,
+            None,
             &mut udp_video_demotion,
             &writer_transport_switch_udp_kf,
             &writer_first_udp_seq,
@@ -40329,6 +40723,7 @@ mod tests {
             false,
             epoch,
             &breaker,
+            None,
             &mut udp_video_demotion,
             &writer_transport_switch_udp_kf,
             &writer_first_udp_seq,
@@ -40350,6 +40745,7 @@ mod tests {
             true,
             epoch,
             &breaker,
+            None,
             &mut udp_video_demotion,
             &writer_transport_switch_udp_kf,
             &writer_first_udp_seq,
@@ -40761,6 +41157,7 @@ mod tests {
                     record_breaker_and_sync,
                     7,
                     &breaker,
+                    None,
                     &mut host_demotion,
                     &writer_kf,
                     &first_udp_sent_seq,
@@ -41138,5 +41535,177 @@ mod tests {
         qos.arm_wan_p2p_or_overlay_slow_start(true);
         assert!(qos.has_live_rate_control());
         assert!(qos.target_bps <= 7_500_000.0 && qos.target_bps >= 5_000_000.0);
+    }
+
+    #[tokio::test]
+    async fn fb_7b04c0e6_autonomous_and_writer_udp_demotion_align_30s_cooldown_and_clear_rx_confirmed() {
+        let mux = crate::udp_fast::HostUdpMux::bind_matching(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .expect("bind loopback HostUdpMux");
+        let (key, _, _) = crate::udp_fast::generate_udp_session_key();
+        let (handle, _urx) = mux.register_session(&key).expect("register_session");
+        let peer: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        handle.preconfirm_peer(peer);
+        assert!(handle.is_active(), "preconfirmed handle must be active before demotion");
+
+        let t0 = Instant::now();
+        let mut first_udp_sent_at = Some(t0);
+        let mut rolling_udp_unacked = Some((t0, 100u64, 5u32));
+        let writer_any_udp_acked = std::sync::atomic::AtomicBool::new(true);
+        let writer_first_udp_seq = std::sync::atomic::AtomicU32::new(42);
+        let writer_udp_demote_strikes = std::sync::atomic::AtomicU8::new(0);
+        let mut udp_video_demotion = HostUdpDemotion::Active;
+        let writer_autonomous_demote_kf = std::sync::atomic::AtomicBool::new(false);
+        let writer_transport_switch_udp_kf = std::sync::atomic::AtomicBool::new(true);
+
+        // 1. Strike-1 autonomous demotion must match Client's 30s (`UDP_DEMOTE_STRIKE1_COOLDOWN_SECS`)
+        //    cooldown AND clear `rx_confirmed` so `handle.is_active()` immediately becomes `false`!
+        let cooldown = trigger_autonomous_udp_demotion(
+            t0,
+            Some(&handle),
+            &mut first_udp_sent_at,
+            &mut rolling_udp_unacked,
+            &writer_any_udp_acked,
+            &writer_first_udp_seq,
+            &writer_udp_demote_strikes,
+            &mut udp_video_demotion,
+            &writer_autonomous_demote_kf,
+            &writer_transport_switch_udp_kf,
+            "host mid-session UDP video stalled",
+        );
+        assert_eq!(
+            cooldown,
+            Duration::from_secs(crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS)
+        );
+        assert!(
+            cooldown >= Duration::from_secs(30),
+            "Strike-1 autonomous cooldown must be >= 30s to match Client 30_000ms cooldown"
+        );
+        assert!(
+            !udp_video_demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(20), 1),
+            "Host must NOT unilaterally re-allow UDP at +20s while Client is still in 30s cooldown"
+        );
+        assert!(
+            !udp_video_demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(29), 1),
+            "Host must remain demoted at +29s"
+        );
+        assert!(
+            udp_video_demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(30), 1),
+            "Host cooldown unlocks at +30s in lockstep with Client"
+        );
+        assert!(
+            !handle.is_active(),
+            "trigger_autonomous_udp_demotion MUST reset rx_confirmed so Host never blasts UDP before fresh Client PROBE"
+        );
+        assert!(writer_autonomous_demote_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!writer_transport_switch_udp_kf.load(std::sync::atomic::Ordering::Relaxed));
+
+        // 2. Re-confirming peer (simulating fresh Client PROBE after cooldown) re-activates UDP,
+        //    and `apply_host_writer_udp_demotion` also clears `rx_confirmed` unconditionally.
+        handle.preconfirm_peer(peer);
+        assert!(handle.is_active());
+        let breaker = crate::p2p::subtransport::UdpEpochCircuitBreaker::new(1);
+        let _ = apply_host_writer_udp_demotion(
+            t0 + Duration::from_secs(35),
+            Some(Duration::from_secs(
+                crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+            )),
+            true,
+            1,
+            &breaker,
+            Some(&handle),
+            &mut udp_video_demotion,
+            &writer_transport_switch_udp_kf,
+            &writer_first_udp_seq,
+            &mut first_udp_sent_at,
+            &mut rolling_udp_unacked,
+        );
+        assert!(
+            !handle.is_active(),
+            "apply_host_writer_udp_demotion MUST unconditionally clear rx_confirmed"
+        );
+    }
+
+    #[test]
+    fn fb_df9c2f06_lan_direct_abundant_stream_hub_and_clarity_floor_guards() {
+        // 1. Unprobed Direct LAN cold-start (both UDP and initial TCP before UDP pinhole)
+        //    must be abundant for StreamHub and never clamp 1920x1020@60fps to 4,887,500 bps.
+        for tcp_active in [false, true] {
+            let mut lan = VideoQosController::new_for_link(false);
+            lan.set_link_profile(QosLinkProfile::LanDirect);
+            lan.set_h264_mode(true);
+            lan.set_fps_cap(60);
+            lan.update_source_resolution(1920, 1020);
+            lan.set_tcp_video_active(tcp_active);
+            assert!(
+                lan.is_abundant_network_for_stream_hub(),
+                "unprobed LanDirect (tcp_active={tcp_active}) must be abundant for StreamHub"
+            );
+            let h264_bps = lan.target_h264_bitrate_bps_for_mode(false, true, false, false);
+            assert!(
+                h264_bps >= 12_000_000,
+                "unprobed LanDirect (tcp_active={tcp_active}) must stay >= 12 Mbps, got {h264_bps}"
+            );
+        }
+
+        // 2. Clean Wi-Fi LanDirect (8ms, 15ms) and clean TCP LanDirect (6ms) are abundant for
+        //    StreamHub, while high-RTT (>15ms), FEC-active loss, congestion_scale < 0.95,
+        //    data_saver, OfficialRelay, and non-abundant WanP2pDirect are strictly non-abundant.
+        let mut wifi = VideoQosController::new_for_link(false);
+        wifi.set_link_profile(QosLinkProfile::LanDirect);
+        wifi.set_h264_mode(true);
+        wifi.set_fps_cap(60);
+        wifi.update_source_resolution(1920, 1020);
+        wifi.srtt_ms = 8.0;
+        assert!(wifi.is_abundant_network_for_stream_hub());
+        wifi.srtt_ms = 15.0;
+        assert!(wifi.is_abundant_network_for_stream_hub());
+        wifi.set_tcp_video_active(true);
+        wifi.srtt_ms = 6.0;
+        assert!(wifi.is_abundant_network_for_stream_hub());
+
+        // Active packet loss (FEC active) or congestion disables StreamHub abundant mode.
+        wifi.fec.on_packet_loss(false);
+        assert!(
+            !wifi.is_abundant_network_for_stream_hub(),
+            "active FEC packet loss must disable LanDirect StreamHub abundant mode"
+        );
+        wifi.fec.reset();
+        wifi.congestion_scale = 0.80;
+        assert!(!wifi.is_abundant_network_for_stream_hub());
+        wifi.congestion_scale = 1.0;
+        wifi.srtt_ms = 20.0;
+        assert!(
+            !wifi.is_abundant_network_for_stream_hub(),
+            "20ms routed pseudo-LAN must stay non-abundant"
+        );
+        wifi.srtt_ms = 6.0;
+        wifi.set_data_saver(Some(true));
+        assert!(!wifi.is_abundant_network_for_stream_hub());
+
+        let mut relay = VideoQosController::new_for_link(true);
+        relay.set_link_profile(QosLinkProfile::OfficialRelay);
+        assert!(!relay.is_abundant_network_for_stream_hub());
+
+        // 3. FPS-aware clarity floor gives >= 5.0 Mbps @ 30fps and >= 6.5 Mbps @ 60fps for
+        //    1920x1020 H.264 while returning 0 below 1080p-class.
+        let floor_30 =
+            compute_low_rtt_direct_clarity_floor_bps(1920 * 1020, 30, VideoFrameCodec::H264AnnexB);
+        let floor_60 =
+            compute_low_rtt_direct_clarity_floor_bps(1920 * 1020, 60, VideoFrameCodec::H264AnnexB);
+        assert!(
+            (5_000_000..=5_600_000).contains(&floor_30),
+            "1920x1020@30fps H.264 clarity floor expected in 5.0..=5.6 Mbps, got {floor_30}"
+        );
+        assert!(
+            (6_500_000..=8_000_000).contains(&floor_60),
+            "1920x1020@60fps H.264 clarity floor expected in 6.5..=8.0 Mbps, got {floor_60}"
+        );
+        assert_eq!(
+            compute_low_rtt_direct_clarity_floor_bps(1280 * 720, 60, VideoFrameCodec::H264AnnexB),
+            0
+        );
     }
 }

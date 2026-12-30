@@ -3371,21 +3371,22 @@ fn run_gui_app() {
                             let has_tray = app_handle
                                 .tray_by_id(desktop_tray::MAIN_TRAY_ID)
                                 .is_some();
-                            let should_hide_to_tray = has_tray
-                                && app_handle
-                                    .try_state::<RemoteAppState>()
-                                    .map(|st| {
-                                        #[cfg(feature = "role-agent")]
-                                        {
-                                            st.agent_backend.close_to_tray()
-                                        }
-                                        #[cfg(not(feature = "role-agent"))]
-                                        {
-                                            let _ = st;
-                                            true
-                                        }
-                                    })
-                                    .unwrap_or(true);
+                            let wants_close_to_tray = app_handle
+                                .try_state::<RemoteAppState>()
+                                .map(|st| {
+                                    #[cfg(feature = "role-agent")]
+                                    {
+                                        st.agent_backend.close_to_tray()
+                                    }
+                                    #[cfg(not(feature = "role-agent"))]
+                                    {
+                                        let _ = st;
+                                        true
+                                    }
+                                })
+                                .unwrap_or(true);
+                            let should_hide_to_tray = has_tray && wants_close_to_tray;
+                            let should_minimize_without_tray = !has_tray && wants_close_to_tray;
                             if has_active_stage_windows || should_hide_to_tray {
                                 api.prevent_close();
                                 if let Some(st) = app_handle.try_state::<RemoteAppState>() {
@@ -3404,6 +3405,17 @@ fn run_gui_app() {
                                 if has_active_stage_windows {
                                     focus_most_recent_stage_window(app_handle);
                                 }
+                            } else if should_minimize_without_tray {
+                                // Linux desktops without AppIndicator / StatusNotifierWatcher
+                                // (`has_tray == false`): prevent closing and minimize to taskbar
+                                // so background hosting stays online (`fb_d7980769`).
+                                api.prevent_close();
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "desktop.tray",
+                                    "tray unavailable; minimizing main window to taskbar to keep host online",
+                                );
+                                let _ = window.minimize();
                             } else {
                                 desktop_tray::mark_quitting();
                                 if let Some(st) = app_handle.try_state::<RemoteAppState>() {
@@ -3826,6 +3838,19 @@ fn run_gui_app() {
                     commands::try_auto_restore_agent_hosting(&st);
                 }
             }
+            // Spawn the 6s OTA boot health confirmation BEFORE blocking synchronous WebView2
+            // window creation (`try_build_main_window_once`). On slower 8 GiB Windows laptops
+            // after OTA, elevated WebView2 cold-start can take 15-25s; spawning here lets a
+            // healthy core process confirm boot at +6s while still catching real startup
+            // crashes/panics within the first 6s before `confirm_app_boot_healthy` runs
+            // (`crash_ec407d25`).
+            #[cfg(not(mobile))]
+            {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
+                });
+            }
             #[cfg(not(mobile))]
             if !cli_loginwindow_agent
                 && !kuku_remote::portable::is_portable_mode()
@@ -4021,13 +4046,6 @@ fn run_gui_app() {
                     }
                 }
             });
-            #[cfg(not(mobile))]
-            {
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
-                });
-            }
             Ok(())
         });
 
@@ -4136,6 +4154,7 @@ fn run_gui_app() {
             commands::set_local_network_profile_override,
             cloud_commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
+            commands::saved_host_presence,
             commands::remove_saved_bookmark,
             commands::update_saved_host_endpoints,
             commands::reset_host_trust,

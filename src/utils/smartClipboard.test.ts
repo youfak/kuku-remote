@@ -19,10 +19,16 @@ const assert: NodeAssertStrict = (
 
 import type { LocalClipboardBundle, RemoteClipboardBundle } from "../types/remote.ts";
 import {
+  DEFAULT_CLIPBOARD_FOCUS_COOLDOWN_MS,
   decodedBase64ByteLength,
   evaluateSmartClipboardEntrySync,
   formatClipboardRelativeAge,
+  isLinuxDesktopClient,
+  LINUX_BLUR_CLIPBOARD_COOLDOWN_MS,
+  LINUX_WAYLAND_CLIPBOARD_FOCUS_COOLDOWN_MS,
   MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+  shouldReadLocalClipboardOnStageBlur,
+  shouldRunFocusSmartClipboardReconcile,
   shouldShowAutoClipSyncedToast,
   shouldSkipDuplicateRemoteClipboardText,
   normalizeSmartClipboardWindowMinutes,
@@ -537,6 +543,243 @@ await describe("Smart Clipboard Timestamp & Entry Reconciliation", async () => {
     );
     assert.equal(
       shouldShowAutoClipSyncedToast({ sig: "text:hash-a", atMs: 1_000 }, "text:hash-b", 1_100),
+      true
+    );
+  });
+
+  await it("Issue #133: isLinuxDesktopClient distinguishes Linux desktop from Android/mobile/macOS/Windows", () => {
+    assert.equal(
+      isLinuxDesktopClient("linux", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15"),
+      true
+    );
+    assert.equal(
+      isLinuxDesktopClient("Linux x86_64", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:126.0)"),
+      true
+    );
+    assert.equal(
+      isLinuxDesktopClient("web", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"),
+      true
+    );
+    assert.equal(
+      isLinuxDesktopClient("", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36"),
+      true
+    );
+    // Android WebView reports platform "Linux armv8l" / "Linux aarch64" -> MUST return false.
+    assert.equal(
+      isLinuxDesktopClient(
+        "Linux armv8l",
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36"
+      ),
+      false
+    );
+    assert.equal(
+      isLinuxDesktopClient("android", "Mozilla/5.0 (Linux; Android 13; SM-G991B)"),
+      false
+    );
+    assert.equal(
+      isLinuxDesktopClient("linux", "Mozilla/5.0 (Linux; Android 14; Pixel 8)"),
+      false
+    );
+    assert.equal(
+      isLinuxDesktopClient("macos", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"),
+      false
+    );
+    assert.equal(
+      isLinuxDesktopClient("windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+      false
+    );
+    assert.equal(
+      isLinuxDesktopClient("ios", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)"),
+      false
+    );
+    assert.equal(
+      isLinuxDesktopClient("ohos", "Mozilla/5.0 (OpenHarmony; Linux x86_64)"),
+      false
+    );
+  });
+
+  await it("Issue #133: shouldReadLocalClipboardOnStageBlur breaks Linux->Win/macOS blur loop and rate-limits Linux->Linux", () => {
+    const baseNow = 1_800_000_000_000;
+    // Linux desktop controlling Windows/macOS host -> ALWAYS false on blur (breaks wl-paste focus/blur loop 100%).
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: true,
+        isMobile: false,
+        remoteIsLinuxDesktop: false,
+        nowMs: baseNow,
+        lastClipIoDoneAtMs: 0,
+        clipIoInFlight: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: true,
+        isMobile: false,
+        remoteIsLinuxDesktop: false,
+        nowMs: baseNow + 60_000,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      false
+    );
+
+    // Linux desktop controlling Linux desktop -> allowed when no prior I/O or cooldown (1500ms) expired.
+    assert.equal(LINUX_BLUR_CLIPBOARD_COOLDOWN_MS, 1500);
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: true,
+        isMobile: false,
+        remoteIsLinuxDesktop: true,
+        nowMs: baseNow,
+        lastClipIoDoneAtMs: 0,
+        clipIoInFlight: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: true,
+        isMobile: false,
+        remoteIsLinuxDesktop: true,
+        nowMs: baseNow + LINUX_BLUR_CLIPBOARD_COOLDOWN_MS - 1,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: true,
+        isMobile: false,
+        remoteIsLinuxDesktop: true,
+        nowMs: baseNow + LINUX_BLUR_CLIPBOARD_COOLDOWN_MS,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      true
+    );
+
+    // Any platform blocks blur clipboard read while clipboard I/O is in flight or on mobile.
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: false,
+        isMobile: false,
+        remoteIsLinuxDesktop: false,
+        nowMs: baseNow,
+        lastClipIoDoneAtMs: 0,
+        clipIoInFlight: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: false,
+        isMobile: true,
+        remoteIsLinuxDesktop: false,
+        nowMs: baseNow,
+        lastClipIoDoneAtMs: 0,
+        clipIoInFlight: false,
+      }),
+      false
+    );
+
+    // macOS/Windows desktop preserves existing blur snapshot behavior when idle.
+    assert.equal(
+      shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: false,
+        isMobile: false,
+        remoteIsLinuxDesktop: false,
+        nowMs: baseNow + 10,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      true
+    );
+  });
+
+  await it("Issue #133: shouldRunFocusSmartClipboardReconcile blocks Wayland focus bounces during/after clipboard I/O", () => {
+    const baseNow = 1_800_000_000_000;
+    assert.equal(LINUX_WAYLAND_CLIPBOARD_FOCUS_COOLDOWN_MS, 1200);
+    assert.equal(DEFAULT_CLIPBOARD_FOCUS_COOLDOWN_MS, 250);
+
+    // Always blocked while clipboard I/O is in flight.
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: true,
+        nowMs: baseNow + 10_000,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: false,
+        nowMs: baseNow + 10_000,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: true,
+      }),
+      false
+    );
+
+    // First focus before any clipboard I/O ran -> allowed.
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: true,
+        nowMs: baseNow,
+        lastClipIoDoneAtMs: 0,
+        clipIoInFlight: false,
+      }),
+      true
+    );
+
+    // Linux desktop: suppressed inside 1200ms cooldown, allowed at >= 1200ms.
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: true,
+        nowMs: baseNow + LINUX_WAYLAND_CLIPBOARD_FOCUS_COOLDOWN_MS - 1,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: true,
+        nowMs: baseNow + LINUX_WAYLAND_CLIPBOARD_FOCUS_COOLDOWN_MS,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      true
+    );
+
+    // Non-Linux desktop: uses short 250ms cooldown when prior I/O exists, allowed when none.
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: false,
+        nowMs: baseNow,
+        lastClipIoDoneAtMs: 0,
+        clipIoInFlight: false,
+      }),
+      true
+    );
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: false,
+        nowMs: baseNow + DEFAULT_CLIPBOARD_FOCUS_COOLDOWN_MS - 1,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldRunFocusSmartClipboardReconcile({
+        isLinuxDesktop: false,
+        nowMs: baseNow + DEFAULT_CLIPBOARD_FOCUS_COOLDOWN_MS,
+        lastClipIoDoneAtMs: baseNow,
+        clipIoInFlight: false,
+      }),
       true
     );
   });

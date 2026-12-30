@@ -3471,15 +3471,21 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        dispatch_after(
-                            dispatch_time(DISPATCH_TIME_NOW, 120 * (int64_t)NSEC_PER_MSEC),
-                            dispatch_get_main_queue(),
-                            ^{
-                                kuku_ios_sync_safe_area_css_vars_on_main(
-                                    kuku_ios_find_active_wkwebview_on_main()
-                                );
-                            }
-                        );
+                        static const int64_t kOrientResyncDelaysMs[3] = { 120, 350, 650 };
+                        for (size_t i = 0; i < 3; i++) {
+                            dispatch_after(
+                                dispatch_time(
+                                    DISPATCH_TIME_NOW,
+                                    kOrientResyncDelaysMs[i] * (int64_t)NSEC_PER_MSEC
+                                ),
+                                dispatch_get_main_queue(),
+                                ^{
+                                    kuku_ios_sync_safe_area_css_vars_on_main(
+                                        kuku_ios_find_active_wkwebview_on_main()
+                                    );
+                                }
+                            );
+                        }
                     }];
     });
 }
@@ -3915,11 +3921,40 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     if (!win && !webView) {
         return;
     }
-    UIEdgeInsets insets = win ? win.safeAreaInsets : webView.safeAreaInsets;
-    double top = insets.top > 0.0 ? (double)insets.top : 0.0;
-    double right = insets.right > 0.0 ? (double)insets.right : 0.0;
-    double bottom = insets.bottom > 0.0 ? (double)insets.bottom : 0.0;
-    double left = insets.left > 0.0 ? (double)insets.left : 0.0;
+    UIEdgeInsets winInsets = win ? win.safeAreaInsets : UIEdgeInsetsZero;
+    UIEdgeInsets wvInsets = webView ? webView.safeAreaInsets : UIEdgeInsetsZero;
+    CGFloat topF = MAX(winInsets.top, wvInsets.top);
+    CGFloat rightF = MAX(winInsets.right, wvInsets.right);
+    CGFloat bottomF = MAX(winInsets.bottom, wvInsets.bottom);
+    CGFloat leftF = MAX(winInsets.left, wvInsets.left);
+
+    static CGFloat g_kuku_max_portrait_top_inset = 0.0;
+    UIWindowScene *ws = win ? win.windowScene : nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIInterfaceOrientation sceneOrient = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
+#pragma clang diagnostic pop
+    if (UIInterfaceOrientationIsPortrait(sceneOrient) ||
+        (sceneOrient == UIInterfaceOrientationUnknown && win && win.bounds.size.height >= win.bounds.size.width)) {
+        if (topF > g_kuku_max_portrait_top_inset) {
+            g_kuku_max_portrait_top_inset = topF;
+        }
+    }
+    if ((UIInterfaceOrientationIsLandscape(sceneOrient) ||
+         (sceneOrient == UIInterfaceOrientationUnknown && win && win.bounds.size.width > win.bounds.size.height)) &&
+        MAX(leftF, rightF) < 1.0 &&
+        [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+        g_kuku_max_portrait_top_inset >= 44.0) {
+        // Dynamic Island / FaceID iPhone landscape safety floor (#127): never let stale
+        // UIWindow/WKWebView insets collapse `--kuku-safe-left`/`--kuku-safe-right` to 0px.
+        leftF = g_kuku_max_portrait_top_inset;
+        rightF = g_kuku_max_portrait_top_inset;
+    }
+
+    double top = topF > 0.0 ? (double)topF : 0.0;
+    double right = rightF > 0.0 ? (double)rightF : 0.0;
+    double bottom = bottomF > 0.0 ? (double)bottomF : 0.0;
+    double left = leftF > 0.0 ? (double)leftF : 0.0;
     BOOL isLegacyBackdrop = ([NSProcessInfo processInfo].operatingSystemVersion.majorVersion < 17);
     NSString *js = [NSString stringWithFormat:
         @"(function(){var r=document&&document.documentElement;if(!r||!r.style)return;"
@@ -3938,6 +3973,8 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     kuku_ios_eval_js_on_main(js);
 }
 
+extern void kuku_ios_record_webview_diag(const char *tag, const char *msg);
+
 static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) {
     if (!terminatedWebView || ![terminatedWebView isKindOfClass:[UIView class]]) {
         return;
@@ -3945,15 +3982,43 @@ static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) 
     uint64_t nowMs = kuku_rp_monotonic_ms();
     static uint64_t sLastTermMs = 0ULL;
     static NSUInteger sTermBurst = 0u;
+    static NSUInteger sTotalTerminations = 0u;
     if (sLastTermMs != 0ULL && nowMs >= sLastTermMs && (nowMs - sLastTermMs) < 15000ULL) {
         sTermBurst += 1u;
     } else {
         sTermBurst = 1u;
     }
+    sTotalTerminations += 1u;
     sLastTermMs = nowMs;
     int64_t delayMs = (sTermBurst <= 1u) ? 150 : ((sTermBurst <= 4u) ? 600 : 2000);
-    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (burst=%lu); scheduling recovery reload in %lldms",
-          (unsigned long)sTermBurst, (long long)delayMs);
+    NSString *urlSummary = @"(unknown)";
+    SEL urlSel = NSSelectorFromString(@"URL");
+    if ([terminatedWebView respondsToSelector:urlSel]) {
+        IMP urlImp = [terminatedWebView methodForSelector:urlSel];
+        if (urlImp) {
+            typedef NSURL *(*kuku_wk_url_imp_t)(id, SEL);
+            NSURL *wvUrl = ((kuku_wk_url_imp_t)(void *)urlImp)(terminatedWebView, urlSel);
+            if (wvUrl && [wvUrl isKindOfClass:[NSURL class]]) {
+                NSString *scheme = wvUrl.scheme ?: @"";
+                NSString *host = wvUrl.host ?: @"";
+                NSString *path = wvUrl.path ?: @"";
+                if (scheme.length > 0 || host.length > 0 || path.length > 0) {
+                    urlSummary = [NSString stringWithFormat:@"%@://%@%@", scheme, host, path];
+                }
+            }
+        }
+    }
+    NSString *osVer = [NSProcessInfo processInfo].operatingSystemVersionString ?: @"unknown";
+    NSString *diagMsg = [NSString stringWithFormat:
+        @"webViewWebContentProcessDidTerminate total=%lu burst=%lu delay_ms=%lld url=%@ os=%@",
+        (unsigned long)sTotalTerminations,
+        (unsigned long)sTermBurst,
+        (long long)delayMs,
+        urlSummary,
+        osVer];
+    kuku_ios_record_webview_diag("ios.webview", diagMsg.UTF8String);
+    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (total=%lu burst=%lu url=%@); scheduling recovery reload in %lldms",
+          (unsigned long)sTotalTerminations, (unsigned long)sTermBurst, urlSummary, (long long)delayMs);
     __weak UIView *weakWebView = (UIView *)terminatedWebView;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, delayMs * (int64_t)NSEC_PER_MSEC),
@@ -4069,6 +4134,10 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
     UIView *webView = kuku_ios_find_active_wkwebview_on_main();
     if (!webView) {
         return NO;
+    }
+    UIWindow *win = (webView.window != nil) ? webView.window : kuku_ios_find_primary_window_on_main();
+    if (win && win.rootViewController) {
+        kuku_ios_install_vc_swizzle_on_main(win.rootViewController);
     }
     kuku_ios_install_webview_recovery_delegate_on_main(webView);
     UIScrollView *scrollView = nil;

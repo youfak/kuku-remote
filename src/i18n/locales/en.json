@@ -683,6 +683,7 @@
     "targetsCount": "{count} targets",
     "pinNeededBadge": "PIN",
     "nodeOffline": "Offline",
+    "presenceUnknown": "Status unknown",
     "pathLanDirect": "LAN Direct",
     "pathDirectP2p": "P2P Direct",
     "pathSelfHosted": "Self-Hosted Relay",

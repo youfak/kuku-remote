@@ -9387,6 +9387,97 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
 // 6. Non-Blocking Clipboard & Session Lock State
 // ============================================================================
 
+/// Process-wide lock serializing Linux `wl-paste` / `wl-copy` / `xclip` subprocess invocations
+/// so `kuku-remote-lite` and headless agents never spawn concurrent overlapping `wl-paste` bursts
+/// on Wayland compositors (GitHub #133).
+#[cfg(target_os = "linux")]
+static LINUX_WL_CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+static LINUX_WL_PASTE_CACHE: OnceLock<Mutex<super::WaylandClipboardReadCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn linux_wl_paste_cache() -> &'static Mutex<super::WaylandClipboardReadCache> {
+    LINUX_WL_PASTE_CACHE
+        .get_or_init(|| Mutex::new(super::WaylandClipboardReadCache::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn invalidate_linux_wl_paste_cache() {
+    let mut g = linux_wl_paste_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.invalidate();
+}
+
+/// Returns `true` when the active Linux session is Wayland (`WAYLAND_DISPLAY`,
+/// `KUKU_ORIG_WAYLAND_DISPLAY`, Hyprland/Sway socket, or `XDG_SESSION_TYPE=wayland`).
+#[cfg(target_os = "linux")]
+pub fn is_linux_wayland_clipboard_env() -> bool {
+    has_wayland_env()
+        || non_empty_env("XDG_SESSION_TYPE")
+            .is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+}
+
+/// Records an in-process Linux clipboard text write (e.g. via Tauri GTK3 `Clipboard::set_text`),
+/// immediately invalidating any cached Wayland `wl-paste` snapshot and bumping the monotonic
+/// Linux clipboard sequence number.
+#[cfg(target_os = "linux")]
+pub fn record_linux_clipboard_text_written(text: &str) -> (u64, u64) {
+    invalidate_linux_wl_paste_cache();
+    let fp = if text.is_empty() {
+        "empty".to_owned()
+    } else {
+        format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()))
+    };
+    bump_or_read_linux_clip_seq(&fp, true)
+}
+
+#[cfg(target_os = "linux")]
+fn get_clipboard_unlocked() -> Result<String, String> {
+    if !has_gui_session() {
+        return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+    }
+    let has_wl_paste = command_exists("wl-paste");
+    let has_xclip = command_exists("xclip");
+    let has_xsel = command_exists("xsel");
+    let wayland_env = has_wayland_env();
+    let use_wl_paste = if wayland_env {
+        has_wl_paste
+    } else {
+        !(has_xclip || has_xsel)
+    };
+    let candidates: &[(&str, &[&str])] = if use_wl_paste {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
+            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    };
+    const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
+    for &(bin, args) in candidates {
+        let exists = match bin {
+            "wl-paste" => has_wl_paste,
+            "xclip" => has_xclip,
+            "xsel" => has_xsel,
+            _ => command_exists(bin),
+        };
+        if !exists {
+            continue;
+        }
+        if let Some(out) =
+            run_command_stdout_bounded(bin, args, Duration::from_millis(350), MAX_CLIP_BYTES)
+        {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip / xsel (X11) to read Linux clipboard".into())
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn get_clipboard() -> Result<String, String> {
     #[cfg(test)]
@@ -9395,47 +9486,25 @@ pub fn get_clipboard() -> Result<String, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        if !has_gui_session() {
-            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
-        }
-        let has_wl_paste = command_exists("wl-paste");
-        let has_xclip = command_exists("xclip");
-        let has_xsel = command_exists("xsel");
-        let wayland_env = has_wayland_env();
-        let use_wl_paste = if wayland_env {
-            has_wl_paste
-        } else {
-            !(has_xclip || has_xsel)
-        };
-        let candidates: &[(&str, &[&str])] = if use_wl_paste {
-            &[
-                ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
-                ("wl-paste", &["--no-newline", "--type", "text/plain"]),
-            ]
-        } else {
-            &[
-                ("xclip", &["-selection", "clipboard", "-o"]),
-                ("xsel", &["--clipboard", "--output"]),
-            ]
-        };
-        const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
-        for &(bin, args) in candidates {
-            let exists = match bin {
-                "wl-paste" => has_wl_paste,
-                "xclip" => has_xclip,
-                "xsel" => has_xsel,
-                _ => command_exists(bin),
-            };
-            if !exists {
-                continue;
-            }
-            if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(350), MAX_CLIP_BYTES)
-            {
-                return Ok(String::from_utf8_lossy(&out).into_owned());
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if has_wayland_env() {
+            let now_ms = monotonic_ms();
+            let cached = linux_wl_paste_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_if_fresh(false, now_ms);
+            if let Some(bundle) = cached {
+                if bundle.kind == "text" {
+                    return Ok(bundle.text);
+                }
+                if bundle.kind == "empty" {
+                    return Ok(String::new());
+                }
             }
         }
-        Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip / xsel (X11) to read Linux clipboard".into())
+        get_clipboard_unlocked()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -9454,6 +9523,9 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let candidates: &[(&str, &[&str])] = if has_wayland_env() {
             &[
                 ("wl-copy", &[]),
@@ -9477,12 +9549,7 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
                 text.as_bytes(),
                 Duration::from_millis(800),
             ) {
-                let fp = if text.is_empty() {
-                    "empty".to_owned()
-                } else {
-                    format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()))
-                };
-                let _ = bump_or_read_linux_clip_seq(&fp, true);
+                let _ = record_linux_clipboard_text_written(text);
                 return Ok(());
             }
         }
@@ -9725,7 +9792,7 @@ struct LinuxClipboardSeqState {
 static LINUX_CLIPBOARD_SEQ_STATE: OnceLock<Mutex<LinuxClipboardSeqState>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
-fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64) {
+pub fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64) {
     let store =
         LINUX_CLIPBOARD_SEQ_STATE.get_or_init(|| Mutex::new(LinuxClipboardSeqState::default()));
     let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -9749,7 +9816,7 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
 }
 
 #[cfg(target_os = "linux")]
-fn read_cached_linux_clip_seq() -> (u64, u64) {
+pub fn read_cached_linux_clip_seq() -> (u64, u64) {
     let Some(store) = LINUX_CLIPBOARD_SEQ_STATE.get() else {
         return (0, 0);
     };
@@ -9794,7 +9861,7 @@ fn parse_wl_paste_mime_types(raw: &[u8]) -> WlPasteOfferedMimes {
 }
 
 #[cfg(any(target_os = "linux", test))]
-enum LinuxUriProbeOutcome {
+pub enum LinuxUriProbeOutcome {
     Empty,
     Cut,
     Files {
@@ -9804,7 +9871,7 @@ enum LinuxUriProbeOutcome {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_linux_uri_probe_outcome(
+pub fn classify_linux_uri_probe_outcome(
     include_files: bool,
     raw: &str,
     is_gnome: bool,
@@ -9839,6 +9906,189 @@ fn classify_linux_uri_probe_outcome(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_local_clipboard_bundle_unlocked(
+    include_files: bool,
+    has_wl_paste: bool,
+    has_xclip: bool,
+    has_xsel: bool,
+    use_wl_paste: bool,
+) -> Result<super::LocalClipboardBundle, String> {
+    let wl_mimes = if use_wl_paste && has_wl_paste {
+        run_command_stdout_bounded(
+            "wl-paste",
+            &["--list-types"],
+            Duration::from_millis(350),
+            64 * 1024,
+        )
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_wl_paste_mime_types(&raw))
+    } else {
+        None
+    };
+    let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+            ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+            ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+        ]
+    };
+    let mut uri_probe_timed_out = false;
+    for &(bin, args, is_gnome) in uri_candidates {
+        if use_wl_paste
+            && let Some(mimes) = wl_mimes
+        {
+            let offered = if is_gnome {
+                mimes.has_gnome_copied_files
+            } else {
+                mimes.has_uri_list
+            };
+            if !offered {
+                continue;
+            }
+        }
+        let exists = match bin {
+            "wl-paste" => has_wl_paste,
+            "xclip" => has_xclip,
+            _ => command_exists(bin),
+        };
+        if !exists {
+            continue;
+        }
+        if let Some(out) =
+            run_command_stdout_bounded(bin, args, Duration::from_millis(350), 256 * 1024)
+        {
+            let raw = String::from_utf8_lossy(&out);
+            match classify_linux_uri_probe_outcome(include_files, &raw, is_gnome) {
+                LinuxUriProbeOutcome::Cut => break,
+                LinuxUriProbeOutcome::Empty => {}
+                LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                    let (seq, updated_at_ms) =
+                        bump_or_read_linux_clip_seq(&fingerprint, false);
+                    let age_ms = super::clipboard_age_ms(updated_at_ms);
+                    return Ok(super::LocalClipboardBundle {
+                        kind: "files".into(),
+                        text: String::new(),
+                        files,
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
+                    });
+                }
+            }
+        } else if use_wl_paste && wl_mimes.is_some() {
+            uri_probe_timed_out = true;
+        }
+    }
+
+    let should_probe_text = wl_mimes.is_none_or(|m| {
+        m.has_text || (!m.has_image_png && !m.has_gnome_copied_files && !m.has_uri_list)
+    });
+    let should_probe_image = wl_mimes.is_none_or(|m| m.has_image_png);
+    let has_tool = has_wl_paste || has_xclip || has_xsel;
+    let clip_text_res = if should_probe_text {
+        get_clipboard_unlocked()
+    } else {
+        Ok(String::new())
+    };
+    match clip_text_res {
+        Ok(text) if !text.is_empty() && !super::looks_like_binary_png_text(&text) => {
+            let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
+            let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+            let age_ms = super::clipboard_age_ms(updated_at_ms);
+            Ok(super::LocalClipboardBundle {
+                kind: "text".into(),
+                text,
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            })
+        }
+        Ok(_) => {
+            if should_probe_image
+                && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+            {
+                let sha = super::sha256_hex_bytes(&png_bytes);
+                let fp = format!("image:{sha}");
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
+                return Ok(super::LocalClipboardBundle {
+                    kind: "image".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                    updated_at_ms,
+                    age_ms,
+                    image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                    image_sha256: Some(sha),
+                });
+            }
+            let (seq, updated_at_ms) = if uri_probe_timed_out
+                && wl_mimes.is_some_and(|m| !m.has_text && !m.has_image_png)
+            {
+                read_cached_linux_clip_seq()
+            } else {
+                bump_or_read_linux_clip_seq("empty", false)
+            };
+            let age_ms = super::clipboard_age_ms(updated_at_ms);
+            Ok(super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            })
+        }
+        Err(_) if has_tool => {
+            if should_probe_image
+                && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+            {
+                let sha = super::sha256_hex_bytes(&png_bytes);
+                let fp = format!("image:{sha}");
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
+                return Ok(super::LocalClipboardBundle {
+                    kind: "image".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                    updated_at_ms,
+                    age_ms,
+                    image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                    image_sha256: Some(sha),
+                });
+            }
+            // Transient `wl-paste`/`xclip` read failure: preserve cached `(seq, updated_at_ms)`
+            // instead of bumping `"empty"` so controller retries are never poisoned.
+            let (seq, updated_at_ms) = read_cached_linux_clip_seq();
+            let age_ms = super::clipboard_age_ms(updated_at_ms);
+            Ok(super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn read_local_clipboard_bundle_ex(
     include_files: bool,
@@ -9854,184 +10104,41 @@ pub fn read_local_clipboard_bundle_ex(
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let has_wl_paste = command_exists("wl-paste");
         let has_xclip = command_exists("xclip");
         let has_xsel = command_exists("xsel");
         let wayland_env = has_wayland_env();
         let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
-        let wl_mimes = if use_wl_paste && has_wl_paste {
-            run_command_stdout_bounded(
-                "wl-paste",
-                &["--list-types"],
-                Duration::from_millis(350),
-                64 * 1024,
-            )
-            .filter(|raw| !raw.is_empty())
-            .map(|raw| parse_wl_paste_mime_types(&raw))
+        let cache_gen = if use_wl_paste && has_wl_paste {
+            let now_ms = monotonic_ms();
+            let g = linux_wl_paste_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mut cached) = g.get_if_fresh(include_files, now_ms) {
+                cached.age_ms = super::clipboard_age_ms(cached.updated_at_ms);
+                return Ok(cached);
+            }
+            Some(g.generation())
         } else {
             None
         };
-        let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
-            &[
-                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-            ]
-        } else {
-            &[
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-            ]
-        };
-        let mut uri_probe_timed_out = false;
-        for &(bin, args, is_gnome) in uri_candidates {
-            if use_wl_paste
-                && let Some(mimes) = wl_mimes
-            {
-                let offered = if is_gnome {
-                    mimes.has_gnome_copied_files
-                } else {
-                    mimes.has_uri_list
-                };
-                if !offered {
-                    continue;
-                }
-            }
-            let exists = match bin {
-                "wl-paste" => has_wl_paste,
-                "xclip" => has_xclip,
-                _ => command_exists(bin),
-            };
-            if !exists {
-                continue;
-            }
-            if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(350), 256 * 1024)
-            {
-                let raw = String::from_utf8_lossy(&out);
-                match classify_linux_uri_probe_outcome(include_files, &raw, is_gnome) {
-                    LinuxUriProbeOutcome::Cut => break,
-                    LinuxUriProbeOutcome::Empty => {}
-                    LinuxUriProbeOutcome::Files { fingerprint, files } => {
-                        let (seq, updated_at_ms) =
-                            bump_or_read_linux_clip_seq(&fingerprint, false);
-                        let age_ms = super::clipboard_age_ms(updated_at_ms);
-                        return Ok(super::LocalClipboardBundle {
-                            kind: "files".into(),
-                            text: String::new(),
-                            files,
-                            seq,
-                            updated_at_ms,
-                            age_ms,
-                            image_png_base64: None,
-                            image_sha256: None,
-                        });
-                    }
-                }
-            } else if use_wl_paste && wl_mimes.is_some() {
-                uri_probe_timed_out = true;
-            }
+        let res = read_local_clipboard_bundle_unlocked(
+            include_files,
+            has_wl_paste,
+            has_xclip,
+            has_xsel,
+            use_wl_paste,
+        );
+        if let (Some(expected_gen), Ok(bundle)) = (cache_gen, &res) {
+            let mut g = linux_wl_paste_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.store_if_generation(expected_gen, include_files, bundle.clone(), monotonic_ms());
         }
-
-        let should_probe_text = wl_mimes.is_none_or(|m| {
-            m.has_text || (!m.has_image_png && !m.has_gnome_copied_files && !m.has_uri_list)
-        });
-        let should_probe_image = wl_mimes.is_none_or(|m| m.has_image_png);
-        let has_tool = has_wl_paste || has_xclip || has_xsel;
-        let clip_text_res = if should_probe_text {
-            get_clipboard()
-        } else {
-            Ok(String::new())
-        };
-        match clip_text_res {
-            Ok(text) if !text.is_empty() && !super::looks_like_binary_png_text(&text) => {
-                let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
-                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                let age_ms = super::clipboard_age_ms(updated_at_ms);
-                Ok(super::LocalClipboardBundle {
-                    kind: "text".into(),
-                    text,
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
-                })
-            }
-            Ok(_) => {
-                if should_probe_image
-                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
-                {
-                    let sha = super::sha256_hex_bytes(&png_bytes);
-                    let fp = format!("image:{sha}");
-                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                    let age_ms = super::clipboard_age_ms(updated_at_ms);
-                    return Ok(super::LocalClipboardBundle {
-                        kind: "image".into(),
-                        text: String::new(),
-                        files: Vec::new(),
-                        seq,
-                        updated_at_ms,
-                        age_ms,
-                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
-                        image_sha256: Some(sha),
-                    });
-                }
-                let (seq, updated_at_ms) = if uri_probe_timed_out
-                    && wl_mimes.is_some_and(|m| !m.has_text && !m.has_image_png)
-                {
-                    read_cached_linux_clip_seq()
-                } else {
-                    bump_or_read_linux_clip_seq("empty", false)
-                };
-                let age_ms = super::clipboard_age_ms(updated_at_ms);
-                Ok(super::LocalClipboardBundle {
-                    kind: "empty".into(),
-                    text: String::new(),
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
-                })
-            }
-            Err(_) if has_tool => {
-                if should_probe_image
-                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
-                {
-                    let sha = super::sha256_hex_bytes(&png_bytes);
-                    let fp = format!("image:{sha}");
-                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                    let age_ms = super::clipboard_age_ms(updated_at_ms);
-                    return Ok(super::LocalClipboardBundle {
-                        kind: "image".into(),
-                        text: String::new(),
-                        files: Vec::new(),
-                        seq,
-                        updated_at_ms,
-                        age_ms,
-                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
-                        image_sha256: Some(sha),
-                    });
-                }
-                // Transient `wl-paste`/`xclip` read failure: preserve cached `(seq, updated_at_ms)`
-                // instead of bumping `"empty"` so controller retries are never poisoned.
-                let (seq, updated_at_ms) = read_cached_linux_clip_seq();
-                let age_ms = super::clipboard_age_ms(updated_at_ms);
-                Ok(super::LocalClipboardBundle {
-                    kind: "empty".into(),
-                    text: String::new(),
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        res
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -10061,6 +10168,9 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let entries = super::build_clipboard_file_entries(paths, 64);
         if entries.is_empty() {
             return Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into());
@@ -10106,6 +10216,7 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
+                invalidate_linux_wl_paste_cache();
                 return Ok(bump_or_read_linux_clip_seq(&fp, true).0);
             }
         }
@@ -10196,6 +10307,9 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
         if !super::is_valid_png_bytes(png_bytes) {
             return Err("INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let candidates: [(&str, &[&str]); 2] = if has_wayland_env() {
             [
                 ("wl-copy", &["--type", "image/png"]),
@@ -10218,6 +10332,7 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
                 Duration::from_millis(3000),
             ) {
                 let fp = format!("image:{}", super::sha256_hex_bytes(png_bytes));
+                invalidate_linux_wl_paste_cache();
                 return Ok(bump_or_read_linux_clip_seq(&fp, true).0);
             }
         }

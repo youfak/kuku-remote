@@ -684,6 +684,7 @@
     "targetsCount": "{count} destinos",
     "pinNeededBadge": "PIN",
     "nodeOffline": "Offline",
+    "presenceUnknown": "Status desconhecido",
     "pathLanDirect": "LAN direta",
     "pathDirectP2p": "P2P direto",
     "pathSelfHosted": "Relay próprio",

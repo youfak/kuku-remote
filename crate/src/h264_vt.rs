@@ -172,6 +172,56 @@ pub fn compute_win_mft_static_refinement_rate_override_for_vendor(
     }
 }
 
+/// Adapter-aware extension of `compute_win_mft_static_refinement_rate_override_for_vendor`:
+/// - Legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`, e.g. HD 4600): mid-stream
+///   `AVEncCommonQuality`/`MinQP`/`MaxQP` mutations are disabled to prevent `MEError`
+///   (`fb_df9c2f06`), so static refinement boosts ONLY rate-control headroom (`MeanBitRate`,
+///   `MaxBitRate`, `BufferSize`) while leaving `quality_pct` untouched so smeared PDF text
+///   converges sharply once scrolling stops without risking `MFXVideoENCODE_Reset()`.
+/// - Modern Intel QSV / NVENC / AMF / SW MFTs: delegates unchanged to
+///   `compute_win_mft_static_refinement_rate_override_for_vendor`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_win_mft_static_refinement_rate_override_for_adapter(
+    bitrate_bps: u32,
+    is_hw_mft: bool,
+    is_intel_qsv: bool,
+    is_legacy_intel_igpu: bool,
+    is_static_refinement: bool,
+    normal_max_bps: u32,
+    normal_vbv_bytes: u32,
+    normal_quality_pct: u32,
+) -> WinMftStepRateProps {
+    if is_hw_mft && is_legacy_intel_igpu && is_static_refinement {
+        let boosted_1_6x = ((u64::from(bitrate_bps) * 8) / 5) as u32;
+        let upper = bitrate_bps.saturating_mul(2).min(24_000_000);
+        let mean_bps = boosted_1_6x.max(10_000_000).min(upper).max(bitrate_bps);
+        let max_bps = (((u64::from(mean_bps) * 18) / 10).clamp(
+            u64::from(mean_bps),
+            u64::from(mean_bps).max(60_000_000),
+        ) as u32)
+            .max(normal_max_bps);
+        let vbv_bytes = (mean_bps / 4)
+            .clamp(512 * 1024, 6_000_000)
+            .max(normal_vbv_bytes);
+        return WinMftStepRateProps {
+            mean_bps,
+            max_bps,
+            vbv_bytes,
+            quality_pct: normal_quality_pct,
+        };
+    }
+    compute_win_mft_static_refinement_rate_override_for_vendor(
+        bitrate_bps,
+        is_hw_mft,
+        is_intel_qsv,
+        is_static_refinement,
+        normal_max_bps,
+        normal_vbv_bytes,
+        normal_quality_pct,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn compute_win_mft_static_refinement_rate_override(
     bitrate_bps: u32,
@@ -193,10 +243,13 @@ pub(crate) fn compute_win_mft_static_refinement_rate_override(
 }
 
 /// Resolves `CODECAPI_AVEncCommonQualityVsSpeed` (`0..=100`, where higher favors visual quality
-/// over speed). Intel Quick Sync maps `0..20` to TU7 (fastest / blurriest mode, especially on
-/// Haswell/Broadwell HD 4600+), so Intel QSV runs at balanced TU4 (`50` in `HighCompression` or
-/// on legacy Intel iGPUs; `45` on modern QSV under `AbundantNetwork`) while non-Intel HW MFTs
-/// keep low-latency defaults (`fb_df9c2f06`).
+/// over speed). Intel Quick Sync maps `0..20` to TU7 (fastest / blurriest mode):
+/// - Legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`, e.g. HD 4600): capped at
+///   `25` (`AbundantNetwork`) / `30` (`HighCompression`) so the 1-credit Async MFT pipeline at
+///   1080p60 never stalls for 2.5s or trips `MEError` (`fb_df9c2f06`).
+/// - Modern Intel Gen9+/UHD/Iris/Arc QSV: runs at balanced TU4 (`45` in `AbundantNetwork`, `50`
+///   in `HighCompression`).
+/// - Non-Intel HW MFTs keep low-latency defaults (`0` / `20`).
 pub fn resolve_win_mft_quality_vs_speed(
     is_hw_mft: bool,
     is_intel_qsv: bool,
@@ -205,16 +258,16 @@ pub fn resolve_win_mft_quality_vs_speed(
     is_original_sw: bool,
     is_high_clarity_sw: bool,
 ) -> u32 {
-    if is_hw_mft && (is_intel_qsv || is_legacy_intel_igpu) {
+    if is_hw_mft && is_legacy_intel_igpu {
+        return match compression_effort {
+            VideoCompressionEffort::HighCompression => 30,
+            VideoCompressionEffort::AbundantNetwork => 25,
+        };
+    }
+    if is_hw_mft && is_intel_qsv {
         return match compression_effort {
             VideoCompressionEffort::HighCompression => 50,
-            VideoCompressionEffort::AbundantNetwork => {
-                if is_legacy_intel_igpu {
-                    50
-                } else {
-                    45
-                }
-            }
+            VideoCompressionEffort::AbundantNetwork => 45,
         };
     }
     match compression_effort {
@@ -237,6 +290,170 @@ pub fn resolve_win_mft_quality_vs_speed(
             }
         }
     }
+}
+
+/// Returns whether `apply_rate_and_qp_props` is permitted to mutate `CODECAPI_AVEncCommonQuality`
+/// or `CODECAPI_AVEncVideoMinQP`/`MaxQP` for the current step.
+///
+/// Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`, e.g. HD 4600) triggers an internal
+/// `MFXVideoENCODE_Reset()` -> `MEError` when `AVEncCommonQuality` or QP bounds are mutated
+/// mid-stream (such as on static-refinement toggles), so those properties are set at encoder
+/// initialization only (`already_initialized == false`) and kept steady mid-stream (`fb_df9c2f06`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn win_mft_allows_dynamic_quality_qp_update(
+    is_legacy_intel_igpu: bool,
+    already_initialized: bool,
+) -> bool {
+    !is_legacy_intel_igpu || !already_initialized
+}
+
+/// Resolves initialization-only `(qp_min, qp_max, quality_pct)` bounds for legacy
+/// Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`, e.g. HD 4600).
+///
+/// Because mid-stream mutations of `AVEncCommonQuality`/`MinQP`/`MaxQP` are blocked on legacy
+/// Intel QSV to prevent `MEError` (`fb_df9c2f06`), a cold-start low-bitrate session (e.g.
+/// `3.75-4.88 Mbps` EasyTier slow-start) would otherwise freeze `Quality=53..59 / MinQP=19..21 /
+/// MaxQP=38` for the entire session. Flooring `quality >= 82` and capping `q_min <= 15`,
+/// `q_max <= 30` at init preserves crisp desktop-text headroom for the life of the encoder.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn resolve_legacy_intel_igpu_init_quality_and_qp(
+    q_min: u32,
+    q_max: u32,
+    quality: u32,
+) -> (u32, u32, u32) {
+    let init_qmin = q_min.min(15);
+    let init_qmax = q_max.clamp(init_qmin.saturating_add(4), 30);
+    let init_quality = quality.clamp(82, 100);
+    (init_qmin, init_qmax, init_quality)
+}
+
+/// Computes normal (non-static-refinement) `(max_bps, vbv_bytes)` for Windows MFT rate control
+/// (`CODECAPI_AVEncCommonMaxBitRate` and `CODECAPI_AVEncCommonBufferSize`, in bytes).
+///
+/// On legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`), clamping peak bitrate to
+/// `1.15x` and VBV to `bps / 8` creates pseudo-CBR starvation where scrolling dense white PDF
+/// pages spends the frame budget on row 0 and collapses the rest of the frame into 16x16
+/// macroblocks (`fb_df9c2f06`). Widening legacy Intel peak to `1.8x` (`<= 60 Mbps`) and VBV to
+/// `bps / 4` (min `512 KiB`, max `6 MiB`) gives complex frames the headroom to avoid mid-frame
+/// QP slam-jumps.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn compute_win_mft_normal_peak_and_vbv(
+    dims: (u32, u32),
+    bps_clamped: u32,
+    is_hw_mft: bool,
+    is_legacy_intel_igpu: bool,
+    auto_bps_sw_floor: bool,
+) -> (u32, u32) {
+    let (w_px, h_px) = dims;
+    let min_idr_bytes =
+        ((u64::from(w_px) * u64::from(h_px)) / 4).clamp(256 * 1024, 4_000_000) as u32;
+    if is_hw_mft && is_legacy_intel_igpu {
+        let peak_bps = ((u64::from(bps_clamped) * 18) / 10).clamp(
+            u64::from(bps_clamped).max(500_000),
+            u64::from(bps_clamped).max(60_000_000),
+        ) as u32;
+        let vbv_bytes = (bps_clamped / 4).clamp(512 * 1024, 6_000_000);
+        return (peak_bps, vbv_bytes);
+    }
+    let normal_max_bps = if is_hw_mft {
+        if bps_clamped <= 3_500_000 {
+            // Ultra-narrowband relay peak clamp: prevent huge IDR/drag spikes from starving 256KB/s relays.
+            ((u64::from(bps_clamped) * 5) / 4).clamp(300_000, 4_375_000) as u32
+        } else if bps_clamped <= 25_000_000 {
+            // WAN / capped streams (`<= 25 Mbps`): keep peak bitrate tightly bounded at 1.15x
+            // so sudden motion bursts don't stall 10–25 Mbps pipes.
+            ((u64::from(bps_clamped) * 115) / 100).clamp(500_000, 28_750_000) as u32
+        } else {
+            ((u64::from(bps_clamped) * 3) / 2)
+                .max(u64::from(min_idr_bytes) * 4)
+                .clamp(500_000, 150_000_000) as u32
+        }
+    } else {
+        ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
+    };
+    // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
+    // High-res hardware MFTs need >= `min_idr_bytes` HRD/CPB headroom so bottom slices
+    // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
+    // single access units strictly below the 8 MiB relay WebSocket frame ceiling.
+    let normal_vbv_bytes = if is_hw_mft {
+        if bps_clamped <= 3_000_000 {
+            // Narrowband <= 3 Mbps relay VBV: tightly bound burst buffer against window-drag spikes.
+            (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
+        } else if bps_clamped <= 8_000_000 {
+            // Narrowband 3M–8M relay VBV: tighten burst buffer to keep Frame-0 IDR compact.
+            (bps_clamped / 8).clamp(96 * 1024, 1_200_000)
+        } else if bps_clamped <= 25_000_000 {
+            // WAN / capped streams (8M–25M): bound VBV to target bitrate window (max 1.0s
+            // at `bps_clamped`) without letting `min_idr_bytes` inflate CPB to 2.1 MB at 3.6K.
+            let hi = (bps_clamped / 4).max(262_144);
+            (bps_clamped / 8).clamp(262_144, hi)
+        } else {
+            (bps_clamped / 6)
+                .max(min_idr_bytes)
+                .clamp(256 * 1024, 6_000_000)
+        }
+    } else if bps_clamped <= 3_000_000 {
+        (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
+    } else if bps_clamped <= 25_000_000 {
+        (bps_clamped / 8).clamp(262_144, 1_048_576)
+    } else {
+        let sw_vbv_cap = if auto_bps_sw_floor {
+            1_048_576
+        } else {
+            2_097_152
+        };
+        (bps_clamped / 16).clamp(128 * 1024, sw_vbv_cap)
+    };
+    (normal_max_bps, normal_vbv_bytes)
+}
+
+/// Resolves hardware MFT `SetOutputType` `MF_MT_FRAME_RATE` candidate order.
+///
+/// On legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`), forcing `60fps` when the
+/// requested / EasyTier slow-start FPS is `<= 35` halves the per-frame bit budget and increases
+/// MFT pipeline contention (`fb_df9c2f06`). Honor `24..=35fps` upfront on legacy Intel while
+/// keeping modern GPUs and `> 35fps` sessions unchanged.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn resolve_win_mft_output_fps_candidates(
+    is_legacy_intel_igpu: bool,
+    nominal_mft_fps: u32,
+) -> [u32; 4] {
+    if is_legacy_intel_igpu && nominal_mft_fps <= 35 {
+        [nominal_mft_fps.clamp(24, 35), 30, 60, 60]
+    } else if nominal_mft_fps > 60 {
+        [nominal_mft_fps, 120, 60, 30]
+    } else {
+        [nominal_mft_fps.max(60), 60, 30, 30]
+    }
+}
+
+/// Packs the deduplication signature for `[video.encoder] windows MFT ready` diagnostic logging,
+/// including `bps` bucketed to 250 kbps and `fps` so subsequent sessions starting at a different
+/// bitrate or frame rate always emit a fresh readiness log (`fb_df9c2f06`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_win_mft_ready_log_sig(
+    target_codec: kuku_proto::VideoFrameCodec,
+    used_2d_buffer: bool,
+    is_async_mft: bool,
+    is_sw_cpu_mft: bool,
+    chosen_prof: u32,
+    even_w: u32,
+    even_h: u32,
+    accepted_fps: u32,
+    eff_bps_clamped: u32,
+) -> u64 {
+    let bps_bucket_250k = (eff_bps_clamped / 250_000).min(0x0FFF);
+    (1u64 << 63)
+        | ((u64::from(target_codec as u8) & 0x7) << 60)
+        | (u64::from(used_2d_buffer) << 59)
+        | (u64::from(is_async_mft) << 58)
+        | (u64::from(is_sw_cpu_mft) << 57)
+        | (u64::from(chosen_prof & 0xFF) << 49)
+        | (u64::from(accepted_fps.min(511) & 0x1FF) << 40)
+        | (u64::from(bps_bucket_250k) << 28)
+        | (u64::from(even_h.min(0x3FFF)) << 14)
+        | u64::from(even_w.min(0x3FFF))
 }
 
 /// Staged fallback policy when negotiating Windows Media Foundation `IMFMediaType`:
@@ -3282,7 +3499,34 @@ pub(crate) fn rgba_to_nv12(
     rgba_to_nv12_into_slice(rgba, src_w, even_w, even_h, out_nv12)
 }
 
-#[cfg(any(target_os = "windows", test))]
+/// Fast zero-allocation Annex-B H.264 scanner returning `true` iff `raw` contains at least one
+/// genuine IDR slice (`nal_unit_type == 5`) after a 3-byte (`00 00 01`) or 4-byte (`00 00 00 01`)
+/// start code. Used to enforce strict `NAL 5` keyframe truth on both NVENC and Media Foundation
+/// (`fb_7b04c0e6` / `#127`) so non-IDR `NAL 1` frames are never labeled `is_keyframe = true`.
+pub fn annex_b_has_h264_idr(raw: &[u8]) -> bool {
+    let len = raw.len();
+    let mut i = 0usize;
+    while i + 3 < len {
+        if raw[i] == 0 && raw[i + 1] == 0 {
+            let nal_pos = if raw[i + 2] == 1 {
+                i + 3
+            } else if raw[i + 2] == 0 && i + 4 < len && raw[i + 3] == 1 {
+                i + 4
+            } else {
+                i += 1;
+                continue;
+            };
+            if (raw[nal_pos] & 0x1f) == 5 {
+                return true;
+            }
+            i = nal_pos + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn parse_annex_b_nal_spans(raw: &[u8]) -> Vec<(usize, usize, u8)> {
     let mut nal_spans: Vec<(usize, usize, u8)> = Vec::new();
     let mut i = 0usize;
@@ -3319,7 +3563,6 @@ fn parse_annex_b_nal_spans(raw: &[u8]) -> Vec<(usize, usize, u8)> {
     nal_spans
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn trim_trailing_rbsp_zeroes(slice: &[u8]) -> &[u8] {
     let mut end = slice.len();
     while end > 1 && slice[end - 1] == 0 {
@@ -3330,8 +3573,7 @@ fn trim_trailing_rbsp_zeroes(slice: &[u8]) -> &[u8] {
 
 /// Extracts and caches `SPS` (`NAL 7`) and `PPS` (`NAL 8`) units from an out-of-band Annex-B
 /// sequence header blob (such as Media Foundation `MF_MT_MPEG_SEQUENCE_HEADER`).
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn extract_sps_pps_from_annex_b(
+pub fn extract_sps_pps_from_annex_b(
     raw: &[u8],
     cached_sps: &mut Vec<u8>,
     cached_pps: &mut Vec<u8>,
@@ -3357,14 +3599,16 @@ pub(crate) fn extract_sps_pps_from_annex_b(
     }
 }
 
-/// Normalizes an Annex-B H.264 byte buffer from Media Foundation:
+/// Normalizes an Annex-B H.264 byte buffer from Media Foundation or NVENC:
 /// - Caches any SPS (`NAL 7`) and PPS (`NAL 8`) units encountered,
-/// - Detects whether the access unit is an IDR (`NAL 5`) or `MFSampleExtension_CleanPoint` keyframe,
+/// - Enforces strict `NAL 5` IDR truth for the returned `is_keyframe` flag (`fb_7b04c0e6` / `#127`):
+///   non-IDR recovery Intra slices (`NAL 1`, even with `MFSampleExtension_CleanPoint = 1`) are
+///   NEVER labeled `is_keyframe = true`, preventing WebCodecs / iOS 16.4 WebKit `Decoder failure`
+///   on `EncodedVideoChunk({ type: "key" })`,
 /// - Prepends cached `SPS` + `PPS` (preserving leading `AUD` `NAL 9` per ITU-T H.264 §7.4.1.2.3)
-///   whenever a hardware MFT (Intel QSV / AMD AMF / NVENC) omits in-band parameter sets on
-///   mid-stream `CODECAPI_AVEncVideoForceKeyFrame` keyframes.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn normalize_mf_h264_annex_b_with_clean_point(
+///   whenever `is_idr || force_clean_point` so hardware MFT / NVENC keyframes and recovery slices
+///   always carry in-band parameter sets.
+pub fn normalize_mf_h264_annex_b_with_clean_point(
     raw: &[u8],
     cached_sps: &mut Vec<u8>,
     cached_pps: &mut Vec<u8>,
@@ -3412,9 +3656,10 @@ pub(crate) fn normalize_mf_h264_annex_b_with_clean_point(
         return None;
     }
 
-    let is_keyframe = is_idr || force_clean_point;
+    let is_keyframe = is_idr;
+    let prepend_param_sets = is_idr || force_clean_point;
     let mut out = Vec::with_capacity(raw.len() + cached_sps.len() + cached_pps.len() + 32);
-    if is_keyframe {
+    if prepend_param_sets {
         let mut span_idx = 0usize;
         // Keep Access Unit Delimiter (`NAL 9`) strictly first per ITU-T H.264 §7.4.1.2.3.
         if nal_spans.first().is_some_and(|&(_, _, nt)| nt == 9) {
@@ -5878,6 +6123,7 @@ mod win_mf {
             bps_clamped: u32,
             is_hw_mft: bool,
             is_intel_qsv: bool,
+            is_legacy_intel_igpu: bool,
             auto_bps_sw_floor: bool,
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
@@ -5889,71 +6135,29 @@ mod win_mf {
                 let (prev_mean_bps, prev_max_bps, prev_vbv_bytes, prev_quality_pct) =
                     prev_rate_props;
                 let (w_px, h_px) = dims;
-                let min_idr_bytes =
-                    ((u64::from(w_px) * u64::from(h_px)) / 4).clamp(256 * 1024, 4_000_000) as u32;
-                let normal_max_bps = if is_hw_mft {
-                    if bps_clamped <= 3_500_000 {
-                        // Ultra-narrowband relay peak clamp: prevent huge IDR/drag spikes from starving 256KB/s relays.
-                        ((u64::from(bps_clamped) * 5) / 4).clamp(300_000, 4_375_000) as u32
-                    } else if bps_clamped <= 25_000_000 {
-                        // WAN / capped streams (`<= 25 Mbps`): keep peak bitrate tightly bounded at 1.15x
-                        // so sudden motion bursts don't stall 10–25 Mbps pipes.
-                        ((u64::from(bps_clamped) * 115) / 100).clamp(500_000, 28_750_000) as u32
-                    } else {
-                        ((u64::from(bps_clamped) * 3) / 2)
-                            .max(u64::from(min_idr_bytes) * 4)
-                            .clamp(500_000, 150_000_000) as u32
-                    }
-                } else {
-                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
-                };
-                // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
-                // High-res hardware MFTs need >= `min_idr_bytes` HRD/CPB headroom so bottom slices
-                // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
-                // single access units strictly below the 8 MiB relay WebSocket frame ceiling.
-                let normal_vbv_bytes = if is_hw_mft {
-                    if bps_clamped <= 3_000_000 {
-                        // Narrowband <= 3 Mbps relay VBV: tightly bound burst buffer against window-drag spikes.
-                        (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
-                    } else if bps_clamped <= 8_000_000 {
-                        // Narrowband 3M–8M relay VBV: tighten burst buffer to keep Frame-0 IDR compact.
-                        (bps_clamped / 8).clamp(96 * 1024, 1_200_000)
-                    } else if bps_clamped <= 25_000_000 {
-                        // WAN / capped streams (8M–25M): bound VBV to target bitrate window (max 1.0s
-                        // at `bps_clamped`) without letting `min_idr_bytes` inflate CPB to 2.1 MB at 3.6K.
-                        let hi = (bps_clamped / 4).max(262_144);
-                        (bps_clamped / 8).clamp(262_144, hi)
-                    } else {
-                        (bps_clamped / 6)
-                            .max(min_idr_bytes)
-                            .clamp(256 * 1024, 6_000_000)
-                    }
-                } else if bps_clamped <= 3_000_000 {
-                    (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
-                } else if bps_clamped <= 25_000_000 {
-                    (bps_clamped / 8).clamp(262_144, 1_048_576)
-                } else {
-                    let sw_vbv_cap = if auto_bps_sw_floor {
-                        1_048_576
-                    } else {
-                        2_097_152
-                    };
-                    (bps_clamped / 16).clamp(128 * 1024, sw_vbv_cap)
-                };
+                let (normal_max_bps, normal_vbv_bytes) =
+                    super::compute_win_mft_normal_peak_and_vbv(
+                        dims,
+                        bps_clamped,
+                        is_hw_mft,
+                        is_legacy_intel_igpu,
+                        auto_bps_sw_floor,
+                    );
 
                 let (auto_qmin, auto_qmax, mut normal_quality_pct) =
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
                 let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
-                let qp_min = super::effective_win_cpu_qp_min(raw_qmin, is_hw_mft, explicit_qp);
+                let mut qp_min = super::effective_win_cpu_qp_min(raw_qmin, is_hw_mft, explicit_qp);
                 if is_hw_mft && raw_qmax <= 25 && bps_clamped > 25_000_000 {
                     normal_quality_pct = normal_quality_pct.max(92);
                 } else if !is_hw_mft && raw_qmin <= 14 && bps_clamped > 25_000_000 {
                     normal_quality_pct = normal_quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
                 }
-                let step_rate = super::compute_win_mft_static_refinement_rate_override_for_vendor(
+                let step_rate = super::compute_win_mft_static_refinement_rate_override_for_adapter(
                     bps_clamped,
                     is_hw_mft,
                     is_intel_qsv,
+                    is_legacy_intel_igpu,
                     is_static_refinement,
                     normal_max_bps,
                     normal_vbv_bytes,
@@ -5973,26 +6177,52 @@ mod win_mf {
                     || step_rate.vbv_bytes > *prev_vbv_bytes
                     || (!is_static_refinement
                         && (step_rate.vbv_bytes < *prev_vbv_bytes / 2
-                            || (bps_clamped <= 3_000_000 && step_rate.vbv_bytes < *prev_vbv_bytes)))
+                            || ((bps_clamped <= 3_000_000 || is_legacy_intel_igpu)
+                                && step_rate.vbv_bytes < *prev_vbv_bytes)))
                 {
                     let v_vbv = make_variant_u32(step_rate.vbv_bytes);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
                     *prev_vbv_bytes = step_rate.vbv_bytes;
                 }
-                let qp_max = super::effective_win_hw_qp_max_for_step(
+                let mut qp_max = super::effective_win_hw_qp_max_for_step(
                     raw_qmax,
                     auto_qmax,
                     is_hw_mft,
                     qp_min,
                     bps_clamped,
-                    is_static_refinement,
+                    is_static_refinement && !is_legacy_intel_igpu,
                 );
-                if *prev_quality_pct != step_rate.quality_pct {
-                    let v_qual = make_variant_u32(step_rate.quality_pct);
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
-                    *prev_quality_pct = step_rate.quality_pct;
+                let mut target_quality_pct = step_rate.quality_pct;
+                if is_hw_mft
+                    && is_legacy_intel_igpu
+                    && (*prev_quality_pct == 0 || *prev_qp == (0, 0))
+                {
+                    let (init_qmin, init_qmax, init_qual) =
+                        super::resolve_legacy_intel_igpu_init_quality_and_qp(
+                            qp_min,
+                            qp_max,
+                            target_quality_pct,
+                        );
+                    qp_min = init_qmin;
+                    qp_max = init_qmax;
+                    target_quality_pct = init_qual;
                 }
-                if !matches!(
+                // Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`): set
+                // `AVEncCommonQuality` / `MinQP` / `MaxQP` at encoder initialization ONLY;
+                // mutating them mid-stream triggers `MFXVideoENCODE_Reset()` -> `MEError`.
+                if super::win_mft_allows_dynamic_quality_qp_update(
+                    is_legacy_intel_igpu,
+                    *prev_quality_pct != 0,
+                ) && *prev_quality_pct != target_quality_pct
+                {
+                    let v_qual = make_variant_u32(target_quality_pct);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+                    *prev_quality_pct = target_quality_pct;
+                }
+                if super::win_mft_allows_dynamic_quality_qp_update(
+                    is_legacy_intel_igpu,
+                    *prev_qp != (0, 0),
+                ) && !matches!(
                     target_codec,
                     kuku_proto::VideoFrameCodec::Vp9 | kuku_proto::VideoFrameCodec::Av1
                 ) && *prev_qp != (qp_min, qp_max)
@@ -6127,6 +6357,7 @@ mod win_mf {
                     bps_clamped,
                     is_hw_mft,
                     is_intel_qsv,
+                    is_legacy_intel_igpu,
                     current_win_sw_auto_bps_floor(),
                     target_codec,
                     explicit_qp,
@@ -6393,11 +6624,10 @@ mod win_mf {
                     let mut fps_candidates = [0u32; 4];
                     let mut fps_cand_len = 0usize;
                     let out_fps_order: [u32; 4] = if is_hw {
-                        if nominal_mft_fps > 60 {
-                            [nominal_mft_fps, 120u32, 60u32, 30u32]
-                        } else {
-                            [nominal_mft_fps.max(60), 60u32, 30u32, 30u32]
-                        }
+                        super::resolve_win_mft_output_fps_candidates(
+                            is_legacy_intel_igpu,
+                            nominal_mft_fps,
+                        )
                     } else {
                         [nominal_mft_fps, 30u32, 15u32, 15u32]
                     };
@@ -7323,14 +7553,17 @@ mod win_mf {
 
                 static LAST_LOGGED_WIN_ENC_SIG: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
-                let enc_sig = (1u64 << 63)
-                    | (u64::from(target_codec as u8) << 52)
-                    | (u64::from(used_2d_buffer) << 50)
-                    | (u64::from(is_async_mft) << 49)
-                    | (u64::from(is_sw_cpu_mft) << 48)
-                    | (u64::from(chosen_prof & 0xFFFF) << 32)
-                    | (u64::from(even_h & 0xFFFF) << 16)
-                    | u64::from(even_w & 0xFFFF);
+                let enc_sig = super::compute_win_mft_ready_log_sig(
+                    target_codec,
+                    used_2d_buffer,
+                    is_async_mft,
+                    is_sw_cpu_mft,
+                    chosen_prof,
+                    even_w,
+                    even_h,
+                    accepted_fps,
+                    eff_bps_clamped,
+                );
                 if LAST_LOGGED_WIN_ENC_SIG.swap(enc_sig, std::sync::atomic::Ordering::Relaxed)
                     != enc_sig
                 {
@@ -8094,6 +8327,7 @@ mod win_mf {
                         clamped,
                         !self.is_sw_cpu_mft,
                         self.is_intel_qsv,
+                        self.is_legacy_intel_igpu,
                         self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
@@ -8182,6 +8416,16 @@ mod win_mf {
             }
             let static_refinement_changed = self.static_refinement_active != is_static_refinement;
             self.static_refinement_active = is_static_refinement;
+            if self.is_legacy_intel_igpu
+                && !static_refinement_changed
+                && self.applied_mean_bps != 0
+                && self.applied_qp_bounds != (0, 0)
+            {
+                // Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`): never mutate
+                // `AVEncCommonQuality` / `MinQP` / `MaxQP` mid-stream; only permit safe
+                // bitrate/VBV transitions when static refinement enters or exits (`fb_df9c2f06`).
+                return;
+            }
             if !static_refinement_changed
                 && self.applied_qp_bounds == (qmin, qmax)
                 && self.applied_mean_bps != 0
@@ -8204,6 +8448,7 @@ mod win_mf {
                         self.bitrate_bps,
                         is_hw_mft,
                         self.is_intel_qsv,
+                        self.is_legacy_intel_igpu,
                         self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
@@ -8654,7 +8899,7 @@ mod win_mf {
                     }
                     if let Some((mut st_au, mut st_kf, st_pts)) = self.staging_incomplete_au.take() {
                         let _ = super::append_h264_continuation_slices_annex_b(&mut st_au, &raw_bytes);
-                        st_kf |= clean_pt;
+                        st_kf |= super::annex_b_has_h264_idr(&raw_bytes);
                         if incomplete {
                             self.staging_incomplete_au = Some((st_au, st_kf, st_pts));
                         } else {
@@ -8663,7 +8908,7 @@ mod win_mf {
                     } else if let Some(back) = self.pending_outputs.back_mut() {
                         let _ =
                             super::append_h264_continuation_slices_annex_b(&mut back.0, &raw_bytes);
-                        back.1 |= clean_pt;
+                        back.1 |= super::annex_b_has_h264_idr(&raw_bytes);
                         if back.1 {
                             self.awaiting_forced_kf_output = false;
                         }
@@ -8713,7 +8958,7 @@ mod win_mf {
                         ) {
                             super::H264SpsCropPatchOutcome::Patched(patched_sps) => {
                                 self.cached_sps = patched_sps;
-                                if is_kf {
+                                if is_kf || clean_pt {
                                     let mut patched_out = Vec::with_capacity(annex_b.len() + 8);
                                     for (s, e, nt) in super::parse_annex_b_nal_spans(&annex_b) {
                                         patched_out.extend_from_slice(&[0, 0, 0, 1]);
@@ -9049,6 +9294,7 @@ mod win_mf {
                             self.bitrate_bps,
                             !self.is_sw_cpu_mft,
                             self.is_intel_qsv,
+                            self.is_legacy_intel_igpu,
                             self.auto_bps_sw_floor,
                             self.active_codec,
                             self.explicit_qp_bounds,
@@ -11116,7 +11362,9 @@ mod cross_platform_h264_tests {
             ]
         );
 
-        // Hardware MFT recovery Intra slice (`NAL 1`) flagged via `MFSampleExtension_CleanPoint = 1`
+        // Hardware MFT recovery Intra slice (`NAL 1`) flagged via `MFSampleExtension_CleanPoint = 1`:
+        // Still prepends cached `SPS` + `PPS` for mid-stream recovery, while strictly returning
+        // `is_keyframe = false` because no `NAL 5` IDR slice is present (`fb_7b04c0e6` / `#127`).
         let clean_point_i_slice = [0, 0, 0, 1, 0x41, 0x9a, 0x55];
         let (out_cp, is_kf2) = normalize_mf_h264_annex_b_with_clean_point(
             &clean_point_i_slice,
@@ -11125,7 +11373,11 @@ mod cross_platform_h264_tests {
             true,
         )
         .unwrap();
-        assert!(is_kf2);
+        assert!(
+            !is_kf2,
+            "non-IDR NAL 1 recovery slice must never be marked is_keyframe=true even with CleanPoint=1"
+        );
+        assert!(!annex_b_has_h264_idr(&out_cp));
         assert_eq!(
             out_cp,
             vec![
@@ -11731,8 +11983,9 @@ mod cross_platform_h264_tests {
 
     #[test]
     fn fb_df9c2f06_intel_qsv_static_refinement_qvs_aperture_and_single_pass_nv12() {
-        // 1. Intel QSV (especially Haswell HD 4600) must use balanced QualityVsSpeed (>= 45),
-        //    never TU7 `0`/`20`!
+        // 1. Legacy Haswell/Broadwell Intel iGPUs (HD 4600) cap QualityVsSpeed to 25 (Abundant) /
+        //    30 (HighCompression) so the 1-credit Async MFT never stalls at 1080p60 -> MEError,
+        //    while modern Intel Gen9+/UHD/Iris/Arc QSV keeps balanced TU4 (45..=50).
         let hd4600_hi = resolve_win_mft_quality_vs_speed(
             true,
             true,
@@ -11749,6 +12002,14 @@ mod cross_platform_h264_tests {
             false,
             false,
         );
+        let modern_qsv_hi = resolve_win_mft_quality_vs_speed(
+            true,
+            true,
+            false,
+            VideoCompressionEffort::HighCompression,
+            false,
+            false,
+        );
         let modern_qsv_abundant = resolve_win_mft_quality_vs_speed(
             true,
             true,
@@ -11757,15 +12018,76 @@ mod cross_platform_h264_tests {
             false,
             false,
         );
-        assert!(hd4600_hi >= 50, "HD 4600 QSV HighCompression must be >= 50, got {hd4600_hi}");
-        assert!(
-            hd4600_abundant >= 50,
-            "HD 4600 QSV AbundantNetwork must not drop to TU7 0/20, got {hd4600_abundant}"
+        assert_eq!(
+            hd4600_hi, 30,
+            "HD 4600 legacy Intel QSV HighCompression must be capped at 30, got {hd4600_hi}"
         );
-        assert!(
-            modern_qsv_abundant >= 45,
-            "modern Intel QSV AbundantNetwork must stay >= 45, got {modern_qsv_abundant}"
+        assert_eq!(
+            hd4600_abundant, 25,
+            "HD 4600 legacy Intel QSV AbundantNetwork must be capped at 25, got {hd4600_abundant}"
         );
+        assert_eq!(
+            modern_qsv_hi, 50,
+            "modern Intel QSV HighCompression must stay 50, got {modern_qsv_hi}"
+        );
+        assert_eq!(
+            modern_qsv_abundant, 45,
+            "modern Intel QSV AbundantNetwork must stay 45, got {modern_qsv_abundant}"
+        );
+        // Legacy Haswell/Broadwell QSV allows Quality/MinQP/MaxQP ONLY at init, never mid-stream;
+        // modern Intel QSV / NVENC / AMF continue to allow dynamic updates mid-stream.
+        assert!(win_mft_allows_dynamic_quality_qp_update(true, false));
+        assert!(!win_mft_allows_dynamic_quality_qp_update(true, true));
+        assert!(win_mft_allows_dynamic_quality_qp_update(false, false));
+        assert!(win_mft_allows_dynamic_quality_qp_update(false, true));
+        // Ready-log signature distinguishes bitrate (250 kbps buckets) and FPS across sessions.
+        let sig_a = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            60,
+            4_750_000,
+        );
+        let sig_b_diff_bps = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            60,
+            5_500_000,
+        );
+        let sig_c_diff_fps = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            30,
+            4_750_000,
+        );
+        let sig_d_same_bucket = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            60,
+            4_800_000,
+        );
+        assert_ne!(sig_a, sig_b_diff_bps);
+        assert_ne!(sig_a, sig_c_diff_fps);
+        assert_eq!(sig_a, sig_d_same_bucket);
         assert_eq!(
             resolve_win_mft_quality_vs_speed(
                 true,
@@ -12932,6 +13254,154 @@ mod cross_platform_h264_tests {
                 "expected SW MFT filter to allow HW MFT {hw:?}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_intel_igpu_init_bounds_peak_vbv_fps_and_bitrate_only_static_refinement() {
+        // 1. Cold-start low-bitrate (1920x1020 @ 3.75 Mbps): init quality/QP bounds must NOT
+        //    permanently freeze Haswell HD 4600 at Quality=53 / MinQP=21 / MaxQP=38 (`fb_df9c2f06`).
+        let (auto_qmin, auto_qmax, auto_qual) = calc_h264_q_values(1920, 1020, 3_750_000);
+        let moving_qmax =
+            effective_win_hw_qp_max_for_step(auto_qmax, auto_qmax, true, auto_qmin, 3_750_000, false);
+        assert!(auto_qual < 60 && auto_qmin >= 20 && moving_qmax >= 38);
+        let (init_qmin, init_qmax, init_qual) =
+            resolve_legacy_intel_igpu_init_quality_and_qp(auto_qmin, moving_qmax, auto_qual);
+        assert!(
+            init_qual >= 82,
+            "legacy Intel init quality must be floored >= 82 at 3.75 Mbps, got {init_qual}"
+        );
+        assert!(
+            init_qmin <= 15,
+            "legacy Intel init MinQP must be capped <= 15 at 3.75 Mbps, got {init_qmin}"
+        );
+        assert!(
+            init_qmax <= 30 && init_qmax >= init_qmin + 4,
+            "legacy Intel init MaxQP must be capped <= 30 at 3.75 Mbps, got {init_qmax}"
+        );
+        // Higher-bitrate crisp inputs are preserved rather than degraded.
+        assert_eq!(
+            resolve_legacy_intel_igpu_init_quality_and_qp(10, 22, 96),
+            (10, 22, 96)
+        );
+        // Dynamic mid-stream Quality/QP mutations MUST remain strictly disabled on legacy Intel.
+        assert!(win_mft_allows_dynamic_quality_qp_update(true, false));
+        assert!(!win_mft_allows_dynamic_quality_qp_update(true, true));
+
+        // 2. Peak bitrate (>= 1.75x, capped <= 60 Mbps) & VBV (>= bps / 4, min 512 KiB) widening
+        //    on legacy Intel vs tight 1.15x / bps/8 on modern HW MFTs.
+        let (legacy_peak_375, legacy_vbv_375) =
+            compute_win_mft_normal_peak_and_vbv((1920, 1024), 3_750_000, true, true, false);
+        assert!(
+            legacy_peak_375 >= (3_750_000u64 * 175 / 100) as u32 && legacy_peak_375 <= 60_000_000,
+            "legacy Intel peak at 3.75 Mbps must be >= 1.75x and <= 60M, got {legacy_peak_375}"
+        );
+        assert!(
+            legacy_vbv_375 >= 3_750_000 / 4,
+            "legacy Intel VBV at 3.75 Mbps must be >= bps/4, got {legacy_vbv_375}"
+        );
+        let (legacy_peak_low, legacy_vbv_low) =
+            compute_win_mft_normal_peak_and_vbv((1920, 1024), 1_500_000, true, true, false);
+        assert_eq!(legacy_peak_low, 2_700_000);
+        assert_eq!(legacy_vbv_low, 512 * 1024);
+        let (legacy_peak_hi, legacy_vbv_hi) =
+            compute_win_mft_normal_peak_and_vbv((1920, 1024), 40_000_000, true, true, false);
+        assert_eq!(legacy_peak_hi, 60_000_000);
+        assert_eq!(legacy_vbv_hi, 6_000_000);
+        let (modern_peak_475, modern_vbv_475) =
+            compute_win_mft_normal_peak_and_vbv((1920, 1024), 4_750_000, true, false, false);
+        assert_eq!(modern_peak_475, (4_750_000u64 * 115 / 100) as u32);
+        assert_eq!(modern_vbv_475, 4_750_000 / 8);
+
+        // 3. SetOutputType FPS candidates honor <= 35fps on legacy Intel iGPU (2x bits/frame for
+        //    30fps slow-start) while preserving 60fps on modern GPUs and > 35fps requests.
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(true, 30),
+            [30, 30, 60, 60]
+        );
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(true, 20),
+            [24, 30, 60, 60]
+        );
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(true, 35),
+            [35, 30, 60, 60]
+        );
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(true, 60),
+            [60, 60, 30, 30]
+        );
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(false, 30),
+            [60, 60, 30, 30]
+        );
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(false, 120),
+            [120, 120, 60, 30]
+        );
+
+        // 4. Bitrate-only static refinement on legacy Intel iGPU boosts Mean/Max/VBV without
+        //    mutating quality_pct (and with dynamic Quality/QP updates still blocked mid-stream),
+        //    and cleanly restores normal props on exit.
+        let legacy_static = compute_win_mft_static_refinement_rate_override_for_adapter(
+            3_750_000,
+            true,
+            true,
+            true,
+            true,
+            legacy_peak_375,
+            legacy_vbv_375,
+            auto_qual,
+        );
+        assert!(
+            legacy_static.mean_bps >= (3_750_000u64 * 8 / 5) as u32
+                && legacy_static.mean_bps <= 24_000_000,
+            "legacy Intel static refinement must boost mean_bps >= 1.6x, got {}",
+            legacy_static.mean_bps
+        );
+        assert!(
+            legacy_static.max_bps > legacy_peak_375
+                && legacy_static.max_bps >= (u64::from(legacy_static.mean_bps) * 18 / 10) as u32,
+            "legacy Intel static refinement must boost max_bps >= 1.8x mean, got {}",
+            legacy_static.max_bps
+        );
+        assert!(
+            legacy_static.vbv_bytes > legacy_vbv_375
+                && legacy_static.vbv_bytes >= legacy_static.mean_bps / 4,
+            "legacy Intel static refinement must widen VBV with boosted mean_bps, got {}",
+            legacy_static.vbv_bytes
+        );
+        assert_eq!(
+            legacy_static.quality_pct, auto_qual,
+            "legacy Intel static refinement must not alter quality_pct"
+        );
+        let legacy_normal = compute_win_mft_static_refinement_rate_override_for_adapter(
+            3_750_000,
+            true,
+            true,
+            true,
+            false,
+            legacy_peak_375,
+            legacy_vbv_375,
+            auto_qual,
+        );
+        assert_eq!(legacy_normal.mean_bps, 3_750_000);
+        assert_eq!(legacy_normal.max_bps, legacy_peak_375);
+        assert_eq!(legacy_normal.vbv_bytes, legacy_vbv_375);
+        // Modern Intel QSV retains steady bitrate + quality_pct >= 85 behavior unchanged.
+        let modern_qsv_static = compute_win_mft_static_refinement_rate_override_for_adapter(
+            4_750_000,
+            true,
+            true,
+            false,
+            true,
+            modern_peak_475,
+            modern_vbv_475,
+            58,
+        );
+        assert_eq!(modern_qsv_static.mean_bps, 4_750_000);
+        assert_eq!(modern_qsv_static.max_bps, modern_peak_475);
+        assert_eq!(modern_qsv_static.vbv_bytes, modern_vbv_475);
+        assert!(modern_qsv_static.quality_pct >= 85);
     }
 }
 

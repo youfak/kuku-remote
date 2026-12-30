@@ -883,8 +883,14 @@ async fn tc_065_healthy_lan_zero_frame_over_1500ms_recovers_via_keyframe_fallbac
     let _ = stop_tx.send(true);
 }
 
+/// Serializes tests that read or emit `strikes=1` into the process-global diagnostic ring buffer
+/// so parallel test execution never injects unrelated `net.udp` log lines into `tc_067`.
+static DIAG_LOG_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_zero_breaker_strikes() {
+    let _diag_guard = DIAG_LOG_TEST_LOCK.lock().await;
     // Blind Spot #5: One-way pre-frame0 UDP blackhole (0 UDP frags received, 0 TCP frames received).
     // Part A (Wire audit): Real `KrpRemoteClient` connected to a loopback KRP server that activates
     // UDP (responds to UDP ping so `udp_active == true`) while dropping all Host->Client UDP video
@@ -924,10 +930,13 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
         .await
         .expect("subscribe tc067");
 
-    // Wait for `pre-first-frame UDP blackhole` (~1.0-1.5s) to fire on `is_pre_frame0_cold`.
+    // Wait for `pre-first-frame UDP blackhole` to fire on `is_pre_frame0_cold`.
     // During this window, `FaultHostBackend` suppresses frames so `first_udp_seq == 0`,
     // `last_frag_ms == 0`, and `tcp_frames_rx == 0`!
-    tokio::time::timeout(Duration::from_secs(4), async {
+    // `FaultHostBackend::host_identity()` unconditionally reports `"macos"` on every test runner OS,
+    // which triggers the ~6s (`18 * 330ms`) headless CGVirtualDisplay + SCK cold-start guard (fb_eb94befc RC4).
+    let wait_secs = 9;
+    tokio::time::timeout(Duration::from_secs(wait_secs), async {
         loop {
             let snap = kuku_proto::get_diagnostic_log_snapshot(200, false, false);
             if snap.log_text.contains("pre-first-frame UDP blackhole")
@@ -939,7 +948,7 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
         }
     })
     .await
-    .expect("pre-frame0 UDP blackhole watchdog must fire within 4s");
+    .unwrap_or_else(|_| panic!("pre-frame0 UDP blackhole watchdog must fire within {wait_secs}s"));
 
     // Wait 300ms past the old 3x45ms burst window so any accidental 4-packet burst would surface.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1005,4 +1014,258 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
 
     client.disconnect();
     let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn tc_068_multi_session_cursor_capture_or_aggregation_survives_second_viewer_disconnect() {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use kuku_remote::server::RemoteHostBackend;
+
+    struct CursorCaptureTrackingHost {
+        inner: Arc<FaultHostBackend>,
+        cursor_capture_enabled: Arc<AtomicBool>,
+    }
+
+    impl RemoteHostBackend for CursorCaptureTrackingHost {
+        fn host_identity(&self) -> (String, String, String) {
+            self.inner.host_identity()
+        }
+        fn requires_pin(&self) -> bool {
+            self.inner.requires_pin()
+        }
+        fn verify_pin(&self, pin: Option<&str>) -> bool {
+            self.inner.verify_pin(pin)
+        }
+        fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+            self.inner.verify_pin_channel_bound(tid, proof)
+        }
+        fn staging_dir(&self) -> PathBuf {
+            self.inner.staging_dir()
+        }
+        fn list_targets(&self) -> Vec<kuku_proto::RemoteTargetSummary> {
+            self.inner.list_targets()
+        }
+        fn start_target(&self, target_id: &str) -> Result<(), String> {
+            self.inner.start_target(target_id)
+        }
+        fn stop_target(&self, target_id: &str) -> Result<(), String> {
+            self.inner.stop_target(target_id)
+        }
+        fn clone_target(&self, target_id: &str, new_name: Option<&str>) -> Result<String, String> {
+            self.inner.clone_target(target_id, new_name)
+        }
+        fn list_apps(&self, target_id: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> {
+            self.inner.list_apps(target_id)
+        }
+        fn launch_app(
+            &self,
+            target_id: &str,
+            package: &str,
+            wake_screen: bool,
+            launch_uri: Option<&str>,
+        ) -> Result<String, String> {
+            self.inner
+                .launch_app(target_id, package, wake_screen, launch_uri)
+        }
+        fn install_staged_package(
+            &self,
+            target_id: &str,
+            staged_path: &std::path::Path,
+            reinstall: bool,
+        ) -> Result<(Option<String>, String), String> {
+            self.inner
+                .install_staged_package(target_id, staged_path, reinstall)
+        }
+        fn latest_frame_seq(&self, target_id: &str) -> Option<u32> {
+            self.inner.latest_frame_seq(target_id)
+        }
+        fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+            self.inner.latest_rgba_frame(target_id)
+        }
+        fn dispatch_input(
+            &self,
+            target_id: &str,
+            pkt: kuku_proto::KrpInputPacket,
+        ) -> Result<(), String> {
+            self.inner.dispatch_input(target_id, pkt)
+        }
+        fn set_cursor_capture(&self, _target_id: &str, capture_cursor: bool) {
+            self.cursor_capture_enabled
+                .store(capture_cursor, Ordering::SeqCst);
+        }
+    }
+
+    let inner = FaultHostBackend::new("tc068-cursor-host", "680068");
+    let cursor_enabled = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(CursorCaptureTrackingHost {
+        inner,
+        cursor_capture_enabled: Arc::clone(&cursor_enabled),
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let port = spawn_krp_host_server("127.0.0.1:0", backend, stop_rx)
+        .expect("spawn tc068 cursor host");
+    let addr = format!("127.0.0.1:{port}");
+
+    // Viewer A connects in View-Only mode and requests remote cursor compositing.
+    let viewer_a = KrpRemoteClient::connect(&addr, "viewer-a", "macos", Some("680068".into()), None)
+        .await
+        .expect("viewer A connect");
+    viewer_a
+        .set_cursor_capture("display-0", true)
+        .await
+        .expect("viewer A set_cursor_capture(true)");
+    assert!(
+        cursor_enabled.load(Ordering::SeqCst),
+        "host cursor capture must be enabled after Viewer A requests it"
+    );
+
+    // Viewer B connects in normal mode (`capture_cursor = false`) -> Viewer A MUST keep cursor!
+    let viewer_b = KrpRemoteClient::connect(&addr, "viewer-b", "windows", Some("680068".into()), None)
+        .await
+        .expect("viewer B connect");
+    viewer_b
+        .set_cursor_capture("display-0", false)
+        .await
+        .expect("viewer B set_cursor_capture(false)");
+    assert!(
+        cursor_enabled.load(Ordering::SeqCst),
+        "Viewer B setting capture_cursor=false must NOT disable cursor capture while Viewer A needs it"
+    );
+
+    // Viewer B disconnects -> Viewer A MUST still see the remote cursor!
+    viewer_b.disconnect();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        cursor_enabled.load(Ordering::SeqCst),
+        "Viewer B disconnecting must NOT disable cursor capture while Viewer A is still active"
+    );
+
+    // Viewer A disconnects -> host cursor capture must reset back to false!
+    viewer_a.disconnect();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while cursor_enabled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("host cursor capture must reset to false once all cursor-requesting viewers disconnect");
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn tc_069_fb_7b04c0e6_host_strike1_autonomous_udp_demotion_matches_client_30s_and_clears_rx_confirmed() {
+    let _diag_guard = DIAG_LOG_TEST_LOCK.lock().await;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
+    use kuku_remote::p2p::subtransport::{
+        UDP_DEMOTE_STRIKE1_COOLDOWN_MS, UDP_DEMOTE_STRIKE1_COOLDOWN_SECS, UdpEpochCircuitBreaker,
+    };
+    use kuku_remote::server::{
+        HostUdpDemotion, apply_host_writer_udp_demotion, trigger_autonomous_udp_demotion,
+    };
+    use kuku_remote::udp_fast::{HostUdpMux, generate_udp_session_key};
+
+    // Shared constant locks Host (seconds) and Client (milliseconds) to the exact same 30s Strike-1 window.
+    assert_eq!(UDP_DEMOTE_STRIKE1_COOLDOWN_SECS, 30);
+    assert_eq!(UDP_DEMOTE_STRIKE1_COOLDOWN_MS, 30_000);
+
+    let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+        .expect("bind HostUdpMux");
+    let (key, _, _) = generate_udp_session_key();
+    let (handle, _urx) = mux.register_session(&key).expect("register_session");
+    let peer: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    handle.preconfirm_peer(peer);
+    assert!(handle.is_active());
+
+    let t0 = Instant::now();
+    let epoch = 11u64;
+    let mut first_udp_sent_at = Some(t0);
+    let mut rolling_udp_unacked = Some((t0, 50u64, 4u32));
+    let any_udp_acked = AtomicBool::new(true);
+    let first_udp_seq = AtomicU32::new(99);
+    let demote_strikes = AtomicU8::new(0);
+    let mut demotion = HostUdpDemotion::Active;
+    let auto_kf = AtomicBool::new(false);
+    let switch_udp_kf = AtomicBool::new(true);
+
+    // Autonomous host demotion on Strike 1 must set >= 30s cooldown AND clear `rx_confirmed` so
+    // `handle.is_active()` drops to `false` (no unilateral +20s re-promotion / Strike-2 cascade!).
+    let strike1_cooldown = trigger_autonomous_udp_demotion(
+        t0,
+        Some(&handle),
+        &mut first_udp_sent_at,
+        &mut rolling_udp_unacked,
+        &any_udp_acked,
+        &first_udp_seq,
+        &demote_strikes,
+        &mut demotion,
+        &auto_kf,
+        &switch_udp_kf,
+        "host mid-session UDP video stalled",
+    );
+    assert_eq!(
+        strike1_cooldown,
+        Duration::from_millis(UDP_DEMOTE_STRIKE1_COOLDOWN_MS)
+    );
+    assert!(!demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(20), epoch));
+    assert!(!demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(25), epoch));
+    assert!(demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(30), epoch));
+    assert!(
+        !handle.is_active(),
+        "autonomous host demotion must clear rx_confirmed so Host waits for fresh Client PROBE"
+    );
+
+    // Writer demotion path (`apply_host_writer_udp_demotion`) must enforce the same `rx_confirmed` reset.
+    handle.preconfirm_peer(peer);
+    assert!(handle.is_active());
+    let breaker = UdpEpochCircuitBreaker::new(epoch);
+    let _ = apply_host_writer_udp_demotion(
+        t0 + Duration::from_secs(31),
+        Some(Duration::from_secs(UDP_DEMOTE_STRIKE1_COOLDOWN_SECS)),
+        true,
+        epoch,
+        &breaker,
+        Some(&handle),
+        &mut demotion,
+        &switch_udp_kf,
+        &first_udp_seq,
+        &mut first_udp_sent_at,
+        &mut rolling_udp_unacked,
+    );
+    assert!(
+        !handle.is_active(),
+        "writer host demotion must clear rx_confirmed unconditionally"
+    );
+}
+
+#[test]
+fn tc_070_fb_7b04c0e6_client_transport_fallback_video_ack_prevents_false_lan_udp_demotion() {
+    use kuku_remote::client::{
+        TRANSPORT_FALLBACK_ACK_DECODE_MS, TRANSPORT_FALLBACK_ACK_INTERVAL_MS,
+        VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS, should_emit_transport_fallback_video_ack,
+    };
+
+    assert_eq!(VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS, 1_200);
+    assert_eq!(TRANSPORT_FALLBACK_ACK_INTERVAL_MS, 250);
+    assert_eq!(TRANSPORT_FALLBACK_ACK_DECODE_MS, 250);
+
+    // Healthy frontend ACKs (< 1200ms) -> false.
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 10_000, 0, 10_016));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 10_000, 0, 11_199));
+
+    // Frontend decoder stalls >= 1200ms while complete UDP frames keep arriving -> true, throttled >= 250ms.
+    assert!(should_emit_transport_fallback_video_ack(true, true, 10_000, 0, 11_200));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 10_000, 11_200, 11_449));
+    assert!(should_emit_transport_fallback_video_ack(true, true, 10_000, 11_200, 11_450));
+
+    // Non-UDP frames or pre-viewer-ACK state -> false (handled by pre-Frame-0 branch).
+    assert!(!should_emit_transport_fallback_video_ack(false, true, 10_000, 0, 12_000));
+    assert!(!should_emit_transport_fallback_video_ack(true, false, 10_000, 0, 12_000));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 0, 0, 12_000));
+
+    // Fresh viewer ACK arrives at 11_600ms -> fallback immediately stops until another >= 1200ms pause.
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 11_700));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 12_799));
+    assert!(should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 12_800));
 }

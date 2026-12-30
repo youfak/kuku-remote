@@ -59,14 +59,14 @@ use crate::nvenc_abi::{
     NV_ENC_ERR_INVALID_PARAM, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_ERR_UNSUPPORTED_PARAM,
     NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_PIC_FLAG_FORCEIDR,
     NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
-    NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_RECONFIG_FLAG_FORCE_IDR,
-    NV_ENC_RECONFIG_FLAG_RESET_ENCODER, NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-    NV_ENC_TUNING_INFO_UNDEFINED, NvEncCapsParam, NvEncConfig, NvEncCreateBitstreamBuffer,
-    NvEncInitializeParams, NvEncLockBitstream, NvEncMapInputResource,
-    NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig, NvEncReconfigureParams,
-    NvEncRegisterResource, NvEncodeApiFunctionList, NvencApiProfile,
-    apply_nvenc_rc_and_codec_params_ex, is_session_limit_error, nvenc_status_name,
-    select_nvenc_realtime_preset_for_effort,
+    NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_SUCCESS,
+    NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_TUNING_INFO_UNDEFINED, NvEncCapsParam,
+    NvEncConfig, NvEncCreateBitstreamBuffer, NvEncInitializeParams, NvEncLockBitstream,
+    NvEncMapInputResource, NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig,
+    NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList, NvencApiProfile,
+    apply_nvenc_rc_and_codec_params_with_h264_level, is_session_limit_error,
+    nvenc_effective_pinned_h264_level, nvenc_pinned_h264_level, nvenc_reconfig_flags,
+    nvenc_status_name, select_nvenc_realtime_preset_for_effort,
 };
 
 use super::dxgi_adapters::{enumerate_hardware_adapters, find_dxgi_adapter_by_luid};
@@ -1207,6 +1207,8 @@ pub(crate) struct WinD3d11NvencEncoder {
     slot_cursor: usize,
     nv12_scratch: Vec<u8>,
     cached_av1_seq_header: Vec<u8>,
+    cached_h264_sps: Vec<u8>,
+    cached_h264_pps: Vec<u8>,
     d3d11_context: ID3D11DeviceContext,
     d3d11_device: ID3D11Device,
     d3d11_op_lock: Arc<Mutex<()>>,
@@ -1226,9 +1228,11 @@ pub(crate) struct WinD3d11NvencEncoder {
     applied_bitrate_bps: u32,
     explicit_qp_bounds: Option<(u32, u32)>,
     applied_qp_bounds: Option<(u8, u8)>,
+    pinned_h264_level: u32,
     enhanced_rc: bool,
     static_refinement_active: bool,
     pending_reconfig: bool,
+    pending_fps_reconfig: bool,
     poisoned: bool,
     last_rejected_reconfig: Option<ReconfigKey>,
     encode_config: Box<NvEncConfig>,
@@ -1525,14 +1529,17 @@ impl WinD3d11NvencEncoder {
         });
         let eff_qp = Self::compute_effective_qp(even_w, even_h, eff_bps, explicit_qp_u32, false);
 
+        let pinned_h264_level = nvenc_pinned_h264_level(even_w, even_h, eff_fps);
+
         let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        apply_nvenc_rc_and_codec_params_ex(
+        apply_nvenc_rc_and_codec_params_with_h264_level(
             lib.profile,
             target_codec,
             eff_fps,
             eff_bps,
             eff_qp,
             enhanced_rc,
+            pinned_h264_level,
             &mut encode_config,
         );
 
@@ -1576,13 +1583,14 @@ impl WinD3d11NvencEncoder {
                     init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
                 }
             }
-            apply_nvenc_rc_and_codec_params_ex(
+            apply_nvenc_rc_and_codec_params_with_h264_level(
                 lib.profile,
                 target_codec,
                 eff_fps,
                 eff_bps,
                 eff_qp,
                 false,
+                pinned_h264_level,
                 &mut encode_config,
             );
             init_params.encode_config = &raw mut *encode_config;
@@ -1637,6 +1645,8 @@ impl WinD3d11NvencEncoder {
             slot_cursor: 0,
             nv12_scratch: Vec::new(),
             cached_av1_seq_header: Vec::new(),
+            cached_h264_sps: Vec::new(),
+            cached_h264_pps: Vec::new(),
             d3d11_context,
             d3d11_device,
             d3d11_op_lock: Arc::clone(&d3d11_op_lock),
@@ -1656,9 +1666,11 @@ impl WinD3d11NvencEncoder {
             applied_bitrate_bps: eff_bps,
             explicit_qp_bounds: explicit_qp_u32,
             applied_qp_bounds: eff_qp,
+            pinned_h264_level,
             enhanced_rc,
             static_refinement_active: false,
             pending_reconfig: false,
+            pending_fps_reconfig: false,
             poisoned: false,
             last_rejected_reconfig: None,
             encode_config,
@@ -1921,6 +1933,7 @@ impl WinD3d11NvencEncoder {
         }
         self.fps = clamped;
         self.pending_reconfig = true;
+        self.pending_fps_reconfig = clamped != self.applied_fps;
     }
 
     pub(crate) fn set_quality_bounds_for_step(
@@ -1940,7 +1953,11 @@ impl WinD3d11NvencEncoder {
         }
     }
 
-    fn apply_live_reconfigure(&mut self, force_reset_with_idr: bool) -> Result<(), String> {
+    /// Applies pending live NVENC reconfiguration. Returns `Ok(true)` when the reconfigure altered
+    /// FPS or reset the encoder (signaling the caller to also set `FORCEIDR | OUTPUT_SPSPPS` on
+    /// the immediately following `nvEncEncodePicture` so decoders never observe a mid-GOP SPS
+    /// VUI/HRD timing change without an IDR).
+    fn apply_live_reconfigure(&mut self, force_reset_with_idr: bool) -> Result<bool, String> {
         if self.encoder.is_null() || self.poisoned {
             return Err("NVENC encoder session is poisoned".into());
         }
@@ -1966,31 +1983,47 @@ impl WinD3d11NvencEncoder {
         };
         if !force_reset_with_idr {
             if !self.supports_dyn_bitrate_change {
-                return Ok(());
+                self.pending_fps_reconfig = false;
+                return Ok(false);
             }
             if self.applied_bitrate_bps == key.bitrate_bps
                 && self.applied_fps == key.fps
                 && self.applied_qp_bounds == key.qp_bounds
             {
-                return Ok(());
+                self.pending_fps_reconfig = false;
+                return Ok(false);
             }
             if self.last_rejected_reconfig == Some(key) {
-                return Ok(());
+                self.pending_fps_reconfig = false;
+                return Ok(false);
             }
         }
         let Some(reconfig_fn) = self.lib.fn_list.nv_enc_reconfigure_encoder else {
             return Err("missing nvEncReconfigureEncoder".to_owned());
         };
 
+        let fps_changed = self.pending_fps_reconfig || self.fps != self.applied_fps;
+        let next_h264_level = if force_reset_with_idr {
+            nvenc_pinned_h264_level(self.width, self.height, self.fps)
+        } else {
+            nvenc_effective_pinned_h264_level(
+                self.pinned_h264_level,
+                self.width,
+                self.height,
+                self.fps,
+            )
+        };
+
         let prev_cfg = *self.encode_config;
         let prev_init = *self.init_params;
-        apply_nvenc_rc_and_codec_params_ex(
+        apply_nvenc_rc_and_codec_params_with_h264_level(
             self.lib.profile,
             self.codec,
             self.fps,
             self.bitrate_bps,
             desired_qp,
             self.enhanced_rc,
+            next_h264_level,
             &mut self.encode_config,
         );
         self.init_params.encode_width = self.width;
@@ -2004,11 +2037,7 @@ impl WinD3d11NvencEncoder {
         let mut reconf = NvEncReconfigureParams {
             version: self.lib.profile.reconfig_params_ver(),
             re_init_encode_params: *self.init_params,
-            flags: if force_reset_with_idr {
-                NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR
-            } else {
-                0
-            },
+            flags: nvenc_reconfig_flags(force_reset_with_idr, fps_changed),
             ..Default::default()
         };
         let st = unsafe { reconfig_fn(self.encoder, &mut reconf) };
@@ -2016,6 +2045,7 @@ impl WinD3d11NvencEncoder {
             *self.encode_config = prev_cfg;
             *self.init_params = prev_init;
             self.init_params.encode_config = &raw mut *self.encode_config;
+            self.pending_fps_reconfig = false;
             if !force_reset_with_idr {
                 self.last_rejected_reconfig = Some(key);
             }
@@ -2033,8 +2063,10 @@ impl WinD3d11NvencEncoder {
         self.applied_bitrate_bps = self.bitrate_bps;
         self.applied_fps = self.fps;
         self.applied_qp_bounds = desired_qp;
+        self.pinned_h264_level = next_h264_level;
+        self.pending_fps_reconfig = false;
         self.last_rejected_reconfig = None;
-        Ok(())
+        Ok(force_reset_with_idr || fps_changed)
     }
 
     pub(crate) fn reconfigure_dimensions(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -2066,6 +2098,8 @@ impl WinD3d11NvencEncoder {
         self.unregister_all_slots();
         self.width = even_w;
         self.height = even_h;
+        self.cached_h264_sps.clear();
+        self.cached_h264_pps.clear();
         if let Err(err) = self.apply_live_reconfigure(true) {
             self.poisoned = true;
             return Err(err);
@@ -2077,6 +2111,7 @@ impl WinD3d11NvencEncoder {
         self.frame_idx = 0;
         self.has_emitted_any_frame = false;
         self.pending_reconfig = false;
+        self.pending_fps_reconfig = false;
         Ok(())
     }
 
@@ -2112,6 +2147,7 @@ impl WinD3d11NvencEncoder {
             return Err("NVENC slot index out of bounds".into());
         }
         // Defer live `nvEncReconfigureEncoder` until after Frame 0 succeeds (`BUG-CR-04`).
+        let mut reconfig_forced_idr = false;
         if super::should_apply_live_nvenc_reconfig(
             self.pending_reconfig,
             self.has_emitted_any_frame,
@@ -2119,12 +2155,17 @@ impl WinD3d11NvencEncoder {
             self.poisoned,
         ) {
             self.pending_reconfig = false;
-            if let Err(err) = self.apply_live_reconfigure(false)
-                && self.is_device_removed()
-            {
-                self.poisoned = true;
-                evict_shared_d3d11_device_for_luid(self.adapter_luid);
-                return Err(err);
+            match self.apply_live_reconfigure(false) {
+                Ok(need_idr) => {
+                    reconfig_forced_idr = need_idr;
+                }
+                Err(err) => {
+                    if self.is_device_removed() {
+                        self.poisoned = true;
+                        evict_shared_d3d11_device_for_luid(self.adapter_luid);
+                        return Err(err);
+                    }
+                }
             }
         }
         self.check_device_healthy()?;
@@ -2173,7 +2214,7 @@ impl WinD3d11NvencEncoder {
             ));
         }
 
-        let force_idr = force_keyframe || self.frame_idx == 0;
+        let force_idr = force_keyframe || reconfig_forced_idr || self.frame_idx == 0;
         let encode_pic_flags = if force_idr {
             NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
         } else {
@@ -2254,7 +2295,31 @@ impl WinD3d11NvencEncoder {
         let mut is_keyframe = force_idr
             || lock.picture_type == NV_ENC_PIC_TYPE_IDR
             || lock.picture_type == NV_ENC_PIC_TYPE_I;
-        let out = if self.codec == VideoFrameCodec::Av1 && !raw_out.is_empty() {
+        let out = if self.codec == VideoFrameCodec::H264AnnexB {
+            if raw_out.is_empty() {
+                is_keyframe = false;
+                raw_out
+            } else {
+                // Strict H.264 IDR (`NAL 5`) truth (`fb_7b04c0e6` / `#127`): never trust
+                // `NV_ENC_PIC_TYPE_I` or `force_idr` alone when the bitstream only carries
+                // non-IDR `NAL 1` slices, and cache/prepend `SPS` + `PPS` if an IDR lacks them.
+                match crate::h264_vt::normalize_mf_h264_annex_b_with_clean_point(
+                    &raw_out,
+                    &mut self.cached_h264_sps,
+                    &mut self.cached_h264_pps,
+                    false,
+                ) {
+                    Some((norm, norm_idr)) => {
+                        is_keyframe = norm_idr && crate::h264_vt::annex_b_has_h264_idr(&norm);
+                        norm
+                    }
+                    None => {
+                        is_keyframe = crate::h264_vt::annex_b_has_h264_idr(&raw_out);
+                        raw_out
+                    }
+                }
+            }
+        } else if self.codec == VideoFrameCodec::Av1 && !raw_out.is_empty() {
             match crate::h264_vt::normalize_mf_av1_with_clean_point(
                 &raw_out,
                 &mut self.cached_av1_seq_header,

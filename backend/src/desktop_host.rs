@@ -2762,6 +2762,90 @@ pub struct LocalClipboardBundle {
     pub image_sha256: Option<String>,
 }
 
+/// TTL (milliseconds) for short-lived Linux Wayland `wl-paste` read caching so non-GTK clients
+/// (`kuku-remote-lite`, headless agent) never spawn rapid bursts of temporary `wl-paste` surfaces
+/// on GNOME Mutter / Wayland compositors (GitHub #133).
+pub const LINUX_WL_PASTE_CACHE_TTL_MS: u64 = 600;
+
+/// Pure, cross-platform testable cache controller for Linux Wayland `wl-paste` bundle reads.
+///
+/// Tracks a monotonic invalidation `generation` so a slow in-flight `wl-paste` read can never
+/// overwrite a cache slot invalidated by a concurrent clipboard write (`set_clipboard`,
+/// `write_local_clipboard_files`, `write_local_clipboard_image`, or GTK `set_text`).
+#[derive(Debug, Clone, Default)]
+pub struct WaylandClipboardReadCache {
+    cached_at_ms: u64,
+    include_files: bool,
+    generation: u64,
+    bundle: Option<LocalClipboardBundle>,
+}
+
+impl WaylandClipboardReadCache {
+    pub const fn new() -> Self {
+        Self {
+            cached_at_ms: 0,
+            include_files: false,
+            generation: 0,
+            bundle: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns a cloned cached bundle if the entry is within `LINUX_WL_PASTE_CACHE_TTL_MS`
+    /// and satisfies `want_files`. When `want_files` is `false` and a `files` bundle was cached
+    /// with file entries populated, returns the bundle with `files` cleared to match
+    /// `read_local_clipboard_bundle_ex(false)`.
+    pub fn get_if_fresh(&self, want_files: bool, now_ms: u64) -> Option<LocalClipboardBundle> {
+        let cached = self.bundle.as_ref()?;
+        if now_ms < self.cached_at_ms
+            || now_ms.saturating_sub(self.cached_at_ms) >= LINUX_WL_PASTE_CACHE_TTL_MS
+        {
+            return None;
+        }
+        if want_files && !self.include_files {
+            return None;
+        }
+        let mut out = cached.clone();
+        if !want_files && out.kind == "files" {
+            out.files.clear();
+        }
+        Some(out)
+    }
+
+    /// Stores a freshly read bundle at `now_ms`.
+    pub fn store(&mut self, include_files: bool, bundle: LocalClipboardBundle, now_ms: u64) {
+        self.cached_at_ms = now_ms;
+        self.include_files = include_files;
+        self.bundle = Some(bundle);
+    }
+
+    /// Stores a freshly read bundle only if no `invalidate()` occurred since `expected_generation`.
+    pub fn store_if_generation(
+        &mut self,
+        expected_generation: u64,
+        include_files: bool,
+        bundle: LocalClipboardBundle,
+        now_ms: u64,
+    ) -> bool {
+        if self.generation != expected_generation {
+            return false;
+        }
+        self.store(include_files, bundle, now_ms);
+        true
+    }
+
+    /// Immediately invalidates any cached Wayland read and bumps the invalidation generation.
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached_at_ms = 0;
+        self.include_files = false;
+        self.bundle = None;
+    }
+}
+
 const CLIPBOARD_PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)), allow(dead_code))]
@@ -2987,7 +3071,7 @@ fn fit_pixels_to_clipboard_png(
     not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
     allow(dead_code)
 )]
-pub(crate) fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
+pub fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
     if raw_png.len() < CLIPBOARD_PNG_MAGIC.len() || raw_png[..8] != CLIPBOARD_PNG_MAGIC {
         return None;
     }
@@ -4047,7 +4131,9 @@ pub use platform::{
 
 #[cfg(target_os = "linux")]
 pub use platform::{
-    is_screen_capture_granted_fast, latest_captured_rgba_arc, recycle_rgba_arc,
+    LinuxUriProbeOutcome, bump_or_read_linux_clip_seq, classify_linux_uri_probe_outcome,
+    is_linux_wayland_clipboard_env, is_screen_capture_granted_fast, latest_captured_rgba_arc,
+    read_cached_linux_clip_seq, record_linux_clipboard_text_written, recycle_rgba_arc,
     register_frame_notify,
 };
 #[cfg(target_os = "linux")]

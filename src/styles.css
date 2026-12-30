@@ -812,7 +812,10 @@ select {
   display: none;
 }
 :where(.kr-shell.kr-is-mobile) .kr-dashboard {
-  padding: 12px 12px calc(24px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  padding: 12px
+    max(12px, var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))
+    calc(24px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
+    max(12px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
   gap: 12px;
 }
 :where(.kr-shell.kr-is-mobile) .kr-toolbar {
@@ -823,7 +826,10 @@ select {
   border-radius: 9px;
 }
 :where(.kr-shell.kr-is-mobile) .kr-transfer-scroll {
-  padding: 12px 12px calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  padding: 12px
+    max(12px, var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))
+    calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
+    max(12px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
   gap: 12px;
 }
 :where(.kr-shell.kr-is-mobile) .kr-vm-grid,
@@ -915,7 +921,10 @@ select {
     display: none;
   }
   .kr-dashboard {
-    padding: 12px 12px calc(24px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+    padding: 12px
+      max(12px, var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))
+      calc(24px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
+      max(12px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
     gap: 12px;
   }
   .kr-toolbar {
@@ -926,7 +935,10 @@ select {
     border-radius: 9px;
   }
   .kr-transfer-scroll {
-    padding: 12px 12px calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+    padding: 12px
+      max(12px, var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))
+      calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
+      max(12px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
     gap: 12px;
   }
   .kr-vm-grid,
@@ -1438,7 +1450,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-top-hud-reveal-tab {
     position: absolute;
-    left: var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
+    left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 6px);
     transform: translateY(-50%);
     z-index: 23;
     width: 24px;
@@ -1605,7 +1617,8 @@ canvas[data-crisp-webkit="1"] {
     z-index: 55;
   }
 
-  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 {
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90,
+  .kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 {
     transform: translate(-50%, -50%) rotate(90deg);
     /* Under +90deg CW rotation: physical Top->Local Left, Bottom->Local Right, Right->Local Top, Left->Local Bottom */
     --kr-stage-safe-top: max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
@@ -1614,7 +1627,8 @@ canvas[data-crisp-webkit="1"] {
     --kr-stage-safe-left: max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px));
   }
 
-  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 {
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90,
+  .kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 {
     transform: translate(-50%, -50%) rotate(-90deg);
     /* Under -90deg CCW rotation: physical Top->Local Right, Bottom->Local Left, Left->Local Top, Right->Local Bottom */
     --kr-stage-safe-top: max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
@@ -5475,8 +5489,8 @@ canvas[data-crisp-webkit="1"] {
     width: 100%;
     margin-left: auto;
     margin-right: auto;
-    padding-left: 20px;
-    padding-right: 20px;
+    padding-left: max(20px, var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
+    padding-right: max(20px, var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
   }
 
   .kr-shell.kr-is-mobile .kr-me-hub,

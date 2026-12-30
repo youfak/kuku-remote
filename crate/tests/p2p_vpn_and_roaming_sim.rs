@@ -1,20 +1,28 @@
 //! L2 Pure In-Memory Deterministic Virtual Network & Multi-NIC/NAT/VPN Simulation Suite
-//! covering `TC-011`, `TC-013`, `TC-016`, `TC-017`, `TC-018`, `TC-049`, `TC-050`, `TC-051`, `TC-052`.
+//! covering `TC-011`, `TC-013`, `TC-016`, `TC-017`, `TC-018`, `TC-049`, `TC-050`, `TC-051`, `TC-052`,
+//! plus dual-stack `prflx` isolation (Bug 1A) & `VerifiedUdpPathStore` exclusive-claim anti-stealing
+//! regression tests (Bug 1B, `fb_eb94befc`).
 //! Run with: `cargo test -p kuku-remote --features p2p-sim-test --test p2p_vpn_and_roaming_sim`
 
-#![cfg(feature = "p2p-sim-test")]
-
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "p2p-sim-test")]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use kuku_proto::P2pRouteClassWire;
+#[cfg(feature = "p2p-sim-test")]
 use kuku_remote::p2p::sim::{
     SimHost, SimLinkImpairment, SimNatGateway, SimNatKind, SimNetwork, SimNic, SimRoute,
 };
+#[cfg(feature = "p2p-sim-test")]
 use kuku_remote::p2p::subtransport::SharedQuadCongestionState;
+#[cfg(feature = "p2p-sim-test")]
 use kuku_remote::p2p::topology::{
     InterfaceClass, NetworkSnapshot, TargetRouteDecision, TopologyInterface, TopologyRoute,
 };
 
+#[cfg(feature = "p2p-sim-test")]
 #[allow(clippy::too_many_arguments)]
 fn make_iface(
     nic_id: u32,
@@ -47,6 +55,7 @@ fn make_iface(
     }
 }
 
+#[cfg(feature = "p2p-sim-test")]
 fn make_route(
     dst_network: IpAddr,
     prefix_len: u8,
@@ -66,6 +75,7 @@ fn make_route(
     }
 }
 
+#[cfg(feature = "p2p-sim-test")]
 fn build_snapshot(
     interfaces: Vec<TopologyInterface>,
     routes: Vec<TopologyRoute>,
@@ -83,6 +93,7 @@ fn build_snapshot(
     }
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_011_dual_tun_same_lan_forces_physical_bypass_and_never_routes_via_tun() {
     // ENV-01: Both ends on 192.168.31.0/24 with Clash TUN hijacking 0.0.0.0/1 + 128.0.0.0/1.
@@ -217,6 +228,7 @@ fn tc_011_dual_tun_same_lan_forces_physical_bypass_and_never_routes_via_tun() {
     assert_eq!(net.dropped_unroutable, 0);
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_013_tun_active_with_physical_172_19_and_docker_172_17_distinction() {
     // ENV-02 + ENV-03: Real hardware LAN gateway on 172.19.1.0/24 alongside docker0 172.17.0.1
@@ -273,6 +285,7 @@ fn tc_013_tun_active_with_physical_172_19_and_docker_172_17_distinction() {
     ));
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_016_same_lan_with_easytier_prefers_physical_lan_and_preserves_multi_addrs() {
     // ENV-04: Both physical 192.168.1.0/24 and EasyTier 10.126.126.0/24 present.
@@ -341,6 +354,7 @@ fn tc_016_same_lan_with_easytier_prefers_physical_lan_and_preserves_multi_addrs(
     );
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_017_sdwan_overlay_shallow_queue_respects_custom_bitrate_cap_and_pmtu() {
     // ENV-04 + FI-04: 1280 MTU + 32-packet shallow userspace TUN buffer.
@@ -416,6 +430,7 @@ fn tc_017_sdwan_overlay_shallow_queue_respects_custom_bitrate_cap_and_pmtu() {
     );
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_018_corporate_split_vpn_atrust_custom_ip_routes_via_overlay_not_phys_bypass() {
     // GH #65: ATrust / EasyConnect split route `10.88.0.0/16 -> utun_corp`.
@@ -461,6 +476,7 @@ fn tc_018_corporate_split_vpn_atrust_custom_ip_routes_via_overlay_not_phys_bypas
     );
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_049_nat1_to_symmetric_nat4_30_trials_achieves_high_direct_rate() {
     // ENV-08 + GH #107: Run 30 deterministic trials for Cone <-> SymmetricEasyStride(+2)
@@ -558,6 +574,7 @@ fn tc_049_nat1_to_symmetric_nat4_30_trials_achieves_high_direct_rate() {
     assert_eq!(stride_ok, 30, "Cone <-> SymStride must achieve 30/30 (100%) direct punch");
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_050_dual_stack_ipv6_temp_addr_and_eaddrnotavail_49_never_aborts_v4_punch() {
     // ENV-08 / fb_3dcdb22d: macOS host with 4 temporary IPv6s capped to <= 2 per /64,
@@ -575,6 +592,7 @@ fn tc_050_dual_stack_ipv6_temp_addr_and_eaddrnotavail_49_never_aborts_v4_punch()
     assert!(capped.iter().any(|a| a == "192.168.1.50:17582"));
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_051_sym_hard_x_sym_hard_fast_converges_relay_and_no_hairpin_uses_lan() {
     // Combo B: Same NAT with `hairpin_enabled = false` -> WAN reflection drops, LAN candidate wins!
@@ -633,6 +651,7 @@ fn tc_051_sym_hard_x_sym_hard_fast_converges_relay_and_no_hairpin_uses_lan() {
     assert_eq!(delivered[0].payload, b"same-lan-win");
 }
 
+#[cfg(feature = "p2p-sim-test")]
 #[test]
 fn tc_052_ipv6_spi_firewall_udp_block_caps_tcp_inflight_preventing_3s_bufferbloat() {
     // ENV-09: Residential IPv6 SPI firewall drops unsolicited inbound UDP to temp address,
@@ -724,4 +743,329 @@ fn tc_052_ipv6_spi_firewall_udp_block_caps_tcp_inflight_preventing_3s_bufferbloa
         wan_cc.reliable_cwnd_segments() <= 128,
         "WAN TCP inflight segments must stay bounded to prevent 3-5s bufferbloat"
     );
+}
+
+#[tokio::test]
+async fn bug1a_dual_stack_prflx_ipv6_never_blocks_ipv4_punch_and_vice_versa() {
+    use kuku_remote::cloud::DualStackPrflxLatch;
+
+    let v6_prflx: SocketAddr = "[240e:3bd:100::10]:44123".parse().unwrap();
+    let v6_sibling_same_ip: SocketAddr = "[240e:3bd:100::10]:17582".parse().unwrap();
+    let v6_other_ip: SocketAddr = "[240e:3bd:100::20]:17582".parse().unwrap();
+    let v4_prflx: SocketAddr = "203.0.113.88:44968".parse().unwrap();
+    let v4_sibling_same_ip: SocketAddr = "203.0.113.88:17582".parse().unwrap();
+    let v4_other_ip: SocketAddr = "198.51.100.99:17582".parse().unwrap();
+
+    // Case 1: IPv6 `prflx` arrives first -> MUST NOT latch or unblock IPv4 wait channel!
+    let latch = DualStackPrflxLatch::new();
+    let mut v4_rx = latch.v4_receiver();
+    let v6_rx = latch.v6_receiver();
+
+    assert!(latch.record(v6_prflx));
+    assert_eq!(latch.latched_v6(), Some(v6_prflx));
+    assert_eq!(*v6_rx.borrow(), Some(v6_prflx));
+    assert_eq!(
+        latch.latched_v4(),
+        None,
+        "arriving IPv6 prflx MUST NOT populate IPv4 latch slot"
+    );
+    assert_eq!(
+        *v4_rx.borrow(),
+        None,
+        "IPv4 watch receiver MUST stay None so Wave-0, birthday, wave 0..2, and store insert still run"
+    );
+    assert!(
+        !DualStackPrflxLatch::should_skip_extra_udp_addr(
+            latch.latched_v4(),
+            latch.latched_v6(),
+            v4_sibling_same_ip,
+        ),
+        "latched IPv6 prflx MUST NEVER suppress IPv4 extra UDP candidates"
+    );
+    assert!(
+        DualStackPrflxLatch::should_skip_extra_udp_addr(
+            latch.latched_v4(),
+            latch.latched_v6(),
+            v6_sibling_same_ip,
+        ),
+        "latched IPv6 prflx skips redundant same-IP IPv6 UDP candidates"
+    );
+    assert!(
+        !DualStackPrflxLatch::should_skip_extra_udp_addr(
+            latch.latched_v4(),
+            latch.latched_v6(),
+            v6_other_ip,
+        ),
+        "latched IPv6 prflx preserves distinct IPv6 host addresses"
+    );
+
+    // Waiting on `v4_rx` must NOT wake early while only IPv6 has latched, and MUST wake when IPv4 arrives.
+    let v4_tx = latch.v4_sender();
+    let waiter = tokio::spawn(async move {
+        let _ = v4_rx.wait_for(|v| v.is_some()).await;
+        *v4_rx.borrow()
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !waiter.is_finished(),
+        "IPv4 prflx waiter must stay pending when only IPv6 prflx arrived"
+    );
+    let _ = v4_tx.send(Some(v4_prflx));
+    let got_v4 = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("IPv4 waiter must wake upon IPv4 prflx")
+        .unwrap();
+    assert_eq!(got_v4, Some(v4_prflx));
+    assert_eq!(latch.latched_v4(), Some(v4_prflx));
+    assert_eq!(latch.latched_v6(), Some(v6_prflx));
+    assert!(DualStackPrflxLatch::should_skip_extra_udp_addr(
+        latch.latched_v4(),
+        latch.latched_v6(),
+        v4_sibling_same_ip,
+    ));
+    assert!(!DualStackPrflxLatch::should_skip_extra_udp_addr(
+        latch.latched_v4(),
+        latch.latched_v6(),
+        v4_other_ip,
+    ));
+
+    // Case 2 (symmetric): IPv4 `prflx` arrives first -> MUST NOT block IPv6 slot.
+    let latch_rev = DualStackPrflxLatch::new();
+    assert!(latch_rev.record(v4_prflx));
+    assert_eq!(latch_rev.latched_v4(), Some(v4_prflx));
+    assert_eq!(
+        latch_rev.latched_v6(),
+        None,
+        "arriving IPv4 prflx MUST NOT block IPv6 latch slot"
+    );
+    assert!(
+        !DualStackPrflxLatch::should_skip_extra_udp_addr(
+            latch_rev.latched_v4(),
+            latch_rev.latched_v6(),
+            v6_sibling_same_ip,
+        ),
+        "latched IPv4 prflx MUST NEVER suppress IPv6 extra UDP candidates"
+    );
+}
+
+#[tokio::test]
+async fn bug1b_verified_udp_path_store_enforces_exclusive_claim_release_promote_and_no_overwrite() {
+    use kuku_remote::p2p::candidate::{VerifiedUdpPath, VerifiedUdpPathStore};
+
+    let sock_a = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let sock_b = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let peer1: SocketAddr = "203.0.113.10:17582".parse().unwrap();
+    let peer2: SocketAddr = "203.0.113.10:44968".parse().unwrap();
+    let peer3_same_ip: SocketAddr = "203.0.113.10:55000".parse().unwrap();
+
+    let store = VerifiedUdpPathStore::new();
+    store.insert_path(VerifiedUdpPath::new(
+        Arc::clone(&sock_a),
+        peer1,
+        Some(0xABCD),
+        P2pRouteClassWire::PhysicalWan,
+    ));
+    // Attempting to overwrite `peer1` with a DIFFERENT socket (e.g. rx_abort_guard vs
+    // role1_birthday_guard race) MUST NOT replace the first verified socket!
+    store.insert_path(VerifiedUdpPath::new(
+        Arc::clone(&sock_b),
+        peer1,
+        Some(0xABCD),
+        P2pRouteClassWire::PhysicalWan,
+    ));
+    // Inserting sibling `peer2` sharing `sock_a` registers `peer2` as a sibling on `sock_a`.
+    store.insert_path(VerifiedUdpPath::new(
+        Arc::clone(&sock_a),
+        peer2,
+        Some(0xABCD),
+        P2pRouteClassWire::PhysicalWan,
+    ));
+
+    // Caller #1 exclusively claims `sock_a` for `peer1`, receiving `peer2` as a sibling target.
+    let claim1 = store
+        .try_claim_verified_path_for_peer(peer1)
+        .expect("first caller must claim sock_a");
+    assert!(
+        Arc::ptr_eq(&claim1.path().local_socket, &sock_a),
+        "first verified socket sock_a must be preserved (not overwritten by sock_b)"
+    );
+    assert_eq!(claim1.path().remote_addr, peer1);
+    assert!(
+        claim1.path().sibling_addrs.contains(&peer2),
+        "sole leased probe must aggregate sibling targets sharing sock_a"
+    );
+
+    // While Caller #1 holds the lease, NO concurrent caller may claim or resolve `sock_a`
+    // via exact match, sibling match, or same-IP fallback!
+    assert!(
+        store.try_claim_verified_path_for_peer(peer1).is_none(),
+        "second caller must not steal claimed sock_a on exact peer1"
+    );
+    assert!(
+        store.try_claim_verified_path_for_peer(peer2).is_none(),
+        "second caller must not steal claimed sock_a on sibling peer2"
+    );
+    assert!(
+        store.try_claim_verified_path_for_peer(peer3_same_ip).is_none(),
+        "second caller must not steal claimed sock_a on same-IP fallback"
+    );
+    assert!(
+        store.resolve_verified_path_for_peer(peer2).is_none(),
+        "resolve peek must also treat leased socket as unavailable"
+    );
+
+    // Dropping `claim1` without promoting releases `sock_a` for sequential reuse.
+    drop(claim1);
+    let claim2 = store
+        .try_claim_verified_path_for_peer(peer2)
+        .expect("releasing lease on failure must allow sequential caller to claim sock_a");
+    assert!(Arc::ptr_eq(&claim2.path().local_socket, &sock_a));
+    assert_eq!(claim2.path().remote_addr, peer2);
+    assert!(claim2.path().sibling_addrs.contains(&peer1));
+
+    // Promoting `claim2` permanently retires `sock_a` from the store (and blocks re-insert).
+    let promoted = claim2.promote_to_stream();
+    assert!(Arc::ptr_eq(&promoted.local_socket, &sock_a));
+    assert!(store.try_claim_verified_path_for_peer(peer1).is_none());
+    assert!(store.try_claim_verified_path_for_peer(peer2).is_none());
+    store.insert_path(VerifiedUdpPath::new(
+        Arc::clone(&sock_a),
+        peer1,
+        Some(0xABCD),
+        P2pRouteClassWire::PhysicalWan,
+    ));
+    assert!(
+        store.try_claim_verified_path_for_peer(peer1).is_none(),
+        "promoted socket must never be re-inserted or re-claimed while stream owns it"
+    );
+}
+
+#[tokio::test]
+async fn bug1b_concurrent_udp_probes_sharing_verified_store_zero_syn_ack_stealing() {
+    use kuku_remote::p2p::candidate::{VerifiedUdpPath, VerifiedUdpPathStore};
+    use kuku_remote::udp_stream::{
+        HostUdpStreamAcceptor, connect_udp_reliable_stream_with_nat_stride,
+        with_verified_udp_path_store,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Real localhost Host UDP acceptor on `live_addr`, plus a silent blackhole socket on
+    // `dead_addr` sharing the SAME IP (`127.0.0.1`), mimicking `host:17582` (dead) +
+    // `host:44968` (STUN live) punched by ONE shared controller `UdpSocket`.
+    let host_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let live_addr = host_sock.local_addr().unwrap();
+    let dead_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_sock.local_addr().unwrap();
+
+    let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+    let acc_c = Arc::clone(&acceptor);
+    let h_sock_c = Arc::clone(&host_sock);
+    let rx_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = h_sock_c.recv_from(&mut buf).await {
+            acc_c.handle_datagram(&buf[..n], peer, &h_sock_c);
+        }
+    });
+    let echo_task = tokio::spawn(async move {
+        while let Some((mut hs, _)) = accept_rx.recv().await {
+            tokio::spawn(async move {
+                let mut got = [0u8; 12];
+                if hs.read_exact(&mut got).await.is_ok() {
+                    let _ = hs.write_all(&got).await;
+                    let _ = hs.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Insert BOTH `dead_addr` and `live_addr` sharing ONE punched `ctrl_sock` into the store.
+    let ctrl_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let ctrl_local_port = ctrl_sock.local_addr().unwrap().port();
+    let store = Arc::new(VerifiedUdpPathStore::new());
+    store.insert_path(
+        VerifiedUdpPath::new(
+            Arc::clone(&ctrl_sock),
+            dead_addr,
+            Some(0x5566_7788),
+            P2pRouteClassWire::PhysicalWan,
+        )
+        .with_siblings_and_stride(vec![live_addr], None),
+    );
+    store.insert_path(
+        VerifiedUdpPath::new(
+            Arc::clone(&ctrl_sock),
+            live_addr,
+            Some(0x5566_7788),
+            P2pRouteClassWire::PhysicalWan,
+        )
+        .with_siblings_and_stride(vec![dead_addr], None),
+    );
+
+    // Launch TWO concurrent probes at the exact same time:
+    // - Probe 1 dials `dead_addr` (claims `ctrl_sock` exclusively with `live_addr` as sibling!)
+    // - Probe 2 dials `live_addr` (sees `ctrl_sock` is leased -> binds fresh ephemeral socket!)
+    // Under the old bug, BOTH called `ctrl_sock.recv_from()` concurrently and stole each other's
+    // `SYN_ACK` for the entire timeout. With exclusive leasing, BOTH establish cleanly in < 500ms!
+    let s1 = Arc::clone(&store);
+    let p1 = tokio::spawn(async move {
+        with_verified_udp_path_store(
+            s1,
+            connect_udp_reliable_stream_with_nat_stride(
+                dead_addr,
+                Duration::from_millis(800),
+                None,
+            ),
+        )
+        .await
+    });
+    let s2 = Arc::clone(&store);
+    let p2 = tokio::spawn(async move {
+        with_verified_udp_path_store(
+            s2,
+            connect_udp_reliable_stream_with_nat_stride(
+                live_addr,
+                Duration::from_millis(800),
+                None,
+            ),
+        )
+        .await
+    });
+
+    let (r1, r2) = tokio::join!(p1, p2);
+    let mut stream1 = r1
+        .unwrap()
+        .expect("Probe 1 must connect via sibling live_addr with zero SYN_ACK packet stealing");
+    let mut stream2 = r2
+        .unwrap()
+        .expect("Probe 2 must connect cleanly on non-contending socket with zero SYN_ACK stealing");
+
+    // Verify at least one of the two streams owns the punched `ctrl_sock` port and BOTH pass traffic!
+    let p1_port = stream1
+        .shared_client_udp()
+        .and_then(|u| u.socket.local_addr().ok())
+        .map(|a| a.port());
+    let p2_port = stream2
+        .shared_client_udp()
+        .and_then(|u| u.socket.local_addr().ok())
+        .map(|a| a.port());
+    assert_ne!(
+        p1_port, p2_port,
+        "two concurrent established streams MUST NEVER share the same local UDP socket"
+    );
+    assert!(
+        p1_port == Some(ctrl_local_port) || p2_port == Some(ctrl_local_port),
+        "one probe must have exclusively claimed and promoted the punched socket"
+    );
+
+    for (s, payload) in [(&mut stream1, *b"probe-one-ok"), (&mut stream2, *b"probe-two-ok")] {
+        s.write_all(&payload).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        s.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+    }
+
+    drop(dead_sock);
+    echo_task.abort();
+    rx_task.abort();
 }

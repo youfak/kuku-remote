@@ -14,6 +14,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use kuku_remote_backend::desktop_host::{
+    LINUX_WL_PASTE_CACHE_TTL_MS, LocalClipboardBundle, LocalClipboardFileEntry,
+    WaylandClipboardReadCache,
+};
 use kuku_remote_backend::linux_service::{
     format_linux_systemd_unit, parse_display_manager_from_target, sanitize_linux_exe_path_for_unit,
 };
@@ -143,6 +147,191 @@ fn bug_d10_02_05_06_and_cr_12_13_linux_ipc_timeout_dmabuf_tray_and_headless_gtk_
         assert!(
             saw_dmabuf_or_shm,
             "BUG-D10-06 regression: Linux PipeWire backend must retain DMA-BUF/SHM buffer handling"
+        );
+    }
+}
+
+#[test]
+fn fb_d7980769_linux_close_minimizes_to_taskbar_when_tray_unavailable_in_lite_and_tauri() {
+    let root = repo_root();
+    let lite_main = fs::read_to_string(root.join("kuku-remote/src-lite/src/main.rs"))
+        .expect("read src-lite/src/main.rs");
+    let lite_service = fs::read_to_string(root.join("kuku-remote/src-lite/src/ui_service.rs"))
+        .expect("read src-lite/src/ui_service.rs");
+    let tauri_lib = fs::read_to_string(root.join("kuku-remote/src-tauri/src/lib.rs"))
+        .expect("read src-tauri/src/lib.rs");
+
+    // 1. kuku-remote-lite: Tray::new error must be logged (never silently swallowed),
+    //    close_requested must check both lite_hide_to_tray & agent_backend.close_to_tray(),
+    //    and when tray is unavailable must minimize to taskbar instead of exiting.
+    assert!(
+        lite_main.contains("Tray::new failed"),
+        "fb_d7980769 regression: src-lite/src/main.rs must log Tray::new failures"
+    );
+    assert!(
+        lite_main.contains("agent_backend.close_to_tray()")
+            && lite_main.contains("MinimizeToTaskbar")
+            && lite_main.contains("app.minimize_window(Window::MAIN)")
+            && lite_main.contains("tray unavailable; minimizing main window to taskbar to keep host online"),
+        "fb_d7980769 regression: src-lite/src/main.rs must minimize to taskbar instead of quitting when tray is unavailable"
+    );
+    assert!(
+        lite_service.contains("set_host_preferences"),
+        "fb_d7980769 regression: src-lite/src/ui_service.rs must synchronize lite_hide_to_tray with agent_backend close_to_tray"
+    );
+
+    // 2. kuku-remote-app (Tauri): CloseRequested must mirror the same safeguard —
+    //    when close_to_tray() is true and has_tray is false, call api.prevent_close() + window.minimize().
+    assert!(
+        tauri_lib.contains("should_minimize_without_tray")
+            && tauri_lib.contains("window.minimize()")
+            && tauri_lib.contains("tray unavailable; minimizing main window to taskbar to keep host online"),
+        "fb_d7980769 regression: src-tauri/src/lib.rs must prevent close and minimize to taskbar when close_to_tray is enabled without a tray"
+    );
+}
+
+#[test]
+fn gh_133_wayland_clipboard_read_cache_hit_expiry_files_and_invalidation() {
+    assert_eq!(LINUX_WL_PASTE_CACHE_TTL_MS, 600);
+
+    let mut cache = WaylandClipboardReadCache::new();
+    assert!(cache.get_if_fresh(false, 1_000).is_none());
+
+    // 1. Text bundle cached with include_files=false hits within 600ms TTL for want_files=false,
+    //    misses when caller upgrades to want_files=true, and expires at +600ms.
+    let text_bundle = LocalClipboardBundle {
+        kind: "text".into(),
+        text: "hello-wayland".into(),
+        files: Vec::new(),
+        seq: 7,
+        updated_at_ms: 1_000,
+        age_ms: Some(0),
+        image_png_base64: None,
+        image_sha256: None,
+    };
+    cache.store(false, text_bundle.clone(), 1_000);
+    assert_eq!(cache.get_if_fresh(false, 1_000), Some(text_bundle.clone()));
+    assert_eq!(cache.get_if_fresh(false, 1_599), Some(text_bundle.clone()));
+    assert!(
+        cache.get_if_fresh(true, 1_200).is_none(),
+        "cache entry captured with include_files=false must miss when want_files=true"
+    );
+    assert!(
+        cache.get_if_fresh(false, 1_600).is_none(),
+        "cache entry must expire at exact 600ms TTL boundary"
+    );
+    assert!(
+        cache.get_if_fresh(false, 999).is_none(),
+        "cache entry must miss if clock moves backward"
+    );
+
+    // 2. Files bundle cached with include_files=true satisfies both want_files=true (with entries)
+    //    and want_files=false (with entries cleared to match read_local_clipboard_bundle_ex(false)).
+    let files_bundle = LocalClipboardBundle {
+        kind: "files".into(),
+        text: String::new(),
+        files: vec![LocalClipboardFileEntry {
+            local_path: "/tmp/demo.txt".into(),
+            name: "demo.txt".into(),
+            size_bytes: 12,
+            is_dir: false,
+        }],
+        seq: 8,
+        updated_at_ms: 2_000,
+        age_ms: Some(0),
+        image_png_base64: None,
+        image_sha256: None,
+    };
+    cache.store(true, files_bundle.clone(), 2_000);
+    assert_eq!(cache.get_if_fresh(true, 2_100), Some(files_bundle.clone()));
+    let stripped = cache
+        .get_if_fresh(false, 2_100)
+        .expect("include_files=true entry must hit want_files=false");
+    assert_eq!(stripped.kind, "files");
+    assert!(stripped.files.is_empty());
+    assert_eq!(stripped.seq, 8);
+
+    // 3. Immediate invalidation clears the cache and rejects stale in-flight generation writes.
+    let stale_gen = cache.generation();
+    cache.invalidate();
+    assert!(cache.get_if_fresh(true, 2_101).is_none());
+    assert_ne!(cache.generation(), stale_gen);
+    assert!(
+        !cache.store_if_generation(stale_gen, false, text_bundle.clone(), 2_102),
+        "stale in-flight wl-paste read must not repopulate an invalidated cache slot"
+    );
+    assert!(cache.get_if_fresh(false, 2_102).is_none());
+    assert!(cache.store_if_generation(cache.generation(), false, text_bundle.clone(), 2_105));
+    assert_eq!(cache.get_if_fresh(false, 2_200), Some(text_bundle));
+}
+
+#[test]
+fn gh_133_linux_wayland_in_process_gtk_clipboard_and_wl_paste_serialization_contract() {
+    let root = repo_root();
+
+    // 1. src-tauri/Cargo.toml declares Linux-only gtk/gdk 0.18 dependencies.
+    let cargo_toml = fs::read_to_string(root.join("kuku-remote/src-tauri/Cargo.toml"))
+        .expect("read src-tauri/Cargo.toml");
+    assert!(
+        cargo_toml.contains("[target.'cfg(target_os = \"linux\")'.dependencies]")
+            && cargo_toml.contains("gdk = \"0.18\"")
+            && cargo_toml.contains("gtk = \"0.18\""),
+        "GH #133 regression: src-tauri/Cargo.toml must declare Linux gtk/gdk 0.18 deps"
+    );
+
+    // 2. commands.rs uses non-blocking async GTK3 clipboard APIs and never falls back to wl-paste on Wayland.
+    let commands_rs = fs::read_to_string(root.join("kuku-remote/src-tauri/src/commands.rs"))
+        .expect("read src-tauri/src/commands.rs");
+    for required in [
+        "async fn read_linux_gtk_clipboard_bundle(",
+        "async fn write_linux_gtk_clipboard_text(",
+        "gdk::Display::default()",
+        "gtk::Clipboard::for_display(&display, &gdk::SELECTION_CLIPBOARD)",
+        "gdk::Atom::intern(\"TARGETS\")",
+        "clipboard.request_contents(",
+        "selection_data.targets()",
+        "clipboard.request_text(",
+        "clipboard.set_text(&text)",
+        "Duration::from_millis(400)",
+        "sel.length() > 0",
+        "is_linux_wayland_clipboard_env()",
+        "record_linux_clipboard_text_written(&text)",
+    ] {
+        assert!(
+            commands_rs.contains(required),
+            "GH #133 regression: commands.rs missing Linux GTK3 async clipboard invariant `{required}`"
+        );
+    }
+    for forbidden in [
+        "wait_for_text(",
+        "wait_for_targets(",
+        "wait_for_contents(",
+        "wait_for_image(",
+        "wait_for_uris(",
+    ] {
+        assert!(
+            !commands_rs.contains(forbidden),
+            "GH #133 regression: commands.rs must never call blocking GTK3 `{forbidden}`"
+        );
+    }
+
+    // 3. desktop_host_linux.rs serializes wl-paste/wl-copy with LINUX_WL_CLIPBOARD_LOCK and
+    //    caches Wayland reads with LINUX_WL_PASTE_CACHE (600ms TTL) invalidated on all writes.
+    let linux_host_rs =
+        fs::read_to_string(root.join("kuku-remote/backend/src/desktop_host_linux.rs"))
+            .expect("read backend/src/desktop_host_linux.rs");
+    for required in [
+        "static LINUX_WL_CLIPBOARD_LOCK: Mutex<()>",
+        "static LINUX_WL_PASTE_CACHE:",
+        "invalidate_linux_wl_paste_cache()",
+        "pub fn record_linux_clipboard_text_written(",
+        "pub fn is_linux_wayland_clipboard_env()",
+        "g.get_if_fresh(include_files, now_ms)",
+        "g.store_if_generation(",
+    ] {
+        assert!(
+            linux_host_rs.contains(required),
+            "GH #133 regression: desktop_host_linux.rs missing Wayland clipboard lock/cache invariant `{required}`"
         );
     }
 }

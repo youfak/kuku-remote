@@ -230,3 +230,190 @@ fn fb_8bfbff80_zombie_enum_modes_zero_adapter_triggers_recovery_and_never_report
         VddCreatePass1Action::Abort
     );
 }
+
+#[test]
+fn fb_a780dd4a_win11_2612_canonical_xml_zero_duplicate_60hz_and_2412_fallback() {
+    use kuku_remote_backend::win_vdd::{
+        VddDriverVariant, effective_vdd_driver_variant, expand_mtt_vdd_2412_modes,
+        render_vdd_settings_xml_for_variant, render_vdd_settings_xml_with_swapchain,
+        should_fallback_win11_vdd_to_2412, should_force_vdd_variant_reinstall,
+    };
+    use std::collections::HashSet;
+
+    // 1. Canonical Win11 26.12.3 XML: 0 duplicate 60Hz modes, 0 Cartesian duplicates, includes all
+    //    4 official 26.12.3 sections (`<edid_integration>`, `<hdr_advanced>`, `<auto_resolutions>`,
+    //    `<color_advanced>`).
+    let win11_xml = render_vdd_settings_xml_for_variant(
+        1,
+        &[(2360, 1640, 120), (1920, 1080, 60)],
+        Some("NVIDIA GeForce RTX 4070"),
+        VddDriverVariant::Win11IddCx111,
+    );
+    assert!(
+        !win11_xml.contains("<g_refresh_rate>60</g_refresh_rate>"),
+        "fb_a780dd4a regression: Win11 26.12.3 XML must not duplicate 60Hz in <g_refresh_rate>"
+    );
+    for section in [
+        "<edid_integration>",
+        "<hdr_advanced>",
+        "<auto_resolutions>",
+        "<color_advanced>",
+    ] {
+        assert!(
+            win11_xml.contains(section),
+            "fb_a780dd4a regression: Win11 26.12.3 XML missing official section {section}"
+        );
+    }
+    let expanded = expand_mtt_vdd_2412_modes(&win11_xml);
+    let unique: HashSet<_> = expanded.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        expanded.len(),
+        "fb_a780dd4a regression: Win11 26.12.3 XML must contain 0 duplicate Cartesian modes"
+    );
+    assert!(expanded.contains(&(2360, 1640, 120)));
+    assert!(expanded.contains(&(1920, 1080, 60)));
+
+    // Safe fallback XML (`d3d12_swapchain=false`) stays compact and duplicate-free
+    let safe_xml = render_vdd_settings_xml_with_swapchain(1, &[], Some("default"), false);
+    assert!(!safe_xml.contains("<g_refresh_rate>60</g_refresh_rate>"));
+    let safe_expanded = expand_mtt_vdd_2412_modes(&safe_xml);
+    let safe_unique: HashSet<_> = safe_expanded.iter().copied().collect();
+    assert_eq!(safe_unique.len(), safe_expanded.len());
+    assert!(safe_expanded.len() <= 20);
+
+    // 2. Win11 automatic fallback to MttVDD 24.12.24 when 26.12.3 yields 0 usable adapters,
+    //    and persisted fallback state prevents reverting back to 26.12.3.
+    assert!(should_fallback_win11_vdd_to_2412(
+        26_100,
+        VddDriverVariant::Win11IddCx111,
+        0,
+        false
+    ));
+    assert!(!should_fallback_win11_vdd_to_2412(
+        26_100,
+        VddDriverVariant::Win11IddCx111,
+        1,
+        false
+    ));
+    assert!(!should_fallback_win11_vdd_to_2412(
+        26_100,
+        VddDriverVariant::Win11IddCx111,
+        0,
+        true
+    ));
+    let effective = effective_vdd_driver_variant(26_100, true);
+    assert_eq!(effective, VddDriverVariant::Win10Legacy2412);
+    assert!(!should_force_vdd_variant_reinstall(
+        effective,
+        Some("win10_24.12.24"),
+        Some("24.12.24"),
+        1,
+    ));
+
+    // 3. Source-level invariants: LOCAL SERVICE ACL, CryptMsgGetParam fallback, and pipe diag probe
+    let root = repo_root();
+    let win_vdd = fs::read_to_string(root.join("kuku-remote/backend/src/win_vdd.rs"))
+        .expect("read win_vdd.rs");
+    assert!(
+        win_vdd.contains("*S-1-5-19:(OI)(CI)(RX)") && win_vdd.contains("*S-1-5-32-545:(OI)(CI)(RX)"),
+        "fb_a780dd4a regression: win_vdd.rs must grant LOCAL SERVICE and BUILTIN\\Users read ACL on VDD dir"
+    );
+    assert!(
+        win_vdd.contains("CMSG_CERT_COUNT_PARAM") && win_vdd.contains("CMSG_CERT_PARAM"),
+        "fb_a780dd4a regression: trust_catalog_authenticode_publisher must fall back to CryptMsgGetParam"
+    );
+    assert!(
+        win_vdd.contains("GETASSIGNEDGPU") && win_vdd.contains("GETIDDCXFEATURES"),
+        "fb_a780dd4a regression: win_vdd.rs must probe GETASSIGNEDGPU / GETIDDCXFEATURES when usable_mtt_adapters==0"
+    );
+}
+
+#[test]
+fn crash_ec407d25_ota_boot_guard_early_health_confirm_30s_win_grace_and_marker_cleanup() {
+    use kuku_remote_backend::ota_rollback::{
+        WINDOWS_BOOT_GUARD_GRACE_MS, clear_crash_guard_active_marker_for_pid,
+    };
+
+    // 1. Windows boot-guard grace window must be >= 30s to survive slow elevated WebView2 cold-start.
+    const {
+        assert!(WINDOWS_BOOT_GUARD_GRACE_MS >= 30_000);
+    }
+
+    // 2. Desktop setup() must spawn confirm_app_boot_healthy BEFORE synchronous try_build_main_window_once.
+    let root = repo_root();
+    let tauri_lib =
+        fs::read_to_string(root.join("kuku-remote/src-tauri/src/lib.rs")).expect("read src-tauri/src/lib.rs");
+    let setup_anchor = "commands::try_auto_restore_agent_hosting(&st);";
+    let setup_start = tauri_lib
+        .find(setup_anchor)
+        .expect("setup() must contain commands::try_auto_restore_agent_hosting(&st);");
+    let setup_tail = &tauri_lib[setup_start..];
+    let confirm_pos = setup_tail
+        .find("kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir)")
+        .expect("setup() must spawn confirm_app_boot_healthy(&health_data_dir)");
+    let build_win_pos = setup_tail
+        .find("try_build_main_window_once(app, show_main, None)")
+        .expect("setup() must call try_build_main_window_once(app, show_main, None)");
+    assert!(
+        confirm_pos < build_win_pos,
+        "crash_ec407d25 regression: confirm_app_boot_healthy spawn (offset {confirm_pos}) must precede synchronous try_build_main_window_once (offset {build_win_pos})"
+    );
+
+    // 3. ota_rollback.rs must wire WINDOWS_BOOT_GUARD_GRACE_MS on Windows and clear
+    //    crash_guard/active_<pid>.json immediately before every terminate_pid_best_effort(pid) call.
+    let ota_rb = fs::read_to_string(root.join("kuku-remote/backend/src/ota_rollback.rs"))
+        .expect("read ota_rollback.rs");
+    assert!(
+        ota_rb.contains("#[cfg(target_os = \"windows\")]\npub const BOOT_GUARD_GRACE_MS: u64 = WINDOWS_BOOT_GUARD_GRACE_MS;"),
+        "crash_ec407d25 regression: Windows BOOT_GUARD_GRACE_MS must bind to WINDOWS_BOOT_GUARD_GRACE_MS"
+    );
+    assert!(
+        ota_rb.contains("active_{pid}.json") && ota_rb.contains("\"crash_guard\""),
+        "crash_ec407d25 regression: ota_rollback.rs must clear crash_guard/active_{{pid}}.json"
+    );
+    let guard_fn_start = ota_rb
+        .find("pub fn run_ota_boot_guard_with_timeouts(")
+        .expect("run_ota_boot_guard_with_timeouts must exist");
+    let guard_fn_tail = &ota_rb[guard_fn_start..];
+    let guard_fn_end = guard_fn_tail
+        .find("mod tests")
+        .unwrap_or(guard_fn_tail.len());
+    let guard_body = &guard_fn_tail[..guard_fn_end];
+    let term_calls: Vec<usize> = guard_body
+        .match_indices("terminate_pid_best_effort(pid);")
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        term_calls.len() >= 2,
+        "expected Strike 1 and Strike 2 terminate_pid_best_effort(pid) call sites, found {}",
+        term_calls.len()
+    );
+    for idx in term_calls {
+        let preceding = &guard_body[idx.saturating_sub(120)..idx];
+        assert!(
+            preceding.contains("clear_crash_guard_active_marker_for_pid(data_dir, pid);"),
+            "crash_ec407d25 regression: every terminate_pid_best_effort(pid) in --ota-boot-guard must clear active_<pid>.json first"
+        );
+    }
+
+    // 4. Functional smoke check of public helper
+    let tmp = std::env::temp_dir().join(format!(
+        "kuku-ec407d25-marker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let crash_dir = tmp.join("crash_guard");
+    fs::create_dir_all(&crash_dir).unwrap();
+    let target = crash_dir.join("active_7777.json");
+    let sibling = crash_dir.join("active_8888.json");
+    fs::write(&target, b"{}").unwrap();
+    fs::write(&sibling, b"{}").unwrap();
+    clear_crash_guard_active_marker_for_pid(&tmp, 7777);
+    assert!(!target.exists());
+    assert!(sibling.is_file());
+    let _ = fs::remove_dir_all(&tmp);
+}
