@@ -11,6 +11,8 @@ use kuku_proto::{
     RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
     TargetCapabilities, TerminalTargetCapabilities, VideoFrameCodec, account_hint_for_user,
 };
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use kuku_remote::server::DesktopUnlockStatus;
 use kuku_remote::{
     HostIdentityKeypair, PtySessionManager, RemoteHostBackend, collect_host_system_telemetry,
     detect_local_lan_ips, now_epoch_ms, spawn_krp_host_server, spawn_lan_discovery_responder,
@@ -5081,17 +5083,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn desktop_unlock(&self, password: Option<&str>) -> bool {
+        self.desktop_unlock_status(password) == DesktopUnlockStatus::Complete
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn desktop_unlock_status(&self, password: Option<&str>) -> DesktopUnlockStatus {
         if self.is_shield_paused() || !self.is_desktop_host() || self.active_controller_count() != 1
         {
-            return false;
+            return DesktopUnlockStatus::Rejected;
         }
         #[cfg(target_os = "windows")]
         {
-            crate::win_service::try_desktop_unlock(password).unwrap_or(false)
+            crate::win_service::try_desktop_unlock(password).unwrap_or(DesktopUnlockStatus::Rejected)
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            desktop_host::desktop_unlock_password_field(password)
+            desktop_host::desktop_unlock_password_field(password).into()
         }
     }
 
@@ -8330,9 +8337,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn request_h264_keyframe(&self, _target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
-        if self.android_screen_off.load(Ordering::Relaxed) {
-            self.maybe_auto_wake_android_screen();
-        }
+        // Never auto-wake a sleeping Android screen on passive IDR/PLI/static-screen keyframe
+        // requests (fb_6b524e2c); screen wakeup is reserved for explicit user input or WakeScreen.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
@@ -14768,9 +14774,13 @@ mod tests {
         assert!(!backend.maybe_auto_wake_android_screen());
         assert_eq!(backend.last_auto_wake_ms.load(Ordering::Relaxed), 0);
 
-        // Screen OFF -> request_h264_keyframe triggers auto-wake once, then throttles for 2,500ms
+        // Screen OFF -> passive request_h264_keyframe MUST NOT auto-wake a sleeping phone (fb_6b524e2c)
         backend.android_screen_off.store(true, Ordering::Relaxed);
         backend.request_h264_keyframe("display-0");
+        assert_eq!(backend.last_auto_wake_ms.load(Ordering::Relaxed), 0);
+
+        // Initial session video frame (after_seq == 0) triggers auto-wake once, then throttles 2,500ms
+        let _ = backend.latest_video_frame("display-0", 0);
         let first_wake_ms = backend.last_auto_wake_ms.load(Ordering::Relaxed);
         assert!(first_wake_ms > 0);
         assert!(!backend.maybe_auto_wake_android_screen());
@@ -14779,7 +14789,7 @@ mod tests {
             first_wake_ms
         );
 
-        // Rewinding last_auto_wake_ms by >= 2,500ms allows latest_video_frame(after_seq == 0) to wake again
+        // Rewinding last_auto_wake_ms by >= 2,500ms allows explicit wake again
         backend
             .last_auto_wake_ms
             .store(first_wake_ms.saturating_sub(2_600), Ordering::Relaxed);

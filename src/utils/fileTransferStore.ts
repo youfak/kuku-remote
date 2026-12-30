@@ -200,6 +200,19 @@ function isActiveStatus(status: FileTransferJob["status"]): boolean {
   return status === "queued" || status === "running" || status === "reconnecting";
 }
 
+/** Hosts that still need their connection when the last desktop view closes. */
+export function activeFileTransferHostIds(
+  jobs: readonly Pick<FileTransferJob, "hostId" | "status">[],
+  browsingHostId?: string | null
+): string[] {
+  const hostIds = new Set<string>();
+  if (browsingHostId) hostIds.add(browsingHostId);
+  for (const job of jobs) {
+    if (job.hostId && isActiveStatus(job.status)) hostIds.add(job.hostId);
+  }
+  return [...hostIds].sort();
+}
+
 function batchHostCleanupKey(batchId: string, hostId: string): string {
   return `${batchId}::${hostId}`;
 }

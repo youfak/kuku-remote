@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import {
   confirmAppBootHealthy,
   confirmHotUiHealthy,
+  isLegacyIosClient,
   reportHotUiBootFailure,
 } from "./api/remote";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -43,6 +44,9 @@ async function mountApp() {
 
   installGlobalFrontendDiagHooks();
   initThemeOnBoot();
+  if (typeof document !== "undefined" && isLegacyIosClient()) {
+    document.documentElement.dataset.iosLegacyBackdrop = "1";
+  }
   try {
     await Promise.race([
       preloadInitialLocale(),

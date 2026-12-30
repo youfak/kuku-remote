@@ -229,7 +229,8 @@ export interface PluginIframeSandboxHostContext {
     label?: string;
     platform?: string;
     savedAddr?: string | null;
-  }) => Promise<void> | void;
+    transferOnly?: boolean;
+  }) => Promise<{ ok?: boolean; hostId?: string; targetId?: string } | void> | void;
   onOpenDeviceSession?: (req: {
     hostId: string;
     targetId: string;
@@ -2089,9 +2090,12 @@ function PluginIframeSandboxInner({
         }
 
         if (method === "devices.connect") {
-          if (!permSet.has("device.list:read") || !permSet.has("ui.workspace")) {
+          const allowConnect =
+            permSet.has("device.list:read") &&
+            (permSet.has("ui.workspace") || hasAnyFsScope(permSet));
+          if (!allowConnect) {
             reply(msg.id, {
-              error: { code: -32001, message: "missing device.list:read or ui.workspace permission" },
+              error: { code: -32001, message: "missing device.list:read or ui.workspace/fs.scoped permission" },
             });
             return;
           }
@@ -2111,9 +2115,17 @@ function PluginIframeSandboxInner({
               label: typeof params.label === "string" ? params.label.slice(0, 120) : undefined,
               platform: typeof params.platform === "string" ? params.platform.slice(0, 32) : undefined,
               savedAddr: typeof params.savedAddr === "string" ? params.savedAddr.slice(0, 256) : null,
+              transferOnly: Boolean(params.transferOnly),
             })
           )
-            .then(() => reply(msg.id, { result: { ok: true } }))
+            .then((res) =>
+              reply(msg.id, {
+                result:
+                  res && typeof res === "object"
+                    ? { ok: true, ...res }
+                    : { ok: true },
+              })
+            )
             .catch((err: unknown) =>
               reply(msg.id, { error: { code: -32005, message: String(err) } })
             );

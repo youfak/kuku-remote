@@ -21,6 +21,7 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  activeFileTransferHostIds,
   applyFileTransferProgressPayload,
   cancelBatchTransfers,
   clearFinishedFileTransferJobs,
@@ -68,6 +69,23 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
 void describe("fileTransferStore persistence, progress, directory memory & reconnect retry", () => {
   beforeEach(() => {
     resetFileTransferStoreForTests();
+  });
+
+  void it("keeps browsing and unfinished jobs alive across desktop window closes", () => {
+    const jobs = [
+      { hostId: "a", status: "queued" },
+      { hostId: "b", status: "reconnecting" },
+      { hostId: "a", status: "running" },
+      { hostId: "c", status: "running" },
+      { hostId: "d", status: "done" },
+      { hostId: "e", status: "error" },
+      { hostId: "f", status: "cancelled" },
+    ] as const;
+    assert.deepEqual(activeFileTransferHostIds(jobs, "d"), ["a", "b", "c", "d"]);
+    assert.deepEqual(activeFileTransferHostIds(jobs, "a"), ["a", "b", "c"]);
+    assert.deepEqual(activeFileTransferHostIds(jobs), ["a", "b", "c"]);
+    assert.deepEqual(activeFileTransferHostIds([], "browser"), ["browser"]);
+    assert.deepEqual(activeFileTransferHostIds([]), []);
   });
 
   void it("preserves local and per-target remote directories across remounts and reconnects", () => {

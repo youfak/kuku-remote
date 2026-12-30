@@ -856,6 +856,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           )
       : null
   );
+  const [exitingMobileSubpage, setExitingMobileSubpage] = useState<SettingsMenuSection | null>(
+    null
+  );
+  const [meNavMotion, setMeNavMotion] = useState<"idle" | "push" | "pop">("idle");
+  const meMotionTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (meMotionTimerRef.current !== null) {
+        window.clearTimeout(meMotionTimerRef.current);
+      }
+    };
+  }, []);
   const discoveredById = useMemo(() => {
     const map = new Map<string, DiscoveredPeer>();
     for (const p of discovered) {
@@ -1027,15 +1039,67 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         (lastMobilePage.current === "account"
           ? mobileHubRef.current?.querySelector<HTMLButtonElement>("[data-mobile-profile]")
           : null);
-      targetBtn?.focus();
+      targetBtn?.focus({ preventScroll: true });
       lastMobilePage.current = null;
     }
   }, [isMobile, mobileSubpage]);
 
+  const triggerMobileSubpagePush = useCallback(
+    (sec: SettingsMenuSection) => {
+      if (meMotionTimerRef.current !== null) {
+        window.clearTimeout(meMotionTimerRef.current);
+        meMotionTimerRef.current = null;
+      }
+      setExitingMobileSubpage(null);
+      setActiveMenu(sec);
+      setMobileSubpage(sec);
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (isMobile && !reduced) {
+        setMeNavMotion("push");
+        meMotionTimerRef.current = window.setTimeout(() => {
+          meMotionTimerRef.current = null;
+          setMeNavMotion("idle");
+        }, 295);
+      } else {
+        setMeNavMotion("idle");
+      }
+    },
+    [isMobile]
+  );
+
+  const closeMobileSubpage = useCallback(() => {
+    setMobileSubpage((prev) => {
+      if (prev === null) return null;
+      if (meMotionTimerRef.current !== null) {
+        window.clearTimeout(meMotionTimerRef.current);
+        meMotionTimerRef.current = null;
+      }
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (isMobile && !reduced) {
+        setExitingMobileSubpage(prev);
+        setMeNavMotion("pop");
+        meMotionTimerRef.current = window.setTimeout(() => {
+          meMotionTimerRef.current = null;
+          setExitingMobileSubpage(null);
+          setMeNavMotion("idle");
+        }, 285);
+      } else {
+        setExitingMobileSubpage(null);
+        setMeNavMotion("idle");
+      }
+      return null;
+    });
+  }, [isMobile]);
+
   const openMobileSubpage = (sec: SettingsMenuSection) => {
     triggerHapticSafe("light");
-    setActiveMenu(sec);
-    setMobileSubpage(sec);
+    triggerMobileSubpagePush(sec);
   };
 
   useEffect(() => {
@@ -1043,7 +1107,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     if (isMobile && mobileSubpage !== null) {
       settingsBackHandlerRef.current = () => {
         triggerHapticSafe("light");
-        setMobileSubpage(null);
+        closeMobileSubpage();
         return true;
       };
     } else {
@@ -1052,17 +1116,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     return () => {
       if (settingsBackHandlerRef) settingsBackHandlerRef.current = null;
     };
-  }, [isMobile, mobileSubpage, settingsBackHandlerRef]);
+  }, [closeMobileSubpage, isMobile, mobileSubpage, settingsBackHandlerRef]);
 
   useEffect(() => {
     if (!settingsResetRootRef) return;
     settingsResetRootRef.current = () => {
-      setMobileSubpage(null);
+      closeMobileSubpage();
     };
     return () => {
       if (settingsResetRootRef) settingsResetRootRef.current = null;
     };
-  }, [settingsResetRootRef]);
+  }, [closeMobileSubpage, settingsResetRootRef]);
 
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
@@ -2696,13 +2760,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
       if (isMobile) {
         triggerHapticSafe("light");
-        setActiveMenu(targetMenu);
-        setMobileSubpage(targetMenu);
+        triggerMobileSubpagePush(targetMenu);
       } else {
         setActiveMenu(targetMenu);
       }
     },
-    [isMobile, setDisclosureOpen]
+    [isMobile, setDisclosureOpen, triggerMobileSubpagePush]
   );
 
   const handleSelectSearchResult = useCallback(
@@ -3046,9 +3109,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     [changelogPreview, changelogVisibleCount]
   );
 
-  if (isMobile && mobileSubpage === null) {
-    const totalBoundCount = (cloudNodes ?? []).length;
-    const onlineBoundCount = (cloudNodes ?? []).filter((n) => isBoundDeviceOnline(n)).length;
+  const showMobileSubLayer =
+    isMobile && (mobileSubpage !== null || exitingMobileSubpage !== null);
+  const isMobileHubHiddenBehindSub =
+    isMobile && mobileSubpage !== null && meNavMotion === "idle";
+
+  const mobileHubLayerNode = isMobile
+    ? (() => {
+        const totalBoundCount = (cloudNodes ?? []).length;
+        const onlineBoundCount = (cloudNodes ?? []).filter((n) => isBoundDeviceOnline(n)).length;
     const localCodeRaw = privateCloud?.peer_code ?? "";
     const formattedLocalCode = localCodeRaw
       ? localCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
@@ -3152,8 +3221,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         : []),
     ];
 
-    return (
-      <section ref={mobileHubRef} className="kr-me-hub kr-scroll ku-mobile-profile">
+      return (
+        <section
+          key="me-hub-layer"
+          ref={mobileHubRef}
+          data-me-hub-hidden={isMobileHubHiddenBehindSub ? "true" : undefined}
+          data-me-motion={
+            meNavMotion === "push"
+              ? "hub-exit-push"
+              : meNavMotion === "pop"
+              ? "hub-enter-pop"
+              : undefined
+          }
+          aria-hidden={mobileSubpage !== null || undefined}
+          inert={mobileSubpage !== null || undefined}
+          className="kr-me-hub kr-scroll ku-mobile-profile"
+        >
         <header className="flex items-center justify-between" data-tauri-drag-region={props.macOverlay || undefined}>
           <h1 className="mr-auto text-lg font-semibold tracking-tight">{t("mobile.tabMe")}</h1>
           {cloudEnabled ? props.announcementsButton : null}
@@ -3308,10 +3391,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           ))}
         </nav>
       </section>
+      );
+    })()
+    : null;
+
+  if (isMobile && !showMobileSubLayer) {
+    return (
+      <div className="ku-me-parallax-stage" data-me-stage="hub">
+        {mobileHubLayerNode}
+        {null}
+      </div>
     );
   }
 
-  const currentMobileSection = mobileSubpage ?? activeMenu;
+  const currentMobileSection = mobileSubpage ?? exitingMobileSubpage ?? activeMenu;
   const activeMobileTitle =
     currentMobileSection === "account"
       ? t("mobile.meAccountSection")
@@ -3802,16 +3895,30 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     );
   };
 
-  return (
+  const subpageLayerMotion =
+    isMobile && meNavMotion === "push"
+      ? "sub-enter-push"
+      : isMobile && meNavMotion === "pop"
+      ? "sub-exit-pop"
+      : undefined;
+
+  const settingsContentNode = (
     <div
-      className={isMobile ? undefined : "ku-settings"}
-      style={{
-        flex: 1,
-        minHeight: 0,
-        display: "flex",
-        flexDirection: "column",
-        overflow: "hidden",
-      }}
+      key={isMobile ? "me-sub-layer" : undefined}
+      className={isMobile ? "ku-me-subpage-layer" : "ku-settings"}
+      data-me-motion={subpageLayerMotion}
+      aria-hidden={isMobile && mobileSubpage === null ? true : undefined}
+      style={
+        isMobile
+          ? undefined
+          : {
+              flex: 1,
+              minHeight: 0,
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+            }
+      }
     >
       {/* Section navigation on desktop / Native Level-2 Sticky Sub-Header on Mobile */}
       {isMobile ? (
@@ -3819,7 +3926,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           <Button ref={mobileBackRef} type="button" variant="ghost" size="icon" className="size-10 shrink-0"
             aria-label={t("mobile.tabMe")} onClick={() => {
               triggerHapticSafe("light");
-              setMobileSubpage(null);
+              closeMobileSubpage();
             }}>
             <ArrowLeft />
           </Button>
@@ -3985,7 +4092,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 const dy = tEnd.clientY - start.y;
                 if (dx > 68 && Math.abs(dy) < 48) {
                   triggerHapticSafe("light");
-                  setMobileSubpage(null);
+                  closeMobileSubpage();
                 }
               }
             : undefined
@@ -13512,7 +13619,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         type="button"
                         variant="outline" size="sm"
                         style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
-                        onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
+                        onClick={() => void remoteApi.openExternalUrl("https://github.com/youfak/kuku-relay")}
                       >
                         GitHub · kuku-relay (MIT) ↗
                       </Button>
@@ -13741,4 +13848,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       />
     </div>
   );
+
+  if (isMobile) {
+    return (
+      <div
+        className="ku-me-parallax-stage"
+        data-me-stage={meNavMotion !== "idle" ? "dual" : "sub"}
+      >
+        {mobileHubLayerNode}
+        {showMobileSubLayer ? settingsContentNode : null}
+      </div>
+    );
+  }
+
+  return settingsContentNode;
 }

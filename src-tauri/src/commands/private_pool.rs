@@ -261,17 +261,8 @@ pub(super) async fn connect(
     if nodes.is_empty() {
         return Err("PRIVATE_POOL_UNAVAILABLE: 请检查当前节点池的协议与访问密钥".into());
     }
-    let expected = expected_host.map(str::to_owned).or_else(|| {
-        state
-            .bookmarks
-            .read()
-            .ok()?
-            .iter()
-            .find(|b| kuku_proto::derive_peer_code(&b.host_id) == code)
-            .map(|b| b.host_id.clone())
-    });
     // 只信任本地书签或已授权的会话公钥，不能从目录应答中建立快速路径信任。
-    let known = expected.as_deref().and_then(|id| {
+    let known = expected_host.and_then(|id| {
         state
             .bookmarks
             .read()
@@ -309,7 +300,7 @@ pub(super) async fn connect(
         let hits = match relay_pool::ranked_round_with_policy(
             &mut pending,
             code,
-            expected.as_deref(),
+            expected_host,
             known.as_deref(),
             allow_ws,
             policy,

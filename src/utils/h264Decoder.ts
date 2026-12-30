@@ -26,15 +26,22 @@ export function resolveDecoderHardwareAcceleration(
 }
 
 const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
-const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
+const MOBILE_MAX_IN_FLIGHT_HW_DECODES = 4;
 
 /**
  * Resolves the hardware `VideoDecoder` in-flight depth (`2` on Desktop to shave ~33ms of queue
- * latency on Windows/macOS/Linux; `4` on Android so MediaCodec 2-frame DPB pools never starve).
+ * latency on Windows/macOS/Linux; `4` on Android & iOS/iPadOS so MediaCodec 2-frame DPB pools and
+ * Apple `VTDecoderXPCService` cross-process IPC roundtrips on iOS 16.4+ never starve or drop P-frames).
  */
 export function getMaxInFlightHwDecodes(): number {
-  if (typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent)) {
-    return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent || "";
+    const isMobile =
+      /\b(?:Android|iPhone|iPad|iPod)\b/i.test(ua) ||
+      (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+    if (isMobile) {
+      return MOBILE_MAX_IN_FLIGHT_HW_DECODES;
+    }
   }
   return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
 }
@@ -1460,12 +1467,33 @@ export function parseH264SpsDimensions(
   }
 }
 
+function isLegacyIosWebKitUa(): boolean {
+  if (
+    typeof document !== "undefined" &&
+    document.documentElement?.dataset?.iosLegacyBackdrop === "1"
+  ) {
+    return true;
+  }
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isIosUa =
+    /\b(?:iPhone|iPad|iPod)\b/i.test(ua) ||
+    (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+  if (!isIosUa) return false;
+  const m =
+    ua.match(/(?:CPU (?:iPhone )?OS|iPhone OS)\s+(\d+)_/i) ??
+    ua.match(/\bVersion\/(\d+)\./i);
+  const major = m ? Number.parseInt(m[1], 10) : 0;
+  return Number.isFinite(major) && major > 0 && major < 17;
+}
+
 export function buildAvcCDecoderConfig(
   rawSps: Uint8Array,
   pps: Uint8Array,
   colorFlags?: number,
   codedW?: number,
-  codedH?: number
+  codedH?: number,
+  preserveRawSps = false
 ): { avcC: Uint8Array; codec: string } {
   let effW = codedW && codedW > 0 ? codedW : 0;
   let effH = codedH && codedH > 0 ? codedH : 0;
@@ -1479,12 +1507,17 @@ export function buildAvcCDecoderConfig(
   const rawLevelIdc = rawSps.length > 3 ? rawSps[3] : 0x28;
   const minLevelIdc =
     effW > 0 && effH > 0 ? resolveAvcCodecLevelIdc(rawLevelIdc, effW, effH) : rawLevelIdc;
-  const sps = rewriteH264SpsForZeroLatency(rawSps, false, colorFlags, minLevelIdc);
+  const sps = preserveRawSps
+    ? rawSps
+    : rewriteH264SpsForZeroLatency(rawSps, false, colorFlags, minLevelIdc);
   const profileIdc = sps.length > 1 ? sps[1] : 0x42;
   const profileCompat = sps.length > 2 ? sps[2] : 0xe0;
   const spsLevelIdc = sps.length > 3 ? sps[3] : minLevelIdc;
-  const levelIdc =
-    effW > 0 && effH > 0 ? resolveAvcCodecLevelIdc(spsLevelIdc, effW, effH) : spsLevelIdc;
+  const levelIdc = preserveRawSps
+    ? spsLevelIdc
+    : effW > 0 && effH > 0
+      ? resolveAvcCodecLevelIdc(spsLevelIdc, effW, effH)
+      : spsLevelIdc;
   const codec = `avc1.${hexByte(profileIdc)}${hexByte(profileCompat)}${hexByte(levelIdc)}`;
 
   const spsLen = sps.byteLength;
@@ -2645,6 +2678,8 @@ export class HardwareH264StreamDecoder {
   private lastStructuralHevcSps: Uint8Array | null = null;
   private lastHevcPps: Uint8Array | null = null;
   private useAnnexBFallback = false;
+  private bypassSpsVuiRewrite = isLegacyIosWebKitUa();
+  private recentH264ErrorTimestamps: number[] = [];
   private waitingForKey = true;
   private lastFedSeq = 0;
   private nextChunkPts = 0;
@@ -3144,11 +3179,46 @@ export class HardwareH264StreamDecoder {
 
   private handleH264DecoderError(w: number, h: number, closeFirst: boolean): boolean {
     this.errorCount++;
+    const nowErr =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    this.recentH264ErrorTimestamps.push(nowErr);
+    while (
+      this.recentH264ErrorTimestamps.length > 0 &&
+      nowErr - this.recentH264ErrorTimestamps[0] > 60_000
+    ) {
+      this.recentH264ErrorTimestamps.shift();
+    }
+    const windowedErrors = this.recentH264ErrorTimestamps.length;
     if (closeFirst) {
       this.closeDecoder();
     }
     this.waitingForKey = true;
-    if (this.errorCount >= 2 && this.hardwareAcceleration !== "prefer-software") {
+    // Escalate repeated mid-session `Decoder failure` crashes even when a single decoded frame
+    // reset `this.errorCount` (seen on iOS 16.4.1 WebKit VideoToolbox with rewritten High-Profile
+    // SPS VUI bytes, #127 / fb_7b04c0e6):
+    // 1) Bypass SPS VUI mutation so VideoToolbox receives the encoder's exact native SPS/PPS.
+    // 2) If errors still recur (>= 4 in 60s), switch to Annex-B mode + `no-preference`.
+    if (windowedErrors >= 2 && !this.bypassSpsVuiRewrite) {
+      this.bypassSpsVuiRewrite = true;
+      this.cachedAvcC = null;
+      this.lastStructuralSps = null;
+      logDiag(
+        "warn",
+        "video.decoder",
+        `H264 bypassing SPS VUI rewrite after ${windowedErrors} errors in 60s (${w}x${h})`
+      );
+    } else if (windowedErrors >= 4 && !this.useAnnexBFallback) {
+      this.useAnnexBFallback = true;
+      this.cachedAvcC = null;
+      this.hardwareAcceleration = "no-preference";
+      logDiag(
+        "warn",
+        "video.decoder",
+        `H264 switching to Annex-B fallback after ${windowedErrors} errors in 60s (${w}x${h})`
+      );
+    } else if (this.errorCount >= 2 && this.hardwareAcceleration !== "prefer-software") {
       const prevAccel = this.hardwareAcceleration;
       this.hardwareAcceleration = "prefer-software";
       this.swFallbackPixels = Math.max(this.swFallbackPixels, Math.max(1, w) * Math.max(1, h));
@@ -3474,7 +3544,11 @@ export class HardwareH264StreamDecoder {
               codedWidth: w,
               codedHeight: h,
               hardwareAcceleration: accel,
-              optimizeForLatency: true,
+              optimizeForLatency: !(
+                codecKind === "h264" &&
+                this.bypassSpsVuiRewrite &&
+                this.recentH264ErrorTimestamps.length >= 3
+              ),
             };
             if (description) {
               cfg.description = description;
@@ -3658,7 +3732,10 @@ export class HardwareH264StreamDecoder {
               codedWidth: w,
               codedHeight: h,
               hardwareAcceleration: accel,
-              optimizeForLatency: true,
+              optimizeForLatency: !(
+                this.bypassSpsVuiRewrite &&
+                this.recentH264ErrorTimestamps.length >= 3
+              ),
             };
             if (description) {
               cfg.description = description;
@@ -3996,19 +4073,22 @@ export class HardwareH264StreamDecoder {
       const parsed = parseAnnexBToAvc(rawAnnexB);
       const frameIsKey = headerKey || parsed.hasIdr;
       let paramsChanged = false;
-      const colorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedColorFlags;
+      const colorFlagsChanged =
+        !this.bypassSpsVuiRewrite && this.lastHybridColorFlags !== this.lastAppliedColorFlags;
       const dimsChanged =
         this.configuredW > 0 &&
         this.configuredH > 0 &&
         (this.configuredW !== w || this.configuredH !== h);
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
         const minLevelIdc = resolveAvcCodecLevelIdc(parsed.sps[3] ?? 0x28, w, h);
-        const nextStructuralSps = rewriteH264SpsForZeroLatency(
-          parsed.sps,
-          true,
-          this.lastHybridColorFlags,
-          minLevelIdc
-        );
+        const nextStructuralSps = this.bypassSpsVuiRewrite
+          ? new Uint8Array(parsed.sps)
+          : rewriteH264SpsForZeroLatency(
+              parsed.sps,
+              true,
+              this.lastHybridColorFlags,
+              minLevelIdc
+            );
         const structuralChanged = !arraysEqual(this.lastStructuralSps, nextStructuralSps);
         this.lastSps = new Uint8Array(parsed.sps);
         this.lastAppliedColorFlags = this.lastHybridColorFlags;
@@ -4024,12 +4104,14 @@ export class HardwareH264StreamDecoder {
       ) {
         const minLevelIdc = resolveAvcCodecLevelIdc(this.lastSps[3] ?? 0x28, w, h);
         this.lastAppliedColorFlags = this.lastHybridColorFlags;
-        this.lastStructuralSps = rewriteH264SpsForZeroLatency(
-          this.lastSps,
-          true,
-          this.lastHybridColorFlags,
-          minLevelIdc
-        );
+        this.lastStructuralSps = this.bypassSpsVuiRewrite
+          ? new Uint8Array(this.lastSps)
+          : rewriteH264SpsForZeroLatency(
+              this.lastSps,
+              true,
+              this.lastHybridColorFlags,
+              minLevelIdc
+            );
         paramsChanged = true;
       }
       if (parsed.pps && parsed.pps.byteLength >= 1 && !arraysEqual(this.lastPps, parsed.pps)) {
@@ -4052,7 +4134,8 @@ export class HardwareH264StreamDecoder {
           this.lastPps,
           this.lastAppliedColorFlags,
           w,
-          h
+          h,
+          this.bypassSpsVuiRewrite
         );
         this.cachedAvcC = built.avcC;
         this.cachedCodec = built.codec;
@@ -4060,6 +4143,18 @@ export class HardwareH264StreamDecoder {
       targetCodec = this.cachedCodec;
       targetDesc = this.cachedAvcC;
       chunkBytes = parsed.avccPayload;
+    } else if (this.bypassSpsVuiRewrite) {
+      const parsed = parseAnnexBToAvc(rawAnnexB);
+      chunkBytes = rawAnnexB;
+      if (parsed.hasIdr) {
+        isKey = true;
+      }
+      if (parsed.sps && parsed.sps.byteLength >= 4) {
+        this.cachedCodec = `avc1.${hexByte(parsed.sps[1])}${hexByte(parsed.sps[2])}${hexByte(parsed.sps[3])}`;
+      }
+      if (this.cachedCodec) {
+        targetCodec = this.cachedCodec;
+      }
     } else {
       const rewrittenAnnexB = rewriteAnnexBH264StreamSps(
         rawAnnexB,

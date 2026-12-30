@@ -7,7 +7,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | **한국어** | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
 
-[공식 웹사이트](https://remote.kukuvm.com) | [중국 미러](https://yc.kukuvm.com) | [웹 컨트롤러](https://web-remote.kukuvm.com) | [자체 호스팅 릴레이 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [보안](./SECURITY.md)
+[공식 웹사이트](https://remote.kukuvm.com) | [중국 미러](https://yc.kukuvm.com) | [웹 컨트롤러](https://web-remote.kukuvm.com) | [자체 호스팅 릴레이 (`kuku-relay`)](https://github.com/youfak/kuku-relay) | [보안](./SECURITY.md)
 
 **KuKu Remote**는 **Rust**로 작성된 오픈 소스 종단간 암호화 원격 데스크톱으로, **Windows, macOS, Linux, Android, iOS/iPadOS 및 브라우저**를 지원합니다. 최대 **144 Hz** 데스크톱 스트리밍, 루팅 없는 휴대폰 제어, 그리고 AI 에이전트 친화적인 **MCP 게이트웨이**를 포함한 **SSH 없는 영구 원격 터미널**을 제공합니다. 순수 CPU 렌더링 기반의 **KuKu Remote Lite** 에디션을 사용하면 구형 기기(Windows 7, macOS 11, glibc 2.28 Linux)도 계속 연결할 수 있습니다.
 
@@ -223,7 +223,7 @@
 </p>
 
 1. **Tier 0 — LAN / WAN P2P (`KRP-UDP`)**: Happy-Eyeballs 경합, UPnP / PCP / NAT-PMP, NACK/TLP 테일 복구를 갖춘 XOR FEC; 일반적인 LAN 지연 시간은 3–15 ms입니다.
-2. **Tier 1 — 무료·무제한 자체 호스팅 릴레이**: 명령어 한 줄로 VPS, 공유기 또는 NAS에 [`kuku-relay`](https://github.com/kukuvm/kuku-relay)를 배포할 수 있습니다(systemd / Docker / compose; 앱 내 마법사가 명령어를 생성). 최대 16개의 스트라이프 레인과 KRP-UDP 포워딩, 무로그인 P2P용 내장 STUN을 제공합니다.
+2. **Tier 1 — 무료·무제한 자체 호스팅 릴레이**: 명령어 한 줄로 VPS, 공유기 또는 NAS에 [`kuku-relay`](https://github.com/youfak/kuku-relay)를 배포할 수 있습니다(systemd / Docker / compose; 앱 내 마법사가 명령어를 생성). 최대 16개의 스트라이프 레인과 KRP-UDP 포워딩, 무로그인 P2P용 내장 STUN을 제공합니다.
 3. **Tier 2 — 공식 클라우드 메시**: 로그인하면 멀티 레인 릴레이를 통해 NAT 너머로 연결됩니다.
 
 릴레이는 **암호화된 공유 코드**(`kuku-relay://enc1/…`)로 공유하며 선택적으로 기기 간에 동기화(종단간 암호화 또는 메타데이터 전용)할 수 있습니다. 자체 릴레이에 연결할 수 없는 경우 KuKu Remote는 공식 릴레이로 폴백하기 **전에 먼저 확인**합니다.
@@ -334,9 +334,12 @@ cargo build --release -p kuku-remote-agent
   <a href="https://github.com/r0n9" title="@r0n9"><img src="https://avatars.githubusercontent.com/u/11883963?v=4&amp;s=96" width="44" height="44" alt="@r0n9" /></a>
   <a href="https://github.com/jtao1395" title="@jtao1395"><img src="https://avatars.githubusercontent.com/u/315632410?v=4&amp;s=96" width="44" height="44" alt="@jtao1395" /></a>
   <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
+  <a href="https://github.com/Azincc" title="@Azincc"><img src="https://avatars.githubusercontent.com/u/25275727?v=4&amp;s=96" width="44" height="44" alt="@Azincc" /></a>
+  <a href="https://github.com/YozoraTempest" title="@YozoraTempest"><img src="https://avatars.githubusercontent.com/u/54313560?v=4&amp;s=96" width="44" height="44" alt="@YozoraTempest" /></a>
+  <a href="https://github.com/CyrilPeng" title="@CyrilPeng"><img src="https://avatars.githubusercontent.com/u/48341401?v=4&amp;s=96" width="44" height="44" alt="@CyrilPeng" /></a>
 </p>
 
-[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
+[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy) · [@Azincc](https://github.com/Azincc) · [@YozoraTempest](https://github.com/YozoraTempest) · [@CyrilPeng](https://github.com/CyrilPeng)
 
 [커뮤니티 기여자 페이지 보기 →](https://remote.kukuvm.com/ko/contributors/)
 <!-- KUKU-CONTRIBUTORS:END -->

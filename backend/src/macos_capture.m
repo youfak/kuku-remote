@@ -3231,7 +3231,8 @@ static BOOL kuku_is_sck_permission_denied_error(NSError * _Nullable error) {
 }
 
 static void kuku_apply_stream_output_locked(KukuMacCaptureOutput *cap, BOOL refreshImmediateFrame) {
-    if (!(@available(macOS 12.3, *))) {
+    if (@available(macOS 12.3, *)) {
+    } else {
         return;
     }
     if (!cap || !cap->_active || cap->_stream == nil) {

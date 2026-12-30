@@ -25,6 +25,7 @@
   --ku-font: "Inter Variable", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
   --ku-ease-out: cubic-bezier(0.19, 1, 0.22, 1);
   --ku-ease-spring: cubic-bezier(0.34, 1.42, 0.64, 1);
+  --ku-ease-nav: cubic-bezier(0.32, 0.72, 0, 1);
   --ku-dur-fast: 150ms;
   --ku-dur-med: 240ms;
   --ku-dur-slow: 320ms;
@@ -180,27 +181,38 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   .ku-workspace { grid-template-columns: 202px minmax(0,1fr); }
   .ku-topbar { padding: 0 16px 0 22px; }
 }
-.ku-workspace[data-rail-collapsed="true"],
-[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"] {
-  grid-template-columns: 0px minmax(0, 1fr);
+.ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]),
+[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) {
+  grid-template-columns: 64px minmax(0, 1fr);
 }
 .ku-workspace[data-wall-fullscreen="true"],
 [data-mac-overlay] .ku-workspace[data-wall-fullscreen="true"] {
   grid-template-columns: minmax(0, 1fr);
 }
-.ku-workspace[data-rail-collapsed="true"] > .ku-rail {
-  opacity: 0;
-  transform: translateX(-10px);
-  visibility: hidden;
-  pointer-events: none;
-  border-right-color: transparent;
+.ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) > .ku-rail {
+  overflow-x: hidden;
+}
+.ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) .ku-brand {
+  padding: 0;
+  justify-content: center;
+}
+/* Reserve top 50px for native macOS traffic lights when the rail narrows to 64px */
+[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) .ku-brand {
+  height: 86px;
+  padding: 46px 0 6px;
+  justify-content: center;
+}
+[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) .ku-topbar {
+  padding-left: max(24px, calc(var(--ku-mac-leading) - 64px));
+}
+.ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) .ku-nav-action {
+  justify-content: center;
+  padding: 0;
+  overflow: visible;
 }
 .ku-workspace[data-wall-fullscreen="true"] > .ku-rail,
 .ku-workspace[data-wall-fullscreen="true"] .ku-topbar {
   display: none;
-}
-[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) .ku-topbar {
-  padding-left: var(--ku-mac-leading);
 }
 .ku-workspace[data-wall-fullscreen="true"] .ku-wall-head {
   padding-top: 14px;
@@ -624,13 +636,13 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 
 /* Keep form submission and all identity confirmations in the existing modal stack. */
-.ku-auth-modal { width:min(100%,456px); max-height:min(92dvh,920px); overflow-y:auto; scrollbar-width:thin; }
+.ku-auth-modal { width:min(100%,456px); max-height:min(92vh,920px); max-height:min(92dvh,920px); overflow-y:auto; scrollbar-width:thin; }
 .ku-auth-form { display:flex; flex-direction:column; gap:14px; padding:clamp(16px,3vw,24px); }
 .ku-auth-methods { display:flex; flex-wrap:wrap; padding:3px; background:var(--muted); border-radius:var(--radius); gap:3px; }
 .ku-auth-methods > button { flex:1 0 auto; color:var(--muted-foreground); }
 .ku-auth-methods > button[aria-pressed=true] { color:var(--foreground); background:var(--background); box-shadow:var(--shadow-sm); }
 .ku-sso-options { display:grid; gap:10px; min-width:0; }
-.ku-manage-modal { max-height:90dvh; overflow-y:auto; }
+.ku-manage-modal { max-height:90vh; max-height:90dvh; overflow-y:auto; }
 @media (max-height:730px) {
   .ku-auth-form { gap:7px; padding:14px; }
   .ku-auth-form [data-slot=alert] { padding-block:8px; }
@@ -835,17 +847,18 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-classic .kr-pro-dropdown-item { justify-content:flex-start; }
 
 
-.ku-feedback { width:min(100%,620px); height:min(92dvh,640px); padding:clamp(14px,2vw,24px); gap:14px; overflow:hidden; }
+.ku-feedback { width:min(100%,620px); height:min(92vh,640px); height:min(92dvh,640px); max-height:92vh; max-height:92dvh; padding:clamp(14px,2vw,24px); gap:14px; overflow:hidden; }
 .ku-feedback .kr-modal-scroll { margin-inline:-2px; padding:2px; }
 .ku-feedback .kr-modal-scroll :is(button,textarea,input,label) { max-width:100%; }
 .ku-feedback .kr-modal-scroll [data-slot=button] { height:auto; min-height:30px; line-height:1.3; white-space:normal; }
 .ku-feedback :is(code,pre) { overflow-wrap:anywhere; }
 .ku-feedback-footer,.ku-crash-footer { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; border-top:1px solid var(--border); padding-top:14px; }
-.ku-crash-window.kr-shell { display:grid; justify-items:center; align-items:center; min-height:100dvh; padding:10px; color:var(--foreground); background:var(--muted); overflow:auto; }
+.ku-crash-window.kr-shell { display:grid; justify-items:center; align-items:center; min-height:100vh; min-height:100dvh; padding:10px; color:var(--foreground); background:var(--muted); overflow:auto; }
 .ku-crash-window .ku-crash-body { width:min(100%,650px); border:1px solid var(--border); border-radius:var(--radius-xl); background:var(--background); }
 .ku-crash-body pre,.ku-crash-body code { white-space:pre-wrap; overflow-wrap:anywhere; }
 .ku-crash-footer button { font-size:13px; min-height:34px; height:auto; white-space:normal; }
 @media (max-width:610px) {
+  .ku-feedback { width:100%; height:min(92vh,640px); height:min(92dvh,640px); max-height:calc(100vh - 16px); max-height:calc(100dvh - 16px); }
   .ku-feedback [role=tablist] { height:auto; }
   .ku-feedback [role=tab] { white-space:normal; font-size:12px; padding-inline:5px; line-height:1.35; }
   .ku-feedback .kr-modal-scroll { overflow-wrap:anywhere; }
@@ -977,7 +990,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 
 
 /* Advanced configuration: keep the primary task visible; secondary actions wrap. */
-.ku-node-modal { color:var(--foreground); max-height:90dvh; min-width:0; overflow-y:auto; overflow-wrap:anywhere; }
+.ku-node-modal { color:var(--foreground); max-height:90vh; max-height:90dvh; min-width:0; overflow-y:auto; overflow-wrap:anywhere; }
 .ku-node-modal > div:first-child { position:sticky; top:-20px; z-index:1; padding:12px 0; margin:-8px 0 0; background:var(--card); border-bottom:1px solid var(--border); }
 .ku-node-advanced,.ku-node-modal [data-slot=select-trigger] { min-width:0; max-width:100%; }
 .ku-node-tools { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:16px 0; }
@@ -1093,7 +1106,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   border-radius: 16px;
   border: 1px solid var(--border);
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
-  background: var(--card);
+  background: var(--muted);
   box-shadow: var(--ku-mobile-card-shadow), var(--ku-specular);
 }
 .ku-mobile-dashboard .kr-swipe-actions { border-radius: 15px; }
@@ -1360,16 +1373,24 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   width: 38px; height: 38px; padding: 0; gap: 0; border-radius: 11px;
 }
 .kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn > span { display: none; }
-.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn svg { width: 19px; height: 19px; }
+.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn svg {
+  width: 19px !important; height: 19px !important; min-width: 19px; min-height: 19px; flex-shrink: 0;
+}
 @media (orientation: landscape) and (max-height: 540px) {
   .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn {
-    width: 38px; height: 38px; padding: 0; gap: 0; border-radius: 11px;
+    width: 38px; height: 38px; padding: 0; gap: 0; border-radius: 11px; flex-shrink: 0;
   }
   .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn > span { display: none; }
-  .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn svg { width: 19px; height: 19px; }
+  .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn svg {
+    width: 19px !important; height: 19px !important; min-width: 19px; min-height: 19px; flex-shrink: 0;
+  }
 }
-.kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn:is(:hover, :focus-visible, .active) {
+.kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn:is(:hover, :focus-visible, .active, [aria-expanded="true"]) {
   background: rgb(38 38 38 / .9); color: #fff;
+}
+.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn:active,
+.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn[aria-expanded="true"] {
+  transform: none !important;
 }
 .kr-stage-main .kr-kuku-edge-zones .kr-kuku-edge-pill {
   border-color: rgb(255 255 255 / .2); border-radius: 11px;
@@ -2250,7 +2271,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 @media (min-width: 901px) {
   .kr-shell:not(.kr-is-mobile) .ku-workspace {
     background: var(--ku-canvas-outer);
-    transition: grid-template-columns 260ms var(--ku-ease-out);
+    transition: grid-template-columns 260ms var(--ku-ease-nav);
   }
 
   .kr-shell:not(.kr-is-mobile) .ku-workspace > .ku-rail {
@@ -2261,10 +2282,6 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
       color-mix(in srgb, var(--accent, var(--primary)) 5%, var(--ku-canvas-outer)) 0%,
       var(--ku-canvas-outer) 48%
     );
-    transition:
-      opacity 220ms var(--ku-ease-out),
-      transform 260ms var(--ku-ease-out),
-      visibility 220ms ease;
   }
 
   .kr-shell:not(.kr-is-mobile) .ku-workspace:not([data-wall-fullscreen="true"]) > .ku-canvas {
@@ -2275,22 +2292,9 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
     box-shadow: var(--ku-card-shadow), var(--ku-specular);
     overflow: hidden;
     transition:
-      margin 260ms var(--ku-ease-out),
+      margin 260ms var(--ku-ease-nav),
       border-radius 240ms ease,
       box-shadow 260ms ease;
-  }
-
-  .kr-shell:not(.kr-is-mobile)
-    .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) > .ku-canvas {
-    margin: 8px;
-  }
-
-  /* Preserve macOS overlay traffic light vertical alignment when rail is collapsed */
-  .kr-shell[data-mac-overlay]:not(.kr-is-mobile)
-    .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) > .ku-canvas {
-    margin-top: 0;
-    border-top-left-radius: 0;
-    border-top-right-radius: 0;
   }
 
   .kr-shell:not(.kr-is-mobile) .ku-workspace[data-wall-fullscreen="true"] > .ku-canvas {
@@ -2520,6 +2524,572 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .kr-stage-main .kr-kuku-hud-pill:active,
 .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn:active {
   transform: scale(0.94);
+}
+
+/* ============================================================================
+ * Direction A: Vega 64px Clickable Icon Rail, Multi-Part Animated Icons,
+ * Mobile Sliding Tab Capsule, Directional Transitions & Dual-Layer Parallax
+ * ============================================================================ */
+
+/* 1. Vega 1.75px Multi-Part SVG Micro-Motion */
+.ku-ico {
+  flex: none;
+  display: inline-block;
+  overflow: visible;
+}
+
+.ku-ico .ico-fill {
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.ku-nav-action[aria-current="page"] .ku-ico .ico-fill,
+.ku-mobile-tabs button[aria-current="page"] .ku-ico .ico-fill,
+.kr-swipe-action-tile:not(:disabled):hover .ku-ico .ico-fill {
+  opacity: 0.14;
+}
+
+.ku-ico .ico-part,
+.ku-ico .ico-part-alt {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 260ms var(--ku-ease-spring);
+}
+
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="home"] .ico-part {
+  transform: translateY(-0.8px);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="connect"] .ico-part,
+.ku-mobile-tabs button:is(:hover, [aria-current="page"]) .ku-ico[data-ico="connect"] .ico-part {
+  transform: translateY(-1.5px);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="manager"] .ico-part {
+  transform: rotate(60deg);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="transfer"] .ico-part,
+.ku-mobile-tabs button:is(:hover, [aria-current="page"]) .ku-ico[data-ico="folder"] .ico-part,
+.kr-swipe-action-tile.is-transfer:not(:disabled):is(:hover, :focus-visible) .ku-ico .ico-part {
+  transform: translate(1.2px, -1px);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="apps"] .ico-part,
+.ku-mobile-tabs button:is(:hover, [aria-current="page"]) .ku-ico[data-ico="apps"] .ico-part {
+  transform: scale(1.15);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="wall"] .ico-part {
+  transform: scale(1.12);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="toolbox"] .ico-part {
+  transform: rotate(-14deg);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="plugins"] .ico-part {
+  transform: translate(-1px, 1px);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="settings"] .ico-part,
+.kr-swipe-action-tile.is-manage:not(:disabled):is(:hover, :focus-visible) .ku-ico[data-ico="settings"] .ico-part {
+  transform: translateX(1.8px);
+}
+.ku-nav-action:not(:disabled):is(:hover, :focus-visible, [aria-current="page"]) .ku-ico[data-ico="settings"] .ico-part-alt,
+.kr-swipe-action-tile.is-manage:not(:disabled):is(:hover, :focus-visible) .ku-ico[data-ico="settings"] .ico-part-alt {
+  transform: translateX(-1.8px);
+}
+.kr-swipe-action-tile.is-delete:not(:disabled):is(:hover, :focus-visible) .ku-ico[data-ico="trash"] .ico-part {
+  transform: translateY(-1px) rotate(-6deg);
+}
+.kr-swipe-action-tile.is-delete:not(:disabled):is(:hover, :focus-visible) .ku-ico[data-ico="disconnect"] .ico-part {
+  transform: translate(1px, -1px);
+}
+
+@keyframes kuSpinOnce {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+.ku-spin-once {
+  animation: kuSpinOnce 520ms var(--ku-ease-out);
+}
+
+/* 2. Desktop Vertical Sliding Vega Rail Pill & Collapsed Quick-Switch Stack */
+.ku-rail-nav .ku-nav-action {
+  position: relative;
+  z-index: 1;
+}
+
+.ku-nav-ico-wrap {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ku-rail-pill {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: 0;
+  height: var(--ku-rail-pill-h, 38px);
+  border-radius: var(--radius);
+  background: var(--sidebar-accent);
+  background: color-mix(in srgb, var(--sidebar-accent) 92%, var(--sidebar-foreground));
+  box-shadow: inset 0 0 0 1px var(--sidebar-border), var(--shadow-sm);
+  transform: translate3d(0, var(--ku-rail-pill-y, 0px), 0);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform 260ms var(--ku-ease-spring),
+    height 220ms var(--ku-ease-out),
+    opacity 150ms ease;
+}
+
+:root[data-theme="dark"] .ku-rail-pill {
+  background: var(--sidebar-accent);
+  background: color-mix(in srgb, var(--sidebar-accent) 88%, var(--sidebar-foreground));
+  box-shadow: var(--ku-pill-shadow), var(--ku-specular);
+}
+
+.ku-rail[data-collapsed="true"] .ku-rail-pill {
+  left: 8px;
+  right: 8px;
+}
+
+.ku-rail-nav[data-pill-ready="true"] .ku-rail-pill {
+  opacity: 1;
+}
+
+/* Suppress duplicate static fill on top nav links while the sliding Vega pill is active */
+.ku-rail-nav[data-pill-ready="true"] .ku-nav-action[aria-current="page"] {
+  background: transparent;
+  box-shadow: none;
+}
+
+.ku-rail-count-dot {
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--foreground);
+  color: var(--background);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--ku-canvas-outer);
+  pointer-events: none;
+}
+
+.ku-rail-mini-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding-bottom: 8px;
+}
+
+.ku-mini-dev-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 8px;
+}
+
+.ku-mini-dev-cell {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--shadow-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition:
+    transform 180ms var(--ku-ease-spring),
+    border-color 150ms ease,
+    background-color 150ms ease,
+    opacity 150ms ease;
+}
+
+:root[data-theme="dark"] .ku-mini-dev-cell {
+  background: var(--card);
+}
+
+.ku-mini-dev-cell.is-offline {
+  opacity: 0.78;
+}
+
+.ku-mini-dev-cell:not(:disabled):hover {
+  transform: scale(1.06);
+  border-color: var(--muted-foreground);
+  opacity: 1;
+}
+
+.ku-mini-dev-cell:focus-visible,
+.ku-host-mini:focus-visible,
+.ku-flyout-dev-row:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.ku-mini-dev-cell:disabled,
+.ku-flyout-dev-row:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ku-mini-dev-cell.is-selected {
+  background: var(--sidebar-accent);
+  border-color: var(--foreground);
+  opacity: 1;
+}
+
+.ku-mini-dev-empty {
+  border-style: dashed;
+}
+
+.ku-mini-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--online);
+  border: 2px solid var(--ku-canvas-outer);
+}
+
+.ku-mini-status-dot.offline {
+  background: var(--muted-foreground);
+}
+
+.ku-mini-status-dot.controlled {
+  background: var(--online);
+}
+
+.ku-mini-fav-dot {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--ku-canvas-outer);
+  color: var(--warning);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.ku-status-dot-pending {
+  background: var(--warning);
+}
+
+.ku-status-dot-live {
+  background: var(--online);
+}
+
+.ku-fav-star {
+  color: var(--warning);
+}
+
+.ku-tooltip-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-family: var(--ku-font);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.25;
+  opacity: 0.88;
+}
+
+.ku-host-mini {
+  position: relative;
+  width: 38px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-shadow: var(--shadow-sm);
+  transition:
+    transform 180ms var(--ku-ease-spring),
+    background-color 150ms ease,
+    border-color 150ms ease;
+}
+
+:root[data-theme="dark"] .ku-host-mini {
+  background: var(--card);
+}
+
+.ku-host-mini:hover {
+  background: var(--sidebar-accent);
+  border-color: var(--input);
+}
+
+.ku-rail-account-collapsed,
+.ku-rail[data-collapsed="true"] .ku-rail-account {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  justify-content: center;
+  overflow: visible;
+  border-radius: 10px;
+}
+
+.ku-flyout-dev-row {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: calc(var(--radius) - 1px);
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background-color 140ms ease;
+}
+
+.ku-flyout-dev-row:not(:disabled):hover {
+  background: var(--muted);
+}
+
+.ku-flyout-dev-row.is-selected {
+  background: var(--sidebar-accent);
+  box-shadow: inset 0 0 0 1px var(--sidebar-border);
+}
+
+/* 3. Mobile 5-Slot Bottom Tab Bar Sliding Vega Capsule */
+.kr-is-mobile .ku-mobile-tabs {
+  position: relative;
+  isolation: isolate;
+}
+
+.kr-is-mobile .ku-mobile-tabs[data-indicator-ready="true"]::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: calc(6px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  left: 0;
+  width: var(--ku-mtab-w, 0px);
+  border-radius: 12px;
+  background: var(--muted);
+  background: color-mix(in srgb, var(--primary) 11%, var(--muted));
+  transform: translate3d(var(--ku-mtab-x, 0px), 0, 0);
+  transition:
+    transform 260ms var(--ku-ease-spring),
+    width 260ms var(--ku-ease-spring);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.kr-is-mobile .ku-mobile-tabs button {
+  position: relative;
+  z-index: 1;
+}
+
+.kr-is-mobile .ku-mobile-tabs[data-indicator-ready="true"] button[aria-current="page"] {
+  background: transparent;
+}
+
+/* 4. Mobile Directional Tab Transitions & Dual-Layer Parallax Push/Pop */
+.ku-mobile-page-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+@keyframes kuMobileTabEnterFwd {
+  0% { opacity: 0.25; transform: translate3d(24px, 0, 0); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes kuMobileTabEnterBack {
+  0% { opacity: 0.25; transform: translate3d(-24px, 0, 0); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes kuMobilePageEnterPush {
+  0% { opacity: 0.85; transform: translate3d(100%, 0, 0); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes kuMobilePageEnterPop {
+  0% { opacity: 0.68; transform: translate3d(-24%, 0, 0) scale(0.985); }
+  100% { opacity: 1; transform: none; }
+}
+
+.ku-mobile-page-slot[data-mobile-motion="tab-fwd"] {
+  animation: kuMobileTabEnterFwd 250ms var(--ku-ease-nav);
+}
+
+.ku-mobile-page-slot[data-mobile-motion="tab-back"] {
+  animation: kuMobileTabEnterBack 250ms var(--ku-ease-nav);
+}
+
+.ku-mobile-page-slot[data-mobile-motion="push"] {
+  animation: kuMobilePageEnterPush 285ms var(--ku-ease-nav);
+}
+
+.ku-mobile-page-slot[data-mobile-motion="pop"] {
+  animation: kuMobilePageEnterPop 275ms var(--ku-ease-nav);
+}
+
+/* Two-Layer Simultaneous Parallax Stage for Mobile "Me" Hub <-> Level-2 Settings */
+.ku-me-parallax-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ku-me-parallax-stage > .kr-me-hub {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  z-index: 1;
+}
+
+.ku-me-parallax-stage[data-me-stage="dual"] > .kr-me-hub {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.ku-me-parallax-stage[data-me-stage="sub"] > .kr-me-hub,
+.kr-me-hub[data-me-hub-hidden="true"] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.ku-me-subpage-layer {
+  position: relative;
+  z-index: 3;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--background);
+}
+
+@keyframes kuMeHubExitPushParallax {
+  0% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  100% { opacity: 0.64; transform: translate3d(-25%, 0, 0) scale(0.985); }
+}
+
+@keyframes kuMeHubEnterPopParallax {
+  0% { opacity: 0.64; transform: translate3d(-25%, 0, 0) scale(0.985); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes kuMeSubEnterPush {
+  0% {
+    transform: translate3d(100%, 0, 0);
+    box-shadow: -16px 0 32px rgba(0, 0, 0, 0.16);
+  }
+  100% {
+    transform: none;
+    box-shadow: -2px 0 10px rgba(0, 0, 0, 0.06);
+  }
+}
+
+@keyframes kuMeSubExitPop {
+  0% {
+    transform: translate3d(0, 0, 0);
+    box-shadow: -14px 0 28px rgba(0, 0, 0, 0.16);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+    box-shadow: none;
+  }
+}
+
+.kr-me-hub[data-me-motion="hub-exit-push"] {
+  animation: kuMeHubExitPushParallax 285ms var(--ku-ease-nav) forwards;
+  pointer-events: none;
+}
+
+.kr-me-hub[data-me-motion="hub-enter-pop"] {
+  animation: kuMeHubEnterPopParallax 275ms var(--ku-ease-nav);
+}
+
+.ku-me-subpage-layer[data-me-motion="sub-enter-push"] {
+  animation: kuMeSubEnterPush 285ms var(--ku-ease-nav);
+}
+
+.ku-me-subpage-layer[data-me-motion="sub-exit-pop"] {
+  position: absolute;
+  inset: 0;
+  animation: kuMeSubExitPop 275ms var(--ku-ease-nav) forwards;
+  pointer-events: none;
+}
+
+/* 5. Bottom-Sheet Submenu Horizontal Push/Pop & Dynamic Smooth Height Interpolation */
+.ku-sheet-stage {
+  position: relative;
+  min-width: 0;
+}
+
+.ku-sheet-stage[data-height-animating="true"] {
+  overflow: hidden;
+}
+
+@keyframes kuSheetPanelPush {
+  0% { opacity: 0.2; transform: translate3d(26px, 0, 0); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes kuSheetPanelPop {
+  0% { opacity: 0.2; transform: translate3d(-26px, 0, 0); }
+  100% { opacity: 1; transform: none; }
+}
+
+.ku-sheet-stage-panel[data-sheet-motion="push"] {
+  animation: kuSheetPanelPush 250ms var(--ku-ease-nav);
+}
+
+.ku-sheet-stage-panel[data-sheet-motion="pop"] {
+  animation: kuSheetPanelPop 240ms var(--ku-ease-nav);
+}
+
+.ku-control-sheet-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ku-control-sheet-panel > * {
+  flex-shrink: 0;
 }
 
 

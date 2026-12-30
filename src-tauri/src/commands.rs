@@ -359,6 +359,11 @@ fn spawn_port_mapping_reconcile_and_disconnect_watch(
                             .is_none_or(|old| !Arc::ptr_eq(&cur, &old))
                 });
             if !replaced_by_newer_connected {
+                if let Some(old_cli) = weak_cli.upgrade()
+                    && old_cli.is_short_lived_wan_p2p_collapse()
+                {
+                    record_silent_upgrade_failure_with_locality(&st, &hid, false);
+                }
                 st.port_mapping.on_host_disconnected(&hid, Some(&st.ui_port()));
             }
         }
@@ -1274,6 +1279,48 @@ fn is_resolve_mesh_peer_not_found_error(err: &str) -> bool {
         || err.contains("未找到")
 }
 
+fn should_skip_self_hosted_lan_fallback(
+    cfg_connection_mode: Option<&str>,
+    active_route_mode: kuku_remote::p2p_config::ConnectionRouteMode,
+    network_profile_force_relay_only: bool,
+    device_route_override: Option<kuku_remote::p2p_config::ConnectionRouteMode>,
+) -> bool {
+    cfg_connection_mode
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("relay_only"))
+        || active_route_mode == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
+        || network_profile_force_relay_only
+        || device_route_override == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
+}
+
+// 识别码和书签应使用同一个设备策略，不能在切换节点或回退 LAN 时绕过强制中继。
+fn private_peer_target(
+    state: &RemoteAppState,
+    raw: &str,
+    is_host_id: bool,
+    code: &str,
+) -> (Option<String>, Option<kuku_remote::p2p_config::ConnectionRouteMode>) {
+    use kuku_remote::p2p_config::ConnectionRouteMode;
+
+    let host = if is_host_id {
+        Some(raw.to_owned())
+    } else {
+        state.bookmarks.read().ok().and_then(|bookmarks| {
+            bookmarks.iter()
+                .find(|b| kuku_proto::derive_peer_code(&b.host_id) == code)
+                .map(|b| b.host_id.clone())
+        })
+    };
+    let mut route = host.as_deref().and_then(|id| state.device_route_override(id));
+    for key in [raw, code] {
+        let mode = state.device_route_override(key);
+        if mode == Some(ConnectionRouteMode::ForceRelay) || route.is_none() {
+            route = mode;
+        }
+    }
+    (host, route)
+}
+
 async fn connect_private_cloud_peer_id_attempt(
     raw_trimmed: &str,
     is_host_id: bool,
@@ -1288,9 +1335,9 @@ async fn connect_private_cloud_peer_id_attempt(
 
     if private_pool::enabled(state, None) {
         // 选池时不把自建识别码发给官方目录；即使账号已登录也只查询指定节点。
-        let route = is_host_id.then(|| state.device_route_override(raw_trimmed)).flatten();
+        let (expected, route) = private_peer_target(state, raw_trimmed, is_host_id, clean_code);
         let pool_result = Box::pin(private_pool::connect(
-            state, clean_code, is_host_id.then_some(raw_trimmed), &local_client_name,
+            state, clean_code, expected.as_deref(), &local_client_name,
             pin_opt.as_deref(), route, None,
         )).await;
         let (client, kind) = match pool_result {
@@ -1531,12 +1578,18 @@ async fn connect_private_cloud_peer_id_attempt(
     //    - Resolves target peer LAN/IPv6/UPnP/STUN WAN candidates in 0ms (warm cache) or 1 RTT (`/v1/self-hosted/punch`),
     //    - Executes full Direct-P2P + Built-in STUN + `/v1/self-hosted/punch` NAT Hole-Punching +
     //      `SelfHostedRelay` tie-break race so P2P connects directly without relay preempting at 25ms!
+    let (_, route) = private_peer_target(state, raw_trimmed, is_host_id, clean_code);
+    let connection_mode = if route == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay) {
+        Some("relay_only")
+    } else {
+        cfg.connection_mode.as_deref()
+    };
     let connect_res = smart_connect_self_hosted_peer_with_mode(
         &cfg.ws_url,
         clean_code,
         cfg.access_token.as_deref(),
         cfg.server_pubkey_hex.as_deref(),
-        cfg.connection_mode.as_deref(),
+        connection_mode,
         &state.device_id,
         &local_client_name,
         current_os_label(),
@@ -1551,7 +1604,13 @@ async fn connect_private_cloud_peer_id_attempt(
                 || err.contains("AUTH_HOST_KEY_MISMATCH")
                 || err.contains("self_connection_forbidden")
                 || err.contains("circular_control_forbidden");
-            if !stop_now {
+            let skip_lan_fallback = should_skip_self_hosted_lan_fallback(
+                connection_mode,
+                kuku_remote::p2p_config::active_connection_route_mode(),
+                kuku_remote::active_network_profile().force_relay_only,
+                route,
+            );
+            if !stop_now && !skip_lan_fallback {
                 match try_direct_lan_peer_connect_by_code(
                     raw_trimmed,
                     clean_code,
@@ -4742,7 +4801,12 @@ async fn reconnect_host_via_relay_inner(
             state.clear_silent_upgrade_backoff(&client.host_id);
             clear_direct_p2p_media_blackholed(&client.host_id);
         } else {
-            record_silent_upgrade_failure(&state, &client.host_id);
+            // 初次回退至中继不算直连探测失败；保留近期可直连设备的快速恢复窗口。
+            record_initial_relay_fallback_backoff(
+                &state,
+                &client.host_id,
+                kuku_remote::cloud::has_recent_direct_p2p_hint(&client.host_id),
+            );
         }
         if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
             &state,
@@ -4975,7 +5039,11 @@ async fn reconnect_host_via_relay_inner(
                     if let Some(ref mut p) = pin_opt {
                         kuku_remote::zeroize_string(p);
                     }
-                    record_silent_upgrade_failure(&state, &client.host_id);
+                    record_initial_relay_fallback_backoff(
+                        &state,
+                        &client.host_id,
+                        kuku_remote::cloud::has_recent_direct_p2p_hint(&client.host_id),
+                    );
                     if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
                         &state,
                         &app,
@@ -6989,11 +7057,11 @@ pub async fn desktop_unlock(
     host_key: String,
     password: Option<String>,
     state: State<'_, RemoteAppState>,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let client = get_client(&state, &host_id)?;
     let password = password.map(ZeroizingString);
     if unlock_identity(&client, &host_id).as_ref() != Some(&host_key) {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let expected = if password.is_some() {
         "submitted"
@@ -7015,14 +7083,21 @@ pub async fn desktop_unlock(
                 target_id: Some(target_id),
                 payload,
             },
-            4,
+            // The host waits up to five seconds for the desktop worker.
+            6,
         )
         .await;
-    Ok(matches!(
-        response,
-        Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail })
-            if action == schema && detail == expected
-    ))
+    // Only an explicit pending probe maps to null. Older frontends also treat it as not ready.
+    Ok(match response {
+        Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail }) if action == schema => {
+            if expected == "ready" && detail == "waiting" {
+                None
+            } else {
+                Some(detail == expected)
+            }
+        }
+        _ => Some(false),
+    })
 }
 
 #[tauri::command]
@@ -9244,11 +9319,10 @@ pub fn pull_remote_drag_files_to_local<'a>(
     })
 }
 
-#[tauri::command]
-pub async fn start_native_file_drag(
+fn start_native_file_drag_fut(
     window: tauri::WebviewWindow,
     local_paths: Vec<String>,
-) -> Result<bool, String> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>> {
     Box::pin(async move {
         let cleaned: Vec<String> = local_paths
             .into_iter()
@@ -9289,7 +9363,14 @@ pub async fn start_native_file_drag(
             Ok(false)
         }
     })
-    .await
+}
+
+#[tauri::command(async)]
+pub fn start_native_file_drag(
+    window: tauri::WebviewWindow,
+    local_paths: Vec<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>> {
+    start_native_file_drag_fut(window, local_paths)
 }
 
 #[tauri::command]
@@ -10077,6 +10158,23 @@ pub async fn delete_local_file(path: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn set_file_transfer_hosts(
+    window: tauri::WebviewWindow,
+    host_ids: Vec<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can update file transfer hosts".into());
+    }
+    let mut hosts = state
+        .file_transfer_hosts
+        .lock()
+        .map_err(|_| "file transfer hosts lock poisoned".to_owned())?;
+    *hosts = host_ids.into_iter().collect();
+    Ok(())
 }
 
 /// Lists remote device files & directories over KRP v1 (`ListFiles`).
@@ -12349,35 +12447,40 @@ pub fn set_mobile_system_bar_theme(light: bool, app: AppHandle) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn check_mobile_biometric(app: AppHandle) -> bool {
+pub async fn check_mobile_biometric(app: AppHandle) -> bool {
     #[cfg(target_os = "android")]
     {
-        use tauri::Manager;
-        #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
-            && let Ok(res) =
-                handle
-                    .0
-                    .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri::Manager;
+            let _ = &app;
+            #[cfg(feature = "role-agent")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "checkBiometric",
+                    serde_json::json!({}),
+                )
             {
                 return res
                     .get("available")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
-            && let Ok(res) =
-                handle
-                    .0
-                    .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
+            #[cfg(feature = "role-controller")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "checkBiometric",
+                    serde_json::json!({}),
+                )
             {
                 return res
                     .get("available")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        false
+            false
+        })
+        .await
+        .unwrap_or(false)
     }
     #[cfg(target_os = "ios")]
     {
@@ -12385,7 +12488,9 @@ pub fn check_mobile_biometric(app: AppHandle) -> bool {
         unsafe extern "C" {
             fn kuku_ios_biometric_available() -> i32;
         }
-        unsafe { kuku_ios_biometric_available() != 0 }
+        tauri::async_runtime::spawn_blocking(|| unsafe { kuku_ios_biometric_available() != 0 })
+            .await
+            .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -13033,10 +13138,14 @@ unsafe extern "C" {
 
 #[cfg(target_os = "ios")]
 extern "C" fn on_ios_pip_state_changed(active: i32) {
-    if let Some(app) = IOS_PIP_APP_HANDLE.get() {
-        let flag = active != 0;
-        let _ = app.emit("kuku-system-pip", serde_json::json!({ "active": flag }));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(app) = IOS_PIP_APP_HANDLE.get().cloned() {
+            let flag = active != 0;
+            tauri::async_runtime::spawn(async move {
+                let _ = app.emit("kuku-system-pip", serde_json::json!({ "active": flag }));
+            });
+        }
+    }));
 }
 
 #[cfg(target_os = "ios")]
@@ -14666,8 +14775,11 @@ pub fn dismiss_pending_crash_report(
     }
     if crate::is_crash_dialog_mode() {
         crate::desktop_tray::mark_quitting();
+        #[cfg(not(target_os = "ios"))]
         app.exit(0);
     }
+    #[cfg(target_os = "ios")]
+    let _ = app;
     Ok(())
 }
 
@@ -15760,6 +15872,10 @@ mod ipc_stack_budget_tests {
                 ret_sz_6::<_, _, _, _, _, St, _>(submit_pending_connect_auth),
             ),
             (
+                "check_mobile_biometric",
+                ret_sz_1::<AppHandle, _>(check_mobile_biometric),
+            ),
+            (
                 "set_remote_cursor_capture",
                 ret_sz_4::<_, _, _, St, _>(set_remote_cursor_capture),
             ),
@@ -16265,6 +16381,7 @@ mod tests {
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
+            file_transfer_hosts: Mutex::new(HashSet::new()),
             window_display_slots: Mutex::new(HashMap::new()),
             stage_window_viewports: RwLock::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),
@@ -17986,5 +18103,87 @@ mod cross_window_stage_pointer_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn private_bookmark_code_keeps_force_relay_on_pool_and_fallback() {
+        use kuku_remote::p2p_config::ConnectionRouteMode::{ForceRelay, P2pFirst};
+        let dir = std::env::temp_dir().join(format!("kuku-peer-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let state = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let id = "kcremote-test-bookmark";
+        let code = kuku_proto::derive_peer_code(id);
+        state.bookmarks.write().unwrap().push(SavedHostBookmark {
+            host_id: id.to_owned(),
+            ..Default::default()
+        });
+        state.set_device_route_override(id, Some(ForceRelay));
+        state.set_device_route_override(&code, Some(P2pFirst));
+        let (host, route) = private_peer_target(&state, &code, false, &code);
+        assert_eq!(host.as_deref(), Some(id));
+        assert_eq!(route, Some(ForceRelay));
+        assert!(!private_pool::allow_direct(&state, route));
+        assert!(should_skip_self_hosted_lan_fallback(None, P2pFirst, false, route));
+        state.set_device_route_override(id, None);
+        assert_eq!(private_peer_target(&state, id, true, &code).1, Some(P2pFirst));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn should_skip_self_hosted_lan_fallback_respects_all_force_relay_sources() {
+        use kuku_remote::p2p_config::ConnectionRouteMode;
+
+        // Default auto + P2P-first allows LAN fallback.
+        assert!(!should_skip_self_hosted_lan_fallback(
+            None,
+            ConnectionRouteMode::P2pFirst,
+            false,
+            None,
+        ));
+        assert!(!should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            Some(ConnectionRouteMode::P2pFirst),
+        ));
+
+        // 1. Self-hosted node configured as `relay_only` skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("relay_only"),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            None,
+        ));
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("  RELAY_ONLY "),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            None,
+        ));
+
+        // 2. Global `ConnectionRouteMode::ForceRelay` skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::ForceRelay,
+            false,
+            None,
+        ));
+
+        // 3. Active network profile `force_relay_only` skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::P2pFirst,
+            true,
+            None,
+        ));
+
+        // 4. Per-device `ForceRelay` override skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            Some(ConnectionRouteMode::ForceRelay),
+        ));
     }
 }

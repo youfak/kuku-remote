@@ -22,6 +22,15 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { RailNavButton } from "../components/RailNavButton";
+import {
+  VegaAppsIcon,
+  VegaConnectIcon,
+  VegaFolderIcon,
+  VegaPluginsIcon,
+  VegaTransferIcon,
+  VegaWallIcon,
+} from "../components/Icons";
 import {
   Item,
   ItemActions,
@@ -58,6 +67,27 @@ const ACTION_ICON_MAP: Record<PluginActionIconName, LucideIcon> = {
 
 export function resolvePluginActionIcon(name: PluginActionIconName): LucideIcon {
   return ACTION_ICON_MAP[name] ?? Puzzle;
+}
+
+function renderVegaNavActionIcon(name: PluginActionIconName, size: number): ReactNode {
+  switch (name) {
+    case "grid-2x2":
+      return <VegaAppsIcon size={size} />;
+    case "layout-grid":
+      return <VegaWallIcon size={size} />;
+    case "files":
+      return <VegaTransferIcon size={size} />;
+    case "folder-open":
+      return <VegaFolderIcon size={size} />;
+    case "monitor-up":
+      return <VegaConnectIcon size={size} />;
+    case "puzzle":
+      return <VegaPluginsIcon size={size} />;
+    default: {
+      const Icon = resolvePluginActionIcon(name);
+      return <Icon className="shrink-0" style={{ width: size, height: size }} />;
+    }
+  }
 }
 
 export type PluginActionSlotVariant =
@@ -120,11 +150,13 @@ export function PluginActionSlot({
   variant,
   ctx,
   group,
+  collapsed = false,
 }: {
   slot: HostActionSlotId;
   variant: PluginActionSlotVariant;
   ctx: HostPluginActionContext;
   group?: string;
+  collapsed?: boolean;
 }) {
   const actions = usePluginActionContributions(slot, ctx, { group });
   if (actions.length === 0) return null;
@@ -434,30 +466,20 @@ export function PluginActionSlot({
   if (variant === "rail") {
     return (
       <>
-        {actions.map((action) => {
-          const Icon = resolvePluginActionIcon(action.icon);
-          return (
-            <Button
-              key={action.id}
-              type="button"
-              variant="ghost"
-              data-page={action.dataKey}
-              data-plugin-action={action.id}
-              className="ku-nav-action"
-              aria-current={action.active ? "page" : undefined}
-              disabled={action.disabled}
-              onClick={action.onInvoke}
-            >
-              <Icon className="size-[17px]" />
-              <span className="min-w-0 flex-1 truncate text-left">{action.label}</span>
-              {action.badge !== null && (
-                <Badge variant="secondary" className="ml-auto shrink-0">
-                  {action.badge}
-                </Badge>
-              )}
-            </Button>
-          );
-        })}
+        {actions.map((action) => (
+          <RailNavButton
+            key={action.id}
+            pageId={action.dataKey}
+            pluginActionId={action.id}
+            label={action.label}
+            active={action.active}
+            collapsed={collapsed}
+            badge={action.badge}
+            icon={renderVegaNavActionIcon(action.icon, 17)}
+            disabled={action.disabled}
+            onClick={action.onInvoke}
+          />
+        ))}
       </>
     );
   }
@@ -465,38 +487,35 @@ export function PluginActionSlot({
   if (variant === "mobile-tab") {
     return (
       <>
-        {actions.map((action) => {
-          const Icon = resolvePluginActionIcon(action.icon);
-          return (
-            <Button
-              key={action.id}
-              variant="ghost"
-              size="sm"
-              type="button"
-              data-page={action.dataKey}
-              data-plugin-action={action.id}
-              aria-current={action.active ? "page" : undefined}
-              className={`kr-mobile-tab-btn ${action.active ? "active" : ""}`}
-              onClick={action.onInvoke}
-            >
-              <Icon className="size-[19px]" />
-              <span>{action.label}</span>
-              {action.dot && (
-                <span
-                  style={{
-                    position: "absolute",
-                    top: 6,
-                    right: "24%",
-                    width: 6,
-                    height: 6,
-                    borderRadius: 999,
-                    background: "var(--online)",
-                  }}
-                />
-              )}
-            </Button>
-          );
-        })}
+        {actions.map((action) => (
+          <Button
+            key={action.id}
+            variant="ghost"
+            size="sm"
+            type="button"
+            data-page={action.dataKey}
+            data-plugin-action={action.id}
+            aria-current={action.active ? "page" : undefined}
+            className={`kr-mobile-tab-btn ${action.active ? "active" : ""}`}
+            onClick={action.onInvoke}
+          >
+            {renderVegaNavActionIcon(action.icon, 19)}
+            <span>{action.label}</span>
+            {action.dot && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 6,
+                  right: "24%",
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: "var(--online)",
+                }}
+              />
+            )}
+          </Button>
+        ))}
       </>
     );
   }

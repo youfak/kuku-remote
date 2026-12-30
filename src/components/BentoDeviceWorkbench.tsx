@@ -53,7 +53,7 @@ import {
   formatRelativeOfflineAgo,
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
-import { KukuLogo } from "./Icons";
+import { KukuLogo, KukuVmLogo } from "./Icons";
 import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import { usePluginActionContributions } from "../plugins/pluginActionContributions";
@@ -653,6 +653,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     () => telemetryMemoryCache.get(selectedItem.deviceId) ?? null
   );
   const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [offlineRefreshSpin, setOfflineRefreshSpin] = useState(false);
   const [routeModeOverride, setRouteModeOverride] = useState<DeviceRouteModeOverride>(() =>
     getDeviceRouteModeOverride(routeDeviceId)
   );
@@ -1518,7 +1519,18 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
                 </Button>
               )}
-              <Button size="sm" variant="outline" onClick={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setOfflineRefreshSpin(true);
+                  window.setTimeout(() => setOfflineRefreshSpin(false), 560);
+                  onRefreshDevice(selectedItem);
+                }}
+              >
+                <RefreshCw className={offlineRefreshSpin ? "ku-spin-once" : undefined} />
+                {t("desk.refresh")}
+              </Button>
             </div>
           </div>
           {wakeFeedback && (
@@ -1666,7 +1678,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </Button>}
           <Button
             variant="ghost"
-            disabled={!selectedItem.online || Boolean(connecting)}
+            disabled={unavailable || connecting}
             onClick={() => onOpenTransfer(selectedItem)}
           >
             <FolderOpen />
@@ -1721,7 +1733,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {selectedItem.kind === "connected" && remoteApps.slice(0,8).map(app =>
             <Button key={app.package_name} variant="outline" className="max-w-48"
               onClick={()=>onLaunchAndroidApp(selectedItem.host.host_id, selectedItem.target, app.package_name)}>
-              {app.icon_data_url ? <img src={app.icon_data_url} alt="" className="size-5"/>:<KukuLogo size={21}/>}
+              {app.icon_data_url ? <img src={app.icon_data_url} alt="" className="size-5"/> : marker === "vm" ? <KukuVmLogo size={21}/> : <KukuLogo size={21}/>}
               <span className="truncate">{app.label}</span>
             </Button>)}
         </div>
@@ -1953,7 +1965,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             <Button
               type="button"
               variant="outline"
-              disabled={!selectedItem.online || Boolean(connecting)}
+              disabled={unavailable || connecting}
               onClick={() => onOpenTransfer(selectedItem)}
             >
               <Download />
@@ -2162,6 +2174,7 @@ export function WorkbenchDeviceManagerView({
   t,
   items,
   discoveredPeers = [],
+  connecting,
   layout, setLayout,
   searchQuery, setSearchQuery, loading,
   nowMs,
@@ -2189,6 +2202,7 @@ export function WorkbenchDeviceManagerView({
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
   discoveredPeers?: DiscoveredPeer[];
+  connecting: boolean;
   layout: "list" | "cards"; setLayout: (layout: "list" | "cards") => void;
   searchQuery: string; setSearchQuery:(value:string)=>void; loading:boolean;
   nowMs: number;
@@ -2462,7 +2476,7 @@ export function WorkbenchDeviceManagerView({
             </DropdownMenuItem>
           )}
           <DropdownMenuItem
-            disabled={!item.online || item.kind === "bookmark"}
+            disabled={connecting || paused || (item.kind !== "bookmark" && !item.online)}
             onSelect={() => onOpenTransfer(item)}
           >
             <FolderOpen />

@@ -23,6 +23,7 @@ import {
   LIVE_H264_PACKET_MAGIC,
   buildAvcCDecoderConfig,
   buildHvcCDecoderConfig,
+  getMaxInFlightHwDecodes,
   minHevcLevelIdcForResolution,
   nextKeyframeRequestBackoffMs,
   resolveAvcCodecLevelIdc,
@@ -1529,5 +1530,101 @@ describe("AVC level floor and keyframe backoff", () => {
         delete g.navigator;
       }
     }
+  });
+
+  it("uses 4 in-flight hardware decodes on iOS 16.4+, iPadOS and Android while keeping 2 on Desktop (#127)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number };
+    };
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    try {
+      const check = (ua: string, maxTouchPoints: number, expected: number) => {
+        Object.defineProperty(globalThis, "navigator", {
+          value: { userAgent: ua, maxTouchPoints },
+          configurable: true,
+        });
+        assert.equal(getMaxInFlightHwDecodes(), expected, ua);
+      };
+      check(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        5,
+        4
+      );
+      check(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Safari/605.1.15",
+        5,
+        4
+      );
+      check(
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36",
+        5,
+        4
+      );
+      check(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        0,
+        2
+      );
+      check(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        0,
+        2
+      );
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(globalThis, "navigator", origDesc);
+      } else {
+        delete g.navigator;
+      }
+    }
+  });
+
+  it("preserves raw untouched SPS when preserveRawSps=true and escalates mid-session Decoder failure via 60s window (#127)", () => {
+    const rawSps = buildTestSps({
+      profileIdc: 100,
+      levelIdc: 0x2a,
+      vuiPresent: 0,
+    });
+    const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+    const rawBuilt = buildAvcCDecoderConfig(rawSps, pps, 0, 1920, 1080, true);
+    assert.equal(rawBuilt.codec, "avc1.64002a");
+    const spsLen = (rawBuilt.avcC[6] << 8) | rawBuilt.avcC[7];
+    const embeddedSps = rawBuilt.avcC.subarray(8, 8 + spsLen);
+    assert.deepEqual(Array.from(embeddedSps), Array.from(rawSps));
+
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.64002a",
+      () => {},
+      () => {},
+      () => {},
+      "prefer-hardware"
+    );
+    const internals = dec as unknown as {
+      hasDecodedAnyFrame: boolean;
+      errorCount: number;
+      bypassSpsVuiRewrite: boolean;
+      useAnnexBFallback: boolean;
+      handleH264DecoderError: (w: number, h: number, closeFirst: boolean) => boolean;
+    };
+    internals.hasDecodedAnyFrame = true;
+    internals.bypassSpsVuiRewrite = false;
+    internals.useAnnexBFallback = false;
+
+    // Simulate intermittent mid-session `Decoder failure` where 1 decoded frame resets errorCount=0.
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.bypassSpsVuiRewrite, false);
+
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.bypassSpsVuiRewrite, true);
+    assert.equal(internals.useAnnexBFallback, false);
+
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.useAnnexBFallback, true);
+    dec.dispose();
   });
 });

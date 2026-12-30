@@ -7,7 +7,7 @@
 
 [English](./README.md) | **简体中文** | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
 
-[国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
+[国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/youfak/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
@@ -224,8 +224,10 @@
 </p>
 
 1. **Tier 0 局域网 / 公网 P2P（`KRP-UDP`，永久免费不限速）**：并发竞速、UPnP / PCP / NAT-PMP、XOR 前向纠错与 NACK / TLP 尾包重传，局域网延迟通常 3–15 ms。
-2. **Tier 1 私有自建中继**：有 VPS、软路由或 NAS 时，可部署 [Rust 版 kuku-relay](https://github.com/kukuvm/kuku-relay)，使用原生 KRP-UDP 转发和同端口 STUN。没有服务器时，可用下方的 Cloudflare 方案，受平台免费额度限制。
+2. **Tier 1 私有自建中继**：有 VPS、软路由或 NAS 时，可部署 [Rust 版 kuku-relay](https://github.com/youfak/kuku-relay)，使用原生 KRP-UDP 转发和同端口 STUN。没有服务器时，可用下方的 Cloudflare 方案，受平台免费额度限制。
 3. **Tier 2 官方设备网格**：登录账号即可跨网自动穿透，并由多通道中继兜底（闲置 VPS 也可接入控制中心成为社区贡献节点）。
+
+**VPS / Docker**：[部署指南](https://github.com/youfak/kuku-relay/blob/main/docs/docker.md) · [配置模板](https://github.com/youfak/kuku-relay/blob/main/.env.docker.example)。部署卡片默认使用 GitHub 社区版，官方加速源仍为上游。基础 Compose 用 `ghcr.io/youfak/kuku-relay:latest`；独立管理端口、SSH 隧道或 Caddy 自动 WSS 请按指南使用服务端仓库的 `scripts/admin-compose.sh`。升级已有节点时保留原卷、项目名和密钥。
 
 自建中继可通过**加密分享码**（`kuku-relay://enc1/…`）一键导入，并可选在你的设备间同步（端到端加密或仅元数据）。当自建中继不可达时，客户端会**先征得你的同意**再回落到官方中继。
 
@@ -409,9 +411,12 @@ cargo build --release -p kuku-remote-agent
   <a href="https://github.com/r0n9" title="@r0n9"><img src="https://avatars.githubusercontent.com/u/11883963?v=4&amp;s=96" width="44" height="44" alt="@r0n9" /></a>
   <a href="https://github.com/jtao1395" title="@jtao1395"><img src="https://avatars.githubusercontent.com/u/315632410?v=4&amp;s=96" width="44" height="44" alt="@jtao1395" /></a>
   <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
+  <a href="https://github.com/Azincc" title="@Azincc"><img src="https://avatars.githubusercontent.com/u/25275727?v=4&amp;s=96" width="44" height="44" alt="@Azincc" /></a>
+  <a href="https://github.com/YozoraTempest" title="@YozoraTempest"><img src="https://avatars.githubusercontent.com/u/54313560?v=4&amp;s=96" width="44" height="44" alt="@YozoraTempest" /></a>
+  <a href="https://github.com/CyrilPeng" title="@CyrilPeng"><img src="https://avatars.githubusercontent.com/u/48341401?v=4&amp;s=96" width="44" height="44" alt="@CyrilPeng" /></a>
 </p>
 
-[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
+[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy) · [@Azincc](https://github.com/Azincc) · [@YozoraTempest](https://github.com/YozoraTempest) · [@CyrilPeng](https://github.com/CyrilPeng)
 
 [查看社区贡献者页面 →](https://yc.kukuvm.com/zh-cn/contributors/)
 <!-- KUKU-CONTRIBUTORS:END -->

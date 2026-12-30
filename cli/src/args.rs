@@ -1610,3 +1610,195 @@ fn parse_tunnel_subcommand(args: &[String]) -> Result<TunnelSubcommand, String> 
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_forward_and_socks5_specs_enforce_loopback_and_ipv6_parsing() {
+        // Default bind IP -> 127.0.0.1
+        let f1 = parse_forward_spec("8080:127.0.0.1:80").unwrap();
+        assert_eq!(f1.bind_ip, "127.0.0.1");
+        assert_eq!(f1.local_port, 8080);
+        assert_eq!(f1.remote_host, "127.0.0.1");
+        assert_eq!(f1.remote_port, 80);
+        assert!(!f1.socks5);
+
+        // Explicit IPv4 bind + bracketed IPv6 remote host
+        let f2 = parse_forward_spec("127.0.0.1:8080:[::1]:80").unwrap();
+        assert_eq!(f2.bind_ip, "127.0.0.1");
+        assert_eq!(f2.remote_host, "::1");
+        assert_eq!(f2.remote_port, 80);
+
+        // Bracketed IPv6 loopback bind + hostname remote
+        let f3 = parse_forward_spec("[::1]:9090:localhost:3000").unwrap();
+        assert_eq!(f3.bind_ip, "::1");
+        assert_eq!(f3.local_port, 9090);
+        assert_eq!(f3.remote_host, "localhost");
+        assert_eq!(f3.remote_port, 3000);
+
+        // Non-loopback bind IP MUST be rejected (anti-exposure security boundary)
+        assert!(parse_forward_spec("0.0.0.0:8080:127.0.0.1:80").is_err());
+        assert!(parse_forward_spec("192.168.1.10:8080:127.0.0.1:80").is_err());
+        assert!(parse_forward_spec("[::]:8080:127.0.0.1:80").is_err());
+        // Remote port 0 rejected
+        assert!(parse_forward_spec("8080:127.0.0.1:0").is_err());
+
+        // SOCKS5 -D specs
+        let s1 = parse_socks5_spec("1080").unwrap();
+        assert!(s1.socks5);
+        assert_eq!(s1.bind_ip, "127.0.0.1");
+        assert_eq!(s1.local_port, 1080);
+        let s2 = parse_socks5_spec("[::1]:1081").unwrap();
+        assert!(s2.socks5);
+        assert_eq!(s2.bind_ip, "::1");
+        assert_eq!(s2.local_port, 1081);
+        assert!(parse_socks5_spec("0.0.0.0:1080").is_err());
+
+        // Combining -D and -L in tunnel open MUST fail
+        assert!(
+            parse_cli_args(&argv(&[
+                "remote",
+                "tunnel",
+                "open",
+                "-D",
+                "1080",
+                "-L",
+                "8080:127.0.0.1:80"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_copy_endpoint_distinguishes_windows_drive_letters_from_remote_prefix() {
+        // Windows local paths MUST NOT be misparsed as remote!
+        assert_eq!(
+            parse_copy_endpoint(r"C:\Users\Admin\file.txt").unwrap(),
+            CopyEndpoint::Local(r"C:\Users\Admin\file.txt".into())
+        );
+        assert_eq!(
+            parse_copy_endpoint("D:/work/app.zip").unwrap(),
+            CopyEndpoint::Local("D:/work/app.zip".into())
+        );
+        // Remote Windows path with explicit `remote:` prefix
+        assert_eq!(
+            parse_copy_endpoint(r"remote:C:\Users\Admin\file.txt").unwrap(),
+            CopyEndpoint::Remote(r"C:\Users\Admin\file.txt".into())
+        );
+        assert_eq!(
+            parse_copy_endpoint("remote:/tmp/out.log").unwrap(),
+            CopyEndpoint::Remote("/tmp/out.log".into())
+        );
+
+        // `kuku remote cp` rejects local->local and remote->remote
+        assert!(
+            parse_cli_args(&argv(&["remote", "cp", r"C:\a.txt", r"D:\b.txt"])).is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&["remote", "cp", "remote:/a", "remote:/b"])).is_err()
+        );
+        let ok_cp = parse_cli_args(&argv(&[
+            "remote",
+            "cp",
+            "-r",
+            r"C:\src\dir",
+            "remote:/tmp/dir",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            ok_cp,
+            TopCommand::Remote(cmd) if matches!(
+                *cmd,
+                RemoteCommand::Cp {
+                    recursive: true,
+                    src: CopyEndpoint::Local(_),
+                    dst: CopyEndpoint::Remote(_),
+                    json: true,
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn cli_duration_negative_scroll_coords_and_exec_parsing() {
+        assert_eq!(parse_duration_ms("500ms", true).unwrap(), 500);
+        assert_eq!(parse_duration_ms("120s", false).unwrap(), 120_000);
+        assert_eq!(parse_duration_ms("5m", false).unwrap(), 300_000);
+        assert_eq!(parse_duration_ms("2h", false).unwrap(), 7_200_000);
+        assert_eq!(parse_duration_ms("30", true).unwrap(), 30_000);
+        assert_eq!(parse_duration_ms("30", false).unwrap(), 30);
+        assert!(parse_duration_ms("", true).is_err());
+        assert!(parse_duration_ms("abc", true).is_err());
+        assert!(parse_duration_ms("-5s", true).is_err());
+
+        // Negative --dy and --dx values MUST NOT be misparsed as unknown flags!
+        let scroll = parse_cli_args(&argv(&[
+            "remote", "scroll", "400", "300", "--dy", "-5", "--dx", "-2.5", "--json",
+        ]))
+        .expect("negative scroll deltas");
+        match scroll {
+            TopCommand::Remote(cmd) => match *cmd {
+                RemoteCommand::Scroll {
+                    x, y, dx, dy, json, ..
+                } => {
+                    assert_eq!((x, y, dx, dy, json), (400.0, 300.0, -2.5, -5.0, true));
+                }
+                other => panic!("expected Scroll, got {other:?}"),
+            },
+            other => panic!("expected Remote, got {other:?}"),
+        }
+
+        // `exec` preserves `--` passthrough args & `--env KEY=VAL`
+        let exec = parse_cli_args(&argv(&[
+            "remote",
+            "exec",
+            "--host",
+            "h-1",
+            "--env",
+            "FOO=bar=baz",
+            "--timeout",
+            "15s",
+            "--json",
+            "--",
+            "ls",
+            "-la",
+            "--color=never",
+        ]))
+        .expect("exec command");
+        match exec {
+            TopCommand::Remote(cmd) => match *cmd {
+                RemoteCommand::Exec {
+                    host_id,
+                    env,
+                    timeout_ms,
+                    json,
+                    command,
+                    args,
+                    ..
+                } => {
+                    assert_eq!(host_id.as_deref(), Some("h-1"));
+                    assert_eq!(env, vec![("FOO".into(), "bar=baz".into())]);
+                    assert_eq!(timeout_ms, Some(15_000));
+                    assert!(json);
+                    assert_eq!(command.as_deref(), Some("ls"));
+                    assert_eq!(args, vec!["-la".to_owned(), "--color=never".to_owned()]);
+                }
+                other => panic!("expected Exec, got {other:?}"),
+            },
+            other => panic!("expected Remote, got {other:?}"),
+        }
+
+        // Rect parsing
+        assert_eq!(parse_rect_arg("10,20,800,600").unwrap(), [10, 20, 800, 600]);
+        assert!(parse_rect_arg("10,20,0,600").is_err());
+        assert!(parse_rect_arg("10,20,800").is_err());
+    }
+}

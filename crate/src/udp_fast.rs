@@ -931,13 +931,14 @@ impl PartialUdpFrame {
 
     fn collect_tail_or_retry_nacks(&mut self, retry_delay: Duration, now: Instant) -> Vec<u16> {
         let mut out = Vec::new();
+        let max_attempts = if self.chunks.len() >= 48 { 3u8 } else { 2u8 };
         for idx in 0..self.chunks.len() {
             if self.chunks[idx].is_some() {
                 continue;
             }
             let due = match self.nack_count[idx] {
                 0 => true,
-                1 => self.last_nack_at[idx]
+                n if n < max_attempts => self.last_nack_at[idx]
                     .is_some_and(|prev| now.saturating_duration_since(prev) >= retry_delay),
                 _ => false,
             };
@@ -1019,6 +1020,22 @@ fn ooo_recovery_grace_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_mul(2).saturating_add(60)).clamp(220, 420)
 }
 
+/// Frame-size-aware OOO survival grace (`fb_94ee07d0`): a smoothly paced 2K/4K HEVC IDR
+/// (`48..=250+` fragments) over WAN/5G takes 150–300ms just to transmit plus 1–2 RTTs for
+/// selective NACK/RTX; tiny 1-fragment trailing P-frames must NEVER evict an in-flight large
+/// IDR at `220ms` before its tail retransmissions arrive!
+#[inline]
+pub fn ooo_recovery_grace_for_frame_ms(eff_rtt_ms: u32, frag_total: u16) -> u64 {
+    let base = ooo_recovery_grace_ms(eff_rtt_ms);
+    if frag_total >= 128 {
+        base.max(u64::from(eff_rtt_ms.saturating_mul(5).saturating_add(550)).clamp(750, 1_200))
+    } else if frag_total >= 48 {
+        base.max(u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(380)).clamp(520, 900))
+    } else {
+        base
+    }
+}
+
 #[inline]
 fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_add(eff_rtt_ms / 4).saturating_add(12)).clamp(35, 180)
@@ -1027,6 +1044,20 @@ fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
 #[inline]
 fn tlp_max_age_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(80)).clamp(360, 600)
+}
+
+#[inline]
+pub fn tlp_max_age_for_frame_ms(eff_rtt_ms: u32, frag_total: u16) -> u64 {
+    tlp_max_age_ms(eff_rtt_ms).max(ooo_recovery_grace_for_frame_ms(eff_rtt_ms, frag_total))
+}
+
+#[inline]
+fn tlp_max_missing_for_frame(frag_total: u16) -> u16 {
+    if frag_total >= 128 {
+        (frag_total / 2).clamp(64, 160)
+    } else {
+        64
+    }
 }
 
 /// Client-side zero-HOL-blocking UDP video frame reassembler with 0ms block XOR parity recovery
@@ -1167,7 +1198,6 @@ impl UdpVideoReassembler {
         let eff_rtt = if rtt_ms == 0 { 28 } else { rtt_ms };
         let tlp_silence = Duration::from_millis(u64::from((eff_rtt / 2).clamp(10, 24)));
         let retry_delay = Duration::from_millis(tlp_retry_delay_ms(eff_rtt));
-        let max_age = Duration::from_millis(tlp_max_age_ms(eff_rtt));
         let mut out = Vec::new();
         let mut seqs: Vec<u32> = self.in_flight.keys().copied().collect();
         seqs.sort_unstable();
@@ -1175,8 +1205,10 @@ impl UdpVideoReassembler {
             let Some(entry) = self.in_flight.get_mut(&seq) else {
                 continue;
             };
+            let max_age = Duration::from_millis(tlp_max_age_for_frame_ms(eff_rtt, entry.frag_total));
+            let max_missing = tlp_max_missing_for_frame(entry.frag_total);
             if now.saturating_duration_since(entry.started_at) >= max_age
-                || entry.frag_total.saturating_sub(entry.received_count) > 64
+                || entry.frag_total.saturating_sub(entry.received_count) > max_missing
                 || now.saturating_duration_since(entry.last_pkt_at) < tlp_silence
             {
                 continue;
@@ -1272,13 +1304,24 @@ impl UdpVideoReassembler {
         for part in finished.chunks.into_iter().flatten() {
             full.extend_from_slice(&part);
         }
-        let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
+        let rtt_for_grace = self.last_rtt_ms;
         self.in_flight.retain(|&s, f| {
             if s >= frame_seq {
-                now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                let max_age_ms = if f.frag_total >= 128 {
+                    1_400
+                } else if f.frag_total >= 48 {
+                    950
+                } else {
+                    650
+                };
+                now.saturating_duration_since(f.started_at) < Duration::from_millis(max_age_ms)
             } else {
-                // Keep young (RTT-scaled 220..=420ms) incomplete older frames alive so 1-RTT
-                // NACK/RTX + Parity FEC finish recovering out-of-order packets instead of PLI storms.
+                // Keep young incomplete older frames alive (scaled up for large 2K/4K IDRs) so
+                // 1-RTT NACK/RTX + Parity FEC finish recovering instead of triggering PLI storms.
+                let ooo_grace = Duration::from_millis(ooo_recovery_grace_for_frame_ms(
+                    rtt_for_grace,
+                    f.frag_total,
+                ));
                 let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                 if !keep {
                     loss_detected = true;
@@ -1337,11 +1380,22 @@ impl UdpVideoReassembler {
                 self.collect_older_frame_nacks(frame_seq, now, &mut nack_requests);
             }
             let mut expired_older_loss = false;
-            let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
+            let rtt_for_grace = self.last_rtt_ms;
             self.in_flight.retain(|&s, f| {
                 if s >= frame_seq {
-                    now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                    let max_age_ms = if f.frag_total >= 128 {
+                        1_400
+                    } else if f.frag_total >= 48 {
+                        950
+                    } else {
+                        650
+                    };
+                    now.saturating_duration_since(f.started_at) < Duration::from_millis(max_age_ms)
                 } else {
+                    let ooo_grace = Duration::from_millis(ooo_recovery_grace_for_frame_ms(
+                        rtt_for_grace,
+                        f.frag_total,
+                    ));
                     let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                     if !keep {
                         expired_older_loss = true;
@@ -1503,9 +1557,11 @@ impl UdpVideoReassembler {
     }
 }
 
-const RTX_FRAME_RING_CAP: usize = 32;
-const RTX_MAX_AGE: Duration = Duration::from_millis(650);
+const RTX_FRAME_RING_CAP: usize = 64;
+const RTX_MAX_AGE: Duration = Duration::from_millis(1_200);
+const RTX_PINNED_LARGE_FRAME_MIN_CHUNKS: u16 = 48;
 
+#[derive(Clone)]
 struct CachedSentVideoFrame {
     frame_seq: u32,
     frag_total: u16,
@@ -1513,11 +1569,13 @@ struct CachedSentVideoFrame {
     payload: Arc<[u8]>,
 }
 
-/// Zero-fragment-clone 32-frame sent ring + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
-/// 650ms late-packet rejection guard. Stores 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s,
-/// slicing out individual 1180-byte chunks lazily only when a NACK actually arrives!
+/// Zero-fragment-clone 64-frame sent ring + dedicated pinned large-IDR slot + token-bucket RTX
+/// bandwidth cap (`rtx_cap_bps`) and 1200ms late-packet rejection guard (`fb_94ee07d0`). Stores
+/// 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s, slicing out individual chunks lazily
+/// only when a NACK actually arrives!
 struct UdpRtxSentCache {
     ring: std::collections::VecDeque<CachedSentVideoFrame>,
+    last_large_frame: Option<CachedSentVideoFrame>,
     cap_bytes_per_sec: f64,
     tokens_bytes: f64,
     last_refill: Instant,
@@ -1529,6 +1587,7 @@ impl UdpRtxSentCache {
     fn new(now: Instant) -> Self {
         Self {
             ring: std::collections::VecDeque::with_capacity(RTX_FRAME_RING_CAP),
+            last_large_frame: None,
             cap_bytes_per_sec: 512.0 * 1024.0,
             tokens_bytes: 256.0 * 1024.0,
             last_refill: now,
@@ -1562,15 +1621,19 @@ impl UdpRtxSentCache {
         if total_chunks == 0 || total_chunks > effective_cap {
             return;
         }
-        if self.ring.len() >= RTX_FRAME_RING_CAP {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(CachedSentVideoFrame {
+        let entry = CachedSentVideoFrame {
             frame_seq,
             frag_total: total_chunks as u16,
             sent_at: now,
             payload: encoded_frame,
-        });
+        };
+        if entry.frag_total >= RTX_PINNED_LARGE_FRAME_MIN_CHUNKS {
+            self.last_large_frame = Some(entry.clone());
+        }
+        if self.ring.len() >= RTX_FRAME_RING_CAP {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(entry);
     }
 
     fn fetch_for_rtx(&mut self, frame_seq: u32, frag_idx: u16, now: Instant) -> Option<Vec<u8>> {
@@ -1579,7 +1642,16 @@ impl UdpRtxSentCache {
         let max_burst = (self.cap_bytes_per_sec * 0.75).max(128.0 * 1024.0);
         self.tokens_bytes = (self.tokens_bytes + elapsed * self.cap_bytes_per_sec).min(max_burst);
 
-        let found = self.ring.iter().rev().find(|c| c.frame_seq == frame_seq)?;
+        let found = self
+            .ring
+            .iter()
+            .rev()
+            .find(|c| c.frame_seq == frame_seq)
+            .or_else(|| {
+                self.last_large_frame
+                    .as_ref()
+                    .filter(|c| c.frame_seq == frame_seq)
+            })?;
         if frag_idx >= found.frag_total {
             return None;
         }
@@ -2960,6 +3032,30 @@ impl HostUdpMux {
             return smux.select_outbound_socket(dst, preferred_v4_ifindex);
         }
         (0, 0, self.socket_for_peer(dst))
+    }
+
+    /// Selects the exact reply socket for `UDP_PKT_PROBE_ACK` and `UDP_PKT_VIDEO_RTX`, honoring
+    /// `birthday_peer_sockets` first so symmetric/5G NAT birthday-punched sessions reply from the
+    /// exact punched pinhole port instead of the main `17582` listener (`fb_94ee07d0`).
+    fn select_reply_socket(
+        &self,
+        peer: SocketAddr,
+        preferred_v4_ifindex: Option<u32>,
+        rx_sock: &Arc<UdpSocket>,
+    ) -> Arc<UdpSocket> {
+        if let Some(birthday_sock) = self
+            .birthday_peer_sockets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&peer).cloned())
+        {
+            return birthday_sock;
+        }
+        if self.is_wildcard_listener {
+            self.select_tx_socket_with_meta(peer, preferred_v4_ifindex).2
+        } else {
+            Arc::clone(rx_sock)
+        }
     }
 
     async fn send_session_datagram(
@@ -4482,12 +4578,8 @@ impl HostUdpMux {
                     .cipher
                     .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
                 {
-                    let reply_sock = if self.is_wildcard_listener {
-                        self.select_tx_socket_with_meta(peer, slot.preferred_v4_ifindex())
-                            .2
-                    } else {
-                        Arc::clone(rx_sock)
-                    };
+                    let reply_sock =
+                        self.select_reply_socket(peer, slot.preferred_v4_ifindex(), rx_sock);
                     if reply_sock.try_send_to(&ack, peer).is_err() {
                         let _ = reply_sock.send_to(&ack, peer).await;
                     }
@@ -4519,12 +4611,8 @@ impl HostUdpMux {
                                 }
                         }
                     }
-                    let reply_sock = if self.is_wildcard_listener {
-                        self.select_tx_socket_with_meta(peer, slot.preferred_v4_ifindex())
-                            .2
-                    } else {
-                        Arc::clone(rx_sock)
-                    };
+                    let reply_sock =
+                        self.select_reply_socket(peer, slot.preferred_v4_ifindex(), rx_sock);
                     for dgram in rtx_pkts {
                         if reply_sock.try_send_to(&dgram, peer).is_err() {
                             let _ = reply_sock.send_to(&dgram, peer).await;
@@ -5020,7 +5108,7 @@ mod tests {
         assert!(final_out.rtx_recovered);
         assert_eq!(final_out.completed_frame.unwrap(), orig_frame);
 
-        // WAN RTT NACK (150ms <= 650ms) succeeds, whereas stale NACK (> 650ms) is rejected!
+        // WAN RTT NACK (150ms <= 1200ms) succeeds, whereas stale NACK (> 1200ms) is rejected!
         assert!(
             rtx_cache
                 .fetch_for_rtx(12, 0, now + Duration::from_millis(150))
@@ -5028,7 +5116,7 @@ mod tests {
         );
         assert!(
             rtx_cache
-                .fetch_for_rtx(12, 2, now + Duration::from_millis(700))
+                .fetch_for_rtx(12, 2, now + Duration::from_millis(1_250))
                 .is_none()
         );
         assert_eq!(rtx_cache.late_rejected_count, 1);
@@ -6582,5 +6670,192 @@ mod tests {
         // At t + 1450ms, stale IDR is cleanly evicted.
         let loss_at_1450 = reasm.evict_stale(11, t0 + Duration::from_millis(1450));
         assert!(loss_at_1450);
+    }
+
+    #[test]
+    fn fb_94ee07d0_large_idr_survives_trailing_pframes_past_220ms_and_completes_via_rtx() {
+        // Reproduces fb_94ee07d0 (0.1.9.052 public WAN 5G P2P, RTT=30ms, 2560x1440 HEVC):
+        // Previously, a tiny 1-fragment trailing P-frame arriving at t+240ms evicted the in-flight
+        // 160-fragment IDR because `ooo_recovery_grace_ms(30)` was hardcoded to 220ms regardless
+        // of frame size, causing `no_prog=87`, `orphan=2657`, and `acked_seq=0` for 22 seconds!
+        assert_eq!(ooo_recovery_grace_for_frame_ms(30, 4), 220);
+        assert!(ooo_recovery_grace_for_frame_ms(30, 64) >= 520);
+        assert!(ooo_recovery_grace_for_frame_ms(30, 160) >= 750);
+        assert!(tlp_max_age_for_frame_ms(30, 160) >= 750);
+
+        let mut reasm = UdpVideoReassembler::default();
+        let t0 = Instant::now();
+        let _ = reasm.poll_tail_loss_nacks(t0, 30);
+
+        // Feed 158 of 160 fragments of IDR `seq = 100` (fragments 40 & 159 dropped in transit).
+        let frag_total = 160u16;
+        for idx in 0..frag_total {
+            if idx == 40 || idx == 159 {
+                continue;
+            }
+            let mut pkt = vec![0u8; 8 + 16];
+            pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+            pkt[4..6].copy_from_slice(&idx.to_le_bytes());
+            pkt[6..8].copy_from_slice(&frag_total.to_le_bytes());
+            pkt[8] = (idx & 0xFF) as u8;
+            let arrival = t0 + Duration::from_millis(u64::from(idx));
+            let out = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &pkt, arrival);
+            assert!(out.completed_frame.is_none());
+        }
+
+        // At t+240ms, t+270ms, t+300ms (all > old 220ms OOO grace!), 3 single-fragment P-frames
+        // arrive and complete. The large 160-fragment IDR MUST survive untouched!
+        for (i, pseq) in [101u32, 102, 103].into_iter().enumerate() {
+            let mut p = vec![0u8; 8 + 20];
+            p[0..4].copy_from_slice(&pseq.to_le_bytes());
+            p[4..6].copy_from_slice(&0u16.to_le_bytes());
+            p[6..8].copy_from_slice(&1u16.to_le_bytes());
+            let out = reasm.push_datagram(
+                UDP_PKT_VIDEO_FRAG,
+                &p,
+                t0 + Duration::from_millis(240 + (i as u64) * 30),
+            );
+            assert!(out.completed_frame.is_some());
+            assert!(
+                !out.loss_detected,
+                "trailing 1-frag P-frame #{pseq} must NOT evict in-flight 160-frag IDR at {}ms",
+                240 + i * 30
+            );
+        }
+
+        // At t+380ms, TLP scanner must still emit NACKs for the missing IDR fragments (not expired at 360ms).
+        let tlp = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(380), 30);
+        assert!(
+            tlp.iter().any(|(seq, miss)| *seq == 100 && miss.contains(&159)),
+            "TLP must keep recovering large 160-frag IDR past 360ms: {tlp:?}"
+        );
+
+        // At t+410ms, the two RTX fragments arrive and the full IDR completes cleanly!
+        for (idx, expect_done) in [(40u16, false), (159u16, true)] {
+            let mut rtx = vec![0u8; 8 + 16];
+            rtx[0..4].copy_from_slice(&100u32.to_le_bytes());
+            rtx[4..6].copy_from_slice(&idx.to_le_bytes());
+            rtx[6..8].copy_from_slice(&frag_total.to_le_bytes());
+            rtx[8] = (idx & 0xFF) as u8;
+            let out = reasm.push_datagram(
+                UDP_PKT_VIDEO_RTX,
+                &rtx,
+                t0 + Duration::from_millis(410),
+            );
+            assert_eq!(out.completed_frame.is_some(), expect_done);
+            if expect_done {
+                assert!(out.rtx_recovered);
+                assert_eq!(out.completed_frame.unwrap().len(), 160 * 16);
+            }
+        }
+    }
+
+    #[test]
+    fn rtx_cache_pins_large_idr_across_64_p_frames_up_to_1200ms() {
+        // Regression for fb_94ee07d0: at 60fps on WAN/5G, 64+ small trailing P-frames arrive
+        // within ~1s while the client is still NACK-recovering a 160-frag 2K IDR; the host
+        // RTX cache must keep the large IDR pinned up to RTX_MAX_AGE (1200ms) and reject past it.
+        let t0 = Instant::now();
+        let mut cache = UdpRtxSentCache::new(t0);
+        let idr = vec![0x5Au8; 160 * MAX_UDP_VIDEO_CHUNK];
+        cache.record_sent_frame(100, Arc::from(idr.as_slice()), t0);
+
+        for seq in 101..=180u32 {
+            let p_frame = vec![0x11u8; MAX_UDP_VIDEO_CHUNK];
+            let ts = t0 + Duration::from_millis(u64::from(seq - 100) * 12);
+            cache.record_sent_frame(seq, Arc::from(p_frame.as_slice()), ts);
+        }
+
+        // At t+1050ms after 80 small P-frames (exceeding ring cap 64), the pinned IDR still serves RTX!
+        let rtx_ok = cache.fetch_for_rtx(100, 159, t0 + Duration::from_millis(1_050));
+        assert!(
+            rtx_ok.is_some(),
+            "pinned large IDR must still answer NACKs after 80 small P-frames within 1200ms"
+        );
+        // Past 1200ms (`RTX_MAX_AGE`), late NACKs are cleanly rejected.
+        let rtx_late = cache.fetch_for_rtx(100, 159, t0 + Duration::from_millis(1_250));
+        assert!(rtx_late.is_none());
+        assert_eq!(cache.late_rejected_count, 1);
+    }
+
+    #[tokio::test]
+    async fn birthday_peer_socket_receives_probe_ack_and_video_rtx_on_same_nat_pinhole_port() {
+        // Regression for fb_94ee07d0 live 5G test: on wildcard HostUdpMux with birthday-punched
+        // symmetric NAT (`punch_ready=12 prflx=true`), both `UDP_PKT_PROBE_ACK` and
+        // `UDP_PKT_VIDEO_RTX` MUST transmit from the registered `birthday_peer_sockets` socket
+        // (same source port as `UDP_PKT_VIDEO_FRAG`), never from the main listener port!
+        let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+            .expect("bind wildcard HostUdpMux");
+        let main_port = mux.local_port;
+        let birthday_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let birthday_addr = birthday_sock.local_addr().unwrap();
+        assert_ne!(birthday_addr.port(), main_port);
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        mux.register_birthday_peer_socket(client_addr, Arc::clone(&birthday_sock));
+
+        let key = [0x42u8; 32];
+        let (handle, _inbound_rx) = mux.register_session(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        // 1) Send a probe via dispatch_authenticated_krp_udp -> PROBE_ACK must come from birthday_addr!
+        let mut probe_pkt = seal_client_probe(&client_cipher, 123_456).unwrap();
+        let probe_len = probe_pkt.len();
+        mux.dispatch_authenticated_krp_udp(
+            &mut probe_pkt,
+            probe_len,
+            client_addr,
+            &birthday_sock,
+            false,
+        )
+        .await;
+        let mut rx_buf = [0u8; 2048];
+        let (n1, from1) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("PROBE_ACK timeout")
+            .unwrap();
+        assert_eq!(
+            from1.port(),
+            birthday_addr.port(),
+            "PROBE_ACK must come from birthday NAT pinhole socket, not main listener port"
+        );
+        let (k1, _) = open_host_datagram(&client_cipher, &rx_buf[..n1]).unwrap();
+        assert_eq!(k1, UDP_PKT_PROBE_ACK);
+
+        // 2) Record a 2-fragment video frame and send a NACK -> VIDEO_RTX must come from birthday_addr!
+        let frame_bytes = vec![0x99u8; MAX_UDP_VIDEO_CHUNK + 128];
+        assert!(handle.try_send_video_frame(77, &frame_bytes).await);
+        // Drain the 2 initial video fragments sent via send_session_datagram
+        for _ in 0..2 {
+            let (_n, from_v) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+                .await
+                .expect("initial frag timeout")
+                .unwrap();
+            assert_eq!(from_v.port(), birthday_addr.port());
+        }
+
+        let mut nack_pkt = seal_client_video_nack(&client_cipher, 77, &[1]).unwrap();
+        let nack_len = nack_pkt.len();
+        mux.dispatch_authenticated_krp_udp(
+            &mut nack_pkt,
+            nack_len,
+            client_addr,
+            &birthday_sock,
+            false,
+        )
+        .await;
+        let (n2, from2) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("VIDEO_RTX timeout")
+            .unwrap();
+        assert_eq!(
+            from2.port(),
+            birthday_addr.port(),
+            "VIDEO_RTX must come from birthday NAT pinhole socket, not main listener port"
+        );
+        let (k2, _) = open_host_datagram(&client_cipher, &rx_buf[..n2]).unwrap();
+        assert_eq!(k2, UDP_PKT_VIDEO_RTX);
     }
 }

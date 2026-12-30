@@ -646,6 +646,9 @@ class KukuMediaProjectionService : Service() {
                 if (!capturing.get()) return
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
+                        // Respect local user power-button / auto-sleep immediately by releasing
+                        // any session screen wakelock instead of fighting OS sleep (fb_6b524e2c).
+                        releaseSessionScreenWakeLock()
                         val handler = captureHandler
                         handler?.removeCallbacks(rotationReconfigRunnable)
                         handler?.removeCallbacks(settledRotationReconfigRunnable)
@@ -1853,8 +1856,11 @@ class KukuMediaProjectionService : Service() {
         val activeSessions = currentActiveSessionCount()
         val displayOn = isDisplayInteractiveAndOn()
         if (!displayOn) {
+            // Only explicit remote wake calls (`wakeIfScreenOff == true`) may wake a sleeping
+            // screen; passive sync-frame / IDR / window-event requests must never wake the phone
+            // while the user put it to sleep (fb_6b524e2c).
             if (!explicitRemoteScreenLockActive &&
-                (activeSessions > 0 || wakeIfScreenOff) &&
+                wakeIfScreenOff &&
                 capturing.get() &&
                 !captureStopping.get()
             ) {
@@ -2257,7 +2263,7 @@ class KukuMediaProjectionService : Service() {
         private const val RGBA_FALLBACK_MAX_SHORT_EDGE = 720
         private const val RGBA_FALLBACK_MAX_LONG_EDGE = 1280
         private const val WAKEUP_PULSE_TIMEOUT_MS = 5_000L
-        private const val SESSION_SCREEN_WAKELOCK_TIMEOUT_MS = 15 * 60_000L
+        private const val SESSION_SCREEN_WAKELOCK_TIMEOUT_MS = 90_000L
 
         @Volatile
         private var activeService: KukuMediaProjectionService? = null
@@ -2564,8 +2570,8 @@ class KukuMediaProjectionService : Service() {
             }
         }
 
-        fun requestSyncFrame() {
-            activeService?.requestSyncFrameInternal(wakeIfScreenOff = true)
+        fun requestSyncFrame(wakeIfScreenOff: Boolean = false) {
+            activeService?.requestSyncFrameInternal(wakeIfScreenOff = wakeIfScreenOff)
         }
 
         fun setBitrate(bitrateBps: Int) {

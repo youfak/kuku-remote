@@ -1181,7 +1181,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                       type="button"
                       variant="outline" size="sm"
                       style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
-                      onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
+                      onClick={() => void remoteApi.openExternalUrl("https://github.com/youfak/kuku-relay")}
                     >
                       GitHub · kuku-relay (MIT) ↗
                     </Button>
@@ -2032,7 +2032,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
               </div>
 
               {historyItems.length === 0 ? (
-                <div className="flex min-h-[min(40dvh,360px)] flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground" role="status">
+                <div className="flex min-h-[200px] flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground" role="status">
                   {historyLoading ? (
                     <LoaderCircle className="size-6 motion-safe:animate-spin" aria-label={t("app.fbHistoryRefreshBtn")} />
                   ) : (
@@ -2043,7 +2043,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   )}
                 </div>
               ) : historyPartition.visibleItems.length === 0 ? (
-                <div className="flex min-h-[min(32dvh,260px)] flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground" role="status">
+                <div className="flex min-h-[160px] flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground" role="status">
                   {historyQuery.trim().length > 0 ? (
                     <>
                       <Search className="size-7" aria-hidden="true" />

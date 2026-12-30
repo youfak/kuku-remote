@@ -43,9 +43,13 @@ use kuku_remote::udp_fast::{
     MAX_VIDEO_FRAGS_PER_FRAME, fragment_and_seal_video_frame_with_fec_capped,
 };
 use kuku_remote::win_enc::{
-    AdapterFingerprint, HostVideoEncoderPreference, VENDOR_ID_AMD, VENDOR_ID_INTEL,
-    VENDOR_ID_NVIDIA, WIN_NVENC_DEMOTION_COOLDOWN, WinAdapterCandidate, WinNvencDemotions,
-    select_win_nvenc_adapter_order,
+    AdapterFingerprint, GpuDriverFingerprint, GpuEncoderBreakerState, HostVideoEncoderPreference,
+    NVENC_BREAKER_FILE, NVENC_INFLIGHT_FILE, NvencInflightGuard, NvencInflightSentinel,
+    NvencProbeExitDecision, VENDOR_ID_AMD, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
+    WIN_NVENC_DEMOTION_COOLDOWN, WinAdapterCandidate, WinNvencDemotions,
+    classify_nvenc_probe_exit, is_nvenc_breaker_tripped_in_dir, is_nvenc_session_fatal_error,
+    scan_crash_guard_dir_for_gpu_crashes, select_win_nvenc_adapter_order,
+    should_apply_live_nvenc_reconfig, trip_nvenc_breaker_in_dir,
 };
 
 #[test]
@@ -568,4 +572,325 @@ fn fb_df9c2f06_overlay_smooth_slow_start_prevents_60fps_cold_burst() {
     assert_eq!(direct_wan.initial_seed_bps, 7_500_000);
     assert_eq!(direct_wan.initial_fps_cap, None);
     assert_eq!(direct_wan.max_in_flight_frames_cap, None);
+}
+
+#[test]
+fn fb_94ee07d0_udp_only_p2p_demote_gate_and_source_invariants() {
+    let server_rs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"),
+    )
+    .expect("read src/server.rs");
+
+    // 1. `process_inbound_video_ack` MUST take `allow_reliable_udp_demote: bool` directly so no
+    //    call site (especially the main `tokio::select!` `udp_inbound_rx.recv()` arm!) can ever
+    //    forget the C4.2 gate and trigger the 52x `udp_loss_pli` IDR death spiral.
+    let sig_start = server_rs
+        .find("fn process_inbound_video_ack(")
+        .expect("process_inbound_video_ack definition");
+    let sig_end = server_rs[sig_start..]
+        .find(") {")
+        .expect("process_inbound_video_ack signature end");
+    let sig = &server_rs[sig_start..sig_start + sig_end];
+    assert!(
+        sig.contains("allow_reliable_udp_demote: bool"),
+        "fb_94ee07d0 regression: process_inbound_video_ack must accept allow_reliable_udp_demote: bool"
+    );
+
+    // 2. Call sites must NOT strip `VIDEO_ACK_FLAG_UDP_LOSS_HINT` before calling
+    //    `process_inbound_video_ack`, otherwise VideoQosController::on_ack on `udp://` WAN P2P
+    //    goes blind to packet loss and never cuts bitrate or escalates FEC.
+    assert!(
+        !server_rs.contains("ack.flags &= !(kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP\n"),
+        "fb_94ee07d0 regression: must not strip VIDEO_ACK_FLAG_UDP_LOSS_HINT before qos.on_ack"
+    );
+
+    // 3. `SwitchLeg` (in-band Relay -> DirectP2p migration) must reset per-leg UDP demotion
+    //    strikes/windows AND arm `WanP2pDirect` slow-start so migrated WAN P2P neither inherits
+    //    relay strikes nor blasts uncapped bitrate.
+    assert!(
+        server_rs.contains("reset_host_udp_demote_state_on_leg_switch("),
+        "fb_94ee07d0 regression: SwitchLeg must call reset_host_udp_demote_state_on_leg_switch"
+    );
+    let sw_pos = server_rs
+        .find("ServerCtrlOutbound::SwitchLeg(Box::new(")
+        .expect("SwitchLeg send site");
+    let sw_window = &server_rs[sw_pos..(sw_pos + 1800).min(server_rs.len())];
+    assert!(
+        sw_window.contains("reset_host_udp_demote_state_on_leg_switch(")
+            && sw_window.contains("arm_wan_p2p_or_overlay_slow_start("),
+        "fb_94ee07d0 regression: SwitchLeg into WanP2pDirect must reset UDP demote state and arm WAN P2P slow-start"
+    );
+}
+
+#[test]
+fn fb_94ee07d0_large_idr_ooo_grace_tlp_and_drought_pli_throttle() {
+    // 1. Large 2K/4K IDRs (>= 48 / >= 128 frags) must get extended OOO survival grace & TLP age
+    //    so trailing 1-fragment P-frames at 240ms never murder an in-flight WAN IDR.
+    assert_eq!(
+        kuku_remote::udp_fast::ooo_recovery_grace_for_frame_ms(30, 1),
+        220
+    );
+    assert!(kuku_remote::udp_fast::ooo_recovery_grace_for_frame_ms(30, 64) >= 520);
+    assert!(kuku_remote::udp_fast::ooo_recovery_grace_for_frame_ms(30, 180) >= 750);
+    assert!(kuku_remote::udp_fast::tlp_max_age_for_frame_ms(30, 180) >= 750);
+
+    // 2. Client `udp://` drought recovery PLI must be exponentially throttled (never every 330ms).
+    let mut last_pli_ms = 0u64;
+    let mut streak = 0u8;
+    let mut emitted = 0u32;
+    for tick in 0..30u64 {
+        let now_ms = 1_000 + tick * 330; // ~10s of 330ms blackhole ticks
+        if kuku_remote::client::should_emit_udp_only_drought_pli(now_ms, last_pli_ms, streak) {
+            emitted += 1;
+            last_pli_ms = now_ms;
+            streak = streak.saturating_add(1);
+        }
+    }
+    assert!(
+        (3..=5).contains(&emitted),
+        "fb_94ee07d0 regression: 10s of 330ms drought ticks on udp:// must emit 3..=5 throttled PLIs (not 30!), got {emitted}"
+    );
+}
+
+#[test]
+fn bug_cr_04_05_06_persistent_nvenc_crash_breaker_inflight_scan_and_driver_update_recovery() {
+    let base = std::env::temp_dir().join(format!(
+        "kuku-nvenc-breaker-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let crash_dir = base.join("crash_guard");
+    std::fs::create_dir_all(&crash_dir).expect("create crash_guard dir");
+
+    let drv_v1 = GpuDriverFingerprint::new("nvEncodeAPI64.dll", 1_234_567, 1_700_000_000);
+    let drv_v2 = GpuDriverFingerprint::new("nvEncodeAPI64.dll", 1_299_999, 1_800_000_000);
+    let adapter_a = "10de:2704:12345678#0";
+    let adapter_b = "10de:1bb3:11d810de#0";
+
+    // 1. Arm / disarm RAII sentinel lifecycle (clean path leaves no file and does not trip).
+    {
+        let guard =
+            NvencInflightGuard::arm_in_dir(&crash_dir, &drv_v1, Some(adapter_a), "first_frame");
+        assert!(crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+        guard.disarm();
+        assert!(!crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    }
+    {
+        let _drop_guard =
+            NvencInflightGuard::arm_in_dir(&crash_dir, &drv_v1, Some(adapter_a), "init");
+        assert!(crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    }
+    assert!(!crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    assert!(!is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_a)
+    ));
+
+    // 2. Live-PID inflight sentinel must NOT trip the breaker.
+    let live_sentinel = NvencInflightSentinel {
+        pid: 42424,
+        dll_name: drv_v1.dll_name.clone(),
+        file_size_bytes: drv_v1.file_size_bytes,
+        mtime_secs: drv_v1.mtime_secs,
+        adapter_key: adapter_a.to_owned(),
+        stage: "init_and_first_frame".to_owned(),
+        armed_at_ms: 1_700_000_100_000,
+    };
+    std::fs::write(
+        crash_dir.join(NVENC_INFLIGHT_FILE),
+        serde_json::to_vec(&live_sentinel).unwrap(),
+    )
+    .unwrap();
+    let live_scan = scan_crash_guard_dir_for_gpu_crashes(
+        &crash_dir,
+        99999,
+        |pid| pid == 42424,
+        Some(&drv_v1),
+    );
+    assert!(!live_scan.nvenc_tripped);
+    assert!(!live_scan.orphaned_inflight);
+    assert!(crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+
+    // 3. Dead-PID orphaned inflight sentinel trips breaker for drv_v1 & removes sentinel.
+    let dead_scan =
+        scan_crash_guard_dir_for_gpu_crashes(&crash_dir, 99999, |_| false, Some(&drv_v1));
+    assert!(dead_scan.nvenc_tripped);
+    assert!(dead_scan.orphaned_inflight);
+    assert!(!crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    assert!(crash_dir.join(NVENC_BREAKER_FILE).exists());
+    assert!(is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_a)
+    ));
+    // Adapter-scoped trip does not block a different adapter unless wildcard "*" is tripped.
+    assert!(!is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_b)
+    ));
+
+    // 4. Driver update (size/mtime changed) auto-invalidates old breaker entry!
+    assert!(!is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v2,
+        Some(adapter_a)
+    ));
+    assert!(
+        GpuEncoderBreakerState::load_from_dir(&crash_dir)
+            .entries
+            .is_empty(),
+        "driver update must auto-prune stale tripped entries from nvenc_breaker.json"
+    );
+
+    // 5. Crash logs in crash_guard/ referencing nvEncodeAPI64.dll (case-insensitive),
+    //    amdh264enc64.dll (BUG-CR-05), and IntelControlLib.dll (BUG-CR-06).
+    std::fs::write(
+        crash_dir.join("pending_nv01.json"),
+        serde_json::json!({
+            "report_id": "nv01",
+            "signal_or_code": "0xC0000005",
+            "error_summary": "Access violation at NvEncodeAPI64.DLL+0x2C8FA",
+            "occurred_at_ms": 1_700_005_000_000u64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        crash_dir.join("signal_777.txt"),
+        "SEH 0xC0000005 module=amdh264enc64.dll+0x1234",
+    )
+    .unwrap();
+    std::fs::write(
+        crash_dir.join("veh_888.txt"),
+        "VEH fault inside IntelControlLib.dll+0x9999",
+    )
+    .unwrap();
+
+    let scan_v1 = scan_crash_guard_dir_for_gpu_crashes(&crash_dir, 99999, |_| false, Some(&drv_v1));
+    assert!(scan_v1.nvenc_tripped);
+    assert!(scan_v1.amd_mft_detected);
+    assert!(scan_v1.intel_qsv_detected);
+    // Wildcard driver-wide SEH trip blocks all adapters on drv_v1.
+    assert!(is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_a)
+    ));
+    assert!(is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_b)
+    ));
+    assert!(is_nvenc_breaker_tripped_in_dir(&crash_dir, &drv_v1, None));
+
+    // 6. Updating NVIDIA driver to drv_v2 (mtime 1_800_000_000 > pending_nv01 occurred_at 1_700_005_000)
+    //    must NOT be re-tripped by the pre-upgrade crash log!
+    let scan_v2 = scan_crash_guard_dir_for_gpu_crashes(&crash_dir, 99999, |_| false, Some(&drv_v2));
+    assert!(
+        !scan_v2.nvenc_tripped,
+        "pre-upgrade nvEncodeAPI64.dll crash record must not re-trip updated driver drv_v2"
+    );
+    assert!(!is_nvenc_breaker_tripped_in_dir(&crash_dir, &drv_v2, None));
+
+    // 7. Direct trip via probe crash persists exit_code 0xC0000005.
+    trip_nvenc_breaker_in_dir(
+        &crash_dir,
+        &drv_v2,
+        None,
+        Some(0xC000_0005),
+        "probe access violation",
+    );
+    assert!(is_nvenc_breaker_tripped_in_dir(&crash_dir, &drv_v2, None));
+    let persisted = GpuEncoderBreakerState::load_from_dir(&crash_dir);
+    assert_eq!(persisted.entries.len(), 1);
+    assert_eq!(persisted.entries[0].exit_code, Some(0xC000_0005));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bug_cr_04_probe_exit_classifier_frame0_reconfig_guard_and_zc_fatal_detection() {
+    // 1. Out-of-process --probe-nvenc exit classification.
+    let ok_json = r#"{"ok":true,"h264":true,"hevc":true,"av1":false}"#;
+    assert_eq!(
+        classify_nvenc_probe_exit(Some(0), ok_json, false),
+        NvencProbeExitDecision::Supported(vec![
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::H264AnnexB
+        ])
+    );
+
+    let unavail_json = r#"{"ok":false,"h264":false,"hevc":false,"av1":false,"error":"dll_unavailable"}"#;
+    assert!(matches!(
+        classify_nvenc_probe_exit(Some(0), unavail_json, false),
+        NvencProbeExitDecision::CleanUnavailable(_)
+    ));
+
+    // 0xC0000005 (STATUS_ACCESS_VIOLATION as i32 = -1073741819) MUST trip the crash breaker!
+    let av_code = 0xC000_0005u32 as i32;
+    assert!(matches!(
+        classify_nvenc_probe_exit(Some(av_code), "", false),
+        NvencProbeExitDecision::CrashTrip {
+            exit_code: Some(0xC000_0005),
+            ..
+        }
+    ));
+    // Even under a test harness binary, an NTSTATUS SEH crash (>= 0x80000000) still classifies as CrashTrip.
+    assert!(matches!(
+        classify_nvenc_probe_exit(Some(av_code), "", true),
+        NvencProbeExitDecision::CrashTrip {
+            exit_code: Some(0xC000_0005),
+            ..
+        }
+    ));
+    // Test harness binary exiting 1/2 because it doesn't recognize --probe-nvenc must NOT trip.
+    assert_eq!(
+        classify_nvenc_probe_exit(Some(2), "error: Unrecognized option: 'probe-nvenc'", true),
+        NvencProbeExitDecision::IgnoreTestHarness
+    );
+    assert!(matches!(
+        classify_nvenc_probe_exit(None, "", false),
+        NvencProbeExitDecision::CrashTrip {
+            exit_code: None,
+            ..
+        }
+    ));
+
+    // 2. Frame-0 premature nvEncReconfigureEncoder suppression & poisoned-encoder guard.
+    assert!(!should_apply_live_nvenc_reconfig(false, true, 5, false));
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, false, 0, false),
+        "BUG-CR-04 regression: must never call nvEncReconfigureEncoder on Frame 0"
+    );
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, true, 0, false),
+        "BUG-CR-04 regression: must never call nvEncReconfigureEncoder when frame_idx == 0"
+    );
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, false, 1, false),
+        "BUG-CR-04 regression: must not reconfigure before first frame is emitted"
+    );
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, true, 5, true),
+        "BUG-CR-04 regression: must never reconfigure a poisoned NVENC encoder"
+    );
+    assert!(should_apply_live_nvenc_reconfig(true, true, 1, false));
+
+    // 3. Zero-copy error classification: CSC-only errors stay non-fatal, NVENC/TDR errors recover.
+    assert!(!is_nvenc_session_fatal_error(
+        "src_tex belongs to a different ID3D11Device"
+    ));
+    assert!(!is_nvenc_session_fatal_error(
+        "VideoProcessorBlt(BGRA->NV12) failed: E_FAIL"
+    ));
+    assert!(is_nvenc_session_fatal_error(
+        "D3D11 device removed (TDR) on adapter \"NVIDIA GeForce RTX 4080\""
+    ));
+    assert!(is_nvenc_session_fatal_error(
+        "NVENC encoder session is poisoned or has no active slots"
+    ));
+    assert!(is_nvenc_session_fatal_error(
+        "nvEncEncodePicture(DIRECTX H264AnnexB) failed: NV_ENC_ERR_GENERIC (20)"
+    ));
 }

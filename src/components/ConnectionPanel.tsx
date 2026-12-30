@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, LoaderCircle, Monitor, Pencil, Radar, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, FolderOpen, LoaderCircle, Monitor, Pencil, Radar, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { useCopiedFlag } from "../utils/useCopiedFlag";
 import {
@@ -26,10 +26,11 @@ type PanelProps = {
   form: ReactNode;
   side: string;
   changeSide: (value: string) => void;
+  onOpenTransfer: (deviceId: string) => void;
   editRemark: (data: {deviceId: string; rawTitle: string; draft: string}) => void;
 };
 
-export function ConnectionPanel({ model, peers, form, side, changeSide, editRemark }: PanelProps) {
+export function ConnectionPanel({ model, peers, form, side, changeSide, onOpenTransfer, editRemark }: PanelProps) {
   const {
     t, scanning, onScanLan, onSaveDeviceName, agentHostStatus, account, privateCloud,
     onUpdateHostPreferences, onToggleLocalHosting, onOpenSettings, onShowToast,
@@ -84,6 +85,17 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
       </div>
       <Button type="button" size="sm" variant="outline" disabled={connecting} onClick={() => connect(name)}>
         {t("desk.connectNow")}
+      </Button>
+      <Button
+        type="button"
+        size="icon-sm"
+        variant="outline"
+        title={t("proHome.toolFileTransfer")}
+        aria-label={t("proHome.toolFileTransfer") + " · " + name}
+        disabled={connecting}
+        onClick={() => onOpenTransfer(deviceId)}
+      >
+        <FolderOpen />
       </Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>

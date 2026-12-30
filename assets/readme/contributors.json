@@ -11,8 +11,8 @@
     "kukuvm/kuku-apk",
     "kukuvm/kuku-gfx"
   ],
-  "manifestHash": "35816cb24f238f7427a774ec8c95d54e4fa26ac0b3fac2384fb186de7b29f525",
-  "count": 11,
+  "manifestHash": "b46625de31f3c441228daf1dc3ea05370c3e4277927cbf163b1af13b61eb7236",
+  "count": 14,
   "contributors": [
     {
       "githubLogin": "WilliamWang1721",
@@ -142,6 +142,39 @@
       "firstContributionAt": null,
       "source": "community_acknowledgement",
       "note": "Early community feedback, testing & suggestions"
+    },
+    {
+      "githubLogin": "Azincc",
+      "githubId": 25275727,
+      "profileUrl": "https://github.com/Azincc",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25275727?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #123 integrated (single-subscriber window-drag encode backlog draining)"
+    },
+    {
+      "githubLogin": "YozoraTempest",
+      "githubId": 54313560,
+      "profileUrl": "https://github.com/YozoraTempest",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/54313560?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #126 integrated (Linux niri DRM single & multi-monitor absolute pointer mapping)"
+    },
+    {
+      "githubLogin": "CyrilPeng",
+      "githubId": 48341401,
+      "profileUrl": "https://github.com/CyrilPeng",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48341401?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #129 integrated (headless file transfer decoupled from remote desktop sessions)"
     }
   ]
 }

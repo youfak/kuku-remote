@@ -2091,6 +2091,7 @@ struct WinDxgiDuplicator {
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
     uses_shared_device: bool,
+    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     staging_w: u32,
     staging_h: u32,
     staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -2347,6 +2348,10 @@ impl Drop for WinDxgiDuplicator {
     fn drop(&mut self) {
         self.staging = None;
         self.staging_mirror_rgba.clear();
+        let _d3d_guard = self
+            .shared_device_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
             if !self.uses_shared_device {
                 self.context.ClearState();
@@ -2483,12 +2488,21 @@ impl WinDxgiDuplicator {
                 .map(|d| d.ColorSpace.0)
                 .unwrap_or(-1);
 
+            type SharedD3d11OpLock = std::sync::Arc<std::sync::Mutex<()>>;
+            type DupInitResult = (
+                ID3D11Device,
+                ID3D11DeviceContext,
+                IDXGIOutputDuplication,
+                bool,
+                Option<SharedD3d11OpLock>,
+            );
             let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
                                 driver_type: D3D_DRIVER_TYPE|
-             -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, bool)> {
+             -> Option<DupInitResult> {
                 let mut device_opt: Option<ID3D11Device> = None;
                 let mut context_opt: Option<ID3D11DeviceContext> = None;
                 let mut uses_shared_device = false;
+                let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
                 if driver_type == D3D_DRIVER_TYPE_UNKNOWN
                     && dxgi_can_handoff_texture(hdr_params.is_hdr, output_rotation)
                     && let Some(ad) = opt_adapter
@@ -2496,16 +2510,18 @@ impl WinDxgiDuplicator {
                 {
                     let luid = ((ad_desc.AdapterLuid.HighPart as u32 as u64) << 32)
                         | u64::from(ad_desc.AdapterLuid.LowPart);
-                    if let Ok((sdev, sctx)) =
-                        kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(luid)
+                    if let Ok((sdev, sctx, slock)) =
+                        kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(luid)
                     {
                         device_opt = Some(sdev);
                         context_opt = Some(sctx);
                         uses_shared_device = true;
+                        shared_device_lock = Some(slock);
                     }
                 }
                 if device_opt.is_none() || context_opt.is_none() {
                     uses_shared_device = false;
+                    shared_device_lock = None;
                     D3D11CreateDevice(
                         opt_adapter,
                         driver_type,
@@ -2541,7 +2557,13 @@ impl WinDxgiDuplicator {
                     .ok()
                     .and_then(|out5| out5.DuplicateOutput1(&device, 0, &dup_formats).ok())
                     .or_else(|| output1.DuplicateOutput(&device).ok())?;
-                Some((device, context, duplication, uses_shared_device))
+                Some((
+                    device,
+                    context,
+                    duplication,
+                    uses_shared_device,
+                    shared_device_lock,
+                ))
             };
 
             let mut active_adapter_name = ad_desc_opt
@@ -2620,7 +2642,8 @@ impl WinDxgiDuplicator {
                     dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
                 }
             }
-            let (device, context, duplication, uses_shared_device) = dup_triple?;
+            let (device, context, duplication, uses_shared_device, shared_device_lock) =
+                dup_triple?;
             let dupl_desc = duplication.GetDesc();
             let rotation = if dupl_desc.Rotation.0 != 0 {
                 dupl_desc.Rotation.0
@@ -2642,6 +2665,7 @@ impl WinDxgiDuplicator {
                 is_warp_adapter: used_warp_fallback,
                 factory,
                 uses_shared_device,
+                shared_device_lock,
                 output,
                 device,
                 context,
@@ -3074,8 +3098,14 @@ impl WinDxgiDuplicator {
                         None
                     };
                     self.last_gpu_move_delta = gpu_move_delta;
-                    self.context.CopyResource(shared_tex.texture(), &src_tex);
-                    self.context.Flush();
+                    {
+                        let _d3d_guard = self
+                            .shared_device_lock
+                            .as_ref()
+                            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                        self.context.CopyResource(shared_tex.texture(), &src_tex);
+                        self.context.Flush();
+                    }
                     self.staging_w = desc.Width;
                     self.staging_h = desc.Height;
                     self.last_fmt_raw = desc.Format.0;
@@ -3174,20 +3204,26 @@ impl WinDxgiDuplicator {
                     (None, None)
                 };
                 self.last_gpu_move_delta = gpu_move_delta;
-                if let Some(dbox) = partial_box {
-                    self.context.CopySubresourceRegion(
-                        staging,
-                        0,
-                        dbox.left,
-                        dbox.top,
-                        0,
-                        &src_tex,
-                        0,
-                        Some(&dbox as *const _),
-                    );
-                } else {
-                    self.context.CopyResource(staging, &src_tex);
-                    self.staging_seeded = true;
+                {
+                    let _d3d_guard = self
+                        .shared_device_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    if let Some(dbox) = partial_box {
+                        self.context.CopySubresourceRegion(
+                            staging,
+                            0,
+                            dbox.left,
+                            dbox.top,
+                            0,
+                            &src_tex,
+                            0,
+                            Some(&dbox as *const _),
+                        );
+                    } else {
+                        self.context.CopyResource(staging, &src_tex);
+                        self.staging_seeded = true;
+                    }
                 }
                 drop(src_tex);
                 Some((w, h, desc.Format, partial_box))
@@ -3204,6 +3240,10 @@ impl WinDxgiDuplicator {
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 };
                 let staging = self.staging.as_ref()?;
+                let _d3d_guard = self
+                    .shared_device_lock
+                    .as_ref()
+                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -3374,6 +3414,7 @@ struct WinWgcCapturer {
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     uses_shared_device: bool,
+    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     frame_arrived_token: i64,
     pool_w: i32,
     pool_h: i32,
@@ -3406,6 +3447,10 @@ impl Drop for WinWgcCapturer {
         let _ = self.frame_pool.Close();
         let _ = self.d3d_winrt_dev.Close();
         self.staging = None;
+        let _d3d_guard = self
+            .shared_device_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
             if !self.uses_shared_device {
                 self.context.ClearState();
@@ -3448,16 +3493,19 @@ impl WinWgcCapturer {
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
             let mut uses_shared_device = false;
+            let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
             if let Some(nv_luid) = kuku_remote::win_enc::preferred_nvenc_adapter_luid()
-                && let Ok((sdev, sctx)) =
-                    kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(nv_luid)
+                && let Ok((sdev, sctx, slock)) =
+                    kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(nv_luid)
             {
                 device_opt = Some(sdev);
                 context_opt = Some(sctx);
                 uses_shared_device = true;
+                shared_device_lock = Some(slock);
             }
             if device_opt.is_none() || context_opt.is_none() {
                 uses_shared_device = false;
+                shared_device_lock = None;
                 D3D11CreateDevice(
                     None,
                     D3D_DRIVER_TYPE_HARDWARE,
@@ -3560,6 +3608,7 @@ impl WinWgcCapturer {
                 device,
                 context,
                 uses_shared_device,
+                shared_device_lock,
                 d3d_winrt_dev,
                 frame_pool,
                 session,
@@ -3806,8 +3855,14 @@ impl WinWgcCapturer {
                                 desc.Height,
                             )
                             .ok()?;
-                        self.context.CopyResource(shared_tex.texture(), &src_tex);
-                        self.context.Flush();
+                        {
+                            let _d3d_guard = self
+                                .shared_device_lock
+                                .as_ref()
+                                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                            self.context.CopyResource(shared_tex.texture(), &src_tex);
+                            self.context.Flush();
+                        }
                         Some((desc.Width, desc.Height, shared_tex))
                     })();
                     let _ = surface.Close();
@@ -3878,6 +3933,10 @@ impl WinWgcCapturer {
                         self.staging_fmt = desc.Format;
                     }
                     let staging = self.staging.as_ref()?;
+                    let _d3d_guard = self
+                        .shared_device_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                     self.context.CopyResource(staging, &src_tex);
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     self.context
@@ -7215,6 +7274,7 @@ fn is_excluded_password_change_label(name: &str) -> bool {
         || lower.ends_with(" new")
         || lower.starts_with("neu ")
         || lower.starts_with("neue ")
+        || lower.starts_with("neues ")
         || lower.contains("newpassword")
         || lower.contains("new_password")
         || lower.contains("confirm")
@@ -7233,6 +7293,7 @@ fn is_excluded_password_change_label(name: &str) -> bool {
 // Only the authenticated desktop worker calls this module. The existing desktop probe
 // cannot distinguish UAC from a locked Windows session.
 mod desktop_unlock {
+    use kuku_remote::server::DesktopUnlockStatus;
     use super::{
         GetForegroundWindow, GetWindowThreadProcessId, bind_fresh_thread_to_active_input_desktop,
         is_excluded_password_change_label, make_unicode_input, query_active_input_desktop_name,
@@ -7256,7 +7317,24 @@ mod desktop_unlock {
     };
     use windows::core::{BSTR, PWSTR};
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Session {
+        Locked,
+        Prelogin,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum ExternalCurtainDecision {
+        Reject,
+        WaitOnly,
+        TapAndWait,
+    }
+
     fn locked_or_prelogin() -> bool {
+        locked_session().is_some()
+    }
+
+    fn locked_session() -> Option<Session> {
         let mut buffer = PWSTR::null();
         let mut bytes = 0;
         // SAFETY: WTS owns the returned buffer until WTSFreeMemory. Check its size
@@ -7265,11 +7343,15 @@ mod desktop_unlock {
             if WTSQuerySessionInformationW(
                 None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buffer, &mut bytes,
             ).is_err() || buffer.is_null() {
-                return false;
+                return None;
             }
-            let ok = bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && {
+            let session = if (bytes as usize) < std::mem::size_of::<WTSINFOEXW>() {
+                None
+            } else {
                 let info = &*buffer.0.cast::<WTSINFOEXW>();
-                info.Level == 1 && {
+                if info.Level != 1 {
+                    None
+                } else {
                     let state = info.Data.WTSInfoExLevel1;
                     let is_locked_user = state.SessionState == WTSActive
                         && state.UserName[0] != 0
@@ -7279,63 +7361,104 @@ mod desktop_unlock {
                     let is_prelogin = (state.SessionState == WTSActive
                         || state.SessionState == WTSConnected)
                         && state.UserName[0] == 0;
-                    is_locked_user || is_prelogin
+                    if is_locked_user {
+                        Some(Session::Locked)
+                    } else if is_prelogin {
+                        Some(Session::Prelogin)
+                    } else {
+                        None
+                    }
                 }
             };
             WTSFreeMemory(buffer.0.cast());
-            ok
+            session
         }
     }
 
-    fn logon_foreground(pid: u32) -> bool {
-        let mut foreground_pid = 0;
+    enum LoginSurface {
+        Curtain,
+        Logon(u32),
+    }
+
+    fn login_surface() -> Option<LoginSurface> {
+        let mut pid = 0;
         let mut image = [0u16; 1024];
         let mut system = [0u16; 512];
         let mut len = image.len() as u32;
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
-            if pid == 0 || pid != foreground_pid {
-                return false;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+            if pid == 0 {
+                return None;
             }
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let query = QueryFullProcessImageNameW(
                 process, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut len,
             );
             let _ = CloseHandle(process);
+            query.ok()?;
             let n = GetSystemDirectoryW(Some(&mut system)) as usize;
-            query.is_ok() && n > 0 && n < system.len()
-                && String::from_utf16_lossy(&image[..len as usize]).eq_ignore_ascii_case(
-                    &format!("{}\\LogonUI.exe", String::from_utf16_lossy(&system[..n])),
-                )
+            if n == 0 || n >= system.len() {
+                return None;
+            }
+            let image = String::from_utf16(&image[..len as usize]).ok()?;
+            let system = String::from_utf16(&system[..n]).ok()?;
+            if image.eq_ignore_ascii_case(&format!(r"{system}\LogonUI.exe")) {
+                return Some(LoginSurface::Logon(pid));
+            }
+            // LockApp can only signal a pending probe, never a valid credential target.
+            let (windows, _) = system.rsplit_once('\\')?;
+            image
+                .eq_ignore_ascii_case(&format!(
+                    r"{windows}\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
+                ))
+                .then_some(LoginSurface::Curtain)
         }
     }
 
-    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+    enum LoginField {
+        Curtain,
+        Waiting,
+        Ready(IUIAutomationElement),
+    }
+
+    // None is terminal: the desktop, foreground or credential type could not be verified.
+    fn login_field(ui: &IUIAutomation) -> Option<LoginField> {
         if !locked_or_prelogin()
             || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
         {
             return None;
         }
+        let pid = match login_surface()? {
+            LoginSurface::Curtain => return Some(LoginField::Curtain),
+            LoginSurface::Logon(pid) => pid,
+        };
         unsafe {
             let field = ui.GetFocusedElement().ok()?;
-            if !logon_foreground(field.CurrentProcessId().ok()? as u32)
-                || field.CurrentControlType().ok()? != UIA_EditControlTypeId
-                || !field.CurrentIsPassword().ok()?.as_bool()
-                || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
-                || !field.CurrentIsEnabled().ok()?.as_bool()
-                || field.CurrentIsOffscreen().ok()?.as_bool()
+            if field.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            if field.CurrentControlType().ok()? != UIA_EditControlTypeId {
+                return Some(LoginField::Waiting);
+            }
+            if !field.CurrentIsPassword().ok()?.as_bool()
+                || is_excluded_password_change_label(&field.CurrentName().ok()?.to_string())
             {
                 return None;
             }
-            // Accept focused LogonUI.exe password-masked credential boxes (Password and Windows
-            // Hello PIN across all locales), failing closed only on password-change fields.
-            let name = field
-                .CurrentName()
-                .map(|b| b.to_string())
-                .unwrap_or_default();
-            (!is_excluded_password_change_label(&name)).then_some(field)
+            if !field.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || !field.CurrentIsEnabled().ok()?.as_bool()
+                || field.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return Some(LoginField::Waiting);
+            }
+            Some(LoginField::Ready(field))
+        }
+    }
+
+    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+        match login_field(ui)? {
+            LoginField::Ready(field) => Some(field),
+            _ => None,
         }
     }
 
@@ -7387,7 +7510,7 @@ mod desktop_unlock {
                 is_enabled,
                 is_offscreen,
                 has_keyboard_focus,
-                logon_foreground(pid as u32),
+                matches!(login_surface(), Some(LoginSurface::Logon(id)) if id == pid as u32),
             )
         }
     }
@@ -7438,59 +7561,42 @@ mod desktop_unlock {
         flush_chunk(&mut chunk)
     }
 
-    fn run(password: Option<&str>) -> Option<()> {
+    fn run(password: Option<&str>) -> Option<DesktopUnlockStatus> {
         const UNLOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
         let started = std::time::Instant::now();
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
-        let mut field = password_box(&ui);
-        if field.is_none() && password.is_none() && locked_or_prelogin() {
-            // Dismiss the Windows 10/11 lock curtain with a held VK_SPACE tap (bare VK_SHIFT does
-            // not dismiss Spotlight/clock curtains, and 0ms instant batches can be swallowed by the
-            // wake/curtain frame) only when no visible foreground LogonUI edit control is focused,
-            // then wait up to ~2.2s with one gentle retry at ~800ms for LogonUI.exe to slide up.
-            if started.elapsed() >= std::time::Duration::from_secs(3)
-                || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
+        let mut state = login_field(&ui)?;
+        if password.is_none() && !matches!(state, LoginField::Ready(_)) {
+            let mut retries = 0;
+            if matches!(state, LoginField::Curtain)
+                && started.elapsed() < UNLOCK_BUDGET
+                && !any_visible_logon_edit_focused(&ui)
+                && !send_vk_tap_with_hold(0x20, 30)
             {
                 return None;
             }
-            let mut curtain_dismissed = false;
-            let mut dismiss_retries: u8 = 0;
-            if !any_visible_logon_edit_focused(&ui) {
-                if !send_vk_tap_with_hold(0x20, 30) {
-                    return None;
-                }
-                curtain_dismissed = true;
-            }
             for step in 1..=LOCK_CURTAIN_POLL_STEPS {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                field = password_box(&ui);
-                if field.is_some() || !locked_or_prelogin() {
+                state = login_field(&ui)?;
+                if matches!(state, LoginField::Ready(_)) || started.elapsed() >= UNLOCK_BUDGET {
                     break;
                 }
-                let on_winlogon = query_active_input_desktop_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"));
                 if should_retry_lock_curtain_dismiss(
                     step,
-                    dismiss_retries,
-                    on_winlogon,
+                    retries,
+                    matches!(state, LoginField::Curtain),
                     any_visible_logon_edit_focused(&ui),
-                ) && send_vk_tap_with_hold(0x20, 35)
+                )
                 {
-                    curtain_dismissed = true;
-                    dismiss_retries = 1;
+                    send_vk_tap_with_hold(0x20, 35).then_some(())?;
+                    retries += 1;
                 }
             }
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "host.unlock",
-                &format!(
-                    "[win_unlock] curtain_dismiss={curtain_dismissed} retries={dismiss_retries} password_box_found={}",
-                    field.is_some()
-                ),
-            );
         }
-        let field = field?;
+        let LoginField::Ready(field) = state else {
+            return password.is_none().then_some(DesktopUnlockStatus::Waiting);
+        };
         // Windows 10/11 XAML LogonUI.exe PasswordBoxAutomationPeer often omits or blocks
         // writable UIA ValuePattern; only fail closed if ValuePattern explicitly reports ReadOnly.
         let writable_value_pattern: Option<IUIAutomationValuePattern> = unsafe {
@@ -7539,22 +7645,107 @@ mod desktop_unlock {
                 send_vk_tap(0x0d).then_some(())?;
             }
         }
-        Some(())
+        Some(DesktopUnlockStatus::Complete)
     }
 
     pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+        unlock_password_status(password) == DesktopUnlockStatus::Complete
+    }
+
+    static LAST_CURTAIN_TAP: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn decide_external_curtain_probe(
+        bound: &str,
+        session: Session,
+        probe: bool,
+        curtain_foreground: bool,
+        active_desktop: Option<&str>,
+        tap_recently_sent: bool,
+    ) -> ExternalCurtainDecision {
+        if !probe
+            || session != Session::Locked
+            || !bound.eq_ignore_ascii_case("Default")
+            || !curtain_foreground
+        {
+            return ExternalCurtainDecision::Reject;
+        }
+        let Some(active) = active_desktop else {
+            return ExternalCurtainDecision::Reject;
+        };
+        if active.eq_ignore_ascii_case("Winlogon") {
+            return ExternalCurtainDecision::WaitOnly;
+        }
+        if !active.eq_ignore_ascii_case(bound) {
+            return ExternalCurtainDecision::Reject;
+        }
+        if tap_recently_sent {
+            ExternalCurtainDecision::WaitOnly
+        } else {
+            ExternalCurtainDecision::TapAndWait
+        }
+    }
+
+    // LockApp can own the Default desktop while the session is locked. A probe
+    // may dismiss it, but only a fresh Winlogon probe can authorize submission.
+    fn probe_external_curtain(bound: &str, session: Session, probe: bool) -> DesktopUnlockStatus {
+        use DesktopUnlockStatus::{Rejected, Waiting};
+
+        if !probe || session != Session::Locked || !bound.eq_ignore_ascii_case("Default") {
+            return Rejected;
+        }
+        if !matches!(login_surface(), Some(LoginSurface::Curtain))
+            || locked_session() != Some(Session::Locked)
+        {
+            return Rejected;
+        }
+        let active = query_active_input_desktop_name();
+        let curtain_rechecked = matches!(login_surface(), Some(LoginSurface::Curtain));
+        let Ok(mut last) = LAST_CURTAIN_TAP.try_lock() else {
+            return Waiting;
+        };
+        let tap_recently_sent =
+            last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(18));
+        match decide_external_curtain_probe(
+            bound,
+            session,
+            probe,
+            curtain_rechecked,
+            active.as_deref(),
+            tap_recently_sent,
+        ) {
+            ExternalCurtainDecision::Reject => Rejected,
+            ExternalCurtainDecision::WaitOnly => Waiting,
+            ExternalCurtainDecision::TapAndWait => {
+                if !send_vk_tap_with_hold(0x20, 30) {
+                    return Rejected;
+                }
+                *last = Some(std::time::Instant::now());
+                Waiting
+            }
+        }
+    }
+
+    pub(crate) fn unlock_password_status(password: Option<&str>) -> DesktopUnlockStatus {
         let mode = if password.is_some() { "submit" } else { "probe" };
         // Bind before COM can create any thread-owned windows.
-        if !locked_or_prelogin()
-            || !bind_fresh_thread_to_active_input_desktop()
-                .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
-        {
+        let Some(session) = locked_session() else {
+            return DesktopUnlockStatus::Rejected;
+        };
+        let Some(bound) = bind_fresh_thread_to_active_input_desktop() else {
+            return DesktopUnlockStatus::Rejected;
+        };
+        if !bound.eq_ignore_ascii_case("Winlogon") {
+            let result = probe_external_curtain(&bound, session, password.is_none());
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "host.unlock",
-                &format!("win_unlock mode={mode} ok=false reason=skip_not_winlogon"),
+                &format!("win_unlock mode={mode} status={result:?} reason=non_winlogon"),
             );
-            return false;
+            return result;
+        }
+        if let Ok(mut last) = LAST_CURTAIN_TAP.try_lock() {
+            *last = None;
         }
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -7563,21 +7754,21 @@ mod desktop_unlock {
                     "host.unlock",
                     &format!("win_unlock mode={mode} ok=false reason=com_init_failed"),
                 );
-                return false;
+                return DesktopUnlockStatus::Rejected;
             }
-            let result = run(password).is_some();
+            let result = run(password).unwrap_or(DesktopUnlockStatus::Rejected);
             CoUninitialize();
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "host.unlock",
-                &format!("win_unlock mode={mode} ok={result}"),
+                &format!("win_unlock mode={mode} status={result:?}"),
             );
             result
         }
     }
 }
 
-pub(crate) use desktop_unlock::unlock_password_field;
+pub(crate) use desktop_unlock::{unlock_password_field, unlock_password_status};
 
 struct WinUiWalkCtx {
     mon_x: i32,
@@ -24561,6 +24752,105 @@ mod win_unit_tests {
             true
         ));
         assert!(send_vk_tap_with_hold(0x20, 30));
+    }
+
+    #[test]
+    fn desktop_unlock_external_lockapp_curtain_probe_matrix_enforces_security_boundaries() {
+        use desktop_unlock::{ExternalCurtainDecision, Session, decide_external_curtain_probe};
+
+        // Locked session on Default desktop with verified system LockApp.exe curtain -> tap once.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::TapAndWait
+        );
+        // Repeated probe within the 18s coalesce window waits without double-tapping VK_SPACE.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("Default"),
+                true
+            ),
+            ExternalCurtainDecision::WaitOnly
+        );
+        // If active desktop already transitioned to Winlogon, wait for a fresh Winlogon probe.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("Winlogon"),
+                false
+            ),
+            ExternalCurtainDecision::WaitOnly
+        );
+        // Credential submission (probe=false) is NEVER allowed on Default desktop.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                false,
+                true,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        // Pre-login session, non-Default desktop, or non-LockApp foreground MUST be rejected.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Prelogin,
+                true,
+                true,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Screen-saver",
+                Session::Locked,
+                true,
+                true,
+                Some("Screen-saver"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                false,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("OtherDesktop"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
     }
 
     #[test]

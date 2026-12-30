@@ -7,7 +7,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Русский](./README.ru.md) | **Deutsch** | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
 
-[Website](https://remote.kukuvm.com) | [Spiegel China](https://yc.kukuvm.com) | [Web-Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Sicherheit](./SECURITY.md)
+[Website](https://remote.kukuvm.com) | [Spiegel China](https://yc.kukuvm.com) | [Web-Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/youfak/kuku-relay) | [Sicherheit](./SECURITY.md)
 
 **KuKu Remote** ist eine quelloffene, Ende-zu-Ende-verschlüsselte Remote-Desktop-Lösung für **Windows, macOS, Linux, Android, iOS/iPadOS und den Browser**, entwickelt in **Rust**. Sie überträgt Desktops mit bis zu **144 Hz**, steuert Smartphones ohne Root-Zugriff und öffnet ein **persistentes Fernterminal ohne SSH** — inklusive eines KI-Agenten-freundlichen **MCP-Gateways**. Die reine CPU-Variante **KuKu Remote Lite** bindet auch ältere Systeme (Windows 7, macOS 11, Linux mit glibc 2.28) zuverlässig ein.
 
@@ -223,7 +223,7 @@ Hell / Dunkel / System als Erscheinungsbild, Akzentpaletten mit eigenem Farbwäh
 </p>
 
 1. **Stufe 0 — LAN / WAN P2P (`KRP-UDP`)**: Happy-Eyeballs-Racing, UPnP / PCP / NAT-PMP, XOR-FEC mit NACK/TLP-Tail-Recovery; typische LAN-Latenz 3–15 ms.
-2. **Stufe 1 — Eigenes Relay, kostenlos und uneingeschränkt**: [`kuku-relay`](https://github.com/kukuvm/kuku-relay) mit einem einzigen Befehl auf einem VPS, Router oder NAS bereitstellen (systemd / Docker / Compose; der Assistent in der App erzeugt die Befehle). Bis zu 16 parallele Lanes plus KRP-UDP-Weiterleitung und integriertem STUN für P2P ohne Anmeldung.
+2. **Stufe 1 — Eigenes Relay, kostenlos und uneingeschränkt**: [`kuku-relay`](https://github.com/youfak/kuku-relay) mit einem einzigen Befehl auf einem VPS, Router oder NAS bereitstellen (systemd / Docker / Compose; der Assistent in der App erzeugt die Befehle). Bis zu 16 parallele Lanes plus KRP-UDP-Weiterleitung und integriertem STUN für P2P ohne Anmeldung.
 3. **Stufe 2 — Offizielles Cloud-Mesh**: anmelden, um NAT-Grenzen über Multi-Lane-Relays zu überwinden.
 
 Relays werden über **verschlüsselte Freigabecodes** (`kuku-relay://enc1/…`) geteilt und können optional über Ihre Geräte synchronisiert werden (Ende-zu-Ende-verschlüsselt oder nur Metadaten). Ist Ihr eigenes Relay nicht erreichbar, **fragt KuKu Remote vorher**, bevor auf offizielle Relays ausgewichen wird.
@@ -334,9 +334,12 @@ Vielen Dank an **[LINUX DO](https://linux.do/)** und alle Community-Mitwirkenden
   <a href="https://github.com/r0n9" title="@r0n9"><img src="https://avatars.githubusercontent.com/u/11883963?v=4&amp;s=96" width="44" height="44" alt="@r0n9" /></a>
   <a href="https://github.com/jtao1395" title="@jtao1395"><img src="https://avatars.githubusercontent.com/u/315632410?v=4&amp;s=96" width="44" height="44" alt="@jtao1395" /></a>
   <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
+  <a href="https://github.com/Azincc" title="@Azincc"><img src="https://avatars.githubusercontent.com/u/25275727?v=4&amp;s=96" width="44" height="44" alt="@Azincc" /></a>
+  <a href="https://github.com/YozoraTempest" title="@YozoraTempest"><img src="https://avatars.githubusercontent.com/u/54313560?v=4&amp;s=96" width="44" height="44" alt="@YozoraTempest" /></a>
+  <a href="https://github.com/CyrilPeng" title="@CyrilPeng"><img src="https://avatars.githubusercontent.com/u/48341401?v=4&amp;s=96" width="44" height="44" alt="@CyrilPeng" /></a>
 </p>
 
-[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
+[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy) · [@Azincc](https://github.com/Azincc) · [@YozoraTempest](https://github.com/YozoraTempest) · [@CyrilPeng](https://github.com/CyrilPeng)
 
 [Community-Mitwirkende ansehen →](https://remote.kukuvm.com/de/contributors/)
 <!-- KUKU-CONTRIBUTORS:END -->

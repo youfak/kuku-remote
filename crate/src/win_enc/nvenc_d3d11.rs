@@ -10,9 +10,13 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_int, c_void};
+use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use kuku_proto::VideoFrameCodec;
 use windows::core::{Interface, PCSTR, PCWSTR, w};
@@ -37,8 +41,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Diagnostics::Debug::{
-    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode, THREAD_ERROR_MODE,
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+    SetThreadErrorMode, THREAD_ERROR_MODE,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
@@ -70,6 +76,30 @@ use super::{
 };
 
 const NVENC_RING_SLOTS: usize = 2;
+const NVENC_PROBE_CHILD_ENV: &str = "KUKU_IN_NVENC_PROBE";
+const NVENC_PROBE_TIMEOUT: Duration = Duration::from_millis(3500);
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct ProbeComMtaGuard {
+    active: bool,
+}
+
+impl ProbeComMtaGuard {
+    fn enter() -> Self {
+        let active = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self { active }
+    }
+}
+
+impl Drop for ProbeComMtaGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum NvencInitError {
@@ -291,18 +321,96 @@ fn create_d3d11_device_for_luid(luid: u64) -> Result<(ID3D11Device, ID3D11Device
     }
     let dev = dev_opt.ok_or_else(|| "D3D11CreateDevice returned null device".to_owned())?;
     let ctx = ctx_opt.ok_or_else(|| "D3D11CreateDevice returned null context".to_owned())?;
+    let mut dev_mt_ok = false;
     if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
         unsafe {
             let _ = mt.SetMultithreadProtected(true);
         }
+        dev_mt_ok = true;
+    }
+    let mut ctx_mt_ok = false;
+    if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        ctx_mt_ok = true;
+    }
+    if !dev_mt_ok || !ctx_mt_ok {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "video.encoder",
+            &format!(
+                "D3D11 ID3D11Multithread partially unavailable for luid=0x{luid:x} (dev={dev_mt_ok} ctx={ctx_mt_ok})"
+            ),
+        );
     }
     Ok((dev, ctx))
 }
 
-fn shared_d3d11_device_pool() -> &'static Mutex<HashMap<u64, (ID3D11Device, ID3D11DeviceContext)>> {
-    static POOL: OnceLock<Mutex<HashMap<u64, (ID3D11Device, ID3D11DeviceContext)>>> =
-        OnceLock::new();
+#[derive(Clone)]
+struct SharedD3d11PoolEntry {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    op_lock: Arc<Mutex<()>>,
+}
+
+fn shared_d3d11_device_pool() -> &'static Mutex<HashMap<u64, SharedD3d11PoolEntry>> {
+    static POOL: OnceLock<Mutex<HashMap<u64, SharedD3d11PoolEntry>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_d3d11_create_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Acquires a shared thread-safe `ID3D11Device`, `ID3D11DeviceContext`, and per-LUID operation
+/// lock (`Arc<Mutex<()>>`) so `WinD3d11NvencEncoder` and DXGI/WGC capture serialize immediate
+/// context & NVENC critical sections without TOCTOU duplicate device creation (`BUG-CR-04`).
+pub fn acquire_shared_d3d11_device_with_lock_for_luid(
+    luid: u64,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, Arc<Mutex<()>>), String> {
+    if let Ok(mut pool) = shared_d3d11_device_pool().lock()
+        && let Some(entry) = pool.get(&luid)
+    {
+        if unsafe { entry.device.GetDeviceRemovedReason() }.is_ok() {
+            return Ok((
+                entry.device.clone(),
+                entry.context.clone(),
+                Arc::clone(&entry.op_lock),
+            ));
+        }
+        pool.remove(&luid);
+    }
+
+    // Serialize cold creation per-process with double-checked lookup to eliminate TOCTOU races.
+    let _create_guard = shared_d3d11_create_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut pool) = shared_d3d11_device_pool().lock()
+        && let Some(entry) = pool.get(&luid)
+    {
+        if unsafe { entry.device.GetDeviceRemovedReason() }.is_ok() {
+            return Ok((
+                entry.device.clone(),
+                entry.context.clone(),
+                Arc::clone(&entry.op_lock),
+            ));
+        }
+        pool.remove(&luid);
+    }
+
+    let (device, context) = create_d3d11_device_for_luid(luid)?;
+    let op_lock = Arc::new(Mutex::new(()));
+    let entry = SharedD3d11PoolEntry {
+        device: device.clone(),
+        context: context.clone(),
+        op_lock: Arc::clone(&op_lock),
+    };
+    if let Ok(mut pool) = shared_d3d11_device_pool().lock() {
+        pool.insert(luid, entry);
+    }
+    Ok((device, context, op_lock))
 }
 
 /// Acquires a shared thread-safe `ID3D11Device` + `ID3D11DeviceContext` for `luid` so
@@ -311,19 +419,8 @@ fn shared_d3d11_device_pool() -> &'static Mutex<HashMap<u64, (ID3D11Device, ID3D
 pub fn acquire_shared_d3d11_device_for_luid(
     luid: u64,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    if let Ok(mut pool) = shared_d3d11_device_pool().lock()
-        && let Some((dev, ctx)) = pool.get(&luid)
-    {
-        if unsafe { dev.GetDeviceRemovedReason() }.is_ok() {
-            return Ok((dev.clone(), ctx.clone()));
-        }
-        pool.remove(&luid);
-    }
-    let created = create_d3d11_device_for_luid(luid)?;
-    if let Ok(mut pool) = shared_d3d11_device_pool().lock() {
-        pool.insert(luid, created.clone());
-    }
-    Ok(created)
+    let (dev, ctx, _) = acquire_shared_d3d11_device_with_lock_for_luid(luid)?;
+    Ok((dev, ctx))
 }
 
 /// Evicts the cached shared `ID3D11Device` for `luid` after a device-removed/TDR failure.
@@ -337,6 +434,9 @@ pub fn evict_shared_d3d11_device_for_luid(luid: u64) {
 /// encoder preference (`docs/37`), enabling WGC capture to initialize on the exact same shared
 /// `ID3D11Device` as NVENC for 0-CPU-readback encoding.
 pub fn preferred_nvenc_adapter_luid() -> Option<u64> {
+    if super::is_nvenc_crash_breaker_tripped(None) {
+        return None;
+    }
     let pref = active_win_encoder_preference();
     if matches!(
         pref.backend,
@@ -508,10 +608,9 @@ fn open_nvenc_dx11_session_with_fallback(
     let _guard = nvenc_loader_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut candidates = Vec::with_capacity(3);
+    let mut candidates = Vec::with_capacity(2);
     candidates.push(module.preferred_profile);
     if module.preferred_profile == NvencApiProfile::V12_0 {
-        candidates.push(NvencApiProfile::V12_0);
         candidates.push(NvencApiProfile::V11_1);
     }
 
@@ -694,8 +793,238 @@ fn probe_cache_store() -> &'static Mutex<HashMap<u64, Vec<VideoFrameCodec>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Probes H.264/HEVC NVENC support on a single NVIDIA DXGI adapter on an isolated worker thread
-/// so the caller thread's COM apartment is never touched.
+fn emit_probe_json_and_flush(out: &super::NvencProbeOutput) {
+    if let Ok(line) = serde_json::to_string(out) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }
+}
+
+/// Entry point for `--probe-nvenc <luid_hex>` executed in an isolated child process before the
+/// host process ever loads `nvEncodeAPI64.dll` (`BUG-CR-04`).
+///
+/// Runs COM MTA init, loads `nvEncodeAPI64.dll`, queries supported encode GUIDs, and performs a
+/// tiny 256×256 H.264 1-frame encode + clean teardown. If the driver suffers an uncatchable SEH
+/// `0xC0000005` anywhere inside init/encode/destroy, only this short-lived child dies while the
+/// parent host trips its persistent crash breaker and falls back smoothly to MFT/CPU.
+pub fn run_isolated_nvenc_probe_cli(luid: u64) -> i32 {
+    let _err_guard = ThreadErrorModeGuard::suppress_dll_dialogs();
+    unsafe {
+        let _ = SetErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+        );
+    }
+    let _com_guard = ProbeComMtaGuard::enter();
+
+    let emit_fail = |err: String| -> i32 {
+        emit_probe_json_and_flush(&super::NvencProbeOutput {
+            ok: false,
+            h264: false,
+            hevc: false,
+            av1: false,
+            error: Some(err),
+        });
+        0
+    };
+
+    let module = match load_nvenc_module() {
+        Ok(m) => m,
+        Err(err) => return emit_fail(err),
+    };
+
+    let adapters = enumerate_hardware_adapters();
+    let adapter = if luid != 0 {
+        adapters.into_iter().find(|a| a.luid == luid)
+    } else {
+        adapters
+            .into_iter()
+            .find(|a| a.fingerprint.vendor_id == VENDOR_ID_NVIDIA)
+    };
+    let Some(adapter) = adapter else {
+        return emit_fail(format!("nvidia adapter not found for luid=0x{luid:x}"));
+    };
+
+    let (has_h264, has_hevc, has_av1) = {
+        let (dev, _ctx) = match create_d3d11_device_for_luid(adapter.luid) {
+            Ok(pair) => pair,
+            Err(err) => return emit_fail(err),
+        };
+        let (lib, enc) = match open_nvenc_dx11_session_with_fallback(module, &dev, None) {
+            Ok(pair) => pair,
+            Err(NvencInitError::SessionLimit(msg)) => {
+                // Another application holds all consumer NVENC sessions; do not falsely report
+                // driver breakage when the driver responded cleanly with a session-limit error.
+                emit_probe_json_and_flush(&super::NvencProbeOutput {
+                    ok: true,
+                    h264: true,
+                    hevc: false,
+                    av1: false,
+                    error: Some(msg),
+                });
+                return 0;
+            }
+            Err(NvencInitError::Permanent(msg)) => return emit_fail(msg),
+        };
+        let guids = query_supported_encode_guids(&lib, enc);
+        destroy_nvenc_session(&lib, enc);
+        (
+            guids.contains(&NV_ENC_CODEC_H264_GUID),
+            guids.contains(&NV_ENC_CODEC_HEVC_GUID),
+            lib.profile == NvencApiProfile::V12_0 && guids.contains(&NV_ENC_CODEC_AV1_GUID),
+        )
+    };
+
+    if !has_h264 && !has_hevc && !has_av1 {
+        return emit_fail("nvenc reported zero supported encode GUIDs".into());
+    }
+
+    let test_codec = if has_h264 {
+        VideoFrameCodec::H264AnnexB
+    } else if has_hevc {
+        VideoFrameCodec::HevcAnnexB
+    } else {
+        VideoFrameCodec::Av1
+    };
+
+    // Tiny 256x256 1-frame black NV12 encode self-test + clean Drop.
+    match WinD3d11NvencEncoder::new_with_effort_inner(
+        256,
+        256,
+        30,
+        1_500_000,
+        test_codec,
+        None,
+        &adapter,
+        true,
+        true,
+    ) {
+        Ok(mut enc) => {
+            let mut black_nv12 = vec![0x10u8; 256 * 256 + 256 * 128];
+            black_nv12[256 * 256..].fill(0x80);
+            let enc_res = enc.encode_nv12(&black_nv12, 256, 256, true);
+            drop(enc);
+            if let Err(err) = enc_res {
+                return emit_fail(format!("256x256 self-test encode failed: {err}"));
+            }
+        }
+        Err(NvencInitError::SessionLimit(msg)) => {
+            emit_probe_json_and_flush(&super::NvencProbeOutput {
+                ok: true,
+                h264: has_h264,
+                hevc: has_hevc,
+                av1: has_av1,
+                error: Some(msg),
+            });
+            return 0;
+        }
+        Err(NvencInitError::Permanent(msg)) => {
+            return emit_fail(format!("256x256 self-test init failed: {msg}"));
+        }
+    }
+
+    emit_probe_json_and_flush(&super::NvencProbeOutput {
+        ok: true,
+        h264: has_h264,
+        hevc: has_hevc,
+        av1: has_av1,
+        error: None,
+    });
+    0
+}
+
+fn spawn_isolated_nvenc_probe_for_adapter(
+    luid: u64,
+    adapter_key: Option<&str>,
+) -> Vec<VideoFrameCodec> {
+    if std::env::var_os(NVENC_PROBE_CHILD_ENV).is_some() {
+        return Vec::new();
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let is_test_harness = super::looks_like_cargo_test_binary(&exe);
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--probe-nvenc")
+        .arg(format!("{luid:x}"))
+        .env(NVENC_PROBE_CHILD_ENV, "1")
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "video.encoder",
+                &format!("failed to spawn isolated --probe-nvenc child (luid=0x{luid:x}): {err}"),
+            );
+            return Vec::new();
+        }
+    };
+
+    let start = Instant::now();
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= NVENC_PROBE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let Some(status) = exit_status else {
+        if !is_test_harness {
+            let reason = format!(
+                "isolated --probe-nvenc child timed out after {}ms (luid=0x{luid:x})",
+                NVENC_PROBE_TIMEOUT.as_millis()
+            );
+            super::trip_nvenc_crash_breaker(adapter_key, None, &reason);
+        }
+        return Vec::new();
+    };
+
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(16 * 1024).read_to_end(&mut stdout_buf);
+    }
+    let stdout_str = String::from_utf8_lossy(&stdout_buf);
+
+    match super::classify_nvenc_probe_exit(status.code(), &stdout_str, is_test_harness) {
+        super::NvencProbeExitDecision::Supported(codecs) => codecs,
+        super::NvencProbeExitDecision::CleanUnavailable(reason) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "video.encoder",
+                &format!(
+                    "isolated --probe-nvenc reported unavailable (luid=0x{luid:x}): {reason}"
+                ),
+            );
+            Vec::new()
+        }
+        super::NvencProbeExitDecision::IgnoreTestHarness => Vec::new(),
+        super::NvencProbeExitDecision::CrashTrip { exit_code, reason } => {
+            super::trip_nvenc_crash_breaker(adapter_key, exit_code, &reason);
+            Vec::new()
+        }
+    }
+}
+
+/// Probes H.264/HEVC/AV1 NVENC support on a single NVIDIA DXGI adapter using an isolated
+/// `--probe-nvenc <luid_hex>` subprocess so driver SEH crashes (`0xC0000005` in
+/// `nvEncodeAPI64.dll`) trip the persistent crash breaker instead of crashing the host process.
 pub(crate) fn probe_nvenc_codecs_for_adapter(luid: u64) -> Vec<VideoFrameCodec> {
     if let Ok(cache) = probe_cache_store().lock()
         && let Some(cached) = cache.get(&luid)
@@ -703,36 +1032,19 @@ pub(crate) fn probe_nvenc_codecs_for_adapter(luid: u64) -> Vec<VideoFrameCodec> 
         return cached.clone();
     }
 
-    let codecs = std::thread::Builder::new()
-        .name("kuku-nvenc-probe".into())
-        .spawn(move || {
-            let Ok(module) = load_nvenc_module() else {
-                return Vec::new();
-            };
-            let Ok((dev, _ctx)) = create_d3d11_device_for_luid(luid) else {
-                return Vec::new();
-            };
-            let Ok((lib, enc)) = open_nvenc_dx11_session_with_fallback(module, &dev, None) else {
-                return Vec::new();
-            };
-            let guids = query_supported_encode_guids(&lib, enc);
-            destroy_nvenc_session(&lib, enc);
-            // `_ctx` and `dev` drop only after `destroy_nvenc_session`.
-            let mut out = Vec::with_capacity(3);
-            if lib.profile == NvencApiProfile::V12_0 && guids.contains(&NV_ENC_CODEC_AV1_GUID) {
-                out.push(VideoFrameCodec::Av1);
-            }
-            if guids.contains(&NV_ENC_CODEC_HEVC_GUID) {
-                out.push(VideoFrameCodec::HevcAnnexB);
-            }
-            if guids.contains(&NV_ENC_CODEC_H264_GUID) {
-                out.push(VideoFrameCodec::H264AnnexB);
-            }
-            out
-        })
-        .ok()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let adapter_key = enumerate_hardware_adapters()
+        .into_iter()
+        .find(|a| a.luid == luid)
+        .map(|a| a.fingerprint.adapter_key());
+
+    if super::is_nvenc_crash_breaker_tripped(adapter_key.as_deref()) {
+        if let Ok(mut cache) = probe_cache_store().lock() {
+            cache.insert(luid, Vec::new());
+        }
+        return Vec::new();
+    }
+
+    let codecs = spawn_isolated_nvenc_probe_for_adapter(luid, adapter_key.as_deref());
 
     if let Ok(mut cache) = probe_cache_store().lock() {
         cache.insert(luid, codecs.clone());
@@ -747,9 +1059,12 @@ pub(crate) fn probe_nvenc_codec_labels_for_adapter(luid: u64) -> Vec<String> {
         .collect()
 }
 
-/// Returns the union of NVENC-supported wire codecs (`HevcAnnexB`, `H264AnnexB`) across all
-/// NVIDIA DXGI adapters (empty if preference forces `Software` or `Mft`).
+/// Returns the union of NVENC-supported wire codecs (`Av1`, `HevcAnnexB`, `H264AnnexB`) across all
+/// NVIDIA DXGI adapters (empty if preference forces `Software`/`Mft` or crash breaker is tripped).
 pub(crate) fn probe_nvenc_supported_wire_codecs() -> Vec<VideoFrameCodec> {
+    if super::is_nvenc_crash_breaker_tripped(None) {
+        return Vec::new();
+    }
     let pref = active_win_encoder_preference();
     if matches!(
         pref.backend,
@@ -894,6 +1209,7 @@ pub(crate) struct WinD3d11NvencEncoder {
     cached_av1_seq_header: Vec<u8>,
     d3d11_context: ID3D11DeviceContext,
     d3d11_device: ID3D11Device,
+    d3d11_op_lock: Arc<Mutex<()>>,
     adapter_luid: u64,
     adapter_key: String,
     adapter_name: String,
@@ -913,20 +1229,47 @@ pub(crate) struct WinD3d11NvencEncoder {
     enhanced_rc: bool,
     static_refinement_active: bool,
     pending_reconfig: bool,
+    poisoned: bool,
     last_rejected_reconfig: Option<ReconfigKey>,
     encode_config: Box<NvEncConfig>,
     init_params: Box<NvEncInitializeParams>,
     frame_idx: u64,
     has_emitted_any_frame: bool,
+    first_frame_inflight_guard: Option<super::GlobalNvencInflightGuard>,
 }
 
 // SAFETY: Exclusively owned behind `&mut self` on `spawn_blocking` workers, and
-// `ID3D11Multithread::SetMultithreadProtected(true)` is enabled on the D3D11 device.
+// `ID3D11Multithread::SetMultithreadProtected(true)` + per-LUID `d3d11_op_lock` protect D3D11/NVENC.
 unsafe impl Send for WinD3d11NvencEncoder {}
 
 impl Drop for WinD3d11NvencEncoder {
     fn drop(&mut self) {
+        // Always disarm any pending first-frame crash sentinel cleanly (zero panics).
+        self.first_frame_inflight_guard = None;
+        let op_lock = Arc::clone(&self.d3d11_op_lock);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dev_removed = self.is_device_removed();
         self.video_csc = None;
+        if dev_removed {
+            // Device suffered TDR / `DXGI_ERROR_DEVICE_REMOVED`: evict shared LUID device and
+            // skip unsafe NVENC unregister/destroy FFI calls that can SEH on torn-down UMD state.
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "video.encoder",
+                &format!(
+                    "windows NVENC Drop observed D3D11 device removed (adapter=\"{}\" luid=0x{:x}); skipping unsafe NVENC resource teardown",
+                    self.adapter_name, self.adapter_luid
+                ),
+            );
+            for slot in &mut self.slots {
+                slot.registered_resource = ptr::null_mut();
+            }
+            self.slots.clear();
+            self.bitstream_buffer = ptr::null_mut();
+            self.encoder = ptr::null_mut();
+            return;
+        }
         self.unregister_all_slots();
         if !self.bitstream_buffer.is_null()
             && !self.encoder.is_null()
@@ -977,28 +1320,95 @@ impl WinD3d11NvencEncoder {
         adapter: &WinAdapterCandidate,
         high_compression: bool,
     ) -> Result<Self, NvencInitError> {
+        Self::new_with_effort_inner(
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            target_codec,
+            explicit_qp,
+            adapter,
+            high_compression,
+            std::env::var_os(NVENC_PROBE_CHILD_ENV).is_some(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_effort_inner(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        target_codec: VideoFrameCodec,
+        explicit_qp: Option<(u8, u8)>,
+        adapter: &WinAdapterCandidate,
+        high_compression: bool,
+        in_probe_child: bool,
+    ) -> Result<Self, NvencInitError> {
+        let adapter_key = adapter.fingerprint.adapter_key();
+        if !in_probe_child {
+            if super::is_nvenc_crash_breaker_tripped(Some(&adapter_key)) {
+                return Err(NvencInitError::Permanent(format!(
+                    "persistent NVENC crash circuit breaker is active for adapter \"{}\" ({adapter_key})",
+                    adapter.fingerprint.adapter_name
+                )));
+            }
+            // Ensure isolated out-of-process self-test has validated this adapter before the host
+            // process ever loads or invokes `nvEncodeAPI64.dll` in-process (`BUG-CR-04`).
+            let probed = probe_nvenc_codecs_for_adapter(adapter.luid);
+            if super::is_nvenc_crash_breaker_tripped(Some(&adapter_key)) {
+                return Err(NvencInitError::Permanent(format!(
+                    "isolated NVENC self-test tripped crash circuit breaker for adapter \"{}\" ({adapter_key})",
+                    adapter.fingerprint.adapter_name
+                )));
+            }
+            if !probed.contains(&target_codec) {
+                return Err(NvencInitError::Permanent(format!(
+                    "isolated NVENC self-test reported {target_codec:?} unavailable on adapter \"{}\"",
+                    adapter.fingerprint.adapter_name
+                )));
+            }
+        }
+
+        let inflight_guard = if in_probe_child {
+            None
+        } else {
+            super::arm_global_nvenc_inflight_guard(&adapter_key, "init_and_first_frame")
+        };
+
         let even_w = (width & !1).max(16);
         let even_h = (height & !1).max(16);
         let eff_fps = fps.clamp(1, 240);
         let eff_bps = bitrate_bps.clamp(150_000, 100_000_000);
 
         let module = load_nvenc_module().map_err(NvencInitError::Permanent)?;
-        let (d3d11_device, d3d11_context) =
-            acquire_shared_d3d11_device_for_luid(adapter.luid).map_err(NvencInitError::Permanent)?;
+        let (d3d11_device, d3d11_context, d3d11_op_lock) =
+            acquire_shared_d3d11_device_with_lock_for_luid(adapter.luid)
+                .map_err(NvencInitError::Permanent)?;
+        let _op_guard = d3d11_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if unsafe { d3d11_device.GetDeviceRemovedReason() }.is_err() {
+            evict_shared_d3d11_device_for_luid(adapter.luid);
+            return Err(NvencInitError::Permanent(format!(
+                "D3D11 device removed before NVENC init on adapter \"{}\" (luid=0x{:x})",
+                adapter.fingerprint.adapter_name, adapter.luid
+            )));
+        }
         let (lib_owned, encoder) =
             open_nvenc_dx11_session_with_fallback(module, &d3d11_device, Some(target_codec))?;
-        let codec_guid = codec_to_nvenc_guid(target_codec, lib_owned.profile).ok_or_else(|| {
-            NvencInitError::Permanent(format!(
-                "Windows D3D11 NVENC v{} does not support codec {target_codec:?}",
-                lib_owned.profile.label()
-            ))
-        })?;
+        // Arm `init_guard` immediately after session open (before `codec_to_nvenc_guid`) so the
+        // native NVENC handle can never leak on any early error path.
         let mut init_guard = InitSessionGuard {
             lib: Some(lib_owned),
             encoder,
             armed: true,
         };
-        let lib = init_guard.lib.as_ref().expect("init_guard lib");
+        let lib = &lib_owned;
+        let codec_guid = codec_to_nvenc_guid(target_codec, lib.profile).ok_or_else(|| {
+            NvencInitError::Permanent(format!(
+                "Windows D3D11 NVENC v{} does not support codec {target_codec:?}",
+                lib.profile.label()
+            ))
+        })?;
 
         let guids = query_supported_encode_guids(lib, encoder);
         if !guids.contains(&codec_guid) {
@@ -1213,11 +1623,10 @@ impl WinD3d11NvencEncoder {
             });
         }
 
-        let adapter_key = adapter.fingerprint.adapter_key();
         let adapter_name = adapter.fingerprint.adapter_name.clone();
 
         init_guard.armed = false;
-        let lib = init_guard.lib.take().expect("init_guard lib");
+        let lib = init_guard.lib.take().unwrap_or(lib_owned);
         let mut inst = Self {
             lib,
             encoder,
@@ -1230,6 +1639,7 @@ impl WinD3d11NvencEncoder {
             cached_av1_seq_header: Vec::new(),
             d3d11_context,
             d3d11_device,
+            d3d11_op_lock: Arc::clone(&d3d11_op_lock),
             adapter_luid: adapter.luid,
             adapter_key,
             adapter_name,
@@ -1249,16 +1659,21 @@ impl WinD3d11NvencEncoder {
             enhanced_rc,
             static_refinement_active: false,
             pending_reconfig: false,
+            poisoned: false,
             last_rejected_reconfig: None,
             encode_config,
             init_params,
             frame_idx: 0,
             has_emitted_any_frame: false,
+            first_frame_inflight_guard: inflight_guard,
         };
 
         if let Err(err) = inst.allocate_slots(even_w, even_h) {
+            inst.poisoned = true;
+            drop(_op_guard);
             return Err(NvencInitError::Permanent(err));
         }
+        drop(_op_guard);
 
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
@@ -1417,6 +1832,25 @@ impl WinD3d11NvencEncoder {
         unsafe { self.d3d11_device.GetDeviceRemovedReason() }.is_err()
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned || self.slots.is_empty() || self.encoder.is_null()
+    }
+
+    fn check_device_healthy(&mut self) -> Result<(), String> {
+        if self.poisoned || self.slots.is_empty() || self.encoder.is_null() {
+            return Err("NVENC encoder session is poisoned or has no active slots".into());
+        }
+        if self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return Err(format!(
+                "D3D11 device removed (TDR) on adapter \"{}\" (luid=0x{:x})",
+                self.adapter_name, self.adapter_luid
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn adapter_luid(&self) -> u64 {
         self.adapter_luid
     }
@@ -1507,6 +1941,17 @@ impl WinD3d11NvencEncoder {
     }
 
     fn apply_live_reconfigure(&mut self, force_reset_with_idr: bool) -> Result<(), String> {
+        if self.encoder.is_null() || self.poisoned {
+            return Err("NVENC encoder session is poisoned".into());
+        }
+        if self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return Err(format!(
+                "D3D11 device removed before nvEncReconfigureEncoder on adapter \"{}\" (luid=0x{:x})",
+                self.adapter_name, self.adapter_luid
+            ));
+        }
         let desired_qp = Self::compute_effective_qp(
             self.width,
             self.height,
@@ -1593,6 +2038,7 @@ impl WinD3d11NvencEncoder {
     }
 
     pub(crate) fn reconfigure_dimensions(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.check_device_healthy()?;
         let even_w = (width & !1).max(16);
         let even_h = (height & !1).max(16);
         if even_w == self.width && even_h == self.height {
@@ -1604,39 +2050,84 @@ impl WinD3d11NvencEncoder {
                 self.max_encode_w, self.max_encode_h
             ));
         }
-        let prev_w = self.width;
-        let prev_h = self.height;
+        let op_lock = Arc::clone(&self.d3d11_op_lock);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return Err(format!(
+                "D3D11 device removed before reconfigure_dimensions on adapter \"{}\" (luid=0x{:x})",
+                self.adapter_name, self.adapter_luid
+            ));
+        }
+
+        // Unregister existing D3D11 input resources BEFORE `nvEncReconfigureEncoder(RESET_ENCODER)`
+        // so NVENC never dereferences stale-dimension surfaces across encoder reset (`BUG-CR-04`).
+        self.unregister_all_slots();
         self.width = even_w;
         self.height = even_h;
         if let Err(err) = self.apply_live_reconfigure(true) {
-            self.width = prev_w;
-            self.height = prev_h;
+            self.poisoned = true;
             return Err(err);
         }
         if let Err(err) = self.allocate_slots(even_w, even_h) {
-            self.width = prev_w;
-            self.height = prev_h;
+            self.poisoned = true;
             return Err(err);
         }
         self.frame_idx = 0;
+        self.has_emitted_any_frame = false;
+        self.pending_reconfig = false;
         Ok(())
     }
 
-    fn encode_current_slot(&mut self, slot_idx: usize, force_keyframe: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
+    fn encode_current_slot_locked(
+        &mut self,
+        slot_idx: usize,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        self.check_device_healthy()?;
+        if slot_idx >= self.slots.len() {
+            self.poisoned = true;
+            return Err("NVENC slot index out of bounds".into());
+        }
         let slot = &self.slots[slot_idx];
-        // Copy CPU-updated staging texture to GPU default texture.
+        // Copy CPU-updated staging texture to GPU default texture and flush immediate context
+        // before handing the GPU resource to NVENC (`BUG-CR-04`).
         unsafe {
             self.d3d11_context
                 .CopyResource(&slot.gpu_tex, &slot.staging_tex);
+            self.d3d11_context.Flush();
         }
-        self.encode_current_slot_gpu_ready(slot_idx, force_keyframe)
+        self.encode_current_slot_gpu_ready_locked(slot_idx, force_keyframe)
     }
 
-    fn encode_current_slot_gpu_ready(&mut self, slot_idx: usize, force_keyframe: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
-        if self.pending_reconfig {
-            self.pending_reconfig = false;
-            let _ = self.apply_live_reconfigure(false);
+    fn encode_current_slot_gpu_ready_locked(
+        &mut self,
+        slot_idx: usize,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        self.check_device_healthy()?;
+        if slot_idx >= self.slots.len() {
+            self.poisoned = true;
+            return Err("NVENC slot index out of bounds".into());
         }
+        // Defer live `nvEncReconfigureEncoder` until after Frame 0 succeeds (`BUG-CR-04`).
+        if super::should_apply_live_nvenc_reconfig(
+            self.pending_reconfig,
+            self.has_emitted_any_frame,
+            self.frame_idx,
+            self.poisoned,
+        ) {
+            self.pending_reconfig = false;
+            if let Err(err) = self.apply_live_reconfigure(false)
+                && self.is_device_removed()
+            {
+                self.poisoned = true;
+                evict_shared_d3d11_device_for_luid(self.adapter_luid);
+                return Err(err);
+            }
+        }
+        self.check_device_healthy()?;
         let slot = &self.slots[slot_idx];
         let map_fn = self
             .lib
@@ -1672,6 +2163,15 @@ impl WinD3d11NvencEncoder {
             encoder: self.encoder,
             mapped: map_params.mapped_resource,
         };
+
+        if self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return Err(format!(
+                "D3D11 device removed before nvEncEncodePicture on adapter \"{}\" (luid=0x{:x})",
+                self.adapter_name, self.adapter_luid
+            ));
+        }
 
         let force_idr = force_keyframe || self.frame_idx == 0;
         let encode_pic_flags = if force_idr {
@@ -1710,6 +2210,15 @@ impl WinD3d11NvencEncoder {
                 "nvEncEncodePicture(DIRECTX {codec:?}) failed: {} ({enc_st}) {err_tail}",
                 nvenc_status_name(enc_st),
                 codec = self.codec
+            ));
+        }
+
+        if self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return Err(format!(
+                "D3D11 device removed before nvEncLockBitstream on adapter \"{}\" (luid=0x{:x})",
+                self.adapter_name, self.adapter_luid
             ));
         }
 
@@ -1763,6 +2272,8 @@ impl WinD3d11NvencEncoder {
         self.frame_idx = self.frame_idx.wrapping_add(1);
         if !out.is_empty() {
             self.has_emitted_any_frame = true;
+            // Frame 0 succeeded cleanly: disarm the persistent in-flight crash sentinel.
+            self.first_frame_inflight_guard = None;
         }
         Ok((out, is_keyframe, self.width, self.height))
     }
@@ -1774,6 +2285,7 @@ impl WinD3d11NvencEncoder {
         h: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        self.check_device_healthy()?;
         if w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0 || w > 4096 || h > 4096 {
             return Err(format!("invalid even NV12 dimensions {w}x{h}"));
         }
@@ -1787,6 +2299,10 @@ impl WinD3d11NvencEncoder {
         if w != self.width || h != self.height {
             self.reconfigure_dimensions(w, h)?;
         }
+
+        let op_lock = Arc::clone(&self.d3d11_op_lock);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_device_healthy()?;
 
         let slot_idx = self.slot_cursor % self.slots.len();
         self.slot_cursor = self.slot_cursor.wrapping_add(1);
@@ -1832,7 +2348,7 @@ impl WinD3d11NvencEncoder {
                 }
             }
         }
-        self.encode_current_slot(slot_idx, force_keyframe)
+        self.encode_current_slot_locked(slot_idx, force_keyframe)
     }
 
     pub(crate) fn encode_rgba_scaled(
@@ -1843,11 +2359,16 @@ impl WinD3d11NvencEncoder {
         max_short_edge_px: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        self.check_device_healthy()?;
         let (even_w, even_h) =
             crate::h264_vt::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
         if even_w != self.width || even_h != self.height {
             self.reconfigure_dimensions(even_w, even_h)?;
         }
+
+        let op_lock = Arc::clone(&self.d3d11_op_lock);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_device_healthy()?;
 
         let slot_idx = self.slot_cursor % self.slots.len();
         self.slot_cursor = self.slot_cursor.wrapping_add(1);
@@ -1884,7 +2405,7 @@ impl WinD3d11NvencEncoder {
                 &mut self.nv12_scratch,
             )?;
         }
-        self.encode_current_slot(slot_idx, force_keyframe)
+        self.encode_current_slot_locked(slot_idx, force_keyframe)
     }
 
     fn ensure_video_csc(&mut self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<(), String> {
@@ -2007,6 +2528,7 @@ impl WinD3d11NvencEncoder {
         dst_h: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        self.check_device_healthy()?;
         let src_dev = unsafe { src_tex.GetDevice() }
             .map_err(|e| format!("src_tex GetDevice failed: {e}"))?;
         if src_dev.as_raw() != self.d3d11_device.as_raw() {
@@ -2017,6 +2539,11 @@ impl WinD3d11NvencEncoder {
         if even_w != self.width || even_h != self.height {
             self.reconfigure_dimensions(even_w, even_h)?;
         }
+
+        let op_lock = Arc::clone(&self.d3d11_op_lock);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_device_healthy()?;
+
         self.ensure_video_csc(src_w, src_h, even_w, even_h)?;
         let slot_idx = self.slot_cursor % self.slots.len();
         self.slot_cursor = self.slot_cursor.wrapping_add(1);
@@ -2087,6 +2614,9 @@ impl WinD3d11NvencEncoder {
             }
             blt_res.map_err(|e| format!("VideoProcessorBlt(BGRA->NV12) failed: {e}"))?;
         }
-        self.encode_current_slot_gpu_ready(slot_idx, force_keyframe)
+        unsafe {
+            self.d3d11_context.Flush();
+        }
+        self.encode_current_slot_gpu_ready_locked(slot_idx, force_keyframe)
     }
 }

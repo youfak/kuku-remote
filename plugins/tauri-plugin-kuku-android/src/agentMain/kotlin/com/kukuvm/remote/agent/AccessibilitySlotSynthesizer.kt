@@ -51,6 +51,8 @@ class AccessibilitySlotSynthesizer(
     private class SlotState {
         var active: Boolean = false
         var pendingUp: Boolean = false
+        var downDispatched: Boolean = false
+        var suppressedUntilUp: Boolean = false
         var queuedReDown: Boolean = false
         var queuedReUp: Boolean = false
         var queuedDownX: Float = 0f
@@ -68,6 +70,8 @@ class AccessibilitySlotSynthesizer(
         fun clearAll() {
             active = false
             pendingUp = false
+            downDispatched = false
+            suppressedUntilUp = false
             queuedReDown = false
             queuedReUp = false
             waypoints.clear()
@@ -275,6 +279,7 @@ class AccessibilitySlotSynthesizer(
             val s = slots[idx]
             when (phase) {
                 PointerPhase.DOWN -> {
+                    s.suppressedUntilUp = false
                     if (s.pendingUp) {
                         // Never overwrite an un-flushed UP! Queue the re-down cleanly for the next slice.
                         s.queuedReDown = true
@@ -289,6 +294,7 @@ class AccessibilitySlotSynthesizer(
                         s.targetX = sx
                         s.targetY = sy
                         if (s.stroke == null) {
+                            s.downDispatched = false
                             s.downAtMs = SystemClock.uptimeMillis()
                             s.downX = sx
                             s.downY = sy
@@ -313,6 +319,9 @@ class AccessibilitySlotSynthesizer(
                     }
                 }
                 PointerPhase.MOVE -> {
+                    if (s.suppressedUntilUp) {
+                        return true
+                    }
                     if (s.pendingUp && s.queuedReDown) {
                         s.queuedDownX = sx
                         s.queuedDownY = sy
@@ -320,6 +329,7 @@ class AccessibilitySlotSynthesizer(
                         if (!s.active) {
                             s.active = true
                             s.pendingUp = false
+                            s.downDispatched = false
                             s.downAtMs = SystemClock.uptimeMillis()
                             s.downX = sx
                             s.downY = sy
@@ -342,6 +352,10 @@ class AccessibilitySlotSynthesizer(
                     }
                 }
                 PointerPhase.UP -> {
+                    if (s.suppressedUntilUp) {
+                        s.clearAll()
+                        return true
+                    }
                     if (s.pendingUp && s.queuedReDown) {
                         s.queuedDownX = sx
                         s.queuedDownY = sy
@@ -354,6 +368,7 @@ class AccessibilitySlotSynthesizer(
                     } else {
                         s.active = true
                         s.pendingUp = true
+                        s.downDispatched = false
                         s.downAtMs = SystemClock.uptimeMillis()
                         s.downX = sx
                         s.downY = sy
@@ -369,6 +384,7 @@ class AccessibilitySlotSynthesizer(
                     }
                 }
                 PointerPhase.CANCEL -> {
+                    s.suppressedUntilUp = false
                     s.queuedReDown = false
                     s.queuedReUp = false
                     s.waypoints.clear()
@@ -686,6 +702,8 @@ class AccessibilitySlotSynthesizer(
             s.queuedReDown = false
             s.queuedReUp = false
             s.active = true
+            s.downDispatched = false
+            s.suppressedUntilUp = false
             s.downAtMs = SystemClock.uptimeMillis()
             s.downX = qx
             s.downY = qy
@@ -697,6 +715,8 @@ class AccessibilitySlotSynthesizer(
         } else {
             s.active = false
             s.pendingUp = false
+            s.downDispatched = false
+            s.suppressedUntilUp = false
             s.queuedReUp = false
         }
     }
@@ -763,6 +783,7 @@ class AccessibilitySlotSynthesizer(
             val s = slots[meta.slotIndex]
             s.lastSentX = meta.endX
             s.lastSentY = meta.endY
+            s.downDispatched = true
             if (meta.wasClosing) {
                 promoteQueuedDownOrResetLocked(meta.slotIndex, s)
             } else {
@@ -1037,8 +1058,6 @@ class AccessibilitySlotSynthesizer(
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
                         var retryActive = false
-                        var rescueTap: Pair<Float, Float>? = null
-                        var rescueEpoch = 0L
                         val now = SystemClock.uptimeMillis()
                         synchronized(lock) {
                             if (gestureEpoch != myEpoch) return
@@ -1057,16 +1076,16 @@ class AccessibilitySlotSynthesizer(
                                     scrollCarryDy = 0f
                                     continue
                                 }
+                                // `onCancelled` only fires AFTER Android accepted `dispatchGesture`.
+                                // Never fire a synthetic rescue tap (causes phantom double-taps when
+                                // the first click triggered a UI transition) and never loop fresh
+                                // `ACTION_DOWN` strokes while a finger remains held down (causes
+                                // rapid-fire clicking on long-press, fb_5cac575c).
                                 if (meta.wasClosing) {
                                     if (!wasAlreadyCommitted) {
                                         s.lastSentX = meta.endX
                                         s.lastSentY = meta.endY
                                         promoteQueuedDownOrResetLocked(i, s)
-                                    }
-                                    val isShortTap = (now - meta.downAtMs) < 320L &&
-                                        hypot(meta.endX - meta.downX, meta.endY - meta.downY) < DRAG_SLOP_PX
-                                    if (rescueTap == null && isShortTap) {
-                                        rescueTap = meta.endX to meta.endY
                                     }
                                     if (s.active || s.queuedReDown) {
                                         retryActive = true
@@ -1075,43 +1094,29 @@ class AccessibilitySlotSynthesizer(
                                     s.stroke = null
                                     s.waypoints.clear()
                                     if (s.pendingUp) {
-                                        val isShortTap = (now - s.downAtMs) < 320L &&
-                                            hypot(s.targetX - s.downX, s.targetY - s.downY) < DRAG_SLOP_PX
-                                        if (rescueTap == null && isShortTap) {
-                                            rescueTap = s.targetX to s.targetY
-                                        }
                                         promoteQueuedDownOrResetLocked(i, s)
                                         if (s.active || s.queuedReDown) {
                                             retryActive = true
                                         }
                                     } else if (s.active) {
-                                        s.lastSentX = s.targetX
-                                        s.lastSentY = s.targetY
-                                        retryActive = true
+                                        s.active = false
+                                        s.downDispatched = false
+                                        s.suppressedUntilUp = true
                                     }
                                 }
                             }
                             if (hasPendingWorkLocked()) {
                                 retryActive = true
                             }
-                            if (rescueTap != null) {
-                                // Keep gestureInFlight true until the tracked rescue tap completes
-                                // so subsequent taps cannot overlap and trigger cascading cancels.
-                                rescueEpoch = ++gestureEpoch
-                                gestureInFlight = true
-                                inFlightStartedMs = SystemClock.uptimeMillis()
-                            } else if (retryActive && !pumpScheduled) {
+                            if (retryActive && !pumpScheduled) {
                                 pumpScheduled = true
                             } else {
                                 retryActive = false
                             }
                         }
                         gestureHandler.removeCallbacks(safetyResetRunnable)
-                        val tap = rescueTap
-                        if (tap != null) {
-                            dispatchTrackedRescueTap(tap.first, tap.second, rescueEpoch)
-                        } else if (retryActive) {
-                            gestureHandler.postDelayed(pumpRunnable, 12L)
+                        if (retryActive) {
+                            gestureHandler.postDelayed(pumpRunnable, INTER_GESTURE_GAP_MS)
                         }
                     }
         }
@@ -1167,17 +1172,27 @@ class AccessibilitySlotSynthesizer(
                     s.stroke = null
                     s.waypoints.clear()
                     if (meta.wasClosing || s.pendingUp) {
-                        val isShortTap = meta.wasClosing &&
+                        val isRejectedAtomicTap = meta.wasClosing &&
+                            !meta.wasContinuation &&
+                            !s.downDispatched &&
                             (now - meta.downAtMs) < 320L &&
                             hypot(meta.endX - meta.downX, meta.endY - meta.downY) < DRAG_SLOP_PX
-                        if (rescueTap == null && isShortTap) {
+                        if (rescueTap == null && isRejectedAtomicTap) {
                             rescueTap = meta.endX to meta.endY
                         }
                         promoteQueuedDownOrResetLocked(i, s)
                     } else if (s.active) {
-                        // Never leave an active slot stranded with stroke = null and no retry.
-                        s.lastSentX = s.targetX
-                        s.lastSentY = s.targetY
+                        if (meta.wasContinuation || s.downDispatched) {
+                            // Continuation was rejected after ACTION_DOWN already fired; suppress
+                            // until UP instead of re-injecting a brand-new ACTION_DOWN loop.
+                            s.active = false
+                            s.downDispatched = false
+                            s.suppressedUntilUp = true
+                        } else {
+                            // Initial slice was synchronously rejected before any MotionEvent fired.
+                            s.lastSentX = s.targetX
+                            s.lastSentY = s.targetY
+                        }
                     }
                 }
                 if (rescueTap != null) {
@@ -1223,11 +1238,11 @@ class AccessibilitySlotSynthesizer(
         private const val MAX_WAYPOINTS_PER_SLICE = 8
         private const val MIN_WAYPOINT_STEP_PX = 1.5f
         private const val DRAG_SLOP_PX = 10f
-        private const val TAP_COALESCE_MS = 75L
+        private const val TAP_COALESCE_MS = 110L
         private const val TAP_DURATION_MS = 44L
         private const val FLICK_DURATION_MS = 85L
-        private const val HOLD_SLICE_MS = 28L
-        private const val HOLD_STATIONARY_SLICE_MS = 40L
+        private const val HOLD_SLICE_MS = 32L
+        private const val HOLD_STATIONARY_SLICE_MS = 100L
         private const val SCROLL_HOLD_SLICE_MS = 40L
         private const val FINAL_SLICE_MS = 24L
         private const val INTER_GESTURE_GAP_MS = 18L

@@ -5,6 +5,7 @@ interface NodeTestApi {
 
 interface NodeAssertStrict {
   equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
 }
 
 const NODE_TEST_SPEC: string = "node:test";
@@ -16,10 +17,18 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  WORKSPACE_COLLAPSED_RAIL_WIDTH_PX,
   WORKSPACE_RAIL_COLLAPSED_KEY,
+  formatWorkspaceRailAriaKeyShortcuts,
+  formatWorkspaceRailShortcutLabel,
+  isAppleShortcutPlatform,
+  isEditableKeyboardTarget,
   loadWorkspaceRailCollapsed,
+  resolveWorkspaceRailVisibility,
   saveWorkspaceRailCollapsed,
+  selectCollapsedRailQuickDevices,
   shouldExitWallFullscreenOnEscape,
+  shouldToggleWorkspaceRailOnKeydown,
   type StorageLike,
 } from "./workspaceSidebarState.ts";
 
@@ -97,5 +106,120 @@ describe("workspaceSidebarState", () => {
       }),
       false
     );
+  });
+
+  it("keeps the 64px collapsed rail interactive and reserves 0px/inert strictly for wall fullscreen", () => {
+    assert.deepEqual(
+      resolveWorkspaceRailVisibility({ railCollapsed: false, wallFullscreen: false }),
+      {
+        isIconRailMode: false,
+        isRailHiddenFromAssistiveTech: false,
+        railColumnWidthPx: null,
+      }
+    );
+    assert.deepEqual(
+      resolveWorkspaceRailVisibility({ railCollapsed: true, wallFullscreen: false }),
+      {
+        isIconRailMode: true,
+        isRailHiddenFromAssistiveTech: false,
+        railColumnWidthPx: WORKSPACE_COLLAPSED_RAIL_WIDTH_PX,
+      }
+    );
+    assert.deepEqual(
+      resolveWorkspaceRailVisibility({ railCollapsed: false, wallFullscreen: true }),
+      {
+        isIconRailMode: false,
+        isRailHiddenFromAssistiveTech: true,
+        railColumnWidthPx: 0,
+      }
+    );
+    assert.deepEqual(
+      resolveWorkspaceRailVisibility({ railCollapsed: true, wallFullscreen: true }),
+      {
+        isIconRailMode: false,
+        isRailHiddenFromAssistiveTech: true,
+        railColumnWidthPx: 0,
+      }
+    );
+  });
+
+  it("selects top 4 prioritized devices for collapsed quick-switch stack and computes overflow", () => {
+    assert.deepEqual(selectCollapsedRailQuickDevices([]), {
+      pinned: [],
+      overflowCount: 0,
+      totalCount: 0,
+    });
+    assert.deepEqual(selectCollapsedRailQuickDevices(["mac", "win", "android"]), {
+      pinned: ["mac", "win", "android"],
+      overflowCount: 0,
+      totalCount: 3,
+    });
+    assert.deepEqual(
+      selectCollapsedRailQuickDevices(["d1", "d2", "d3", "d4", "d5", "d6", "d7"]),
+      {
+        pinned: ["d1", "d2", "d3", "d4"],
+        overflowCount: 3,
+        totalCount: 7,
+      }
+    );
+  });
+
+  it("formats platform shortcut hints and toggles rail on Cmd+B / Ctrl+B without hijacking inputs or modals", () => {
+    assert.equal(isAppleShortcutPlatform("MacIntel"), true);
+    assert.equal(isAppleShortcutPlatform("Win32"), false);
+    assert.equal(formatWorkspaceRailShortcutLabel(true), "⌘B");
+    assert.equal(formatWorkspaceRailShortcutLabel(false), "Ctrl+B");
+    assert.equal(formatWorkspaceRailAriaKeyShortcuts(true), "Meta+B");
+    assert.equal(formatWorkspaceRailAriaKeyShortcuts(false), "Control+B");
+
+    assert.equal(isEditableKeyboardTarget(null), false);
+    assert.equal(isEditableKeyboardTarget({ tagName: "INPUT" } as unknown as EventTarget), true);
+    assert.equal(
+      isEditableKeyboardTarget({ tagName: "DIV", isContentEditable: true } as unknown as EventTarget),
+      true
+    );
+    assert.equal(
+      isEditableKeyboardTarget({
+        tagName: "SPAN",
+        closest: (sel: string) => (sel.includes(".xterm") ? {} : null),
+      } as unknown as EventTarget),
+      true
+    );
+
+    const baseMac = {
+      key: "b",
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isMac: true,
+      wallFullscreen: false,
+      hasOpenDialog: false,
+      isEditableTarget: false,
+    };
+    assert.equal(shouldToggleWorkspaceRailOnKeydown(baseMac), true);
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, key: "B" }), true);
+    // macOS must not hijack Ctrl+B (readline backward-char)
+    assert.equal(
+      shouldToggleWorkspaceRailOnKeydown({ ...baseMac, metaKey: false, ctrlKey: true }),
+      false
+    );
+    // Windows / Linux uses Ctrl+B
+    assert.equal(
+      shouldToggleWorkspaceRailOnKeydown({
+        ...baseMac,
+        isMac: false,
+        metaKey: false,
+        ctrlKey: true,
+      }),
+      true
+    );
+    // Blocked when wallFullscreen, open dialog, editable target, repeat, or extra modifiers
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, wallFullscreen: true }), false);
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, hasOpenDialog: true }), false);
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, isEditableTarget: true }), false);
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, shiftKey: true }), false);
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, altKey: true }), false);
+    assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, repeat: true }), false);
   });
 });

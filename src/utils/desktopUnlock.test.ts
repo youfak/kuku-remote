@@ -1,6 +1,7 @@
 import {
   buildUpdatedDesktopUnlockPreference,
   DESKTOP_UNLOCK_PROBE_BUDGET_MS,
+  DESKTOP_UNLOCK_WAIT_MS,
   isDesktopUnlockHostKind,
   resolveEffectiveDesktopUnlockPreference,
   unlockDesktopVerified,
@@ -232,6 +233,39 @@ describe("desktopUnlock", () => {
     assert.deepEqual(timeoutCalls, [null]);
   });
 
+  it("returns retry_probe when lockscreen probe is waiting and never replays password", async () => {
+    assert.equal(DESKTOP_UNLOCK_WAIT_MS, 18000);
+    const waitingCalls: Array<string | null> = [];
+    const res = await unlockOnFirstFrame(
+      "h1",
+      "display-0",
+      { enabled: true, password: "secret", hostKey: "pk1" },
+      () => true,
+      async (_h, _t, _k, pwd) => {
+        waitingCalls.push(pwd);
+        return null;
+      }
+    );
+    assert.equal(res, "retry_probe");
+    assert.deepEqual(waitingCalls, [null]);
+
+    // Expired wait deadline stops retrying even when host returns waiting (`null`)
+    const expiredCalls: Array<string | null> = [];
+    const expiredRes = await unlockOnFirstFrame(
+      "h1",
+      "display-0",
+      { enabled: true, password: "secret", hostKey: "pk1" },
+      () => true,
+      async (_h, _t, _k, pwd) => {
+        expiredCalls.push(pwd);
+        return null;
+      },
+      0
+    );
+    assert.equal(expiredRes, undefined);
+    assert.deepEqual(expiredCalls, [null]);
+  });
+
   it("returns explicit outcomes for manual verified unlock", async () => {
     assert.equal(
       await unlockDesktopVerified("h1", "d0", undefined, "pw", async () => true),
@@ -243,6 +277,10 @@ describe("desktopUnlock", () => {
     );
     assert.equal(
       await unlockDesktopVerified("h1", "d0", "pk1", "pw", async () => false),
+      "not_ready"
+    );
+    assert.equal(
+      await unlockDesktopVerified("h1", "d0", "pk1", "pw", async () => null),
       "not_ready"
     );
     assert.equal(

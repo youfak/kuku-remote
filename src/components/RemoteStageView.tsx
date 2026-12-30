@@ -85,7 +85,7 @@ import {
   type StageViewportMetrics,
   type StageViewportState,
 } from "../utils/stageViewportEngine";
-import { KukuLogo, OfflineScreenArt } from "./Icons";
+import { KukuLogo, KukuVmLogo, OfflineScreenArt } from "./Icons";
 import {
   createSignalBarsStabilityState,
   stabilizeSignalBars,
@@ -5967,7 +5967,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Codec + Encryption + Copy All) */}
                         {signalPopupOpen && (
                           <div
-                            className="kr-kuku-floating-ctl"
+                            className="kr-kuku-floating-ctl kr-stage-signal-popup"
                             onPointerDown={(e) => e.stopPropagation()}
                             onWheel={(e) => e.stopPropagation()}
                             onTouchMove={(e) => e.stopPropagation()}
@@ -5991,8 +5991,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               padding: "13px 15px 11px",
                               borderRadius: 14,
                               background: "rgba(22, 24, 34, 0.96)",
-                              backdropFilter: "blur(16px)",
-                              WebkitBackdropFilter: "blur(16px)",
+                              backdropFilter:
+                                typeof document !== "undefined" &&
+                                document.documentElement?.dataset?.iosLegacyBackdrop === "1"
+                                  ? "none"
+                                  : "blur(16px)",
+                              WebkitBackdropFilter:
+                                typeof document !== "undefined" &&
+                                document.documentElement?.dataset?.iosLegacyBackdrop === "1"
+                                  ? "none"
+                                  : "blur(16px)",
                               border: "1px solid rgba(255, 255, 255, 0.14)",
                               boxShadow: "0 16px 38px rgba(0, 0, 0, 0.62)",
                               color: "#f4f4f5",
@@ -6838,7 +6846,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     <div className="kr-stage-placeholder ku-stage-wait">
                       <Card className="ku-stage-status">
                         <div className="flex min-w-0 items-center gap-3">
-                          {isStopped ? <OfflineScreenArt size={38} /> : <KukuLogo size={38} />}
+                          {isStopped ? (
+                            <OfflineScreenArt size={38} />
+                          ) : activeTarget.capabilities.node_kind === "kuku_vm_instance" ? (
+                            <KukuVmLogo size={38} />
+                          ) : (
+                            <KukuLogo size={38} />
+                          )}
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-base font-semibold" title={activeTarget.name}>{activeTarget.name}</div>
                             <div className="truncate text-xs text-muted-foreground" title={activeHost.host_name}>

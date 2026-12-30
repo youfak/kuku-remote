@@ -107,6 +107,11 @@ import {
   type CustomRemoteComboItem,
 } from "../utils/customRemoteCombos";
 import { CustomRemoteComboEditor } from "./CustomRemoteComboEditor";
+import { AnimatedSheetStage } from "./AnimatedSheetStage";
+import {
+  resolveControlCenterPageDepth,
+  resolveSheetSubmenuMotion,
+} from "../utils/mobileNavMotion";
 
 export type ControlCenterPage =
   | "main"
@@ -606,6 +611,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [page, setPage] = useState<ControlCenterPage>(initialPage);
   const [crcManageMode, setCrcManageMode] = useState(false);
   const [crcEditorOpen, setCrcEditorOpen] = useState(false);
+  const currentSheetDepth = resolveControlCenterPageDepth(page, crcEditorOpen);
+  const prevSheetDepthRef = useRef<number>(currentSheetDepth);
+  const sheetMotionDir = open
+    ? resolveSheetSubmenuMotion(prevSheetDepthRef.current, currentSheetDepth)
+    : "none";
+  useEffect(() => {
+    prevSheetDepthRef.current = currentSheetDepth;
+  }, [currentSheetDepth, open]);
   const [crcEditingItem, setCrcEditingItem] = useState<CustomRemoteComboItem | null>(null);
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
@@ -1195,6 +1208,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         onWheel={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
+        <AnimatedSheetStage
+          pageKey={`${page}:${crcEditorOpen ? "editor" : "view"}`}
+          direction={sheetMotionDir}
+          panelClassName="ku-control-sheet-panel"
+        >
         {page === "main" && (
           <>
             {renderBackHeader(activeHost.host_name || activeTarget.name)}
@@ -4798,6 +4816,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             </div>
           </>
         )}
+        </AnimatedSheetStage>
       </Card>
     </div>
   );

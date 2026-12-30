@@ -14,7 +14,7 @@ import {
   pasteTextSafe,
   remoteApi,
 } from "../api/remote";
-import { normalizeLocaleCode } from "../i18n/localeUtils";
+import { buildRelayCompose } from "../utils/relayCompose";
 import type {
   RelayConnectionMode,
   RelayLinkMode,
@@ -37,14 +37,14 @@ export type RelayScriptMirror = "cn" | "github";
 const DEFAULT_RELAY_PORT = "17690";
 const CN_RELAY_SCRIPT_BASE = "https://downloads.kukuvm.com/kuku-relay";
 const GITHUB_RELAY_SCRIPT_BASE =
-  "https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts";
+  "https://raw.githubusercontent.com/youfak/kuku-relay/main/scripts";
 
 /**
  * Validates an Access Key against `kuku-relay/scripts/install.sh` (`validate_access_key`):
  * 8..=256 ASCII characters matching `^[A-Za-z0-9._:@+=/-]+$`, zero shell metacharacters.
  */
 function isValidRelayScriptKey(raw: string): boolean {
-  if (raw.length < 8 || raw.length > 256) return false;
+  if (raw.length < 8 || raw.length > 256 || raw === "kuku_replace_with_your_key" || raw === "kuku_your_secret_key_here") return false;
   return /^[A-Za-z0-9._:@+=/-]+$/.test(raw);
 }
 
@@ -144,7 +144,6 @@ export interface SelfHostedRelayQuickDeployCardProps {
 export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeployCardProps) {
   const {
     t,
-    language = "en",
     syncedAccessKey = "",
     onSyncAccessKey,
     onSyncWsUrl,
@@ -154,9 +153,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
 
   const [deployMode, setDeployMode] = useState<RelayDeployMode>("systemd");
   const [dockerFlavor, setDockerFlavor] = useState<RelayDockerFlavor>("script");
-  const [mirror, setMirror] = useState<RelayScriptMirror>(() =>
-    normalizeLocaleCode(language) === "zh-CN" ? "cn" : "github"
-  );
+  const [mirror, setMirror] = useState<RelayScriptMirror>("github");
   const [hostInput, setHostInput] = useState<string>("");
   const [portInput, setPortInput] = useState<string>(DEFAULT_RELAY_PORT);
   const [publicPortInput, setPublicPortInput] = useState<string>("");
@@ -165,10 +162,6 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const [keepConfigOnUninstall, setKeepConfigOnUninstall] = useState<boolean>(false);
   const [copiedJustNow, setCopiedJustNow] = useState<boolean>(false);
   const [copiedQuickCode, setCopiedQuickCode] = useState<boolean>(false);
-
-  useEffect(() => {
-    setMirror(normalizeLocaleCode(language) === "zh-CN" ? "cn" : "github");
-  }, [language]);
 
   const effectivePort = parseValidPort(portInput) ?? 17690;
   const effectivePublicPort = parseValidPort(publicPortInput);
@@ -225,58 +218,12 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
         : `curl -fsSL ${base}/uninstall.sh | sudo bash`;
     }
     if (deployMode === "docker" && dockerFlavor === "compose") {
-      const composeKey = embedKey && keyValidForScript ? trimmedKey : "kuku_replace_with_your_key";
-      const composeLines = useProxyTls
-        ? [
-            "services:",
-            "  kuku-relay:",
-            "    image: ghcr.io/kukuvm/kuku-relay:latest",
-            "    container_name: kuku-relay",
-            "    restart: unless-stopped",
-            "    security_opt:",
-            "      - no-new-privileges:true",
-            "    cap_drop:",
-            "      - ALL",
-            "    ports:",
-            `      - "127.0.0.1:${effectivePort}:${effectivePort}/tcp"`,
-            "    environment:",
-            '      RELAY_HOST: "0.0.0.0"',
-            `      RELAY_PORT: "${effectivePort}"`,
-            `      RELAY_PUBLIC_URL: "${proxyPublicUrl}"`,
-            '      RELAY_PROXY_TLS: "true"',
-            '      RELAY_TRUST_PROXY: "true"',
-            '      RELAY_MODE: "self-hosted"',
-            `      KUKU_RELAY_KEY: "${composeKey}"`,
-            "    volumes:",
-            "      - kuku-relay-state:/data",
-            "volumes:",
-            "  kuku-relay-state: {}",
-          ]
-        : [
-            "services:",
-            "  kuku-relay:",
-            "    image: ghcr.io/kukuvm/kuku-relay:latest",
-            "    container_name: kuku-relay",
-            "    restart: unless-stopped",
-            "    security_opt:",
-            "      - no-new-privileges:true",
-            "    cap_drop:",
-            "      - ALL",
-            "    ports:",
-            `      - "${dialPort}:${effectivePort}/tcp"`,
-            `      - "${dialPort}:${effectivePort}/udp"`,
-            "    environment:",
-            '      RELAY_HOST: "0.0.0.0"',
-            `      RELAY_PORT: "${effectivePort}"`,
-            `      RELAY_PUBLIC_PORT: "${dialPort}"`,
-            '      RELAY_MODE: "self-hosted"',
-            `      KUKU_RELAY_KEY: "${composeKey}"`,
-            "    volumes:",
-            "      - kuku-relay-state:/data",
-            "volumes:",
-            "  kuku-relay-state: {}",
-          ];
-      return composeLines.join("\n");
+      return buildRelayCompose({
+        listenPort: effectivePort,
+        publicPort: dialPort,
+        proxyUrl: useProxyTls ? proxyPublicUrl : undefined,
+        embeddedKey: embedKey && keyValidForScript ? trimmedKey : undefined,
+      });
     }
     const args: string[] = ["--port", String(effectivePort)];
     if (useProxyTls) {
@@ -370,7 +317,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
         <div className="flex min-w-0 flex-wrap items-center justify-between">
         <button
           type="button"
-          onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
+          onClick={() => void remoteApi.openExternalUrl("https://github.com/youfak/kuku-relay/blob/main/docs/docker.md")}
           style={{
             fontSize: 11,
             fontWeight: 600,
@@ -383,7 +330,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
           }}
         >
-          github.com/kukuvm/kuku-relay ↗
+          youfak/kuku-relay · Docker ↗
         </button>
       </div>
 
@@ -654,11 +601,12 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             ? t("relayDeploy.upgradeHint")
             : deployMode === "uninstall"
               ? t("relayDeploy.uninstallHint")
-              : useProxyTls
-                ? t("relayDeploy.reverseProxyHint", { port: effectivePort })
-                : deployMode === "docker" && dockerFlavor === "compose"
-                  ? t("relayDeploy.composeHint", { port: dialPort })
-                  : t("relayDeploy.firewallHint", { port: dialPort })}
+              : deployMode === "docker" && dockerFlavor === "compose"
+                ? t("relayDeploy.composeHint", { port: useProxyTls ? effectivePort : dialPort })
+                : !useProxyTls && t("relayDeploy.firewallHint", { port: dialPort })}
+          {useProxyTls && (deployMode === "docker" || deployMode === "systemd") && (
+            <> {t("relayDeploy.reverseProxyHint", { port: effectivePort })}</>
+          )}
         </span>
         <Button
           type="button"

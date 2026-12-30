@@ -7,7 +7,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | **Русский** | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
 
-[Сайт](https://remote.kukuvm.com) | [Зеркало для Китая](https://yc.kukuvm.com) | [Веб-контроллер](https://web-remote.kukuvm.com) | [Собственный ретранслятор (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Безопасность](./SECURITY.md)
+[Сайт](https://remote.kukuvm.com) | [Зеркало для Китая](https://yc.kukuvm.com) | [Веб-контроллер](https://web-remote.kukuvm.com) | [Собственный ретранслятор (`kuku-relay`)](https://github.com/youfak/kuku-relay) | [Безопасность](./SECURITY.md)
 
 **KuKu Remote** — это удалённый рабочий стол с открытым исходным кодом и сквозным шифрованием для **Windows, macOS, Linux, Android, iOS/iPadOS и браузера**, написанный на **Rust**. Он транслирует рабочие столы с частотой до **144 Гц**, управляет телефонами без root-доступа и открывает **постоянный удалённый терминал без SSH**, включая удобный для ИИ-агентов **MCP-шлюз**. Редакция **KuKu Remote Lite**, работающая только на CPU, позволяет не списывать устаревшие машины (Windows 7, macOS 11, Linux с glibc 2.28).
 
@@ -223,7 +223,7 @@
 </p>
 
 1. **Уровень 0 — P2P в LAN / WAN (`KRP-UDP`)**: гонка соединений по алгоритму Happy Eyeballs, UPnP / PCP / NAT-PMP, XOR FEC с восстановлением хвоста пакетов через NACK/TLP; типичная задержка в LAN — 3–15 мс.
-2. **Уровень 1 — собственный ретранслятор, бесплатно и без ограничений**: разверните [`kuku-relay`](https://github.com/kukuvm/kuku-relay) на VPS, роутере или NAS одной командой (systemd / Docker / compose; мастер в приложении сам генерирует команды). До 16 параллельных потоков (striped lanes), пересылка KRP-UDP и встроенный STUN для P2P без входа в аккаунт.
+2. **Уровень 1 — собственный ретранслятор, бесплатно и без ограничений**: разверните [`kuku-relay`](https://github.com/youfak/kuku-relay) на VPS, роутере или NAS одной командой (systemd / Docker / compose; мастер в приложении сам генерирует команды). До 16 параллельных потоков (striped lanes), пересылка KRP-UDP и встроенный STUN для P2P без входа в аккаунт.
 3. **Уровень 2 — официальная облачная сеть (mesh)**: войдите в аккаунт, чтобы подключаться через NAT с помощью многопоточных ретрансляторов.
 
 Ретрансляторами можно делиться с помощью **зашифрованных кодов доступа** (`kuku-relay://enc1/…`), а также при желании синхронизировать их между своими устройствами (со сквозным шифрованием или только метаданные). Если ваш собственный ретранслятор недоступен, KuKu Remote **спросит разрешения**, прежде чем переключиться на официальные ретрансляторы.
@@ -334,9 +334,12 @@ cargo build --release -p kuku-remote-agent
   <a href="https://github.com/r0n9" title="@r0n9"><img src="https://avatars.githubusercontent.com/u/11883963?v=4&amp;s=96" width="44" height="44" alt="@r0n9" /></a>
   <a href="https://github.com/jtao1395" title="@jtao1395"><img src="https://avatars.githubusercontent.com/u/315632410?v=4&amp;s=96" width="44" height="44" alt="@jtao1395" /></a>
   <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
+  <a href="https://github.com/Azincc" title="@Azincc"><img src="https://avatars.githubusercontent.com/u/25275727?v=4&amp;s=96" width="44" height="44" alt="@Azincc" /></a>
+  <a href="https://github.com/YozoraTempest" title="@YozoraTempest"><img src="https://avatars.githubusercontent.com/u/54313560?v=4&amp;s=96" width="44" height="44" alt="@YozoraTempest" /></a>
+  <a href="https://github.com/CyrilPeng" title="@CyrilPeng"><img src="https://avatars.githubusercontent.com/u/48341401?v=4&amp;s=96" width="44" height="44" alt="@CyrilPeng" /></a>
 </p>
 
-[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
+[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy) · [@Azincc](https://github.com/Azincc) · [@YozoraTempest](https://github.com/YozoraTempest) · [@CyrilPeng](https://github.com/CyrilPeng)
 
 [Страница участников сообщества →](https://remote.kukuvm.com/ru/contributors/)
 <!-- KUKU-CONTRIBUTORS:END -->

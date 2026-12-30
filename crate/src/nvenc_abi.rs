@@ -370,10 +370,11 @@ pub(crate) fn apply_nvenc_rc_and_codec_params_for_codec(
     apply_nvenc_rc_and_codec_params_ex(profile, codec, fps, bitrate_bps, qp_bounds, true, cfg);
 }
 
-/// Extended multi-codec NVENC RC configurator. When `enhanced_rc` is `true`, engages zero-reorder
-/// quarter-resolution 2-pass RDO (`NV_ENC_TWO_PASS_QUARTER_RESOLUTION`) and Spatial AQ
-/// (`enableAQ=1`, `aqStrength=8` for H.264/HEVC, auto `0` for AV1). Set `enhanced_rc = false`
-/// when falling back on older Maxwell/Pascal GPUs that reject these flags.
+/// Extended multi-codec NVENC RC configurator. Keeps single-pass (`NV_ENC_MULTI_PASS_DISABLED`)
+/// under `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY` to avoid driver-side 2-pass ULL SEH crashes
+/// (`BUG-CR-04`, `nvEncodeAPI64.dll`), while engaging Spatial AQ (`enableAQ=1`, `aqStrength=8`
+/// for H.264/HEVC, auto `0` for AV1) when `enhanced_rc` is `true`. Set `enhanced_rc = false`
+/// when falling back on older Maxwell/Pascal GPUs that reject AQ flags.
 pub(crate) fn apply_nvenc_rc_and_codec_params_ex(
     profile: NvencApiProfile,
     codec: kuku_proto::VideoFrameCodec,
@@ -416,11 +417,9 @@ pub(crate) fn apply_nvenc_rc_and_codec_params_ex(
     cfg.rc_params.max_bit_rate = bps;
     cfg.rc_params.vbv_buffer_size = vbv;
     cfg.rc_params.vbv_initial_delay = vbv;
-    cfg.rc_params.multi_pass = if enhanced_rc {
-        NV_ENC_TWO_PASS_QUARTER_RESOLUTION
-    } else {
-        NV_ENC_MULTI_PASS_DISABLED
-    };
+    // Keep single-pass under Ultra-Low-Latency tuning: forcing `NV_ENC_TWO_PASS_QUARTER_RESOLUTION`
+    // on top of ULL causes WDDM `nvEncodeAPI64.dll` 0xC0000005 crashes on affected NVIDIA drivers.
+    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
     cfg.rc_params.low_delay_key_frame_scale = 2;
 
     let mut rc_flags = (cfg.rc_params.flags
@@ -959,7 +958,8 @@ impl Default for NvEncPicParams {
     }
 }
 
-pub(crate) type FnNvEncOpenSession = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> NvEncStatus;
+pub(crate) type FnNvEncOpenSession =
+    unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> NvEncStatus;
 pub(crate) type FnNvEncGetEncodeGuidCount =
     unsafe extern "system" fn(*mut c_void, *mut u32) -> NvEncStatus;
 pub(crate) type FnNvEncGetEncodeGuids =
@@ -1403,7 +1403,7 @@ mod tests {
         assert_eq!(cfg.rc_params.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
         assert_eq!(cfg.rc_params.average_bit_rate, 12_000_000);
         assert_eq!(cfg.rc_params.vbv_buffer_size, 4_000_000);
-        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_MULTI_PASS_DISABLED);
         assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
         assert_eq!(
             (cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK) >> NV_ENC_RC_AQ_STRENGTH_SHIFT,
@@ -1462,7 +1462,7 @@ mod tests {
         assert_eq!(w[20], 0);
         assert_eq!(w[26], 2);
         assert_eq!(w[27], 0);
-        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_MULTI_PASS_DISABLED);
         assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
         assert_eq!(
             (cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK) >> NV_ENC_RC_AQ_STRENGTH_SHIFT,
@@ -1503,7 +1503,9 @@ mod tests {
         );
 
         let mut cfg = NvEncConfig::default();
-        // Seed enhanced flags first, then verify enhanced_rc=false clears them cleanly.
+        // Pre-seed two-pass to verify ULL RC configurator always enforces single-pass,
+        // and verify enhanced_rc=false clears Spatial AQ flags cleanly.
+        cfg.rc_params.multi_pass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         apply_nvenc_rc_and_codec_params_ex(
             NvencApiProfile::V12_0,
             kuku_proto::VideoFrameCodec::H264AnnexB,
@@ -1513,13 +1515,23 @@ mod tests {
             true,
             &mut cfg,
         );
-        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_MULTI_PASS_DISABLED);
         assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
         assert_eq!(
             (cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK) >> NV_ENC_RC_AQ_STRENGTH_SHIFT,
             8
         );
         assert_eq!(cfg.rc_params.vbv_buffer_size, 8_000_000 / 3);
+
+        // Compile-time check for 3-parameter `NvEncOpenEncodeSession(device, deviceType, encoder)`.
+        unsafe extern "system" fn _open_session_sig(
+            _dev: *mut c_void,
+            _dev_type: u32,
+            _enc: *mut *mut c_void,
+        ) -> NvEncStatus {
+            NV_ENC_SUCCESS
+        }
+        let _fn_ptr: FnNvEncOpenSession = _open_session_sig;
 
         apply_nvenc_rc_and_codec_params_ex(
             NvencApiProfile::V12_0,

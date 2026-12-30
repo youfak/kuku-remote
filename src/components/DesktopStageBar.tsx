@@ -3164,18 +3164,22 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   </span>
                   {activeHost.connected && barLayout.showHudInline && (
                     <span className="kr-pro-hud-inline">
+                      {showHudStats && (
+                        <>
+                          <span
+                            className="kr-pro-hud-metric kr-pro-hud-fps"
+                            title={t("stage.hudFpsTooltip", {
+                              fps: liveFpsVal,
+                              target: targetFps,
+                            })}
+                          >
+                            {streamStale ? "0 FPS" : liveFpsVal > 0 ? `${liveFpsVal} FPS` : "LIVE"}
+                          </span>
+                          <span className="kr-pro-hud-sep">·</span>
+                        </>
+                      )}
                       <span
-                        className="kr-pro-hud-metric"
-                        title={t("stage.hudFpsTooltip", {
-                          fps: liveFpsVal,
-                          target: targetFps,
-                        })}
-                      >
-                        {streamStale ? "0 FPS" : liveFpsVal > 0 ? `${liveFpsVal} FPS` : "LIVE"}
-                      </span>
-                      <span className="kr-pro-hud-sep">·</span>
-                      <span
-                        className="kr-pro-hud-metric"
+                        className="kr-pro-hud-metric kr-pro-hud-rtt"
                         style={{ color: signalBars === 1 ? "#ef4444" : undefined }}
                         title={t("stage.hudRttTooltip", {
                           rtt: effRtt || 1,
@@ -3200,8 +3204,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </span>
                         </>
                       )}
-                      {showHudStats && liveSpeedKbps > 1 && barLayout.showHudSpeed && (
-                        <span className="kr-pro-hud-speed">· {liveSpeedText}</span>
+                      {showHudStats && barLayout.showHudSpeed && (
+                        <>
+                          <span className="kr-pro-hud-sep">·</span>
+                          <span className="kr-pro-hud-speed">{liveSpeedText}</span>
+                        </>
                       )}
                       {dataSaver && (
                         <>

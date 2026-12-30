@@ -79,6 +79,7 @@ export class CrispFrameRenderer {
   private isWindows: boolean;
   private isAndroid: boolean;
   private isIos: boolean;
+  private isIosLegacy: boolean;
   private preferDirect2dVideo: boolean;
   private reusableImageData: ImageData | null = null;
   private lastRgbaSnapshot: { data: Uint8Array; w: number; h: number } | null = null;
@@ -188,6 +189,18 @@ export class CrispFrameRenderer {
       (/\b(?:iPhone|iPad|iPod)\b/i.test(navigator.userAgent) ||
         (/Macintosh/i.test(navigator.platform || navigator.userAgent) &&
           (navigator.maxTouchPoints ?? 0) > 1));
+    this.isIosLegacy =
+      this.isIos &&
+      ((typeof document !== "undefined" &&
+        document.documentElement?.dataset?.iosLegacyBackdrop === "1") ||
+        (() => {
+          const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+          const m =
+            ua.match(/(?:CPU (?:iPhone )?OS|iPhone OS)\s+(\d+)_/i) ??
+            ua.match(/\bVersion\/(\d+)\./i);
+          const major = m ? Number.parseInt(m[1], 10) : 0;
+          return Number.isFinite(major) && major > 0 && major < 17;
+        })());
     this.onContextRestoredBound = () => {
       this.gl = null;
       this.isWebGL2 = false;
@@ -469,10 +482,13 @@ export class CrispFrameRenderer {
       }
     }
 
-    // Clamp 2D backing canvas dimensions only when exceeding Safari/WKWebView hard limits (4096 max edge, 16.7M px area).
+    // Clamp 2D backing canvas dimensions:
+    // - iOS < 17 (e.g. iOS 16.4.1) caps to 2560x1440 (3.68M px) to avoid WebKit 16 GPUProcess
+    //   IOSurface memory pressure & Jetsam crashes on 3x Retina displays (#127).
+    // - iOS 17+ caps at Safari/WKWebView hard limits (4096 max edge, 16.7M px area).
     if (this.isIos) {
-      const maxEdge = 4096;
-      const maxArea = 16_777_216;
+      const maxEdge = this.isIosLegacy ? 2560 : 4096;
+      const maxArea = this.isIosLegacy ? 2560 * 1440 : 16_777_216;
       if (targetW > maxEdge || targetH > maxEdge || targetW * targetH > maxArea) {
         const capScale = Math.min(
           maxEdge / targetW,

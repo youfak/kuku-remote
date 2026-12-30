@@ -23,6 +23,7 @@ import {
 } from "./transferDevicePicker.ts";
 import type {
   ConnectedHostView,
+  DiscoveredPeer,
   MeshNodeSummary,
   RemoteTargetSummary,
 } from "../types/remote.ts";
@@ -110,6 +111,22 @@ function makeNode(
   };
 }
 
+function makePeer(id: string, addr: string, port = 17582): DiscoveredPeer {
+  return {
+    addr,
+    beacon: {
+      protocol_version: 1,
+      host_id: id,
+      host_name: id,
+      platform: "windows",
+      krp_port: port,
+      requires_pin: true,
+      target_count: 1,
+      running_count: 1,
+    },
+  };
+}
+
 void describe("transferDevicePicker", () => {
   void it("deduplicates connected hosts from cloudNodes and marks the active target", () => {
     const t1 = makeTarget("d1", "Display 1");
@@ -142,7 +159,67 @@ void describe("transferDevicePicker", () => {
 
   void it("handles empty host and node lists cleanly", () => {
     const groups = buildTransferDevicePickerGroups([], [], null, null);
-    assert.deepEqual(groups, { connected: [], online: [], offline: [], totalCount: 0 });
+    assert.deepEqual(groups, {
+      connected: [], withoutTargets: [], online: [], direct: [], offline: [], totalCount: 0,
+    });
+  });
+
+  void it("offers LAN and saved devices before any desktop connection, preferring the live LAN address", () => {
+    const lan = makePeer("lan", "192.168.1.5:17582");
+    const saved = { host_id: "lan", host_name: "PC", addr: "192.168.1.4:17582", security_pin: "1234" };
+    const groups = buildTransferDevicePickerGroups([], [], null, null, {
+      discovered: [makePeer("lan", "stale", 0), lan, lan, makePeer("disabled", "no-port", 0)],
+      bookmarks: [saved, saved, { host_id: "peer", host_name: "Remote", addr: "peer:123456789" }],
+    });
+    assert.equal(groups.totalCount, 2);
+    assert.deepEqual(groups.direct[0].action, {
+      mode: "addr", addr: lan.addr, requiresPin: true, pin: "1234",
+    });
+    assert.deepEqual(groups.direct[1].action, { mode: "peer", peerId: "123456789", pin: null });
+  });
+
+  void it("uses saved peer routing when available and excludes the local device across sources", () => {
+    const groups = buildTransferDevicePickerGroups(
+      [makeHost("self", "Local", [])],
+      [makeNode("self", "Local", true)],
+      null,
+      null,
+      {
+        localDeviceId: "self",
+        smartConnectAvailable: true,
+        discovered: [makePeer("self", "127.0.0.1:17582"), makePeer("lan", "192.168.0.2:17582")],
+        bookmarks: [
+          { host_id: "self", host_name: "Local", addr: "127.0.0.1:17582" },
+          { host_id: "lan", host_name: "PC", addr: "192.168.0.2:17582", peer_code: "123 456 789" },
+        ],
+      }
+    );
+    assert.equal(groups.totalCount, 1);
+    assert.deepEqual(groups.direct[0].action, { mode: "peer", peerId: "123456789", pin: null });
+  });
+
+  void it("keeps a LAN-reachable offline cloud device selectable with its real targets", () => {
+    const cloud = makeNode("host", "Cloud PC", false, [makeTarget("vm-2", "VM 2")]);
+    const peer = makePeer("host", "192.168.0.8:17582");
+    const groups = buildTransferDevicePickerGroups([], [cloud], null, null, {
+      discovered: [peer],
+      bookmarks: [{ host_id: "host", host_name: "Saved PC", addr: peer.addr }],
+    });
+    assert.equal(groups.totalCount, 1);
+    assert.equal(groups.online[0].node.online, true);
+    assert.deepEqual(groups.online[0].node.lan_addrs, [peer.addr]);
+    assert.equal(groups.online[0].targetId, "vm-2");
+    assert.equal(cloud.online, false);
+  });
+
+  void it("keeps an authenticated host without targets available for refresh instead of redialing it", () => {
+    const host = makeHost("pending", "File Server", []);
+    const groups = buildTransferDevicePickerGroups([host], [makeNode("pending", "PC", true)], host, null, {
+      discovered: [makePeer(host.host_id, host.addr)],
+      bookmarks: [{ host_id: host.host_id, host_name: host.host_name, addr: host.addr }],
+    });
+    assert.equal(groups.totalCount, 1);
+    assert.deepEqual(groups.withoutTargets, [host]);
   });
 
   void it("formats concise display labels without repeating identical target names", () => {

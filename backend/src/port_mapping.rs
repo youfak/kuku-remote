@@ -104,9 +104,13 @@ pub struct PortMappingRuleRuntimeView {
     pub failure: Option<PortMappingFailureDetail>,
 }
 
+fn default_port_mapping_bool_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortMappingUpsertInput {
-    #[serde(default)]
+    #[serde(default, alias = "id")]
     pub rule_id: Option<String>,
     pub device_id: String,
     pub name: String,
@@ -115,7 +119,9 @@ pub struct PortMappingUpsertInput {
     pub local_port: u16,
     pub target_host: String,
     pub target_port: u16,
+    #[serde(default = "default_port_mapping_bool_true")]
     pub enabled: bool,
+    #[serde(default = "default_port_mapping_bool_true")]
     pub auto_start: bool,
     #[serde(default)]
     pub max_streams: Option<u16>,
@@ -2380,5 +2386,45 @@ mod tests {
         assert!(snap.deleted_ids.contains_key(&tcp_rule.rule_id));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_mapping_upsert_input_defaults_missing_auto_start_and_accepts_id_alias() {
+        // Regression for fb_929174db: plugin/older payloads omitting `auto_start` (or sending
+        // `id` instead of `rule_id`) must deserialize cleanly instead of failing Tauri command
+        // argument deserialization with `missing field 'auto_start'`.
+        let create_payload = serde_json::json!({
+            "device_id": "dev-plugin",
+            "name": "Web",
+            "mode": "tcp",
+            "bind_ip": "127.0.0.1",
+            "local_port": 8080,
+            "target_host": "127.0.0.1",
+            "target_port": 8080,
+            "enabled": true
+        });
+        let parsed_create: PortMappingUpsertInput =
+            serde_json::from_value(create_payload).expect("missing auto_start must default true");
+        assert_eq!(parsed_create.rule_id, None);
+        assert!(parsed_create.enabled);
+        assert!(parsed_create.auto_start);
+
+        let edit_payload = serde_json::json!({
+            "id": "pm-existing-1",
+            "device_id": "dev-plugin",
+            "name": "SSH",
+            "mode": "tcp",
+            "bind_ip": "127.0.0.1",
+            "local_port": 2222,
+            "target_host": "127.0.0.1",
+            "target_port": 22,
+            "enabled": false,
+            "auto_start": false
+        });
+        let parsed_edit: PortMappingUpsertInput =
+            serde_json::from_value(edit_payload).expect("id alias must map to rule_id");
+        assert_eq!(parsed_edit.rule_id.as_deref(), Some("pm-existing-1"));
+        assert!(!parsed_edit.enabled);
+        assert!(!parsed_edit.auto_start);
     }
 }

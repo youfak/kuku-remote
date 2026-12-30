@@ -2006,13 +2006,20 @@ char *kuku_ios_decode_qr_rgba(const uint8_t *rgba, uint32_t width, uint32_t heig
 // MARK: - FaceID / TouchID Biometrics (Strictly Main-Thread Initiated, Deadlock-Free)
 
 int kuku_ios_biometric_available(void) {
-    __block int avail = 0;
-    (void)kuku_run_on_main_bounded(1500, ^{
-        LAContext *ctx = [[LAContext alloc] init];
-        NSError *err = nil;
-        avail = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err] ? 1 : 0;
-        [ctx invalidate];
-    });
+    // `LAContext::canEvaluatePolicy:error:` is thread-safe and performs a synchronous
+    // LocalAuthentication XPC query to `coreauthd`. Run it directly on the caller's
+    // `spawn_blocking` worker thread (never bouncing onto or blocking `tao`'s main thread).
+    int avail = 0;
+    @autoreleasepool {
+        @try {
+            LAContext *ctx = [[LAContext alloc] init];
+            NSError *err = nil;
+            avail = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err] ? 1 : 0;
+            [ctx invalidate];
+        } @catch (NSException * __unused ex) {
+            avail = 0;
+        }
+    }
     return avail;
 }
 
@@ -2926,7 +2933,10 @@ typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
 typedef UIStatusBarStyle (*kuku_vc_status_bar_style_imp_t)(id, SEL);
 typedef UIRectEdge (*kuku_vc_rect_edge_imp_t)(id, SEL);
 typedef void (*kuku_vc_presses_imp_t)(id, SEL, NSSet<UIPress *> *, UIPressesEvent *);
+typedef void (*kuku_vc_void_imp_t)(id, SEL);
+typedef void (*kuku_vc_transition_imp_t)(id, SEL, CGSize, id<UIViewControllerTransitionCoordinator>);
 typedef void (*kuku_wk_eval_js_imp_t)(id, SEL, NSString *, void (^)(id, NSError *));
+static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView);
 
 static UIView *kuku_ios_find_wkwebview_in_view_on_main(UIView *root, Class wkCls) {
     if (!root || !wkCls) return nil;
@@ -3402,6 +3412,76 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
         }
     });
     kuku_ios_swizzle_vc_method(vcClass, selPressCancelled, newPressCancelledImp, &origPressCancelled);
+
+    // Sync `--kuku-safe-{top,right,bottom,left}` whenever physical device rotation or Dynamic
+    // Island safe-area insets change (not only on button-triggered rotation), fixing iOS 16
+    // WKWebView stale `env(safe-area-inset-left)` left-edge occlusion (#127).
+    // Defer via `kuku_run_on_main_async` so `evaluateJavaScript:` NEVER runs synchronously inside
+    // UIKit's safe-area / CoreAnimation layout pass (BUG-CR-11).
+    SEL selSafeArea = @selector(viewSafeAreaInsetsDidChange);
+    __block IMP origSafeArea = NULL;
+    IMP newSafeAreaImp = imp_implementationWithBlock(^void(id selfObj) {
+        if (origSafeArea) {
+            ((kuku_vc_void_imp_t)(void *)origSafeArea)(selfObj, selSafeArea);
+        }
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            kuku_run_on_main_async(^{
+                kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+            });
+        }
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selSafeArea, newSafeAreaImp, &origSafeArea);
+
+    SEL selTransition = @selector(viewWillTransitionToSize:withTransitionCoordinator:);
+    __block IMP origTransition = NULL;
+    IMP newTransitionImp = imp_implementationWithBlock(
+        ^void(id selfObj, CGSize size, id<UIViewControllerTransitionCoordinator> coordinator) {
+            if (origTransition) {
+                ((kuku_vc_transition_imp_t)(void *)origTransition)(
+                    selfObj, selTransition, size, coordinator
+                );
+            }
+            if (kuku_ios_is_target_root_vc(selfObj)) {
+                if (coordinator) {
+                    [coordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                        kuku_run_on_main_async(^{
+                            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        });
+                    }];
+                } else {
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, 180 * (int64_t)NSEC_PER_MSEC),
+                        dispatch_get_main_queue(),
+                        ^{
+                            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        }
+                    );
+                }
+            }
+        }
+    );
+    kuku_ios_swizzle_vc_method(vcClass, selTransition, newTransitionImp, &origTransition);
+
+    static dispatch_once_t orientNotifOnce;
+    dispatch_once(&orientNotifOnce, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIDeviceOrientationDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, 120 * (int64_t)NSEC_PER_MSEC),
+                            dispatch_get_main_queue(),
+                            ^{
+                                kuku_ios_sync_safe_area_css_vars_on_main(
+                                    kuku_ios_find_active_wkwebview_on_main()
+                                );
+                            }
+                        );
+                    }];
+    });
 }
 
 static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(UIWindow *win) {
@@ -3830,11 +3910,167 @@ static void kuku_ios_apply_status_bar_theme_on_main(void) {
     [rootVC setNeedsStatusBarAppearanceUpdate];
 }
 
+static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
+    UIWindow *win = (webView && webView.window) ? webView.window : kuku_ios_find_primary_window_on_main();
+    if (!win && !webView) {
+        return;
+    }
+    UIEdgeInsets insets = win ? win.safeAreaInsets : webView.safeAreaInsets;
+    double top = insets.top > 0.0 ? (double)insets.top : 0.0;
+    double right = insets.right > 0.0 ? (double)insets.right : 0.0;
+    double bottom = insets.bottom > 0.0 ? (double)insets.bottom : 0.0;
+    double left = insets.left > 0.0 ? (double)insets.left : 0.0;
+    BOOL isLegacyBackdrop = ([NSProcessInfo processInfo].operatingSystemVersion.majorVersion < 17);
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){var r=document&&document.documentElement;if(!r||!r.style)return;"
+         "r.style.setProperty('--kuku-safe-top','%.2fpx');"
+         "r.style.setProperty('--kuku-safe-right','%.2fpx');"
+         "r.style.setProperty('--kuku-safe-bottom','%.2fpx');"
+         "r.style.setProperty('--kuku-safe-left','%.2fpx');"
+         "%@})();",
+        top,
+        right,
+        bottom,
+        left,
+        isLegacyBackdrop
+            ? @"r.dataset.iosLegacyBackdrop='1';"
+            : @"delete r.dataset.iosLegacyBackdrop;"];
+    kuku_ios_eval_js_on_main(js);
+}
+
+static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) {
+    if (!terminatedWebView || ![terminatedWebView isKindOfClass:[UIView class]]) {
+        return;
+    }
+    uint64_t nowMs = kuku_rp_monotonic_ms();
+    static uint64_t sLastTermMs = 0ULL;
+    static NSUInteger sTermBurst = 0u;
+    if (sLastTermMs != 0ULL && nowMs >= sLastTermMs && (nowMs - sLastTermMs) < 15000ULL) {
+        sTermBurst += 1u;
+    } else {
+        sTermBurst = 1u;
+    }
+    sLastTermMs = nowMs;
+    int64_t delayMs = (sTermBurst <= 1u) ? 150 : ((sTermBurst <= 4u) ? 600 : 2000);
+    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (burst=%lu); scheduling recovery reload in %lldms",
+          (unsigned long)sTermBurst, (long long)delayMs);
+    __weak UIView *weakWebView = (UIView *)terminatedWebView;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, delayMs * (int64_t)NSEC_PER_MSEC),
+        dispatch_get_main_queue(),
+        ^{
+            UIView *strongWebView = weakWebView;
+            if (!strongWebView) {
+                return;
+            }
+            BOOL alreadyLoading = NO;
+            SEL isLoadingSel = NSSelectorFromString(@"isLoading");
+            if ([strongWebView respondsToSelector:isLoadingSel]) {
+                IMP loadingImp = [strongWebView methodForSelector:isLoadingSel];
+                if (loadingImp) {
+                    typedef BOOL (*kuku_wk_bool_imp_t)(id, SEL);
+                    alreadyLoading = ((kuku_wk_bool_imp_t)(void *)loadingImp)(strongWebView, isLoadingSel);
+                }
+            }
+            if (!alreadyLoading) {
+                SEL reloadSel = NSSelectorFromString(@"reload");
+                if ([strongWebView respondsToSelector:reloadSel]) {
+                    IMP reloadImp = [strongWebView methodForSelector:reloadSel];
+                    if (reloadImp) {
+                        typedef id (*kuku_wk_reload_imp_t)(id, SEL);
+                        (void)((kuku_wk_reload_imp_t)(void *)reloadImp)(strongWebView, reloadSel);
+                    }
+                }
+            }
+            kuku_ios_schedule_webview_viewport_sync_on_main(YES);
+        }
+    );
+}
+
+@interface KukuIosWebViewRecoveryDelegate : NSObject
+@end
+
+@implementation KukuIosWebViewRecoveryDelegate
+- (void)webViewWebContentProcessDidTerminate:(id)webView {
+    kuku_ios_schedule_webcontent_recovery_on_main(webView);
+}
+@end
+
+static KukuIosWebViewRecoveryDelegate *kuku_ios_webview_recovery_delegate_singleton(void) {
+    static KukuIosWebViewRecoveryDelegate *sDelegate = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sDelegate = [[KukuIosWebViewRecoveryDelegate alloc] init];
+    });
+    return sDelegate;
+}
+
+static void kuku_ios_install_webview_recovery_delegate_on_main(UIView *webView) {
+    if (!webView) {
+        return;
+    }
+    SEL navDelSel = NSSelectorFromString(@"navigationDelegate");
+    SEL setNavDelSel = NSSelectorFromString(@"setNavigationDelegate:");
+    if (![webView respondsToSelector:navDelSel] || ![webView respondsToSelector:setNavDelSel]) {
+        return;
+    }
+    IMP getImp = [webView methodForSelector:navDelSel];
+    IMP setImp = [webView methodForSelector:setNavDelSel];
+    if (!getImp || !setImp) {
+        return;
+    }
+    typedef id (*kuku_wk_get_nav_delegate_imp_t)(id, SEL);
+    typedef void (*kuku_wk_set_nav_delegate_imp_t)(id, SEL, id);
+    id navDelegate = ((kuku_wk_get_nav_delegate_imp_t)(void *)getImp)(webView, navDelSel);
+    if (!navDelegate) {
+        KukuIosWebViewRecoveryDelegate *fallback = kuku_ios_webview_recovery_delegate_singleton();
+        ((kuku_wk_set_nav_delegate_imp_t)(void *)setImp)(webView, setNavDelSel, fallback);
+        return;
+    }
+    Class delegateCls = [navDelegate class];
+    if (!delegateCls || delegateCls == [KukuIosWebViewRecoveryDelegate class]) {
+        return;
+    }
+    static CFMutableSetRef sHookedNavDelegateClasses = NULL;
+    static dispatch_once_t setOnceToken;
+    dispatch_once(&setOnceToken, ^{
+        sHookedNavDelegateClasses = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+    });
+    if (!sHookedNavDelegateClasses) {
+        return;
+    }
+    if (CFSetContainsValue(sHookedNavDelegateClasses, (__bridge const void *)delegateCls)) {
+        return;
+    }
+    CFSetAddValue(sHookedNavDelegateClasses, (__bridge const void *)delegateCls);
+
+    SEL termSel = NSSelectorFromString(@"webViewWebContentProcessDidTerminate:");
+    Method origMethod = class_getInstanceMethod(delegateCls, termSel);
+    __block IMP origImp = origMethod ? method_getImplementation(origMethod) : NULL;
+    const char *types = origMethod ? method_getTypeEncoding(origMethod) : "v@:@";
+    IMP newImp = imp_implementationWithBlock(^(id selfObj, id terminatedWebView) {
+        if (origImp) {
+            typedef void (*kuku_wk_terminated_imp_t)(id, SEL, id);
+            ((kuku_wk_terminated_imp_t)(void *)origImp)(selfObj, termSel, terminatedWebView);
+        }
+        kuku_ios_schedule_webcontent_recovery_on_main(terminatedWebView);
+    });
+    if (!class_addMethod(delegateCls, termSel, newImp, types) && origMethod) {
+        origImp = method_setImplementation(origMethod, newImp);
+    }
+    // Re-assign the existing Tauri navigationDelegate so WebKit refreshes its cached
+    // `respondsToSelector:@selector(webViewWebContentProcessDidTerminate:)` flag.
+    id strongDelegate = navDelegate;
+    ((kuku_wk_set_nav_delegate_imp_t)(void *)setImp)(webView, setNavDelSel, nil);
+    ((kuku_wk_set_nav_delegate_imp_t)(void *)setImp)(webView, setNavDelSel, strongDelegate);
+}
+
 static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
     UIView *webView = kuku_ios_find_active_wkwebview_on_main();
     if (!webView) {
         return NO;
     }
+    kuku_ios_install_webview_recovery_delegate_on_main(webView);
     UIScrollView *scrollView = nil;
     SEL svSel = NSSelectorFromString(@"scrollView");
     if ([webView respondsToSelector:svSel]) {
@@ -3875,11 +4111,13 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
             webView.frame = superview.bounds;
         }
     }
+    // Mark layout dirty without forcing synchronous `layoutSubviews` ->
+    // `TaoUIView` -> `app_state::handle_nonuser_event(Resized)` re-entry (BUG-CR-11).
     [webView setNeedsLayout];
-    [webView layoutIfNeeded];
     if (scrollView && (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0)) {
         [scrollView setContentOffset:CGPointZero animated:NO];
     }
+    kuku_ios_sync_safe_area_css_vars_on_main(webView);
     return YES;
 }
 
@@ -3901,6 +4139,7 @@ static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJ
                     kuku_ios_install_vc_swizzle_on_main(syncWin.rootViewController);
                     kuku_ios_sync_tao_status_bar_hidden_on_main(syncWin.rootViewController);
                 }
+                kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
                 if (dispatchResizeJs) {
                     kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
                 }

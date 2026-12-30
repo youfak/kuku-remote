@@ -528,8 +528,15 @@ async fn handle_ws_client(
                 let (parts_opt, next_seq, needs_kf) =
                     active_frames.next_magic_h264_parts(last_seq);
                 if needs_kf {
-                    if last_kf_req.elapsed() >= Duration::from_millis(180) {
-                        let _ = client.request_keyframe();
+                    let min_kf_ms = crate::client::LatestRemoteFrameStore::effective_pli_rate_limit_ms(
+                        client.live_rtt_ms(),
+                    );
+                    if last_kf_req.elapsed() >= Duration::from_millis(min_kf_ms) {
+                        if last_seq > 0 && client.is_udp_active() {
+                            let _ = client.request_keyframe_with_loss_hint();
+                        } else {
+                            let _ = client.request_keyframe();
+                        }
                         last_kf_req = std::time::Instant::now();
                     }
                     break;

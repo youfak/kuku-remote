@@ -368,6 +368,22 @@ fn bug_cr_11_ios_bridge_forbids_main_queue_dispatch_sync_and_nested_runloop() {
             "BUG-CR-11 regression: ios_bridge.m:{} spins nested CFRunLoopRunInMode on tao main thread",
             idx + 1
         );
+        assert!(
+            !code.contains("[webView layoutIfNeeded]"),
+            "BUG-CR-11 regression: ios_bridge.m:{} calls synchronous [webView layoutIfNeeded] which can re-enter tao AppState",
+            idx + 1
+        );
+    }
+
+    let crash_path = repo_root().join("shared/kuku-proto/src/crash.rs");
+    if crash_path.exists() {
+        let crash_rs = fs::read_to_string(&crash_path).expect("read shared/kuku-proto/src/crash.rs");
+        assert!(
+            crash_rs.contains("pub fn write_panic_record_preserving_first(")
+                && crash_rs.contains(".create_new(true)")
+                && crash_rs.contains("write_panic_record_preserving_first(&panic_path, &rec)"),
+            "BUG-CR-11 regression: shared/kuku-proto/src/crash.rs must preserve the first panic via create_new(true) so secondary panics never clobber root-cause backtraces"
+        );
     }
 }
 
@@ -411,12 +427,21 @@ fn bug_d07_02_and_d01_06_release_gates_require_official_seed_and_portable_relay_
         );
     }
 
+    let remote_workflow_rel = if root.is_monorepo() {
+        "kuku-remote/oss-overlay/.github/workflows/release.yml"
+    } else {
+        ".github/workflows/release.yml"
+    };
+    let remote_workflow = fs::read_to_string(root.join(remote_workflow_rel))
+        .expect("read kuku-remote release workflow");
+    assert!(
+        remote_workflow.contains("KUKU_RELEASE_TAG_SEED")
+            && remote_workflow.contains("KUKU_OFFICIAL_RELEASE"),
+        "BUG-D07-02 regression: {remote_workflow_rel} must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
+    );
+
     let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release workflow");
-    assert!(
-        workflow.contains("KUKU_RELEASE_TAG_SEED") && workflow.contains("KUKU_OFFICIAL_RELEASE"),
-        "BUG-D07-02 regression: .github/workflows/release.yml must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
-    );
     assert!(
         workflow.contains("musl"),
         "BUG-D01-06 regression: .github/workflows/release.yml must build portable Linux binaries with musl (no GLIBC 2.39 requirement)"

@@ -1,21 +1,32 @@
-import { Button } from "@/components/ui/button";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { triggerHapticSafe } from "../api/remote";
+import {
+  VegaDisconnectIcon,
+  VegaFolderIcon,
+  VegaSettingsIcon,
+  VegaTrashIcon,
+} from "./Icons";
 
-interface SwipeableDeviceRowProps {
+export interface SwipeableDeviceRowProps {
   rowKey: string;
   openKey: string | null;
   onOpenKeyChange: (key: string | null) => void;
   deleting?: boolean;
+  transferLabel?: string;
+  transferDisabled?: boolean;
+  transferDisabledHint?: string;
+  onTransfer?: () => void;
   manageLabel: string;
   deleteLabel: string;
+  isDisconnect?: boolean;
   onManage: () => void;
   onDelete: () => void;
   onTap: () => void;
   children: ReactNode;
 }
 
-const ACTION_WIDTH = 144;
+const ACTION_WIDTH_THREE = 172;
+const ACTION_WIDTH_TWO = 122;
 const LONG_PRESS_MS = 420;
 
 export function SwipeableDeviceRow({
@@ -23,15 +34,23 @@ export function SwipeableDeviceRow({
   openKey,
   onOpenKeyChange,
   deleting = false,
+  transferLabel,
+  transferDisabled = false,
+  transferDisabledHint,
+  onTransfer,
   manageLabel,
   deleteLabel,
+  isDisconnect = false,
   onManage,
   onDelete,
   onTap,
   children,
 }: SwipeableDeviceRowProps) {
+  const hasTransferTile = Boolean(transferLabel);
+  const actionWidth = hasTransferTile ? ACTION_WIDTH_THREE : ACTION_WIDTH_TWO;
   const isOpen = openKey === rowKey;
   const [offsetX, setOffsetX] = useState(0);
+  const offsetXRef = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [pressing, setPressing] = useState(false);
   const [longPressPulse, setLongPressPulse] = useState(false);
@@ -48,9 +67,11 @@ export function SwipeableDeviceRow({
 
   useEffect(() => {
     if (!dragging) {
-      setOffsetX(isOpen ? -ACTION_WIDTH : 0);
+      const targetX = isOpen ? -actionWidth : 0;
+      offsetXRef.current = targetX;
+      setOffsetX(targetX);
     }
-  }, [isOpen, dragging]);
+  }, [isOpen, dragging, actionWidth]);
 
   useEffect(() => {
     return () => {
@@ -75,7 +96,7 @@ export function SwipeableDeviceRow({
     const touch = e.touches[0];
     startXRef.current = touch.clientX;
     startYRef.current = touch.clientY;
-    startOffsetRef.current = isOpen ? -ACTION_WIDTH : 0;
+    startOffsetRef.current = isOpen ? -actionWidth : 0;
     startTimeRef.current = performance.now();
     lockedDirRef.current = "none";
     movedRef.current = false;
@@ -90,6 +111,7 @@ export function SwipeableDeviceRow({
       suppressClickRef.current = true;
       setPressing(false);
       setDragging(false);
+      offsetXRef.current = 0;
       setOffsetX(0);
       setLongPressPulse(true);
       triggerHapticSafe("medium");
@@ -127,10 +149,11 @@ export function SwipeableDeviceRow({
       let next = startOffsetRef.current + dx;
       if (next > 0) {
         next = next * 0.18;
-      } else if (next < -ACTION_WIDTH) {
-        const extra = -ACTION_WIDTH - next;
-        next = -ACTION_WIDTH - extra * 0.25;
+      } else if (next < -actionWidth) {
+        const extra = -actionWidth - next;
+        next = -actionWidth - extra * 0.25;
       }
+      offsetXRef.current = next;
       setOffsetX(next);
     }
   };
@@ -141,16 +164,19 @@ export function SwipeableDeviceRow({
 
     if (lockedDirRef.current === "horizontal") {
       suppressClickRef.current = true;
+      const curOffset = offsetXRef.current;
       const elapsed = Math.max(16, performance.now() - startTimeRef.current);
-      const delta = offsetX - startOffsetRef.current;
+      const delta = curOffset - startOffsetRef.current;
       const velocity = delta / elapsed;
-      const shouldOpen = offsetX < -52 || velocity < -0.35;
+      const shouldOpen = curOffset < -52 || velocity < -0.35;
       setDragging(false);
       if (shouldOpen) {
         if (!isOpen) triggerHapticSafe("light");
-        setOffsetX(-ACTION_WIDTH);
+        offsetXRef.current = -actionWidth;
+        setOffsetX(-actionWidth);
         onOpenKeyChange(rowKey);
       } else {
+        offsetXRef.current = 0;
         setOffsetX(0);
         if (isOpen) onOpenKeyChange(null);
       }
@@ -164,12 +190,15 @@ export function SwipeableDeviceRow({
     lockedDirRef.current = "none";
   };
 
-  const revealProgress =
-    offsetX < -2 ? Math.min(1, (-offsetX - 2) / 28) : 0;
+  const revealProgress = offsetX < -2 ? Math.min(1, (-offsetX - 2) / 28) : 0;
+  const isRevealed = offsetX < -4;
+  const effectiveTransferDisabled = Boolean(transferDisabled || !onTransfer);
 
   return (
     <div
-      className={`kr-swipe-row${deleting ? " is-deleting" : ""}`}
+      className={`kr-swipe-row${deleting ? " is-deleting" : ""}${isOpen ? " is-swiped" : ""}`}
+      data-swipe-cols={hasTransferTile ? "3" : "2"}
+      style={{ "--kr-swipe-w": `${actionWidth}px` } as CSSProperties}
       onContextMenu={(e) => {
         e.preventDefault();
         triggerHapticSafe("light");
@@ -185,9 +214,34 @@ export function SwipeableDeviceRow({
           pointerEvents: isOpen ? "auto" : "none",
         }}
       >
-        <Button variant="ghost" size="sm"
+        {hasTransferTile && (
+          <button
+            type="button"
+            disabled={effectiveTransferDisabled}
+            aria-disabled={effectiveTransferDisabled || undefined}
+            tabIndex={isOpen && !effectiveTransferDisabled ? 0 : -1}
+            title={
+              effectiveTransferDisabled && transferDisabledHint
+                ? transferDisabledHint
+                : transferLabel
+            }
+            className="kr-swipe-action-tile is-transfer"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (effectiveTransferDisabled || !onTransfer) return;
+              triggerHapticSafe("light");
+              onOpenKeyChange(null);
+              onTransfer();
+            }}
+          >
+            <VegaFolderIcon size={15} />
+            <span className="truncate">{transferLabel}</span>
+          </button>
+        )}
+        <button
           type="button"
-          className="kr-swipe-action-btn manage"
+          tabIndex={isOpen ? 0 : -1}
+          className="kr-swipe-action-tile is-manage"
           onClick={(e) => {
             e.stopPropagation();
             triggerHapticSafe("light");
@@ -195,11 +249,13 @@ export function SwipeableDeviceRow({
             onManage();
           }}
         >
-          {manageLabel}
-        </Button>
-        <Button variant="destructive" size="sm"
+          <VegaSettingsIcon size={15} />
+          <span className="truncate">{manageLabel}</span>
+        </button>
+        <button
           type="button"
-          className="kr-swipe-action-btn delete"
+          tabIndex={isOpen ? 0 : -1}
+          className="kr-swipe-action-tile is-delete"
           onClick={(e) => {
             e.stopPropagation();
             triggerHapticSafe("medium");
@@ -207,14 +263,15 @@ export function SwipeableDeviceRow({
             onDelete();
           }}
         >
-          {deleteLabel}
-        </Button>
+          {isDisconnect ? <VegaDisconnectIcon size={15} /> : <VegaTrashIcon size={15} />}
+          <span className="truncate">{deleteLabel}</span>
+        </button>
       </div>
 
       <div
-        className={`kr-swipe-content${pressing ? " is-pressing" : ""}${
-          longPressPulse ? " is-longpress-pulse" : ""
-        }${dragging ? " is-dragging" : ""}`}
+        className={`kr-swipe-content${isRevealed ? " is-revealed" : ""}${
+          pressing ? " is-pressing" : ""
+        }${longPressPulse ? " is-longpress-pulse" : ""}${dragging ? " is-dragging" : ""}`}
         style={{
           transform: `translate3d(${offsetX}px, 0, 0)${
             longPressPulse ? " scale(0.972)" : pressing ? " scale(0.988)" : ""

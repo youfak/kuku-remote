@@ -128,6 +128,14 @@ impl ui_port::UiPort for TauriUiPort {
     }
 
     fn request_exit(&self, code: i32) {
+        #[cfg(target_os = "ios")]
+        {
+            tracing::warn!(
+                code,
+                "[ios] blocking AppHandle::exit() to avoid tao iOS AppState None transition panic (BUG-CR-11)"
+            );
+        }
+        #[cfg(not(target_os = "ios"))]
         self.app.exit(code);
     }
 
@@ -3507,8 +3515,13 @@ fn run_gui_app() {
                 }
                 _ => {}
             }
-            #[cfg(mobile)]
-            let _ = (window, event);
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && window.label() == "main"
+                && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                && let Ok(mut hosts) = st.file_transfer_hosts.lock()
+            {
+                hosts.clear();
+            }
         })
         .setup(move |app| {
             #[cfg(mobile)]
@@ -4256,6 +4269,7 @@ fn run_gui_app() {
             commands::list_local_files,
             commands::create_local_dir,
             commands::delete_local_file,
+            commands::set_file_transfer_hosts,
             commands::list_remote_files,
             commands::create_remote_dir,
             commands::delete_remote_file,
@@ -4474,6 +4488,13 @@ fn run_gui_app() {
                     }
                 }
             }
+        }
+        #[cfg(target_os = "ios")]
+        if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+            // Work around upstream tao iOS bug (`app_state.rs` `events_cleared_transition`
+            // drops `waiting_event_handler` without calling `set_state` on `ControlFlow::ExitWithCode`,
+            // leaving `AppState.app_state == None` and panicking at line 181 on the next RunLoop wakeup).
+            api.prevent_exit();
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {

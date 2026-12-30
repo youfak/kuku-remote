@@ -7,7 +7,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | **繁體中文** | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
 
-[官方網站](https://remote.kukuvm.com) | [中國大陸鏡像](https://yc.kukuvm.com) | [網頁版主控端](https://web-remote.kukuvm.com) | [自建中繼 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全性](./SECURITY.md)
+[官方網站](https://remote.kukuvm.com) | [中國大陸鏡像](https://yc.kukuvm.com) | [網頁版主控端](https://web-remote.kukuvm.com) | [自建中繼 (`kuku-relay`)](https://github.com/youfak/kuku-relay) | [安全性](./SECURITY.md)
 
 **KuKu 遠端** 是一款以 **Rust** 撰寫的開源、端對端加密遠端桌面軟體，支援 **Windows、macOS、Linux、Android、iOS/iPadOS 與瀏覽器**。桌面串流最高支援 **144 Hz**，可在免 Root 條件下控制手機，並提供**無需 SSH 的持久遠端終端機**，以及適合 AI 代理使用的 **MCP 閘道**。另有純 CPU 算繪的 **KuKu 遠端 Lite 版**，讓 Windows 7、macOS 11、glibc 2.28 Linux 等舊型裝置也能持續加入機隊。
 
@@ -223,7 +223,7 @@
 </p>
 
 1. **Tier 0 — 區域網路 / 網際網路 P2P（`KRP-UDP`）**：Happy-Eyeballs 併發競速、UPnP / PCP / NAT-PMP、搭配 NACK/TLP 尾包修復的 XOR FEC；區域網路典型延遲僅 3–15 ms。
-2. **Tier 1 — 自建中繼，免費且無限制**：透過單一指令在 VPS、路由器或 NAS 部署 [`kuku-relay`](https://github.com/kukuvm/kuku-relay)（systemd / Docker / compose；應用程式內建精靈可自動產生指令）。最多支援 16 條並行條帶通道、KRP-UDP 轉發，以及用於免登入 P2P 的內建 STUN。
+2. **Tier 1 — 自建中繼，免費且無限制**：透過單一指令在 VPS、路由器或 NAS 部署 [`kuku-relay`](https://github.com/youfak/kuku-relay)（systemd / Docker / compose；應用程式內建精靈可自動產生指令）。最多支援 16 條並行條帶通道、KRP-UDP 轉發，以及用於免登入 P2P 的內建 STUN。
 3. **Tier 2 — 官方雲端網格**：登入帳號即可透過多通道中繼跨 NAT 連線。
 
 中繼可透過**加密分享碼**（`kuku-relay://enc1/…`）分享，並可選擇在你的裝置間同步（端對端加密或僅同步中繼資料）。當自建中繼無法連線時，KuKu 遠端會**先詢問你**，再回退至官方中繼。
@@ -334,9 +334,12 @@ cargo build --release -p kuku-remote-agent
   <a href="https://github.com/r0n9" title="@r0n9"><img src="https://avatars.githubusercontent.com/u/11883963?v=4&amp;s=96" width="44" height="44" alt="@r0n9" /></a>
   <a href="https://github.com/jtao1395" title="@jtao1395"><img src="https://avatars.githubusercontent.com/u/315632410?v=4&amp;s=96" width="44" height="44" alt="@jtao1395" /></a>
   <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
+  <a href="https://github.com/Azincc" title="@Azincc"><img src="https://avatars.githubusercontent.com/u/25275727?v=4&amp;s=96" width="44" height="44" alt="@Azincc" /></a>
+  <a href="https://github.com/YozoraTempest" title="@YozoraTempest"><img src="https://avatars.githubusercontent.com/u/54313560?v=4&amp;s=96" width="44" height="44" alt="@YozoraTempest" /></a>
+  <a href="https://github.com/CyrilPeng" title="@CyrilPeng"><img src="https://avatars.githubusercontent.com/u/48341401?v=4&amp;s=96" width="44" height="44" alt="@CyrilPeng" /></a>
 </p>
 
-[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
+[@WilliamWang1721](https://github.com/WilliamWang1721) · [@Ryan119911](https://github.com/Ryan119911) · [@Sunakier](https://github.com/Sunakier) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@MonteNegroX](https://github.com/MonteNegroX) · [@taogl88](https://github.com/taogl88) · [@r0n9](https://github.com/r0n9) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy) · [@Azincc](https://github.com/Azincc) · [@YozoraTempest](https://github.com/YozoraTempest) · [@CyrilPeng](https://github.com/CyrilPeng)
 
 [檢視社群貢獻者頁面 →](https://remote.kukuvm.com/zh-tw/contributors/)
 <!-- KUKU-CONTRIBUTORS:END -->

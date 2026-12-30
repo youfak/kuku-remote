@@ -45,6 +45,7 @@ import { useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { RailNavButton } from "../components/RailNavButton";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -178,6 +179,7 @@ export interface PluginSlotMountProps {
   locale?: string;
   platform?: "desktop" | "mobile" | "web";
   connected?: boolean;
+  collapsed?: boolean;
   deviceId?: string | null;
   hostId?: string | null;
   hostOs?: string | null;
@@ -192,6 +194,7 @@ function PluginSlotMountInner({
   locale,
   platform = "desktop",
   connected = false,
+  collapsed = false,
   deviceId,
   hostId,
   hostOs,
@@ -463,26 +466,21 @@ function PluginSlotMountInner({
       <>
         {pinned.map((item) => {
           const Icon = item.Icon;
+          const key = `${item.pluginId}:${slotId}`;
           return (
-            <Button
-              type="button"
-              key={`${item.pluginId}:${slotId}`}
-              variant="ghost"
+            <RailNavButton
+              key={key}
+              pluginSlotKey={key}
+              label={item.label}
+              tooltipLabel={item.tooltip}
+              expandedTitle={item.tooltip !== item.label ? item.tooltip : undefined}
+              active={item.active}
+              collapsed={collapsed}
+              badge={item.badgeText || null}
+              icon={<Icon className="size-[17px]" />}
               disabled={item.disabled}
-              className="ku-nav-action"
-              title={item.tooltip}
-              aria-label={item.tooltip}
-              data-plugin-slot={`${item.pluginId}:${slotId}`}
               onClick={() => fireItem(item)}
-            >
-              <Icon className="size-[17px]" />
-              <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
-              {item.badgeText && (
-                <Badge variant="secondary" className="ml-auto shrink-0">
-                  {item.badgeText}
-                </Badge>
-              )}
-            </Button>
+            />
           );
         })}
       </>

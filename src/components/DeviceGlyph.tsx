@@ -1,5 +1,5 @@
 import { markerLabels, type DeviceMarker } from "../utils/deviceMarker";
-import { KukuLogo } from "./Icons";
+import { KukuVmLogo } from "./Icons";
 
 /** One monochrome drawing for both small badges and the illustrated preview. */
 export function DeviceSymbol({ marker }: { marker: DeviceMarker }) {
@@ -62,7 +62,13 @@ export function DeviceSymbol({ marker }: { marker: DeviceMarker }) {
         <path d="M2.3 12h19.4"/>
       </g>;
     case "vm":
-      return <path d="M12 2 2.8 7v10l9.2 5 9.2-5V7ZM2.8 7 12 12l9.2-5M12 12v10" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/>;
+      return (
+        <g fill="currentColor">
+          <rect x="5" y="4" width="3.35" height="16" rx="1.68" />
+          <path d="M15.75 5c.69-.69 1.81-.69 2.5 0s.69 1.81 0 2.5L13.25 12l5 4.5c.69.69.69 1.81 0 2.5s-1.81.69-2.5 0l-6.13-5.75c-.75-.69-.75-1.81 0-2.5L15.75 5Z" />
+          <circle cx="17.75" cy="12" r="1.38" />
+        </g>
+      );
     case "unknown":
       return <g stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
         <path d="M10 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v1M8 17v3M5.5 20h5"/>
@@ -72,7 +78,7 @@ export function DeviceSymbol({ marker }: { marker: DeviceMarker }) {
 }
 
 export function DeviceGlyph({ marker, size = 20 }: { marker: DeviceMarker; size?: number }) {
-  if (marker === "vm") return <KukuLogo size={size}/>;
+  if (marker === "vm") return <KukuVmLogo size={size}/>;
   return (
     <svg className="size-auto" style={{ width: size, height: size }} viewBox="0 0 24 24"
       data-device-marker={marker} aria-hidden="true" focusable="false" fill="none">
@@ -82,7 +88,13 @@ export function DeviceGlyph({ marker, size = 20 }: { marker: DeviceMarker; size?
 }
 
 export function DeviceBadge({ marker, size = 32 }: { marker: DeviceMarker; size?: number }) {
-  if (marker === "vm") return <KukuLogo size={size}/>;
+  if (marker === "vm") {
+    return (
+      <span className="inline-flex shrink-0 items-center justify-center" title={markerLabels.vm}>
+        <KukuVmLogo size={size}/>
+      </span>
+    );
+  }
   return (
     <span className="inline-flex shrink-0 items-center justify-center bg-muted text-foreground"
       style={{ width: size, height: size, borderRadius: Math.round(size / 4) }}

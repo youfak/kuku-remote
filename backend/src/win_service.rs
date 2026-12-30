@@ -4,6 +4,8 @@
 //! boot login screen before any user signs in, and cleanly hand off to the user's tray instance
 //! once desktop sign-in completes.
 
+#[cfg(target_os = "windows")]
+use kuku_remote::server::DesktopUnlockStatus;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5173,15 +5175,16 @@ fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
                 }
             }
             UAC_OP_DESKTOP_UNLOCK if verified_pipe => {
-                let ok = plen <= 1024
-                    && std::str::from_utf8(&payload).is_ok_and(|s| {
-                        !s.chars().any(char::is_control)
-                            && crate::desktop_host::platform::unlock_password_field(
-                                (!s.is_empty()).then_some(s),
-                            )
-                    });
+                let status = match std::str::from_utf8(&payload) {
+                    Ok(s) if plen <= 1024 && !s.chars().any(char::is_control) => {
+                        crate::desktop_host::platform::unlock_password_status(
+                            (!s.is_empty()).then_some(s),
+                        )
+                    }
+                    _ => DesktopUnlockStatus::Rejected,
+                };
                 kuku_remote::zeroize_bytes(&mut payload);
-                let _ = stream.write_all(&[u8::from(ok)]);
+                let _ = stream.write_all(&[status as u8]);
                 break;
             }
             UAC_OP_VDD_PROVISION => {
@@ -5777,15 +5780,15 @@ pub fn uac_bridge_dispatch_input(
 /// elevated `--loginwindow-agent` on `winsta0\Winlogon`). The ordinary input connection
 /// may reconnect and replay a request, which is never appropriate for a password.
 #[cfg(target_os = "windows")]
-pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<bool> {
+pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlockStatus> {
     use std::io::{Read, Write};
     use std::os::windows::io::AsRawHandle;
 
     if password.is_some_and(|p| p.len() > 1024) {
-        return Some(false);
+        return Some(DesktopUnlockStatus::Rejected);
     }
     if std::env::args().any(|a| a == "--loginwindow-agent") {
-        return Some(crate::desktop_host::platform::unlock_password_field(
+        return Some(crate::desktop_host::platform::unlock_password_status(
             password,
         ));
     }
@@ -5837,7 +5840,11 @@ pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<bool> {
     pipe.write_all(data).ok()?;
     let mut result = [0];
     pipe.read_exact(&mut result).ok()?;
-    Some(result[0] == 1)
+    Some(match result[0] {
+        1 => DesktopUnlockStatus::Complete,
+        2 if password.is_none() => DesktopUnlockStatus::Waiting,
+        _ => DesktopUnlockStatus::Rejected,
+    })
 }
 
 #[cfg(target_os = "windows")]

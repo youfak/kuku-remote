@@ -31,6 +31,46 @@ export function KukuLogo({ size = 28 }: { size?: number }) {
 
 export const KuKuBotLogo = KukuLogo;
 
+/**
+ * Official KuKuVM brand icon:
+ * dark squircle + white vertical stem + Android-green `<` chevron + center dot.
+ */
+export function KukuVmLogo({ size = 28 }: { size?: number }) {
+  const uid = useId().replace(/:/g, "");
+  const bgId = `kvm_bg_${uid}`;
+  const greenId = `kvm_green_${uid}`;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 512 512"
+      fill="none"
+      data-device-marker="vm"
+      className="shrink-0"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={bgId} x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#27272A" />
+          <stop offset="100%" stopColor="#09090B" />
+        </linearGradient>
+        <linearGradient id={greenId} x1="150" y1="120" x2="380" y2="390" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4ADE80" />
+          <stop offset="100%" stopColor="#16A34A" />
+        </linearGradient>
+      </defs>
+      <rect x="32" y="32" width="448" height="448" rx="104" fill={`url(#${bgId})`} />
+      <rect x="34" y="34" width="444" height="444" rx="102" stroke="#FFFFFF" strokeOpacity="0.12" strokeWidth="4" />
+      <rect x="152" y="128" width="54" height="256" rx="27" fill="#FFFFFF" />
+      <path
+        d="M324 144C335 133 353 133 364 144C375 155 375 173 364 184L284 256L364 328C375 339 375 357 364 368C353 379 335 379 324 368L226 276C214 265 214 247 226 236L324 144Z"
+        fill={`url(#${greenId})`}
+      />
+      <circle cx="356" cy="256" r="22" fill="#4ADE80" />
+    </svg>
+  );
+}
+
 export function MonitorIcon({ size = 18 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -210,6 +250,367 @@ export function WirelessSecondDisplayIcon({ size = 18 }: { size?: number }) {
       <rect x="13" y="8.5" width="9" height="11" rx="2" fill="var(--bg-surface, #111827)" />
       <path d="M17.5 12v4" />
       <path d="M15.5 14h4" />
+    </svg>
+  );
+}
+
+/* ============================================================================
+ * Vega 1.75px Multi-Part Semantic Icons with Micro-Motion (.ku-ico / .ico-part / .ico-fill)
+ * ============================================================================ */
+
+export interface VegaIconProps {
+  size?: number;
+  className?: string;
+}
+
+export function VegaHomeIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="home"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path
+        className="ico-fill"
+        d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9.5Z"
+        fill="currentColor"
+      />
+      <path
+        d="m3 10.5 9-7.5 9 7.5M5 9.2V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.2"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        className="ico-part"
+        d="M9.5 21v-6a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function VegaConnectIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="connect"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <rect className="ico-fill" x="3" y="4" width="18" height="13" rx="2.2" fill="currentColor" />
+      <rect x="3" y="4" width="18" height="13" rx="2.2" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M8 21h8M12 17v4" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+      <path
+        className="ico-part"
+        d="M12 13.5v-5m0 0-2.4 2.4M12 8.5l2.4 2.4"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function VegaMonitorIcon({ size = 18, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="monitor"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <rect className="ico-fill" x="2.5" y="3.5" width="19" height="13.5" rx="2.3" fill="currentColor" />
+      <rect x="2.5" y="3.5" width="19" height="13.5" rx="2.3" stroke="currentColor" strokeWidth="1.75" />
+      <path className="ico-part" d="M8 21h8M12 17v4" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function VegaManagerIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="manager"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <rect className="ico-fill" x="2.5" y="4" width="16" height="12" rx="2" fill="currentColor" />
+      <path
+        d="M11 16H4.5A2 2 0 0 1 2.5 14V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v3.5M7 20h4.5M9.5 16v4"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+      <g className="ico-part">
+        <circle cx="17.5" cy="16.5" r="2.6" stroke="currentColor" strokeWidth="1.75" />
+        <path
+          d="M17.5 12.3v1.2M17.5 19.5v1.2M13.3 16.5h1.2M20.5 16.5h1.2"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+        />
+      </g>
+    </svg>
+  );
+}
+
+export function VegaTransferIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="transfer"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <rect className="ico-fill" x="8" y="3.5" width="12" height="14.5" rx="2" fill="currentColor" />
+      <path
+        d="M15 18H6.5A2.5 2.5 0 0 1 4 15.5V7"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+      <g className="ico-part">
+        <rect x="8" y="3.5" width="12" height="14.5" rx="2" stroke="currentColor" strokeWidth="1.75" />
+        <path d="M11.5 9.5h5M11.5 13h3.5" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" />
+      </g>
+    </svg>
+  );
+}
+
+export function VegaAppsIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="apps"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <rect className="ico-fill" x="3.5" y="3.5" width="7" height="7" rx="1.8" fill="currentColor" />
+      <rect x="3.5" y="3.5" width="7" height="7" rx="1.8" stroke="currentColor" strokeWidth="1.75" />
+      <rect x="13.5" y="3.5" width="7" height="7" rx="1.8" stroke="currentColor" strokeWidth="1.75" />
+      <rect x="3.5" y="13.5" width="7" height="7" rx="1.8" stroke="currentColor" strokeWidth="1.75" />
+      <rect className="ico-part" x="13.5" y="13.5" width="7" height="7" rx="1.8" stroke="currentColor" strokeWidth="1.75" />
+    </svg>
+  );
+}
+
+export function VegaWallIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="wall"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <rect className="ico-fill" x="13" y="4" width="7.5" height="6.8" rx="1.5" fill="currentColor" />
+      <rect x="3.5" y="4" width="7.5" height="6.8" rx="1.5" stroke="currentColor" strokeWidth="1.75" />
+      <rect className="ico-part" x="13" y="4" width="7.5" height="6.8" rx="1.5" stroke="currentColor" strokeWidth="1.75" />
+      <rect x="3.5" y="13.2" width="7.5" height="6.8" rx="1.5" stroke="currentColor" strokeWidth="1.75" />
+      <rect x="13" y="13.2" width="7.5" height="6.8" rx="1.5" stroke="currentColor" strokeWidth="1.75" />
+    </svg>
+  );
+}
+
+export function VegaToolboxIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="toolbox"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path
+        className="ico-fill"
+        d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.1-3.1a5.5 5.5 0 0 1-7.2 7.2l-6.4 6.4a2 2 0 0 1-2.8-2.8l6.4-6.4a5.5 5.5 0 0 1 7.2-7.2l-3.3 2.9Z"
+        fill="currentColor"
+      />
+      <path
+        className="ico-part"
+        d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.1-3.1a5.5 5.5 0 0 1-7.2 7.2l-6.4 6.4a2 2 0 0 1-2.8-2.8l6.4-6.4a5.5 5.5 0 0 1 7.2-7.2l-3.3 2.9Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function VegaPluginsIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="plugins"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path
+        className="ico-fill"
+        d="M13 4a2 2 0 0 1 2 2v1h2.5A1.5 1.5 0 0 1 19 8.5V11h1a2 2 0 1 1 0 4h-1v2.5a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 17.5V8.5A1.5 1.5 0 0 1 6.5 7H11V6a2 2 0 0 1 2-2Z"
+        fill="currentColor"
+      />
+      <path
+        className="ico-part"
+        d="M13 4a2 2 0 0 1 2 2v1h2.5A1.5 1.5 0 0 1 19 8.5V11h1a2 2 0 1 1 0 4h-1v2.5a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 17.5v-3h1.5a1.8 1.8 0 1 0 0-3.6H5V8.5A1.5 1.5 0 0 1 6.5 7H11V6a2 2 0 0 1 2-2Z"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function VegaSettingsIcon({ size = 17, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="settings"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path d="M4 7h9.5M18.5 7H20M4 17h3.5M12.5 17H20" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+      <circle className="ico-part" cx="16" cy="7" r="2.3" fill="var(--sidebar, var(--card))" stroke="currentColor" strokeWidth="1.75" />
+      <circle className="ico-part-alt" cx="10" cy="17" r="2.3" fill="var(--sidebar, var(--card))" stroke="currentColor" strokeWidth="1.75" />
+    </svg>
+  );
+}
+
+export function VegaFolderIcon({ size = 18, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="folder"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path
+        className="ico-fill"
+        d="M3.5 7.5A2 2 0 0 1 5.5 5.5h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10Z"
+        fill="currentColor"
+      />
+      <path
+        className="ico-part"
+        d="M3.5 7.5A2 2 0 0 1 5.5 5.5h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function VegaMeIcon({ size = 18, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="me"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <circle className="ico-fill" cx="12" cy="8" r="3.8" fill="currentColor" />
+      <circle className="ico-part" cx="12" cy="8" r="3.8" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M5 19.8a7.2 7.2 0 0 1 14 0" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function VegaTrashIcon({ size = 15, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="trash"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path
+        className="ico-part"
+        d="M4.5 7h15M9.5 7V4.8a1.3 1.3 0 0 1 1.3-1.3h2.4a1.3 1.3 0 0 1 1.3 1.3V7"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="m17.3 7-.8 11.5a2 2 0 0 1-2 1.8H9.5a2 2 0 0 1-2-1.8L6.7 7M10 11v5M14 11v5"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function VegaDisconnectIcon({ size = 15, className }: VegaIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      data-ico="disconnect"
+      className={className ? `ku-ico ${className}` : "ku-ico"}
+      aria-hidden="true"
+    >
+      <path
+        className="ico-part"
+        d="m19 5-4.5 4.5M15 6l3 3-2.2 2.2a3.5 3.5 0 0 1-5 0l-.5-.5a3.5 3.5 0 0 1 0-5L12.5 3.5 15 6Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="m5 19 4.5-4.5M9 18l-3-3 2.2-2.2a3.5 3.5 0 0 1 5 0l.5.5a3.5 3.5 0 0 1 0 5L11.5 20.5 9 18Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }

@@ -171,3 +171,188 @@ pub(crate) fn is_exact_official_mobile_runtime_package(
         None => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kuku_proto::AndroidApkFlavor;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-mob-pol-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mobile_platform_classification_truth_table() {
+        for mob in ["android", "Android", " ios ", "OHOS", "harmonyos", "HarmonyOS"] {
+            assert!(is_mobile_platform(mob), "{mob} should be mobile");
+        }
+        for desk in ["windows", "macos", "linux", "freebsd", ""] {
+            assert!(!is_mobile_platform(desk), "{desk} should not be mobile");
+        }
+    }
+
+    #[test]
+    fn evaluate_mobile_self_account_only_complete_truth_table() {
+        // Desktop platforms are never restricted regardless of unlocked flag or package id.
+        for desk in ["windows", "macos", "linux"] {
+            assert!(!evaluate_mobile_self_account_only(desk, false, "", None));
+            assert!(!evaluate_mobile_self_account_only(
+                desk,
+                false,
+                "",
+                Some("com.kukuvm.remote")
+            ));
+        }
+
+        // Mobile without unlocked flag is ALWAYS self-account-only, even with custom package.
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            false,
+            "com.acme.remote",
+            Some("com.acme.remote")
+        ));
+
+        // Unlocked mobile WITHOUT runtime_app_id fails closed (stays restricted).
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.acme.remote",
+            None
+        ));
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.acme.remote",
+            Some("   ")
+        ));
+
+        // Official com.kukuvm.* packages CANNOT be unlocked even if expected_custom_prefix is
+        // `com.kukuvm.remote` OR a broad ancestor prefix like `com`!
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.kukuvm.remote",
+            Some("com.kukuvm.remote")
+        ));
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com",
+            Some("com.kukuvm.remote")
+        ));
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.acme.remote",
+            Some("com.kukuvm.remote.agent")
+        ));
+
+        // Legitimate community custom package matching exact prefix or sub-prefix IS unlocked.
+        assert!(!evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.acme.remote",
+            Some("com.acme.remote")
+        ));
+        assert!(!evaluate_mobile_self_account_only(
+            "ohos",
+            true,
+            "com.acme.remote",
+            Some("com.acme.remote.agent")
+        ));
+
+        // Lookalike prefix without dot boundary MUST remain restricted!
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.acme.remote",
+            Some("com.acme.remoteevil")
+        ));
+    }
+
+    #[test]
+    fn expected_official_mobile_app_id_android_ohos_and_ios_exemption() {
+        assert_eq!(
+            expected_official_mobile_app_id("android", AndroidApkFlavor::Full),
+            Some(AndroidApkFlavor::Full.application_id())
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("android", AndroidApkFlavor::Controller),
+            Some(AndroidApkFlavor::Controller.application_id())
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("android", AndroidApkFlavor::Agent),
+            Some(AndroidApkFlavor::Agent.application_id())
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("ohos", AndroidApkFlavor::Full),
+            Some("com.kukuvm.remote.hm")
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("harmonyos", AndroidApkFlavor::Full),
+            Some("com.kukuvm.remote.hm")
+        );
+        // iOS intentionally returns None because sideloaded IPAs rewrite CFBundleIdentifier.
+        assert_eq!(
+            expected_official_mobile_app_id("ios", AndroidApkFlavor::Full),
+            None
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("windows", AndroidApkFlavor::Full),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_runtime_mobile_app_id_prefers_attest_file_then_path_segment() {
+        let base = tmp_dir("detect");
+
+        // 1. From session_hw_attest.json
+        fs::write(
+            base.join("session_hw_attest.json"),
+            r#"{"package_name":"com.kukuvm.remote.agent"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_runtime_mobile_app_id(&base).as_deref(),
+            Some("com.kukuvm.remote.agent")
+        );
+        assert!(is_exact_official_mobile_runtime_package(
+            "android",
+            AndroidApkFlavor::Agent,
+            &base
+        ));
+        assert!(!is_exact_official_mobile_runtime_package(
+            "android",
+            AndroidApkFlavor::Full,
+            &base
+        ));
+        // iOS always returns true regardless of package_name
+        assert!(is_exact_official_mobile_runtime_package(
+            "ios",
+            AndroidApkFlavor::Full,
+            &base
+        ));
+
+        // 2. Fallback to reverse-DNS path segment when attest file is absent
+        let nested = base.join("data").join("com.custom.pkg").join("files");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            detect_runtime_mobile_app_id(&nested).as_deref(),
+            Some("com.custom.pkg")
+        );
+        assert!(!is_exact_official_mobile_runtime_package(
+            "android",
+            AndroidApkFlavor::Full,
+            &nested
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

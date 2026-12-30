@@ -2557,6 +2557,11 @@ static LINUX_MONITOR_CACHE: OnceLock<Mutex<MonitorCacheState>> = OnceLock::new()
 
 #[cfg(target_os = "linux")]
 pub fn invalidate_monitor_cache() {
+    if let Some(cache) = NIRI_DRM_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.invalidate();
+    }
     if let Some(cache) = NIRI_LAYOUT_CACHE.get()
         && let Ok(mut cache) = cache.lock()
     {
@@ -7594,6 +7599,119 @@ fn niri_uinput_target<'a>(
     if matches.next().is_some() { None } else { Some(first) }
 }
 
+// Single-output frames already carry output-local coordinates. For a DRM mosaic,
+// first locate the physical tile, then use its connector to select the logical output.
+#[cfg(target_os = "linux")]
+fn niri_capture_point<'a>(
+    monitor: &'a DesktopMonitorInfo,
+    logical: &'a [DesktopMonitorInfo],
+    drm: &'a [DesktopMonitorInfo],
+    drm_active: bool,
+    x: i32,
+    y: i32,
+) -> Option<(&'a DesktopMonitorInfo, i32, i32)> {
+    if !drm_active || monitor.id != super::ALL_MONITORS_TARGET_ID {
+        return Some((niri_uinput_target(monitor, logical)?, x, y));
+    }
+    let bounds = super::compute_virtual_desktop_bounds(drm)?;
+    let (px, py) = super::map_pointer_to_monitor(&bounds, x, y);
+    let (px, py) = (px.round() as i64, py.round() as i64);
+    // Match capture_drm_monitor_into's four-source limit. Clamp gaps to the
+    // nearest visible pixel so a drag ending in letterboxing still releases.
+    let (source, dx, dy, _) = drm
+        .iter()
+        .take(4)
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| {
+            let x = px - i64::from(m.origin_x);
+            let y = py - i64::from(m.origin_y);
+            let dx = x.clamp(0, i64::from(m.width) - 1);
+            let dy = y.clamp(0, i64::from(m.height) - 1);
+            (
+                m,
+                dx,
+                dy,
+                i128::from(x - dx).pow(2) + i128::from(y - dy).pow(2),
+            )
+        })
+        .min_by_key(|(_, _, _, distance)| *distance)?;
+    let target = niri_uinput_target(source, logical)?;
+    let norm = |offset: i64, size: u32| {
+        (offset as f64 * 65535.0 / f64::from((size - 1).max(1))).round() as i32
+    };
+    Some((target, norm(dx, source.width), norm(dy, source.height)))
+}
+
+#[cfg(target_os = "linux")]
+fn niri_helper_point(
+    monitor: &DesktopMonitorInfo,
+    logical: &[DesktopMonitorInfo],
+    drm: &[DesktopMonitorInfo],
+    drm_active: bool,
+    x: i32,
+    y: i32,
+) -> Option<(DesktopMonitorInfo, i32, i32)> {
+    let (target, x, y) = niri_capture_point(monitor, logical, drm, drm_active, x, y)?;
+    // The existing helper normalizes against its own DRM bounds. Addressing
+    // that full canvas makes this second normalization an identity operation.
+    let canvas = match drm {
+        [only] => only.clone(),
+        _ => super::compute_virtual_desktop_bounds(drm)?,
+    };
+    let (u, v) = map_monitor_point_to_uinput_abs(target, logical, x, y);
+    Some((canvas, u, v))
+}
+
+#[cfg(target_os = "linux")]
+static NIRI_DRM_CACHE: OnceLock<Mutex<NiriLayoutCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn niri_drm_monitors() -> Vec<DesktopMonitorInfo> {
+    NiriLayoutCache::get_or_probe(
+        NIRI_DRM_CACHE.get_or_init(|| Mutex::new(NiriLayoutCache::default())),
+        || {
+            crate::linux::helper_ipc::helper_list_drm_monitors()
+                .map(|response| response.monitors)
+                .unwrap_or_default()
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_wayland_helper(
+    monitor: &DesktopMonitorInfo,
+    packet: &KrpInputPacket,
+    wheel_clicks: (i32, i32),
+    drm_frame: bool,
+) -> bool {
+    use crate::linux::helper_ipc::helper_inject_uinput;
+    if let KrpInputPacket::PointerMouse {
+        relative: false,
+        buttons,
+        x_or_dx,
+        y_or_dy,
+    } = packet
+        && is_niri_session()
+        && let Some((canvas, x, y)) = niri_helper_point(
+            monitor,
+            &niri_logical_monitors(),
+            &niri_drm_monitors(),
+            drm_frame,
+            *x_or_dx,
+            *y_or_dy,
+        )
+    {
+        let mapped = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: *buttons,
+            x_or_dx: x,
+            y_or_dy: y,
+        };
+        return helper_inject_uinput(&canvas, &mapped, wheel_clicks);
+    }
+    helper_inject_uinput(monitor, packet, wheel_clicks)
+}
+
 #[cfg(target_os = "linux")]
 fn try_dispatch_via_uinput(
     monitor: &DesktopMonitorInfo,
@@ -7630,17 +7748,25 @@ fn try_dispatch_via_uinput(
                 } else {
                     Vec::new()
                 };
+                let drm_canvas = !compositor.is_empty()
+                    && monitor.id == super::ALL_MONITORS_TARGET_ID
+                    && ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire);
+                let drm = if drm_canvas {
+                    niri_drm_monitors()
+                } else {
+                    Vec::new()
+                };
                 let fallback;
-                let (target, outputs) = if let Some(target) = niri_uinput_target(monitor, &compositor) {
-                    (target, compositor.as_slice())
+                let (target, outputs, x, y) = if let Some((target, x, y)) =
+                    niri_capture_point(monitor, &compositor, &drm, drm_canvas, *x_or_dx, *y_or_dy)
+                {
+                    (target, compositor.as_slice(), x, y)
                 } else {
                     fallback = list_monitors();
-                    (monitor, fallback.as_slice())
+                    (monitor, fallback.as_slice(), *x_or_dx, *y_or_dy)
                 };
-                let (abs_x, abs_y) =
-                    map_monitor_point_to_uinput_abs(target, outputs, *x_or_dx, *y_or_dy);
-                let (dodge_gx, dodge_gy) =
-                    super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
+                let (abs_x, abs_y) = map_monitor_point_to_uinput_abs(target, outputs, x, y);
+                let (dodge_gx, dodge_gy) = super::map_pointer_to_monitor(target, x, y);
                 fire_linux_host_guard_dodge_hook(
                     dodge_gx.round() as i32,
                     dodge_gy.round() as i32,
@@ -7654,9 +7780,8 @@ fn try_dispatch_via_uinput(
                 })
                 .is_some();
                 if ok {
-                    let (gx, gy) = super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
-                    state.last_abs_x = gx;
-                    state.last_abs_y = gy;
+                    state.last_abs_x = dodge_gx;
+                    state.last_abs_y = dodge_gy;
                     state.seeded_abs = true;
                     state.last_buttons = cur_btns;
                 }
@@ -8314,11 +8439,11 @@ pub fn dispatch_input(
         }
 
         if is_wayland_session() {
-            let drm_active = ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
-                || super::is_linux_prefer_drm_capture();
+            let drm_frame = ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire);
+            let drm_active = drm_frame || super::is_linux_prefer_drm_capture();
             if drm_active {
                 if crate::linux::helper_ipc::is_helper_connected_or_available()
-                    && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+                    && dispatch_wayland_helper(monitor, packet, wheel_clicks, drm_frame)
                 {
                     return Ok(());
                 }
@@ -8338,7 +8463,7 @@ pub fn dispatch_input(
                     return Ok(());
                 }
                 if crate::linux::helper_ipc::is_helper_connected_or_available()
-                    && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+                    && dispatch_wayland_helper(monitor, packet, wheel_clicks, drm_frame)
                 {
                     return Ok(());
                 }
@@ -12112,6 +12237,126 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
             )
             .is_empty()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod niri_drm {
+        use super::*;
+        use crate::desktop_host::compute_virtual_desktop_bounds;
+
+        fn mixed_scale_layout() -> (Vec<DesktopMonitorInfo>, Vec<DesktopMonitorInfo>) {
+            let logical = parse_niri_outputs_json(
+                br#"{
+                "DP-1":{"logical":{"x":0,"y":0,"width":1706,"height":1066}},
+                "DP-2":{"logical":{"x":1707,"y":0,"width":1896,"height":1066}}
+            }"#,
+            );
+            let mut drm = logical.clone();
+            for (index, output) in drm.iter_mut().enumerate() {
+                output.name = output.name.replace("[niri]", "[DRM]");
+                output.native_id = 100 + index as u64;
+                output.origin_x = 2560 * index as i32;
+                output.width = 2560;
+                output.height = [1600, 1440][index];
+            }
+            (logical, drm)
+        }
+
+        #[test]
+        fn single_output_matches_direct_uinput_after_helper_normalization() {
+            let (logical, drm) = mixed_scale_layout();
+            assert_eq!(
+                map_monitor_point_to_uinput_abs(&logical[0], &logical, 32768, 32768),
+                (15511, 32768)
+            );
+            for i in 0..2 {
+                for selected in [&logical[i], &drm[i]] {
+                    for (x, y) in [
+                        (32768, 32768),
+                        (0, 0),
+                        (0, 65535),
+                        (65535, 0),
+                        (65535, 65535),
+                    ] {
+                        let (canvas, u, v) =
+                            niri_helper_point(selected, &logical, &drm, true, x, y).unwrap();
+                        // Simulate the helper applying its unchanged DRM transform.
+                        let actual = map_monitor_point_to_uinput_abs(&canvas, &drm, u, v);
+                        let expected = map_monitor_point_to_uinput_abs(&logical[i], &logical, x, y);
+                        assert_eq!(actual, expected, "{} {x},{y}", selected.name);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn drm_mosaic_tracks_connectors_in_either_order() {
+            let (logical, mut drm) = mixed_scale_layout();
+            for reverse in [false, true] {
+                if reverse {
+                    drm[0].origin_x = 2560;
+                    drm[1].origin_x = 0;
+                }
+                let all = compute_virtual_desktop_bounds(&logical).unwrap();
+                for i in 0..2 {
+                    for (x, y) in [
+                        (1280, 720),
+                        (0, 0),
+                        (2559, 0),
+                        (0, drm[i].height - 1),
+                        (2559, drm[i].height - 1),
+                    ] {
+                        let norm = |p: u32, span: u32| {
+                            (p as f64 * 65535.0 / (span - 1) as f64).round() as i32
+                        };
+                        let nx = norm(drm[i].origin_x as u32 + x, 5120);
+                        let ny = norm(y, 1600);
+                        let (canvas, u, v) =
+                            niri_helper_point(&all, &logical, &drm, true, nx, ny).unwrap();
+                        let actual = map_monitor_point_to_uinput_abs(&canvas, &drm, u, v);
+                        let expected = map_monitor_point_to_uinput_abs(
+                            &logical[i],
+                            &logical,
+                            norm(x, 2560),
+                            norm(y, drm[i].height),
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "{} {x},{y} reverse={reverse}",
+                            drm[i].name
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn edges_and_fallbacks() {
+            let (logical, drm) = mixed_scale_layout();
+            let all = compute_virtual_desktop_bounds(&logical).unwrap();
+            let physical = compute_virtual_desktop_bounds(&drm).unwrap();
+            for selected in [&all, &physical] {
+                for (x, index, local) in [(32767, 0, 65535), (32768, 1, 0)] {
+                    let (target, dx, dy) =
+                        niri_capture_point(selected, &logical, &drm, true, x, 0).unwrap();
+                    assert_eq!((&target.name, dx, dy), (&logical[index].name, local, 0));
+                }
+                let (target, dx, dy) =
+                    niri_capture_point(selected, &logical, &drm, true, 65535, 65535).unwrap();
+                assert_eq!((&target.name, dx, dy), (&logical[1].name, 65535, 65535));
+            }
+            // A logical portal canvas has no physical seam.
+            let (_, x, y) = niri_helper_point(&all, &logical, &drm, false, 32768, 32768).unwrap();
+            assert_eq!((x, y), (32768, 32768));
+            assert!(niri_helper_point(&all, &[], &drm, true, 1, 2).is_none());
+            assert!(niri_helper_point(&all, &logical, &[], true, 1, 2).is_none());
+            let mut unknown = drm[0].clone();
+            unknown.name = "Display · DP-9 [DRM]".to_owned();
+            assert!(niri_helper_point(&unknown, &logical, &drm, true, 1, 2).is_none());
+            let (_, x, y) =
+                niri_helper_point(&logical[0], &logical[..1], &drm[..1], true, 1234, 5678).unwrap();
+            assert_eq!((x, y), (1234, 5678));
+        }
     }
 
     #[test]

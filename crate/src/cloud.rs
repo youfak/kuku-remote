@@ -2675,6 +2675,23 @@ pub fn spawn_standby_self_hosted_relay(
     spawn_private_node_standby_worker(cfg, PrivateNodeAnnounceMeta::default(), backend)
 }
 
+/// Returns `true` when dialing a self-hosted standby relay room fails immediately (`< 1.5s`)
+/// with a pre-E2EE EOF/close error — the signature of pairing against a stale `CLOSE_WAIT` host
+/// waiter slot on an older unpatched `kuku-relay` node.
+fn should_retry_self_hosted_standby_pre_e2ee_eof(err: &str, elapsed: Duration) -> bool {
+    if elapsed >= Duration::from_millis(1500) || is_terminal_host_auth_error(err) {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("4403") || lower.contains("e2ee_full_required") {
+        return false;
+    }
+    lower.contains("peer closed connection without sending tls close_notify")
+        || lower.contains("peer closed before e2ee handshake completed")
+        || lower.contains("connection closed during e2ee handshake")
+        || lower.contains("unexpected eof")
+}
+
 async fn connect_self_hosted_room_raw(
     clean_ws: &str,
     clean_room: &str,
@@ -2686,16 +2703,34 @@ async fn connect_self_hosted_room_raw(
     let encoded_token = percent_encode(clean_key);
     let ctrl_url = format!("{clean_ws}/v1/relay/{clean_room}?role=controller&token={encoded_token}");
     let scope_uid = private_node_scope_id(Some(clean_key));
-    crate::client::KrpRemoteClient::connect_via_relay_with_account(
-        &ctrl_url,
-        TransportPathKind::SelfHostedRelay,
-        client_name,
-        client_platform,
-        security_pin,
-        None,
-        Some(scope_uid),
-    )
-    .await
+    let mut attempt: u8 = 0;
+    loop {
+        let dial_started = Instant::now();
+        match crate::client::KrpRemoteClient::connect_via_relay_with_account(
+            &ctrl_url,
+            TransportPathKind::SelfHostedRelay,
+            client_name,
+            client_platform,
+            security_pin.clone(),
+            None,
+            Some(scope_uid.clone()),
+        )
+        .await
+        {
+            Ok(client) => return Ok(client),
+            Err(err)
+                if attempt < 2
+                    && should_retry_self_hosted_standby_pre_e2ee_eof(
+                        &err,
+                        dial_started.elapsed(),
+                    ) =>
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 async fn request_self_hosted_punch_hole(
@@ -9845,6 +9880,7 @@ async fn connect_via_relay_paths_probe_unboxed(
                         }
                     }
                 }
+                let is_standby_room = bridged_via_cloud.is_none();
                 let (relay_ws_url, effective_uid) = match bridged_via_cloud {
                     Some(pair) => pair,
                     None => {
@@ -9858,16 +9894,35 @@ async fn connect_via_relay_paths_probe_unboxed(
                     }
                 };
                 let ctrl_url = format!("{relay_ws_url}?role=controller&token={encoded_token}");
-                let stage = crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
-                    &ctrl_url,
-                    TransportPathKind::SelfHostedRelay,
-                    self_device_name,
-                    self_os,
-                    security_pin.clone(),
-                    access_token.map(str::to_owned),
-                    effective_uid,
-                )
-                .await?;
+                let max_standby_retries: u8 = if is_standby_room { 2 } else { 0 };
+                let mut attempt: u8 = 0;
+                let stage = loop {
+                    let dial_started = Instant::now();
+                    match crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
+                        &ctrl_url,
+                        TransportPathKind::SelfHostedRelay,
+                        self_device_name,
+                        self_os,
+                        security_pin.clone(),
+                        access_token.map(str::to_owned),
+                        effective_uid.clone(),
+                    )
+                    .await
+                    {
+                        Ok(stage) => break stage,
+                        Err(err)
+                            if attempt < max_standby_retries
+                                && should_retry_self_hosted_standby_pre_e2ee_eof(
+                                    &err,
+                                    dial_started.elapsed(),
+                                ) =>
+                        {
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
                 Ok((stage, TransportPathKind::SelfHostedRelay))
             }
             .await;
@@ -22075,5 +22130,56 @@ mod tests {
         assert_eq!(signal_connect_backoff(1), Duration::from_millis(1200));
         assert_eq!(signal_connect_backoff(2), Duration::from_millis(2400));
         assert!(signal_connect_backoff(10) <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn should_retry_self_hosted_standby_pre_e2ee_eof_matches_immediate_stale_waiter_only() {
+        let fast = Duration::from_millis(120);
+        let at_limit = Duration::from_millis(1500);
+        let slow = Duration::from_secs(3);
+
+        // Positive cases: immediate pre-E2EE EOF errors on unpatched relays (< 1.5s)
+        assert!(should_retry_self_hosted_standby_pre_e2ee_eof(
+            "peer closed connection without sending TLS close_notify",
+            fast
+        ));
+        assert!(should_retry_self_hosted_standby_pre_e2ee_eof(
+            "peer closed before E2EE handshake completed",
+            fast
+        ));
+        assert!(should_retry_self_hosted_standby_pre_e2ee_eof(
+            "peer closed before E2EE handshake completed (code 1000)",
+            fast
+        ));
+        assert!(should_retry_self_hosted_standby_pre_e2ee_eof(
+            "read failed: unexpected EOF",
+            fast
+        ));
+        assert!(should_retry_self_hosted_standby_pre_e2ee_eof(
+            "connection closed during E2EE handshake",
+            fast
+        ));
+
+        // Negative cases: >= 1.5s elapsed, auth/policy errors, timeouts, or 4403 wire rejection
+        assert!(!should_retry_self_hosted_standby_pre_e2ee_eof(
+            "peer closed before E2EE handshake completed",
+            at_limit
+        ));
+        assert!(!should_retry_self_hosted_standby_pre_e2ee_eof(
+            "peer closed connection without sending TLS close_notify",
+            slow
+        ));
+        assert!(!should_retry_self_hosted_standby_pre_e2ee_eof(
+            "REMOTE_RPC_TIMED_OUT: waiting for remote host relay handshake timed out",
+            fast
+        ));
+        assert!(!should_retry_self_hosted_standby_pre_e2ee_eof(
+            "peer closed before E2EE handshake completed (code 4403: e2ee_full_required_on_relay)",
+            fast
+        ));
+        assert!(!should_retry_self_hosted_standby_pre_e2ee_eof(
+            "AUTH_FAILED: invalid security PIN",
+            fast
+        ));
     }
 }

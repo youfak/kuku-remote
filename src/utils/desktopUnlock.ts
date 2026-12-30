@@ -1,7 +1,7 @@
 export interface DesktopUnlockPreference {
   enabled: boolean;
   password: string;
-  // Legacy entries remain manual until the owner re-enters the password on a paired host.
+  // Legacy entries may be bound when the paired host identity resolves.
   hostKey?: string;
 }
 
@@ -33,7 +33,8 @@ export function buildUpdatedDesktopUnlockPreference(params: {
   return { enabled, password, hostKey };
 }
 
-export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 5500;
+export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 6500;
+export const DESKTOP_UNLOCK_WAIT_MS = 18000;
 
 export function resolveEffectiveDesktopUnlockPreference(
   host: string,
@@ -58,20 +59,25 @@ type Submit = (
   target: string,
   key: string,
   password: string | null
-) => Promise<boolean>;
+) => Promise<boolean | null>;
 
 export async function unlockOnFirstFrame(
   host: string,
   target: string,
   preference: DesktopUnlockPreference | undefined,
   current: () => boolean,
-  submit: Submit
-): Promise<void> {
+  submit: Submit,
+  deadline = Infinity
+): Promise<"retry_probe" | void> {
   if (!preference?.enabled || !preference.hostKey || !preference.password || !current()) return;
   const { hostKey, password } = preference;
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (!ready || performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
+  const now = performance.now();
+  if (now >= deadline || now - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
+  // False includes legacy "skipped", authorization failures and ambiguous RPC outcomes.
+  if (ready === null) return "retry_probe";
+  if (ready !== true) return;
   await submit(host, target, hostKey, password);
 }
 

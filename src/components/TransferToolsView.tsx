@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent } from "react";
 import { listenHostEvent, remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
@@ -25,6 +25,7 @@ import {
 } from "../utils/transferDevicePicker";
 import type {
   ConnectedHostView,
+  DiscoveredPeer,
   FileTransferJob,
   MeshNodeSummary,
   RemoteFileEntry,
@@ -37,6 +38,9 @@ export interface TransferToolsViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   hosts: ConnectedHostView[];
   cloudNodes: MeshNodeSummary[];
+  discovered: DiscoveredPeer[];
+  smartConnectAvailable: boolean;
+  connecting: boolean;
   bookmarks?: SavedHostBookmark[];
   localDeviceId?: string;
   selectedSelfHostedId?: string | null;
@@ -49,6 +53,8 @@ export interface TransferToolsViewProps {
   isAndroidControllerOnly?: boolean;
   onSelectTransferTarget: (hostId: string, targetId: string) => void;
   onConnectCloudHostForTransfer: (node: MeshNodeSummary, targetId?: string) => void;
+  onConnectForTransfer: (addressOrId: string, pin?: string | null, label?: string) => void;
+  onRefreshTransferTargets: (hostId: string) => void;
   onReconnectHost?: (hostId: string) => Promise<boolean>;
   onRequestAllFilesPermission?: () => Promise<void>;
   onQuickInstallApkPath?: (localPath: string) => Promise<void>;
@@ -1058,6 +1064,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     t,
     hosts,
     cloudNodes,
+    discovered,
+    smartConnectAvailable,
+    connecting,
     bookmarks = [],
     localDeviceId = "",
     selectedSelfHostedId = null,
@@ -1070,6 +1079,8 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     isAndroidControllerOnly = false,
     onSelectTransferTarget,
     onConnectCloudHostForTransfer,
+    onConnectForTransfer,
+    onRefreshTransferTargets,
     onReconnectHost,
     onRequestAllFilesPermission,
     onQuickInstallApkPath,
@@ -1078,6 +1089,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   } = props;
 
   const jobs = useFileTransferJobs();
+  const [addressOrId, setAddressOrId] = useState("");
   const [queueOpen, setQueueOpen] = useState(true);
   const [batchPushOpen, setBatchPushOpen] = useState(false);
   const [batchPushInitialItems, setBatchPushInitialItems] = useState<BatchSourceItem[]>([]);
@@ -1098,17 +1110,44 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   const [remotePermDenied, setRemotePermDenied] = useState(false);
   const [remoteHistory, setRemoteHistory] = useState<string[]>([]);
   const [remoteSelected, setRemoteSelected] = useState<Set<string>>(new Set());
+  const activeDirectoryTargetRef = useRef("");
+  const pendingRemoteLoadRef = useRef<symbol | null>(null);
 
   const remoteRememberKey =
     activeHost && activeTarget ? `${activeHost.host_id}:${activeTarget.id}` : "";
 
   const pickerGroups = useMemo(
-    () => buildTransferDevicePickerGroups(hosts, cloudNodes, activeHost, activeTarget),
-    [activeHost, activeTarget, cloudNodes, hosts]
+    () =>
+      buildTransferDevicePickerGroups(hosts, cloudNodes, activeHost, activeTarget, {
+        discovered,
+        bookmarks,
+        localDeviceId,
+        smartConnectAvailable,
+      }),
+    [activeHost, activeTarget, bookmarks, cloudNodes, discovered, hosts, localDeviceId, smartConnectAvailable]
   );
 
-  const selectedPairValue =
-    activeHost && activeTarget ? `${activeHost.host_id}::${activeTarget.id}` : "";
+  const hasDeviceOptions =
+    pickerGroups.connected.length > 0 || pickerGroups.online.length > 0 || pickerGroups.direct.length > 0;
+  const selectedPairValue = pickerGroups.connected.find((entry) => entry.isSelected)?.key ?? "";
+  const selectDevice = (key: string) => {
+    const connected = pickerGroups.connected.find((entry) => entry.key === key);
+    if (connected) {
+      onSelectTransferTarget(connected.host.host_id, connected.target.id);
+      return;
+    }
+    const online = pickerGroups.online.find((entry) => entry.key === key);
+    if (online) {
+      onConnectCloudHostForTransfer(online.node, online.targetId);
+      return;
+    }
+    const direct = pickerGroups.direct.find((entry) => entry.key === key);
+    if (direct) {
+      const { action, name } = direct;
+      const address = action.mode === "peer" ? `peer:${action.peerId}` : action.addr;
+      onConnectForTransfer(address, action.pin, name);
+    }
+  };
 
   const isTargetLive = Boolean(
     activeHost &&
@@ -1153,18 +1192,23 @@ export function TransferToolsView(props: TransferToolsViewProps) {
 
   const loadRemoteDir = useCallback(
     async (path?: string | null, pushHistory = true) => {
-      if (!activeHost || !activeTarget) return;
+      if (!activeHost || !activeTarget || activeDirectoryTargetRef.current !== remoteRememberKey) return;
+      const request = Symbol();
+      pendingRemoteLoadRef.current = request;
+      const isCurrent = () => pendingRemoteLoadRef.current === request;
       setRemoteLoading(true);
       setRemoteError(null);
       setRemotePermDenied(false);
       try {
         if (!activeHost.connected && onReconnectHost) {
           await onReconnectHost(activeHost.host_id);
+          if (!isCurrent()) return;
         }
         let res: RemoteFilesListing;
         try {
           res = await remoteApi.listRemoteFiles(activeHost.host_id, activeTarget.id, path ?? null);
         } catch (firstErr) {
+          if (!isCurrent()) return;
           const msg = String(firstErr).toLowerCase();
           const shouldReconnect =
             Boolean(onReconnectHost) &&
@@ -1173,6 +1217,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               msg.includes("not connected") ||
               msg.includes("timed out"));
           if (shouldReconnect && onReconnectHost && (await onReconnectHost(activeHost.host_id))) {
+            if (!isCurrent()) return;
             res = await remoteApi.listRemoteFiles(
               activeHost.host_id,
               activeTarget.id,
@@ -1182,6 +1227,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             throw firstErr;
           }
         }
+        if (!isCurrent()) return;
         if (
           pushHistory &&
           remoteListing?.current_path &&
@@ -1190,16 +1236,20 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           setRemoteHistory((prev) => [...prev.slice(-24), remoteListing.current_path]);
         }
         setRemoteListing(res);
-        setRememberedRemoteDir(`${activeHost.host_id}:${activeTarget.id}`, res.current_path);
+        setRememberedRemoteDir(remoteRememberKey, res.current_path);
         setRemoteSelected(new Set());
       } catch (err) {
+        if (!isCurrent()) return;
         setRemotePermDenied(isPermissionDeniedError(err));
         setRemoteError(localizeRemoteError(err, t));
       } finally {
-        setRemoteLoading(false);
+        if (isCurrent()) {
+          pendingRemoteLoadRef.current = null;
+          setRemoteLoading(false);
+        }
       }
     },
-    [activeHost, activeTarget, onReconnectHost, remoteListing?.current_path, t]
+    [activeHost, activeTarget, onReconnectHost, remoteListing?.current_path, remoteRememberKey, t]
   );
 
   const mergedHooks = useMemo<FileTransferRunnerHooks>(
@@ -1207,7 +1257,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       ...fileTransferHooks,
       onBatchFinished: (info) => {
         fileTransferHooks.onBatchFinished?.(info);
+        if (activeDirectoryTargetRef.current !== `${info.hostId}:${info.targetId}`) return;
         if (info.side === "remote") {
+          if (pendingRemoteLoadRef.current) return;
           void loadRemoteDir(remoteListing?.current_path ?? info.destDir ?? null, false);
         } else {
           void loadLocalDir(localListing?.current_path ?? info.destDir ?? null, false);
@@ -1228,15 +1280,22 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAndroidControllerOnly]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeDirectoryTargetRef.current = isTargetLive ? remoteRememberKey : "";
     setRemoteListing(null);
+    setRemoteLoading(false);
     setRemoteHistory([]);
     setRemoteSelected(new Set());
     setRemoteError(null);
+    setRemotePermDenied(false);
     if (isTargetLive && activeHost && activeTarget) {
       const remembered = remoteRememberKey ? getRememberedRemoteDir(remoteRememberKey) : null;
       void loadRemoteDir(remembered ?? null, false);
     }
+    return () => {
+      activeDirectoryTargetRef.current = "";
+      pendingRemoteLoadRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id, isTargetLive]);
 
@@ -1521,28 +1580,47 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             flexWrap: "wrap",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 240 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flex: "1 1 300px", minWidth: 0 }}>
             <span style={{ fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap" }}>
               {t("drawer.targetDeviceLabel")}
             </span>
-            {pickerGroups.connected.length > 0 ? (
+            {hasDeviceOptions ? (
               <select
                 className="kr-input"
-                style={{ height: 32, flex: 1, maxWidth: 380 }}
+                style={{ flex: 1, minWidth: 0 }}
+                aria-label={t("drawer.targetDeviceLabel")}
+                disabled={connecting}
                 value={selectedPairValue}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  const idx = v.indexOf("::");
-                  if (idx > 0) {
-                    onSelectTransferTarget(v.slice(0, idx), v.slice(idx + 2));
-                  }
-                }}
+                onChange={(e) => selectDevice(e.target.value)}
               >
-                {pickerGroups.connected.map(({ key, host, target }) => (
-                  <option key={key} value={key}>
-                    {formatTransferTargetDisplayName(host.host_name, target.name)}
-                  </option>
-                ))}
+                <option value="" disabled>{t("desk.targetPrompt")}</option>
+                {pickerGroups.connected.length > 0 && (
+                  <optgroup label={t("desk.deviceGroupConnected")}>
+                    {pickerGroups.connected.map(({ key, host, target }) => (
+                      <option key={key} value={key}>
+                        {formatTransferTargetDisplayName(host.host_name, target.name)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {pickerGroups.online.length > 0 && (
+                  <optgroup label={t("desk.deviceGroupOnline")}>
+                    {pickerGroups.online.map(({ key, node, targetName }) => (
+                      <option key={key} value={key}>
+                        {formatTransferTargetDisplayName(node.display_name, targetName)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {pickerGroups.direct.length > 0 && (
+                  <optgroup label={t("desk.nearby")}>
+                    {pickerGroups.direct.map(({ key, name, addressLabel }) => (
+                      <option key={key} value={key}>
+                        {formatTransferTargetDisplayName(name, addressLabel)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             ) : (
               <button type="button" className="kr-btn" style={{ height: 30 }} onClick={onGoDevices}>
@@ -1550,6 +1628,29 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               </button>
             )}
           </div>
+
+          <form
+            style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 300px", minWidth: 0 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const address = addressOrId.trim();
+              if (address && !connecting) onConnectForTransfer(address);
+            }}
+          >
+            <input
+              className="kr-input"
+              style={{ flex: 1, minWidth: 0 }}
+              aria-label={t("hosts.manualAddrPlaceholder")}
+              placeholder={t("desk.peerHint")}
+              spellCheck={false}
+              autoCapitalize="none"
+              value={addressOrId}
+              onChange={(e) => setAddressOrId(e.target.value)}
+            />
+            <button type="submit" className="kr-btn primary" disabled={connecting || !addressOrId.trim()}>
+              {connecting ? t("desk.connecting") : t("hosts.connectBtn")}
+            </button>
+          </form>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             {isTargetLive && isAndroidOrVmTarget && onQuickInstallApkPath && (
@@ -1575,26 +1676,17 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           </div>
         </div>
 
-        {pickerGroups.connected.length === 0 && (
-          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            {t("mobile.toolsNeedHostBanner")}
-          </div>
-        )}
-
-        {pickerGroups.online.length > 0 && (
+        {pickerGroups.withoutTargets.length > 0 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              {t("drawer.connectOnlineHint")}
-            </span>
-            {pickerGroups.online.map(({ key, node, targetId, targetName }) => (
+            {pickerGroups.withoutTargets.map((host) => (
               <button
-                key={key}
+                key={host.host_id}
                 type="button"
                 className="kr-btn"
-                style={{ height: 26, minHeight: 26, fontSize: 11.5 }}
-                onClick={() => onConnectCloudHostForTransfer(node, targetId)}
+                disabled={connecting}
+                onClick={() => onRefreshTransferTargets(host.host_id)}
               >
-                {formatTransferTargetDisplayName(node.display_name, targetName)}
+                {host.host_name} · {t("hosts.refreshBtn")}
               </button>
             ))}
           </div>

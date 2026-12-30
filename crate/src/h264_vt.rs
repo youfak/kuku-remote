@@ -9840,13 +9840,18 @@ mod win_mf {
                 });
             }
 
-            let try_nvenc = matches!(
-                pref.backend,
-                HostVideoEncoderBackendPref::Auto | HostVideoEncoderBackendPref::Nvenc
-            ) && matches!(
-                normalized_target,
-                VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1
-            ) && (net_prefer_hw || pref.backend == HostVideoEncoderBackendPref::Nvenc);
+            let try_nvenc = !crate::win_enc::is_nvenc_crash_breaker_tripped(None)
+                && matches!(
+                    pref.backend,
+                    HostVideoEncoderBackendPref::Auto | HostVideoEncoderBackendPref::Nvenc
+                )
+                && matches!(
+                    normalized_target,
+                    VideoFrameCodec::H264AnnexB
+                        | VideoFrameCodec::HevcAnnexB
+                        | VideoFrameCodec::Av1
+                )
+                && (net_prefer_hw || pref.backend == HostVideoEncoderBackendPref::Nvenc);
 
             if try_nvenc {
                 let adapters = enumerate_hardware_adapters();
@@ -10372,21 +10377,43 @@ mod win_mf {
             dst_h: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let pref_rebuilt = self.maybe_rebuild_for_preference_change(dst_w, dst_h);
+            let even_w = (dst_w & !1).max(16);
+            let even_h = (dst_h & !1).max(16);
+            let pref_rebuilt = self.maybe_rebuild_for_preference_change(even_w, even_h);
             let eff_force_kf = force_keyframe || pref_rebuilt;
-            match &mut self.inner {
-                WinEncoderImpl::Nvenc(nv) => nv.encode_d3d11_bgra_texture(
-                    src_tex,
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                    eff_force_kf,
-                ),
-                WinEncoderImpl::Mft(_) => {
-                    Err("encode_d3d11_bgra_texture requires active D3D11 NVENC".into())
+            let (nv_res, should_recover) = match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => {
+                    let res = nv.encode_d3d11_bgra_texture(
+                        src_tex,
+                        src_w,
+                        src_h,
+                        even_w,
+                        even_h,
+                        eff_force_kf,
+                    );
+                    let fatal = match &res {
+                        Ok(_) => false,
+                        Err(err) => {
+                            nv.is_poisoned()
+                                || nv.is_device_removed()
+                                || crate::win_enc::is_nvenc_session_fatal_error(err)
+                        }
+                    };
+                    (res, fatal)
                 }
+                WinEncoderImpl::Mft(_) => (
+                    Err("encode_d3d11_bgra_texture requires active D3D11 NVENC".into()),
+                    false,
+                ),
+            };
+            if let Err(ref err) = nv_res
+                && should_recover
+            {
+                // Recover/demote broken/poisoned NVENC immediately so `server.rs`'s fallback to
+                // `encode_rgba_scaled` runs on a healthy encoder rather than a broken session.
+                let _ = self.recover_nvenc_failure_into_new_encoder(even_w, even_h, err);
             }
+            nv_res
         }
     }
 }
