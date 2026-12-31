@@ -67,6 +67,33 @@ export function resolveMaxPendingJsChunks(effectiveMaxInFlight: number): number 
   return effectiveMaxInFlight <= 2 ? 24 : 36;
 }
 
+export const LEGACY_IOS_DIRECT_TIMER_LATCH_MS = 15_000;
+export const LEGACY_IOS_DIRECT_TIMER_INTERVAL_MS = 16;
+
+export function shouldUseIosLegacyDirectTimer(
+  isIosLegacyRaf: boolean,
+  directTimerUntilMs: number,
+  nowMs: number
+): boolean {
+  return isIosLegacyRaf && directTimerUntilMs > 0 && nowMs < directTimerUntilMs;
+}
+
+export function resolveEffectiveMaxInFlightForPlatform(
+  baseHwMax: number,
+  hwAccel: HardwareAcceleration,
+  decodedFramesInCurrentDecoder: number,
+  legacyIosWebKit: boolean
+): number {
+  if (legacyIosWebKit) {
+    return 2;
+  }
+  return getEffectiveMaxInFlightDecodes(
+    baseHwMax,
+    hwAccel,
+    decodedFramesInCurrentDecoder
+  );
+}
+
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 export const LIVE_H264_FLAG_HYBRID_MASK = 1 << 5; // 32: atomic HybridVideoPrefix precedes bitstream
 
@@ -2648,17 +2675,20 @@ export function shouldTriggerHardwareDecodeCapExceeded(input: {
   lastKey: string;
   lastEmittedAtMs: number;
   nowMs: number;
+  legacyIosWebKit?: boolean;
 }): { trigger: boolean; nextKey: string } {
   const key = `${input.width}x${input.height}`;
+  const minStreak = input.legacyIosWebKit ? 1 : 2;
   if (
     input.action !== "reopen_same" ||
-    input.streak < 2 ||
+    input.streak < minStreak ||
     input.width <= 0 ||
     input.height <= 720
   ) {
     return { trigger: false, nextKey: key };
   }
   const highResHwStall =
+    Boolean(input.legacyIosWebKit) ||
     !input.allowSoftwareFallback ||
     (input.isAndroid &&
       input.hardwareAcceleration !== "prefer-software" &&
@@ -2908,8 +2938,7 @@ export class HardwareH264StreamDecoder {
     let effectiveMode = mode;
     let nextAccel = resolveDecoderHardwareAcceleration(mode, probedAccel);
     if (this.legacyIosWebKit && (mode === "software" || nextAccel === "prefer-software")) {
-      const coercedAccel: HardwareAcceleration =
-        probedAccel === "prefer-software" ? "no-preference" : probedAccel || "prefer-hardware";
+      const coercedAccel: HardwareAcceleration = "prefer-hardware";
       logDiag(
         "warn",
         "video.decoder",
@@ -3117,6 +3146,7 @@ export class HardwareH264StreamDecoder {
           lastKey: this.lastHwCapExceededKey,
           lastEmittedAtMs: this.lastHwCapExceededAt,
           nowMs,
+          legacyIosWebKit: this.legacyIosWebKit,
         });
         if (
           this.hasDecodedAnyFrame &&
@@ -3255,26 +3285,42 @@ export class HardwareH264StreamDecoder {
     // Escalate repeated mid-session `Decoder failure` crashes even when a single decoded frame
     // reset `this.errorCount` (#127 / fb_7b04c0e6):
     // - On iOS < 17 (`legacyIosWebKit`): WebKit VideoToolbox requires ISO-BMFF `avcC` + untouched
-    //   native SPS (`bypassSpsVuiRewrite=true`). NEVER switch to Annex-B (`useAnnexBFallback`) or
-    //   `prefer-software` (causes 1080p decode collapse); instead toggle safely between
-    //   `"prefer-hardware"` and `"no-preference"` when `windowedErrors >= 2`.
+    //   native SPS (`bypassSpsVuiRewrite=true`). NEVER switch to Annex-B (`useAnnexBFallback`),
+    //   `prefer-software`, or toggle `prefer-hardware -> no-preference` (5/6 WebContent process
+    //   crashes occurred seconds after flipping to `no-preference`). Instead keep `prefer-hardware`
+    //   and step down host resolution (> 720p -> 720p) when `windowedErrors >= 2` in 60s.
     // - On other platforms: bypass SPS VUI mutation at 2 errors in 60s, then try Annex-B or software.
     if (this.legacyIosWebKit) {
       this.bypassSpsVuiRewrite = true;
       this.useAnnexBFallback = false;
-      if (this.hardwareAcceleration === "prefer-software") {
-        this.hardwareAcceleration = "prefer-hardware";
-      }
+      this.hardwareAcceleration = "prefer-hardware";
       if (windowedErrors >= 2) {
-        const prevAccel = this.hardwareAcceleration;
-        const nextAccel: HardwareAcceleration =
-          prevAccel === "prefer-hardware" ? "no-preference" : "prefer-hardware";
-        this.hardwareAcceleration = nextAccel;
         logDiag(
           "warn",
           "video.decoder",
-          `iOS < 17 H264 error (${windowedErrors} in 60s, ${w}x${h}): keeping avcC + native SPS, toggling hwAccel ${prevAccel} -> ${nextAccel}`
+          `iOS < 17 H264 error (${windowedErrors} in 60s, ${w}x${h}): keeping avcC + native SPS + prefer-hardware`
         );
+        if (w > 0 && h > 720) {
+          const capKey = `${w}x${h}`;
+          if (
+            capKey !== this.lastHwCapExceededKey ||
+            nowErr - this.lastHwCapExceededAt >= HW_DECODE_CAP_EXCEEDED_COOLDOWN_MS
+          ) {
+            this.lastHwCapExceededKey = capKey;
+            this.lastHwCapExceededAt = nowErr;
+            logDiag(
+              "warn",
+              "video.decoder",
+              `iOS < 17 H264 decode errors (${windowedErrors} in 60s, ${w}x${h}); requesting host downscale`
+            );
+            this.onHardwareDecodeCapExceeded?.({
+              width: w,
+              height: h,
+              codec: "h264",
+              streak: windowedErrors,
+            });
+          }
+        }
       }
     } else if (windowedErrors >= 2 && !this.bypassSpsVuiRewrite) {
       this.bypassSpsVuiRewrite = true;
@@ -3623,12 +3669,13 @@ export class HardwareH264StreamDecoder {
               codedWidth: w,
               codedHeight: h,
               hardwareAcceleration: accel,
-              optimizeForLatency: !(
-                codecKind === "h264" &&
-                !this.legacyIosWebKit &&
-                this.bypassSpsVuiRewrite &&
-                this.recentH264ErrorTimestamps.length >= 3
-              ),
+              optimizeForLatency: this.legacyIosWebKit
+                ? false
+                : !(
+                    codecKind === "h264" &&
+                    this.bypassSpsVuiRewrite &&
+                    this.recentH264ErrorTimestamps.length >= 3
+                  ),
             };
             if (description) {
               cfg.description = description;
@@ -3812,11 +3859,12 @@ export class HardwareH264StreamDecoder {
               codedWidth: w,
               codedHeight: h,
               hardwareAcceleration: accel,
-              optimizeForLatency: !(
-                !this.legacyIosWebKit &&
-                this.bypassSpsVuiRewrite &&
-                this.recentH264ErrorTimestamps.length >= 3
-              ),
+              optimizeForLatency: this.legacyIosWebKit
+                ? false
+                : !(
+                    this.bypassSpsVuiRewrite &&
+                    this.recentH264ErrorTimestamps.length >= 3
+                  ),
             };
             if (description) {
               cfg.description = description;
@@ -4299,10 +4347,11 @@ export class HardwareH264StreamDecoder {
     }
 
     const nowFeed = performance.now();
-    const effectiveMaxInFlight = getEffectiveMaxInFlightDecodes(
+    const effectiveMaxInFlight = resolveEffectiveMaxInFlightForPlatform(
       getMaxInFlightHwDecodes(),
       this.hardwareAcceleration,
-      this.decodedFramesInCurrentDecoder
+      this.decodedFramesInCurrentDecoder,
+      this.legacyIosWebKit
     );
     const decoderPrimed = this.decodedFramesInCurrentDecoder > 0;
     const qSize = this.decoder.decodeQueueSize;
@@ -4353,7 +4402,9 @@ export class HardwareH264StreamDecoder {
       return true;
     }
 
-    const keyframeResetThreshold = Math.max(effectiveMaxInFlight, 6);
+    const keyframeResetThreshold = this.legacyIosWebKit
+      ? 2
+      : Math.max(effectiveMaxInFlight, 6);
     if (isKey && qSize >= keyframeResetThreshold) {
       logDiag(
         "warn",
@@ -4447,10 +4498,11 @@ export class HardwareH264StreamDecoder {
   }
 
   private drainPendingChunks() {
-    const effectiveMaxInFlight = getEffectiveMaxInFlightDecodes(
+    const effectiveMaxInFlight = resolveEffectiveMaxInFlightForPlatform(
       getMaxInFlightHwDecodes(),
       this.hardwareAcceleration,
-      this.decodedFramesInCurrentDecoder
+      this.decodedFramesInCurrentDecoder,
+      this.legacyIosWebKit
     );
     while (
       !this.disposed &&

@@ -1721,3 +1721,272 @@ async fn fb_df9c2f06_r18_probe_krp_endpoint_alive_detailed_returns_structured_er
     );
     let _ = eof_task.await;
 }
+
+#[test]
+fn crash_305bae71_nvenc_seh_trampoline_and_d3d11_capture_isolation_invariants() {
+    let nvenc_d3d11_rs = include_str!("../src/win_enc/nvenc_d3d11.rs");
+    let nvenc_seh_c = include_str!("../src/win_enc/nvenc_seh.c");
+    let desktop_host_win_rs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../backend/src/desktop_host_windows.rs"),
+    )
+    .expect("read ../backend/src/desktop_host_windows.rs");
+
+    // (a) WinDxgiDuplicator & WinWgcCapturer must NEVER acquire NVENC's shared ID3D11Device
+    //     directly; both must create isolated D3D11 devices with SetMultithreadProtected(true),
+    //     WinDxgiDuplicator::drop must release `self.duplication = None`, and DXGI_ERROR_ACCESS_LOST
+    //     must check `GetDeviceRemovedReason()`.
+    let dxgi_impl_pos = desktop_host_win_rs
+        .find("impl WinDxgiDuplicator {")
+        .expect("impl WinDxgiDuplicator");
+    let dxgi_impl_end = desktop_host_win_rs[dxgi_impl_pos..]
+        .find("struct WinDxgiState")
+        .map(|off| dxgi_impl_pos + off)
+        .expect("end of impl WinDxgiDuplicator");
+    let dxgi_impl = &desktop_host_win_rs[dxgi_impl_pos..dxgi_impl_end];
+    assert!(
+        !dxgi_impl.contains("acquire_shared_d3d11_device"),
+        "crash_305bae71 regression: WinDxgiDuplicator must never acquire NVENC's shared ID3D11Device"
+    );
+    assert!(
+        dxgi_impl.contains("SetMultithreadProtected(true)")
+            && dxgi_impl.contains("self.device.GetDeviceRemovedReason()"),
+        "crash_305bae71 regression: WinDxgiDuplicator must enable SetMultithreadProtected(true) and check GetDeviceRemovedReason on DXGI_ERROR_ACCESS_LOST"
+    );
+
+    let dxgi_drop_pos = desktop_host_win_rs
+        .find("impl Drop for WinDxgiDuplicator {")
+        .expect("impl Drop for WinDxgiDuplicator");
+    let dxgi_drop = &desktop_host_win_rs[dxgi_drop_pos..(dxgi_drop_pos + 600).min(desktop_host_win_rs.len())];
+    assert!(
+        dxgi_drop.contains("self.duplication = None;"),
+        "crash_305bae71 regression: WinDxgiDuplicator::drop must explicitly release self.duplication = None before context/device teardown"
+    );
+
+    let wgc_impl_pos = desktop_host_win_rs
+        .find("impl WinWgcCapturer {")
+        .expect("impl WinWgcCapturer");
+    let wgc_impl_end = desktop_host_win_rs[wgc_impl_pos..]
+        .find("struct WinWgcState")
+        .map(|off| wgc_impl_pos + off)
+        .expect("end of impl WinWgcCapturer");
+    let wgc_impl = &desktop_host_win_rs[wgc_impl_pos..wgc_impl_end];
+    assert!(
+        !wgc_impl.contains("acquire_shared_d3d11_device")
+            && !wgc_impl.contains("preferred_nvenc_adapter_luid"),
+        "crash_305bae71 regression: WinWgcCapturer::try_create must never acquire NVENC's shared ID3D11Device"
+    );
+    assert!(
+        wgc_impl.contains("SetMultithreadProtected(true)"),
+        "crash_305bae71 regression: WinWgcCapturer::try_create must enable SetMultithreadProtected(true) on its dedicated ID3D11Device"
+    );
+
+    // (b) Mutually exclusive DXGI / WGC lifecycle: try_dxgi clears `self.wgc.capturer = None`
+    //     on successful duplicator creation, and try_wgc clears `self.dxgi.duplicator = None`.
+    let try_dxgi_pos = desktop_host_win_rs
+        .find("fn try_dxgi(")
+        .expect("fn try_dxgi");
+    let try_wgc_pos = desktop_host_win_rs[try_dxgi_pos..]
+        .find("fn try_wgc(")
+        .map(|off| try_dxgi_pos + off)
+        .expect("fn try_wgc");
+    let try_dxgi_body = &desktop_host_win_rs[try_dxgi_pos..try_wgc_pos];
+    let dxgi_create_pos = try_dxgi_body
+        .find("WinDxgiDuplicator::try_create(")
+        .expect("WinDxgiDuplicator::try_create in try_dxgi");
+    let dxgi_post_create = &try_dxgi_body[dxgi_create_pos..(dxgi_create_pos + 1600).min(try_dxgi_body.len())];
+    assert!(
+        dxgi_post_create.contains("self.wgc.capturer = None;"),
+        "crash_305bae71 regression: try_dxgi recovery must immediately clear self.wgc.capturer = None"
+    );
+
+    let try_wgc_window = &desktop_host_win_rs[try_wgc_pos..(try_wgc_pos + 1800).min(desktop_host_win_rs.len())];
+    assert!(
+        try_wgc_window.contains("self.dxgi.duplicator = None;"),
+        "crash_305bae71 regression: try_wgc creation must immediately clear self.dxgi.duplicator = None"
+    );
+
+    // (c) MappedInputGuard & LockedBitstreamGuard carry `device: &'a ID3D11Device` and check
+    //     `GetDeviceRemovedReason` in `Drop` before calling NVENC unmap/unlock FFI.
+    for (guard_name, seh_fn) in [
+        ("struct MappedInputGuard", "kuku_nvenc_seh_unmap_input"),
+        ("struct LockedBitstreamGuard", "kuku_nvenc_seh_unlock_bitstream"),
+    ] {
+        let pos = nvenc_d3d11_rs.find(guard_name).expect(guard_name);
+        let slice = &nvenc_d3d11_rs[pos..(pos + 1400).min(nvenc_d3d11_rs.len())];
+        assert!(
+            slice.contains("device: &'a ID3D11Device")
+                && slice.contains("self.device.GetDeviceRemovedReason()")
+                && slice.contains(seh_fn),
+            "crash_305bae71 regression: {guard_name} must hold device and check GetDeviceRemovedReason before {seh_fn}"
+        );
+    }
+
+    // (d) evict_shared_d3d11_device_for_luid clears gpu_bgra_tex_pool, SharedD3d11BgraInner::drop
+    //     verifies GetDeviceRemovedReason().is_ok() before recycling, and reconfigure_dimensions
+    //     flushes D3D11 context before unregister_all_slots and re-checks is_device_removed().
+    let evict_pos = nvenc_d3d11_rs
+        .find("pub fn evict_shared_d3d11_device_for_luid(")
+        .expect("evict_shared_d3d11_device_for_luid");
+    let evict_body = &nvenc_d3d11_rs[evict_pos..(evict_pos + 320).min(nvenc_d3d11_rs.len())];
+    assert!(
+        evict_body.contains("clear_gpu_bgra_tex_pool();"),
+        "crash_305bae71 regression: evict_shared_d3d11_device_for_luid must invoke clear_gpu_bgra_tex_pool()"
+    );
+
+    let bgra_drop_pos = nvenc_d3d11_rs
+        .find("impl Drop for SharedD3d11BgraInner {")
+        .expect("impl Drop for SharedD3d11BgraInner");
+    let bgra_drop_body = &nvenc_d3d11_rs[bgra_drop_pos..(bgra_drop_pos + 700).min(nvenc_d3d11_rs.len())];
+    assert!(
+        bgra_drop_body.contains("GetDeviceRemovedReason()"),
+        "crash_305bae71 regression: SharedD3d11BgraInner::drop must check GetDeviceRemovedReason before recycling"
+    );
+
+    let reconf_dims_pos = nvenc_d3d11_rs
+        .find("pub(crate) fn reconfigure_dimensions(")
+        .expect("reconfigure_dimensions");
+    let reconf_dims_end = nvenc_d3d11_rs[reconf_dims_pos..]
+        .find("fn encode_current_slot_locked(")
+        .map(|off| reconf_dims_pos + off)
+        .expect("end of reconfigure_dimensions");
+    let reconf_dims_body = &nvenc_d3d11_rs[reconf_dims_pos..reconf_dims_end];
+    let flush_pos = reconf_dims_body
+        .find("self.d3d11_context.Flush();")
+        .expect("Flush in reconfigure_dimensions");
+    let unreg_pos = reconf_dims_body
+        .find("self.unregister_all_slots();")
+        .expect("unregister_all_slots in reconfigure_dimensions");
+    let post_unreg = &reconf_dims_body[unreg_pos..];
+    let recheck_pos = post_unreg
+        .find("self.is_device_removed()")
+        .expect("post-unregister is_device_removed in reconfigure_dimensions");
+    let apply_pos = post_unreg
+        .find("self.apply_live_reconfigure(true)")
+        .expect("apply_live_reconfigure(true) in reconfigure_dimensions");
+    assert!(
+        flush_pos < unreg_pos && recheck_pos < apply_pos,
+        "crash_305bae71 regression: reconfigure_dimensions must Flush before unregister_all_slots and re-check is_device_removed before apply_live_reconfigure(true)"
+    );
+
+    // (e) SEH trampoline coverage across nvenc_d3d11.rs and nvenc_seh.c.
+    assert!(
+        nvenc_d3d11_rs.contains("NV_ENC_ERR_SEH_CRASH")
+            && nvenc_d3d11_rs.contains("trip_nvenc_crash_breaker("),
+        "crash_305bae71 regression: nvenc_d3d11.rs must define/handle NV_ENC_ERR_SEH_CRASH and trip the crash breaker"
+    );
+    assert!(
+        nvenc_seh_c.contains("#if defined(_MSC_VER)")
+            && nvenc_seh_c.contains("__try")
+            && nvenc_seh_c.contains("__except (EXCEPTION_EXECUTE_HANDLER)")
+            && nvenc_seh_c.contains("0x7FFF0001u"),
+        "crash_305bae71 regression: nvenc_seh.c must implement MSVC SEH __try/__except returning 0x7FFF0001u"
+    );
+    for sym in [
+        "kuku_nvenc_seh_open_session_ex",
+        "kuku_nvenc_seh_init_encoder",
+        "kuku_nvenc_seh_create_bitstream",
+        "kuku_nvenc_seh_destroy_bitstream",
+        "kuku_nvenc_seh_reconfigure",
+        "kuku_nvenc_seh_register_resource",
+        "kuku_nvenc_seh_unregister_resource",
+        "kuku_nvenc_seh_map_input",
+        "kuku_nvenc_seh_unmap_input",
+        "kuku_nvenc_seh_encode_picture",
+        "kuku_nvenc_seh_lock_bitstream",
+        "kuku_nvenc_seh_unlock_bitstream",
+        "kuku_nvenc_seh_destroy_encoder",
+        "kuku_nvenc_seh_get_max_supported_version",
+        "kuku_nvenc_seh_create_instance",
+        "kuku_nvenc_seh_get_last_error_string",
+        "kuku_nvenc_seh_get_encode_guid_count",
+        "kuku_nvenc_seh_get_encode_guids",
+        "kuku_nvenc_seh_get_encode_caps",
+        "kuku_nvenc_seh_get_encode_preset_config",
+        "kuku_nvenc_seh_get_encode_preset_config_ex",
+    ] {
+        assert!(
+            nvenc_seh_c.contains(sym) && nvenc_d3d11_rs.contains(sym),
+            "crash_305bae71/crash_03befead regression: SEH trampoline symbol `{sym}` missing from nvenc_seh.c or nvenc_d3d11.rs"
+        );
+    }
+}
+
+#[test]
+fn crash_03befead_complete_nvenc_ffi_seh_and_veh_suppression_invariants() {
+    let nvenc_d3d11_rs = include_str!("../src/win_enc/nvenc_d3d11.rs");
+    let nvenc_seh_c = include_str!("../src/win_enc/nvenc_seh.c");
+
+    // 1. Every single one of the 21 NVENC FFI wrappers in nvenc_d3d11.rs must acquire
+    // `enter_win_seh_suppression()` before calling `raw_seh::kuku_nvenc_seh_*`, so first-chance
+    // VEH never writes a phantom signal file for caught driver SEH faults.
+    let veh_guard_count = nvenc_d3d11_rs
+        .matches("kuku_proto::enter_win_seh_suppression()")
+        .count();
+    assert!(
+        veh_guard_count >= 21,
+        "crash_03befead regression: expected >=21 enter_win_seh_suppression() guards covering all NVENC FFI wrappers, found {veh_guard_count}"
+    );
+
+    // 2. Zero raw direct invocations of the 8 init/query/error NVENC function pointers outside
+    // `mod raw_seh` (all must go through `kuku_nvenc_seh_*`).
+    let after_raw_seh = nvenc_d3d11_rs
+        .split_once("fn record_nvenc_seh_crash_and_trip_breaker(")
+        .expect("record_nvenc_seh_crash_and_trip_breaker boundary")
+        .1;
+    for forbidden_raw_call in [
+        "get_max_ver(&mut",
+        "(module.create_instance)(",
+        "get_err(encoder)",
+        "get_cnt(encoder,",
+        "get_guids(encoder,",
+        "get_caps(encoder,",
+        "get_ex(\n",
+        "get_legacy(encoder,",
+    ] {
+        assert!(
+            !after_raw_seh.contains(forbidden_raw_call),
+            "crash_03befead regression: found unwrapped raw NVENC FFI call `{forbidden_raw_call}` in nvenc_d3d11.rs"
+        );
+    }
+
+    // 3. `nvenc_seh.c` must check GUID layout parity with Win32 `GUID` and copy last-error strings
+    // inside `__try / __except` rather than returning raw driver pointers across the FFI boundary.
+    assert!(
+        nvenc_seh_c.contains("sizeof(kuku_nvenc_guid_t) == sizeof(GUID)")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_last_error_string_inner")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_encode_caps_inner")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_encode_preset_config_inner")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_encode_preset_config_ex_inner"),
+        "crash_03befead regression: nvenc_seh.c must guard all GUID-taking and last-error-string NVENC calls inside noinline __try/__except helpers"
+    );
+
+    // 4. `crash.rs` must suppress ONLY first-chance `veh_crash_filter` via lock-free
+    // `WIN_VEH_SUPPRESSION` while leaving `seh_crash_filter` (`SetUnhandledExceptionFilter`) intact.
+    // Guard sibling `../../shared/` read for standalone flattened `kukuvm/kuku-remote` CI
+    // (this assertion is also enforced directly inside `kuku-proto`'s own `crash.rs` unit tests).
+    let crash_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shared/kuku-proto/src/crash.rs");
+    if crash_path.is_file() {
+        let crash_rs = std::fs::read_to_string(&crash_path).expect("read shared/kuku-proto/src/crash.rs");
+        let veh_fn = crash_rs
+            .split_once("unsafe extern \"system\" fn veh_crash_filter(")
+            .expect("veh_crash_filter")
+            .1
+            .split_once("unsafe extern \"system\" fn seh_crash_filter(")
+            .expect("seh_crash_filter");
+        assert!(
+            veh_fn.0.contains("WIN_VEH_SUPPRESSION.is_suppressed("),
+            "crash_03befead regression: veh_crash_filter must check WIN_VEH_SUPPRESSION before writing signal file"
+        );
+        let seh_fn = veh_fn
+            .1
+            .split_once("SetUnhandledExceptionFilter")
+            .expect("SetUnhandledExceptionFilter")
+            .0;
+        assert!(
+            !seh_fn.contains("WIN_VEH_SUPPRESSION"),
+            "crash_03befead regression: seh_crash_filter (SetUnhandledExceptionFilter) must NEVER be suppressed so genuine unhandled crashes are always captured"
+        );
+    }
+}

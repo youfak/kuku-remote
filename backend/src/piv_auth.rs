@@ -49,7 +49,7 @@ use kuku_remote::portable::{
 use kuku_remote::sync::{
     VaultSyncBookmarkItem, VaultSyncDocument, VaultSyncRelayItem, VaultSyncSshFallbackItem,
     build_sync_keyring, decode_base64_standard, merge_prefs_v2, merge_vault_sync_documents,
-    new_random_32, open_sync_vault, rotate_sync_dek_for_remaining_slots, seal_sync_vault,
+    new_random_32, open_sync_vault_compat, rotate_sync_dek_for_remaining_slots, seal_sync_vault,
     unwrap_sync_dek_with_passphrase, unwrap_sync_dek_with_piv,
 };
 use kuku_remote::sync::{decode_32_hex, set_pref_v2_field};
@@ -508,6 +508,19 @@ pub fn record_ssh_fallback_tombstone(state: &RemoteAppState, device_id: &str) {
         ram.deleted_tombstones
             .insert(format!("ssh:{clean}"), now_epoch_ms());
     }
+}
+
+pub(crate) fn has_ssh_fallback_tombstone(state: &RemoteAppState, device_id: &str) -> bool {
+    let clean = device_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    state
+        .piv
+        .ram
+        .read()
+        .map(|ram| ram.deleted_tombstones.contains_key(&format!("ssh:{clean}")))
+        .unwrap_or(false)
 }
 
 pub fn snapshot_ssh_fallback_ram_state(
@@ -1892,7 +1905,7 @@ async fn provision_portable_usb_cloud(
         &sync_dek,
         keyring.keyring_version,
         keyring.sync_policy,
-        0,
+        1,
         &sync_doc,
         now,
     )?;
@@ -1946,6 +1959,41 @@ async fn trigger_two_plane_sync_with_pin_host(
     #[cfg(feature = "cloud")]
     {
         trigger_two_plane_sync_with_pin_host_cloud(host, passphrase_opt, pin_opt).await
+    }
+}
+
+#[cfg(feature = "cloud")]
+fn clear_stale_sync_dek_state(host: &dyn PivStateHost) {
+    host.access(&mut |state| {
+        if let Ok(mut ram) = state.piv.ram.write() {
+            ram.clear_sync_dek();
+            ram.keyring_version = 0;
+            ram.sync_revision = 0;
+        }
+        crate::ssh_fallback::clear_trusted_sync_dek_cache(&state.data_dir);
+    });
+}
+
+#[cfg(feature = "cloud")]
+fn open_remote_vault_with_compat(
+    dek: &[u8; 32],
+    policy: SyncPolicy,
+    allow_policy_upgrade_fallback: bool,
+    payload: &kuku_proto::EncryptedVaultSyncPayload,
+) -> Result<VaultSyncDocument, String> {
+    match open_sync_vault_compat(dek, policy, payload) {
+        Ok((doc, _healed)) => Ok(doc),
+        Err(err)
+            if err == "sync vault AEAD decryption failed"
+                && allow_policy_upgrade_fallback
+                && policy == SyncPolicy::HardwareOnly =>
+        {
+            match open_sync_vault_compat(dek, SyncPolicy::PivOrPassphrase, payload) {
+                Ok((doc, _healed)) => Ok(doc),
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2005,6 +2053,7 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
 
     struct SyncDekPrep {
         ram_dek_opt: Option<[u8; 32]>,
+        ram_keyring_version: u32,
         key_id_opt: Option<String>,
         km_slot: PivSlot,
         bookmarks_snapshot: Vec<kuku_remote::SavedHostBookmark>,
@@ -2046,6 +2095,7 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
                 .unwrap_or_default();
             Ok(SyncDekPrep {
                 ram_dek_opt: ram.sync_dek,
+                ram_keyring_version: ram.keyring_version,
                 key_id_opt: ram.unlocked_key_id.clone(),
                 km_slot: ram.km_slot.unwrap_or(PivSlot::Slot9D),
                 bookmarks_snapshot: bms,
@@ -2064,6 +2114,7 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
     });
     let SyncDekPrep {
         ram_dek_opt,
+        ram_keyring_version,
         key_id_opt,
         km_slot,
         bookmarks_snapshot,
@@ -2080,30 +2131,57 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
     } = dek_prep.unwrap_or_else(|| Err("state unavailable".to_owned()))?;
 
     let mut active_dek = if let Some(kr) = keyring_opt.as_ref() {
-        if let Some(dek) = ram_dek_opt
-            && !kr.pending_dek_rotation
-        {
-            dek
-        } else if let Some(pw) = passphrase_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            unwrap_sync_dek_with_passphrase(pw, kr)?
+        let can_reuse_ram_dek = ram_dek_opt.is_some()
+            && ram_keyring_version > 0
+            && ram_keyring_version == kr.keyring_version
+            && !kr.pending_dek_rotation;
+        if can_reuse_ram_dek {
+            ram_dek_opt.unwrap()
         } else {
-            let kr_for_piv = kr.clone();
-            let kid_owned = key_id_opt.clone().unwrap_or_default();
-            let pin_owned = pin_opt.map(|p| ZeroizingString::new(p.to_owned()));
-            tokio::task::spawn_blocking(move || -> Result<[u8; 32], String> {
-                let (_ctx, mut card) = connect_first_piv_card()?.ok_or_else(|| {
-                    "E2EE_SYNC_UNLOCK_REQUIRED: 请输入云同步加密口令或插入硬件安全密钥以解封云端加密配置"
-                        .to_owned()
-                })?;
-                if let Some(ref pin) = pin_owned {
-                    let _ = verify_pin(&mut card, pin, 2, false);
+            let stale_ram_dek = ram_dek_opt.is_some() && ram_keyring_version != kr.keyring_version;
+            if let Some(pw) = passphrase_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                match unwrap_sync_dek_with_passphrase(pw, kr) {
+                    Ok(dek) => dek,
+                    Err(err) => {
+                        if stale_ram_dek {
+                            clear_stale_sync_dek_state(host);
+                        }
+                        return Err(err);
+                    }
                 }
-                let dek = unwrap_sync_dek_with_piv(&mut card, &kid_owned, km_slot, &kr_for_piv)?;
-                drop(card);
-                Ok(dek)
-            })
-            .await
-            .map_err(|e| format!("PIV 解封同步密钥线程异常: {e}"))??
+            } else {
+                let kr_for_piv = kr.clone();
+                let kid_owned = key_id_opt.clone().unwrap_or_default();
+                let pin_owned = pin_opt.map(|p| ZeroizingString::new(p.to_owned()));
+                let piv_res = tokio::task::spawn_blocking(move || -> Result<[u8; 32], String> {
+                    let (_ctx, mut card) = connect_first_piv_card()?.ok_or_else(|| {
+                        if stale_ram_dek {
+                            "E2EE_SYNC_UNLOCK_REQUIRED: 云端同步密钥已更新，请重新输入云同步口令解锁"
+                                .to_owned()
+                        } else {
+                            "E2EE_SYNC_UNLOCK_REQUIRED: 请输入云同步加密口令或插入硬件安全密钥以解封云端加密配置"
+                                .to_owned()
+                        }
+                    })?;
+                    if let Some(ref pin) = pin_owned {
+                        let _ = verify_pin(&mut card, pin, 2, false);
+                    }
+                    let dek = unwrap_sync_dek_with_piv(&mut card, &kid_owned, km_slot, &kr_for_piv)?;
+                    drop(card);
+                    Ok(dek)
+                })
+                .await
+                .map_err(|e| format!("PIV 解封同步密钥线程异常: {e}"))?;
+                match piv_res {
+                    Ok(dek) => dek,
+                    Err(err) => {
+                        if stale_ram_dek {
+                            clear_stale_sync_dek_state(host);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
         }
     } else if let Some(pw) = passphrase_opt.map(str::trim).filter(|s| !s.is_empty()) {
         if pw.len() < 6 {
@@ -2127,34 +2205,15 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
         );
     };
 
-    if let Some(ref kr) = keyring_opt
-        && kr.pending_dek_rotation
-    {
-        // Forward-secrecy key rotation after a lost key revocation (`docs/22` §5.3)
-        let active_keys = client.piv_list_keys(&access_token).await?;
-        let mut recipients = Vec::new();
-        for k in active_keys.into_iter().filter(|k| k.status == "active") {
-            if let Ok(pub_bytes) = kuku_proto::hex_decode_vec(&k.km_pubkey_hex)
-                && let Some(slot) = PivSlot::parse_str(&k.key_mgmt_slot)
-            {
-                recipients.push((k.key_id, slot, pub_bytes));
-            }
-        }
-        if !recipients.is_empty() || passphrase_opt.is_some() {
-            let (new_dek, new_kr) =
-                rotate_sync_dek_for_remaining_slots(kr, &recipients, passphrase_opt, now)?;
-            let saved_kr = client.sync_put_keyring(&access_token, &new_kr).await?;
-            active_dek = new_dek;
-            keyring_opt = Some(saved_kr);
-            rotated_dek = true;
-        }
-    }
-
-    let keyring_ver = keyring_opt.as_ref().map(|k| k.keyring_version).unwrap_or(1);
-    let sync_policy = keyring_opt
+    let mut old_dek = active_dek;
+    let old_keyring_ver = keyring_opt.as_ref().map(|k| k.keyring_version).unwrap_or(1);
+    let old_sync_policy = keyring_opt
         .as_ref()
         .map(|k| k.sync_policy)
         .unwrap_or(SyncPolicy::PivOrPassphrase);
+    let pending_rotation = keyring_opt
+        .as_ref()
+        .is_some_and(|k| k.pending_dek_rotation);
 
     // Build local VaultSyncDocument snapshot using per-item timestamps & tombstones
     let effective_proxy_opt =
@@ -2270,43 +2329,140 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
         }
     }
 
-    let remote_vault = client.sync_get_vault(&access_token).await?;
+    // Fetch and decrypt the existing cloud vault BEFORE rotating SyncDEK so pending rotation
+    // decrypts the pre-rotation ciphertext with `old_dek` and re-seals under `new_dek`.
+    let remote_vault = match client.sync_get_vault(&access_token).await {
+        Ok(v) => v,
+        Err(err) => {
+            zeroize_bytes(&mut old_dek);
+            zeroize_bytes(&mut active_dek);
+            return Err(err);
+        }
+    };
     let mut expected_rev = remote_vault.as_ref().map(|v| v.revision).unwrap_or(0);
     let mut merged_doc = if let Some(ref rv) = remote_vault {
-        let remote_doc = open_sync_vault(&active_dek, sync_policy, rv)?;
-        merge_vault_sync_documents(&local_doc, &remote_doc)
+        match open_remote_vault_with_compat(&old_dek, old_sync_policy, pending_rotation, rv) {
+            Ok(remote_doc) => merge_vault_sync_documents(&local_doc, &remote_doc),
+            Err(err) => {
+                if err == "sync vault AEAD decryption failed" {
+                    clear_stale_sync_dek_state(host);
+                }
+                zeroize_bytes(&mut old_dek);
+                zeroize_bytes(&mut active_dek);
+                return Err(err);
+            }
+        }
     } else {
         local_doc
     };
 
-    // Optimistic lock upload with 409 Conflict CRDT retry loop
-    let mut final_rev = expected_rev;
-    for attempt in 0..3 {
-        let sealed = seal_sync_vault(
-            &active_dek,
-            keyring_ver,
-            sync_policy,
-            expected_rev,
-            &merged_doc,
-            now,
-        )?;
-        match client
-            .sync_put_vault(&access_token, expected_rev, &sealed)
-            .await?
-        {
-            VaultPutResult::Updated(saved) => {
-                final_rev = saved.revision;
-                break;
+    let mut keyring_ver = old_keyring_ver;
+    let mut sync_policy = old_sync_policy;
+    if let Some(ref kr) = keyring_opt
+        && kr.pending_dek_rotation
+    {
+        // Forward-secrecy key rotation after a lost key revocation (`docs/22` §5.3)
+        let active_keys = match client.piv_list_keys(&access_token).await {
+            Ok(keys) => keys,
+            Err(err) => {
+                zeroize_bytes(&mut old_dek);
+                zeroize_bytes(&mut active_dek);
+                return Err(err);
             }
-            VaultPutResult::Conflict(current) => {
-                if attempt == 2 {
-                    return Err("云端同步并发冲突重试次数耗尽".into());
-                }
-                expected_rev = current.revision;
-                let remote_doc = open_sync_vault(&active_dek, sync_policy, &current)?;
-                merged_doc = merge_vault_sync_documents(&merged_doc, &remote_doc);
+        };
+        let mut recipients = Vec::new();
+        for k in active_keys.into_iter().filter(|k| k.status == "active") {
+            if let Ok(pub_bytes) = kuku_proto::hex_decode_vec(&k.km_pubkey_hex)
+                && let Some(slot) = PivSlot::parse_str(&k.key_mgmt_slot)
+            {
+                recipients.push((k.key_id, slot, pub_bytes));
             }
         }
+        if !recipients.is_empty() || passphrase_opt.is_some() {
+            let (new_dek, new_kr) =
+                match rotate_sync_dek_for_remaining_slots(kr, &recipients, passphrase_opt, now) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        zeroize_bytes(&mut old_dek);
+                        zeroize_bytes(&mut active_dek);
+                        return Err(err);
+                    }
+                };
+            let saved_kr = match client.sync_put_keyring(&access_token, &new_kr).await {
+                Ok(saved) => saved,
+                Err(err) => {
+                    zeroize_bytes(&mut old_dek);
+                    zeroize_bytes(&mut active_dek);
+                    return Err(err);
+                }
+            };
+            active_dek = new_dek;
+            keyring_ver = saved_kr.keyring_version;
+            sync_policy = saved_kr.sync_policy;
+            keyring_opt = Some(saved_kr);
+            rotated_dek = true;
+        }
+    }
+    let _ = keyring_opt;
+
+    // Optimistic lock upload with 409 Conflict CRDT retry loop.
+    // Server persists the uploaded vault at `expected_rev + 1`, so AAD MUST bind `target_rev`.
+    let mut final_rev = expected_rev;
+    let upload_res: Result<(), String> = async {
+        for attempt in 0..3 {
+            let target_rev = expected_rev.saturating_add(1);
+            let sealed = seal_sync_vault(
+                &active_dek,
+                keyring_ver,
+                sync_policy,
+                target_rev,
+                &merged_doc,
+                now,
+            )?;
+            match client
+                .sync_put_vault(&access_token, expected_rev, &sealed)
+                .await?
+            {
+                VaultPutResult::Updated(saved) => {
+                    final_rev = saved.revision;
+                    return Ok(());
+                }
+                VaultPutResult::Conflict(current) => {
+                    if attempt == 2 {
+                        return Err("云端同步并发冲突重试次数耗尽".into());
+                    }
+                    expected_rev = current.revision;
+                    let (decrypt_dek, decrypt_policy) =
+                        if rotated_dek && current.keyring_version < keyring_ver {
+                            (&old_dek, old_sync_policy)
+                        } else {
+                            (&active_dek, sync_policy)
+                        };
+                    let remote_doc = match open_remote_vault_with_compat(
+                        decrypt_dek,
+                        decrypt_policy,
+                        pending_rotation,
+                        &current,
+                    ) {
+                        Ok(doc) => doc,
+                        Err(err) => {
+                            if err == "sync vault AEAD decryption failed" {
+                                clear_stale_sync_dek_state(host);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    merged_doc = merge_vault_sync_documents(&merged_doc, &remote_doc);
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    zeroize_bytes(&mut old_dek);
+    if let Err(err) = upload_res {
+        zeroize_bytes(&mut active_dek);
+        return Err(err);
     }
 
     // Apply merged Plane B document to in-memory state (and writable portable vault.enc)
@@ -2443,6 +2599,7 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
         }
         crate::ops::reconfigure_private_cloud_standby(state);
     });
+    zeroize_bytes(&mut active_dek);
 
     Ok(PivSyncOutcome {
         prefs_fields_count: saved_prefs.fields.len(),

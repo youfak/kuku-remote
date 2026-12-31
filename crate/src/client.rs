@@ -3087,6 +3087,42 @@ pub fn should_emit_transport_fallback_video_ack(
         || now_ms.saturating_sub(last_fallback_ack_ms) >= TRANSPORT_FALLBACK_ACK_INTERVAL_MS
 }
 
+/// Atomically applies a UDP video demotion cooldown (`demoted_until_ms` & `demote_round`) while
+/// synchronizing `breaker_epoch` to `cur_ep` so a prior NIC/route epoch bump cannot immediately
+/// wipe a freshly applied peer `UdpStateSyncFrame` demotion (`fb_7b04c0e6`).
+#[inline]
+pub fn apply_udp_demotion_cooldown_for_epoch(
+    breaker_epoch: &AtomicU64,
+    demoted_until_ms: &AtomicU64,
+    demote_round: &AtomicU32,
+    cur_ep: u64,
+    now_ms: u64,
+    cooldown_ms: u64,
+) {
+    breaker_epoch.store(cur_ep, Ordering::Relaxed);
+    demoted_until_ms.fetch_max(now_ms.saturating_add(cooldown_ms), Ordering::Relaxed);
+    demote_round.fetch_max(1, Ordering::Relaxed);
+}
+
+/// Reads `demoted_until_ms`, automatically clearing stale cooldown/round state whenever
+/// `NetworkEnvManager::current_epoch()` (`cur_ep`) has advanced past `breaker_epoch`.
+#[inline]
+pub fn read_effective_udp_demoted_until_ms(
+    breaker_epoch: &AtomicU64,
+    demoted_until_ms: &AtomicU64,
+    demote_round: &AtomicU32,
+    cur_ep: u64,
+) -> u64 {
+    let locked_ep = breaker_epoch.load(Ordering::Relaxed);
+    if locked_ep != 0 && locked_ep != cur_ep {
+        breaker_epoch.store(cur_ep, Ordering::Relaxed);
+        demoted_until_ms.store(0, Ordering::Relaxed);
+        demote_round.store(0, Ordering::Relaxed);
+        return 0;
+    }
+    demoted_until_ms.load(Ordering::Relaxed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_session_media_diag_summary(
     net: &str,
@@ -6183,6 +6219,11 @@ impl KrpRemoteClient {
                                         session_started_at.elapsed().as_millis().max(1) as u64;
                                     let (udp_demote_round, demoted_until) =
                                         demote_track.on_demote(bh_via_relay, now_ms);
+                                    let cur_ep =
+                                        crate::p2p::env::NetworkEnvManager::global().current_epoch();
+                                    cli_bh
+                                        .udp_demote_breaker_epoch
+                                        .store(cur_ep, Ordering::Relaxed);
                                     cli_bh.udp_demote_round.store(
                                         u32::from(udp_demote_round),
                                         Ordering::Relaxed,
@@ -8047,16 +8088,14 @@ impl KrpRemoteClient {
                                             } else {
                                                 CLIENT_UDP_ROUND1_COOLDOWN_MS
                                             };
-                                            client_reader
-                                                .udp_demote_breaker_epoch
-                                                .store(cur_ep, Ordering::Relaxed);
-                                            client_reader.udp_video_demoted_until_ms.fetch_max(
-                                                now_ms.saturating_add(cooldown_ms),
-                                                Ordering::Relaxed,
+                                            apply_udp_demotion_cooldown_for_epoch(
+                                                &client_reader.udp_demote_breaker_epoch,
+                                                &client_reader.udp_video_demoted_until_ms,
+                                                &client_reader.udp_demote_round,
+                                                cur_ep,
+                                                now_ms,
+                                                cooldown_ms,
                                             );
-                                            client_reader
-                                                .udp_demote_round
-                                                .fetch_max(1, Ordering::Relaxed);
                                             client_reader
                                                 .udp_active
                                                 .store(false, Ordering::Relaxed);
@@ -9260,15 +9299,12 @@ impl KrpRemoteClient {
     /// `NetworkEnvManager::current_epoch()` has advanced (e.g. VPN toggled off or Wi-Fi switched).
     pub(crate) fn effective_udp_demoted_until_ms(&self) -> u64 {
         let cur_ep = crate::p2p::env::NetworkEnvManager::global().current_epoch();
-        let locked_ep = self.udp_demote_breaker_epoch.load(Ordering::Relaxed);
-        if locked_ep != 0 && locked_ep != cur_ep {
-            self.udp_demote_breaker_epoch
-                .store(cur_ep, Ordering::Relaxed);
-            self.udp_video_demoted_until_ms.store(0, Ordering::Relaxed);
-            self.udp_demote_round.store(0, Ordering::Relaxed);
-            return 0;
-        }
-        self.udp_video_demoted_until_ms.load(Ordering::Relaxed)
+        read_effective_udp_demoted_until_ms(
+            &self.udp_demote_breaker_epoch,
+            &self.udp_video_demoted_until_ms,
+            &self.udp_demote_round,
+            cur_ep,
+        )
     }
 
     /// Sends a lightweight WebSocket Ping and awaits a fresh steady-state Pong RTT sample
@@ -11497,6 +11533,10 @@ impl KrpRemoteClient {
 
     fn reset_per_leg_media_stats(&self) {
         self.udp_active.store(false, Ordering::Relaxed);
+        self.udp_demote_breaker_epoch.store(
+            crate::p2p::env::NetworkEnvManager::global().current_epoch(),
+            Ordering::Relaxed,
+        );
         self.udp_video_demoted_until_ms.store(0, Ordering::Relaxed);
         self.udp_demote_round.store(0, Ordering::Relaxed);
         self.udp_activated_at_ms.store(0, Ordering::Relaxed);
@@ -12851,6 +12891,25 @@ impl KrpRemoteClient {
             }
             KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!("unexpected ExportDiagnosticLogs reply: {other:?}")),
+        }
+    }
+
+    pub async fn prompt_gamepad_driver_install(
+        &self,
+        controller_name: Option<String>,
+    ) -> Result<KrpRpcMessage, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::PromptGamepadDriverInstall { controller_name },
+                15,
+            )
+            .await?
+        {
+            msg @ KrpRpcMessage::GamepadDriverInstallPromptResult { .. } => Ok(msg),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!(
+                "unexpected PromptGamepadDriverInstall reply: {other:?}"
+            )),
         }
     }
 

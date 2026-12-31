@@ -1269,3 +1269,84 @@ fn tc_070_fb_7b04c0e6_client_transport_fallback_video_ack_prevents_false_lan_udp
     assert!(!should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 12_799));
     assert!(should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 12_800));
 }
+
+#[test]
+fn tc_071_fb_7b04c0e6_peer_udp_state_sync_demotion_survives_prior_nic_epoch_bump() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use kuku_remote::client::{
+        apply_udp_demotion_cooldown_for_epoch, read_effective_udp_demoted_until_ms,
+    };
+    use kuku_remote::p2p::subtransport::{
+        UDP_DEMOTE_STRIKE1_COOLDOWN_MS, UdpEpochCircuitBreaker,
+    };
+
+    // Session initialized on ep0; then a prior NIC/route event advances NetworkEnvManager::current_epoch()
+    // before the peer sends `UdpStateSyncFrame`.
+    let ep0 = NetworkEnvManager::global().current_epoch();
+    let breaker = UdpEpochCircuitBreaker::new(ep0);
+    let breaker_epoch = AtomicU64::new(ep0);
+    let demoted_until_ms = AtomicU64::new(0);
+    let demote_round = AtomicU32::new(0);
+
+    let ep1 = NetworkEnvManager::global().notify_os_route_changed("tc_071_prior_nic_bump");
+    assert!(ep1 > ep0, "NIC change must strictly advance NetworkEnvManager epoch");
+
+    // Demonstrate the pre-fix failure mode: setting demoted_until_ms without updating breaker_epoch
+    // would be wiped to 0 immediately on the very next `effective_udp_demoted_until_ms()` read.
+    let stale_ep = AtomicU64::new(ep0);
+    let stale_until = AtomicU64::new(40_000);
+    let stale_round = AtomicU32::new(1);
+    assert_eq!(
+        read_effective_udp_demoted_until_ms(&stale_ep, &stale_until, &stale_round, ep1),
+        0,
+        "stale breaker_epoch mismatch wipes demotion cooldown"
+    );
+    assert_eq!(stale_round.load(Ordering::Relaxed), 0);
+
+    // Apply peer `UdpStateSyncFrame` demotion at current epoch `ep1`.
+    let sync = kuku_proto::UdpStateSyncFrame {
+        epoch: ep1,
+        generation: 1,
+        active: false,
+        verified_mtu_bytes: 1200,
+        reason_code: kuku_proto::UdpStateSyncFrame::REASON_SUSTAINED_LOSS_DEMOTE,
+    };
+    let (peer_demoted, tripped) = breaker.apply_peer_sync_state(ep1, &sync);
+    assert!(peer_demoted);
+    assert!(!tripped);
+
+    let now_ms = 12_500u64;
+    let cooldown_ms = UDP_DEMOTE_STRIKE1_COOLDOWN_MS;
+    apply_udp_demotion_cooldown_for_epoch(
+        &breaker_epoch,
+        &demoted_until_ms,
+        &demote_round,
+        ep1,
+        now_ms,
+        cooldown_ms,
+    );
+
+    // Milliseconds later, `effective_udp_demoted_until_ms()` reads `cur_ep == ep1` and MUST preserve
+    // the full cooldown and demote round instead of wiping them to 0!
+    let effective = read_effective_udp_demoted_until_ms(
+        &breaker_epoch,
+        &demoted_until_ms,
+        &demote_round,
+        NetworkEnvManager::global().current_epoch(),
+    );
+    assert_eq!(effective, now_ms + cooldown_ms);
+    assert_eq!(demote_round.load(Ordering::Relaxed), 1);
+    assert_eq!(breaker_epoch.load(Ordering::Relaxed), ep1);
+
+    // A *subsequent* NIC change (`ep2 > ep1`) after demotion MUST still clear stale cooldown cleanly.
+    let ep2 = ep1.saturating_add(1);
+    let cleared = read_effective_udp_demoted_until_ms(
+        &breaker_epoch,
+        &demoted_until_ms,
+        &demote_round,
+        ep2,
+    );
+    assert_eq!(cleared, 0);
+    assert_eq!(demote_round.load(Ordering::Relaxed), 0);
+    assert_eq!(breaker_epoch.load(Ordering::Relaxed), ep2);
+}

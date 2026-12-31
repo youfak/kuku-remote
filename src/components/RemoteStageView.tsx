@@ -179,7 +179,9 @@ import {
 import type { DeviceEndpointCandidate } from "../types/remote";
 import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
+  classifyFitWindowApplyOutcome,
   computeFullscreenTargetDimensions,
+  FIT_WINDOW_RETRY_DELAYS_MS,
   FitOscillationGuard,
   shouldAcceptFitOscillationStreamSample,
 } from "../utils/fitWindowGuard";
@@ -2138,15 +2140,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       ? `${activeHost.host_id}::${activeTarget.id}`
       : "";
   const activeDesktopSessionKey = !isMobile ? activeDesktopTargetKey : "";
+  const activeDesktopSessionKeyRef = useRef(activeDesktopSessionKey);
+  activeDesktopSessionKeyRef.current = activeDesktopSessionKey;
   const [hiDpiOverrideMap, setHiDpiOverrideMap] = useState<Record<string, boolean>>({});
   const [hostSupportsHiDpiMap, setHostSupportsHiDpiMap] = useState<Record<string, boolean>>({});
   hostSupportsHiDpiMapRef.current = hostSupportsHiDpiMap;
   const autoHiDpiProbedRef = useRef<Set<string>>(new Set());
   const activeHiDpiOverride = activeDesktopTargetKey
     ? hiDpiOverrideMap[activeDesktopTargetKey]
-    : undefined;
-  const activeTargetSupportsHiDpi = activeDesktopTargetKey
-    ? hostSupportsHiDpiMap[activeDesktopTargetKey]
     : undefined;
   const handleChangeHiDpiOverride = (enabled: boolean) => {
     if (!activeDesktopTargetKey) return;
@@ -2242,6 +2243,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     if (!activeHost?.connected) {
       appliedConnEpochRef.current = "";
       autoVddAttemptedEpochRef.current = "";
+      lastFitReqRef.current = { key: "", w: 0, h: 0 };
       if (!reconnectStatus?.active) {
         autoVddSessionRef.current = null;
         if (activeHost?.host_id) {
@@ -2322,9 +2324,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         activeDesktopSessionKey &&
         stagePrefs.defaultFitWindowResolutionOnConnect
       ) {
+        autoHiDpiProbedRef.current.add(activeDesktopTargetKey);
         fitWindowEdidHintShownRef.current.delete(activeDesktopSessionKey);
         fitWindowErrHintShownRef.current.delete(activeDesktopSessionKey);
         setFitWindowPermanentMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+        fitWindowMapRef.current = {
+          ...fitWindowMapRef.current,
+          [activeDesktopSessionKey]: true,
+        };
         setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: true }));
         lastFitReqRef.current = { key: "", w: 0, h: 0 };
         if (stageScaleModeRef.current !== "adaptive") {
@@ -2384,9 +2391,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
     if (policy && shouldAutoApplyPolicyOnConnect(policy) && policy.kind === "fit_window") {
       if (!isMobile && activeDesktopSessionKey) {
+        autoHiDpiProbedRef.current.add(activeDesktopTargetKey);
         fitWindowEdidHintShownRef.current.delete(activeDesktopSessionKey);
         fitWindowErrHintShownRef.current.delete(activeDesktopSessionKey);
         setFitWindowPermanentMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+        fitWindowMapRef.current = {
+          ...fitWindowMapRef.current,
+          [activeDesktopSessionKey]: true,
+        };
         setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: true }));
         lastFitReqRef.current = { key: "", w: 0, h: 0 };
         if (stageScaleModeRef.current !== "adaptive") {
@@ -2686,7 +2698,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       !activeTarget ||
       activeTarget.id === "all" ||
       activeTarget.id.trim().toLowerCase() === "desktop-all" ||
-      !isTargetRunning
+      !isTargetRunning ||
+      reconnectStatus?.active ||
+      handoffHold
     ) {
       return;
     }
@@ -2785,6 +2799,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeSavedResPolicy,
     activeSavedSystemScale,
     syncAppliedDisplayStateForKey,
+    reconnectStatus?.active,
+    handoffHold,
   ]);
 
   const fitWindowResolution = Boolean(
@@ -2872,21 +2888,116 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       !activeDesktopSessionKey ||
       !activeHost?.connected ||
       !activeTarget ||
-      !isTargetRunning
+      !isTargetRunning ||
+      reconnectStatus?.active ||
+      handoffHold
     ) {
       return;
     }
     const hostId = activeHost.host_id;
     const targetId = activeTarget.id;
+    const sessionKey = activeDesktopSessionKey;
+    const targetKey = activeDesktopTargetKey;
+    const isVirtualDisplay = Boolean(activeTarget.capabilities.desktop?.is_virtual);
     let debounceTimer: number | null = null;
     let settleTimer: number | null = null;
+    let layoutSettleTimer: number | null = null;
+    let retryTimer: number | null = null;
     let settleRetries = 0;
+    let layoutSettleRetries = 0;
+    let applyRetryAttempt = 0;
+    let nonVirtualHiDpiFallbackAttempted = false;
+    let applySeq = 0;
     let cancelled = false;
+    let ro: ResizeObserver | null = null;
+    let observedWrapEl: HTMLElement | null = null;
 
-    const applyFitWindow = (immediate: boolean) => {
+    const clearLastFitReqIfMatching = (w: number, h: number) => {
+      const cur = lastFitReqRef.current;
+      if (cur.key === sessionKey && cur.w === w && cur.h === h) {
+        lastFitReqRef.current = { key: "", w: 0, h: 0 };
+      }
+    };
+
+    const scheduleFit = () => {
+      settleRetries = 0;
+      layoutSettleRetries = 0;
+      applyRetryAttempt = 0;
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (layoutSettleTimer !== null) {
+        window.clearTimeout(layoutSettleTimer);
+        layoutSettleTimer = null;
+      }
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        applyFitWindow(false);
+      }, 380);
+    };
+
+    const attachResizeObserverIfNeeded = () => {
+      if (cancelled || typeof ResizeObserver === "undefined") return;
+      const el = stageWrapRef?.current ?? null;
+      if (!el || el === observedWrapEl) return;
+      ro?.disconnect();
+      ro = new ResizeObserver(scheduleFit);
+      ro.observe(el);
+      observedWrapEl = el;
+    };
+
+    const scheduleLayoutSettleRetry = (immediateArg: boolean) => {
+      if (cancelled || layoutSettleTimer !== null || layoutSettleRetries >= 8) return;
+      layoutSettleRetries += 1;
+      layoutSettleTimer = window.setTimeout(() => {
+        layoutSettleTimer = null;
+        if (cancelled) return;
+        attachResizeObserverIfNeeded();
+        applyFitWindow(immediateArg);
+      }, 150);
+    };
+
+    const scheduleApplyRetry = (fitGuardKey: string): boolean => {
+      if (
+        cancelled ||
+        applyRetryAttempt >= FIT_WINDOW_RETRY_DELAYS_MS.length ||
+        fitOscillationGuardRef.current.isTripped(fitGuardKey) ||
+        !fitWindowMapRef.current[sessionKey] ||
+        !activeHostRef.current?.connected ||
+        activeHostRef.current.host_id !== hostId ||
+        activeDesktopSessionKeyRef.current !== sessionKey
+      ) {
+        return false;
+      }
+      const delayMs = FIT_WINDOW_RETRY_DELAYS_MS[applyRetryAttempt];
+      applyRetryAttempt += 1;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (cancelled || !fitWindowMapRef.current[sessionKey]) return;
+        applyFitWindow(false, true);
+      }, delayMs);
+      return true;
+    };
+
+    const applyFitWindow = (immediate: boolean, isRetry = false) => {
       if (cancelled) return;
       const wrapEl = stageWrapRef?.current;
-      if (!wrapEl) return;
+      if (!wrapEl) {
+        scheduleLayoutSettleRetry(immediate);
+        return;
+      }
+      attachResizeObserverIfNeeded();
       const dpr = Math.max(1, window.devicePixelRatio || 1);
       const cs = window.getComputedStyle(wrapEl);
       const padX =
@@ -2926,7 +3037,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           }, 260);
         }
       }
-      if (wrapW < 320 || wrapH < 240) return;
+      if (wrapW < 320 || wrapH < 240) {
+        scheduleLayoutSettleRetry(immediate);
+        return;
+      }
+      layoutSettleRetries = 0;
+      if (layoutSettleTimer !== null) {
+        window.clearTimeout(layoutSettleTimer);
+        layoutSettleTimer = null;
+      }
 
       const physW = Math.max(640, Math.round(wrapW * dpr) & ~1);
       const physH = Math.max(480, Math.round(wrapH * dpr) & ~1);
@@ -2936,8 +3055,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       let fitHiDpiPref: boolean | null;
       if (isMacTarget) {
         const targetSupportsHiDpi =
-          hostSupportsHiDpiMapRef.current[activeDesktopTargetKey] !== false ||
-          Boolean(activeTarget.capabilities.desktop?.is_virtual);
+          hostSupportsHiDpiMapRef.current[targetKey] !== false ||
+          isVirtualDisplay;
         const useMacHiDpi =
           targetSupportsHiDpi &&
           (activeHiDpiOverride !== undefined ? activeHiDpiOverride : dpr > 1.35);
@@ -2981,7 +3100,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
       if (
         stagePrefs.fitWindowDisplayTarget === "virtual_experimental" &&
-        !activeTarget.capabilities.desktop?.is_virtual
+        !isVirtualDisplay
       ) {
         const canVirtual =
           activeTarget.id !== "all" &&
@@ -2990,27 +3109,27 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           activeTarget.capabilities.desktop?.virtual_display_ready === true;
         if (!canVirtual) {
           setFitWindowMap((prev) =>
-            prev[activeDesktopSessionKey] ? { ...prev, [activeDesktopSessionKey]: false } : prev
+            prev[sessionKey] ? { ...prev, [sessionKey]: false } : prev
           );
           if (oneToOneFullscreenActiveRef.current) {
             onChangeStageScaleModeRef.current?.("actual_1_1", { transient: true });
             onChangeStagePanOffsetRef.current?.({ x: 0, y: 0 });
           }
-          if (!fitWindowVddUnavailableShownRef.current.has(activeDesktopSessionKey)) {
-            fitWindowVddUnavailableShownRef.current.add(activeDesktopSessionKey);
+          if (!fitWindowVddUnavailableShownRef.current.has(sessionKey)) {
+            fitWindowVddUnavailableShownRef.current.add(sessionKey);
             onShowToastRef.current?.(tRef.current("stage.fitWindowVirtualUnavailableToast"));
           }
           return;
         }
         if (
-          fitWindowVddCreatingRef.current.has(activeDesktopSessionKey) ||
+          fitWindowVddCreatingRef.current.has(sessionKey) ||
           findFitWindowVddSession(hostId)
         ) {
           return;
         }
         const vddW = Math.min(3840, Math.max(800, reqW & ~1));
         const vddH = Math.min(2160, Math.max(600, reqH & ~1));
-        const origSessionKey = activeDesktopSessionKey;
+        const origSessionKey = sessionKey;
         const origTargetId = targetId;
         const hostSnap = activeHost;
         const beforeIds = new Set(hostSnap.targets.map((tg) => tg.id));
@@ -3105,23 +3224,31 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         return;
       }
 
-      const fitGuardKey = activeDesktopTargetKey || activeDesktopSessionKey;
+      const fitGuardKey = targetKey || sessionKey;
       if (fitOscillationGuardRef.current.isTripped(fitGuardKey)) {
         return;
       }
       const prev = lastFitReqRef.current;
       const deadband = isFullscreen ? 4 : 24;
-      const isInitialSessionApply = prev.key !== activeDesktopSessionKey;
+      const isInitialSessionApply = prev.key !== sessionKey;
       if (
+        !isRetry &&
         !(immediate && isInitialSessionApply) &&
-        prev.key === activeDesktopSessionKey &&
+        prev.key === sessionKey &&
         Math.abs(prev.w - reqW) < deadband &&
         Math.abs(prev.h - reqH) < deadband
       ) {
         return;
       }
+      if (!isRetry) {
+        applyRetryAttempt = 0;
+        if (retryTimer !== null) {
+          window.clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      }
       const fitPermanent = Boolean(
-        activeDesktopSessionKey && fitWindowPermanentMap[activeDesktopSessionKey]
+        sessionKey && fitWindowPermanentMap[sessionKey]
       );
       const savedScaleForFit = activeSavedSystemScaleRef.current;
       const fitScaleArg =
@@ -3136,13 +3263,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             activeHiDpiOverride === undefined
           ? savedScaleForFit.scalePercent > 100
           : fitHiDpiPref;
-      lastFitReqRef.current = { key: activeDesktopSessionKey, w: reqW, h: reqH };
-      fitOscillationGuardRef.current.recordApplied(
+      const reqSeq = ++applySeq;
+      lastFitReqRef.current = { key: sessionKey, w: reqW, h: reqH };
+      fitOscillationGuardRef.current.markApplied(
         fitGuardKey,
         reqW,
         reqH,
         Date.now(),
-        fitEffHiDpi === true
+        { allowHiDpi2x: fitEffHiDpi === true, inFlight: true }
       );
       onDisplayResolutionAppliedRef.current?.();
       void remoteApi
@@ -3162,22 +3290,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             .then((fresh) => ({ detail, fresh }))
         )
         .then(({ detail, fresh }) => {
-          if (cancelled) return;
-          if (
-            isMacTarget &&
-            fitEffHiDpi === true &&
-            activeTargetSupportsHiDpi === undefined &&
-            (fresh?.supports_hi_dpi === false ||
-              (typeof detail === "string" &&
-                !detail.includes("(HiDPI)") &&
-                fresh?.current_hi_dpi === false))
-          ) {
-            setHostSupportsHiDpiMap((prev) => ({
-              ...prev,
-              [activeDesktopTargetKey]: false,
-            }));
-          }
-
           let appliedW = fresh?.current?.[0] ?? 0;
           let appliedH = fresh?.current?.[1] ?? 0;
           if ((appliedW <= 0 || appliedH <= 0) && typeof detail === "string") {
@@ -3187,6 +3299,99 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               appliedH = Number(m[2]) || 0;
             }
           }
+          const appliedHiDpi: boolean | null =
+            fresh?.current_hi_dpi !== undefined
+              ? Boolean(fresh.current_hi_dpi)
+              : typeof detail === "string" && detail.includes("(HiDPI)")
+              ? true
+              : null;
+          const outcome = classifyFitWindowApplyOutcome({
+            requestedWidth: reqW,
+            requestedHeight: reqH,
+            requestedHiDpi: fitEffHiDpi,
+            appliedWidth: appliedW > 0 ? appliedW : null,
+            appliedHeight: appliedH > 0 ? appliedH : null,
+            appliedHiDpi,
+            isVirtualDisplay,
+            detail: typeof detail === "string" ? detail : null,
+          });
+          const sameSessionStillActive = Boolean(
+            activeHostRef.current?.connected &&
+              activeHostRef.current.host_id === hostId &&
+              activeDesktopSessionKeyRef.current === sessionKey
+          );
+
+          if (cancelled) {
+            if (sameSessionStillActive) {
+              if (outcome === "retry") {
+                clearLastFitReqIfMatching(reqW, reqH);
+              } else {
+                fitOscillationGuardRef.current.markAppliedSettled(fitGuardKey, Date.now());
+                void remoteApi.refreshHostTargets(hostId).catch(() => {});
+                void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+              }
+            }
+            return;
+          }
+
+          const explicitlyNoHiDpi = Boolean(
+            isMacTarget &&
+              fitEffHiDpi === true &&
+              (fresh?.supports_hi_dpi === false ||
+                (typeof detail === "string" &&
+                  !detail.includes("(HiDPI)") &&
+                  fresh?.current_hi_dpi === false))
+          );
+          if (explicitlyNoHiDpi && !isVirtualDisplay) {
+            if (hostSupportsHiDpiMapRef.current[targetKey] !== false) {
+              hostSupportsHiDpiMapRef.current = {
+                ...hostSupportsHiDpiMapRef.current,
+                [targetKey]: false,
+              };
+              setHostSupportsHiDpiMap((prev) => ({
+                ...prev,
+                [targetKey]: false,
+              }));
+            }
+            if (!nonVirtualHiDpiFallbackAttempted && reqSeq === applySeq) {
+              nonVirtualHiDpiFallbackAttempted = true;
+              clearLastFitReqIfMatching(reqW, reqH);
+              fitOscillationGuardRef.current.reset(fitGuardKey);
+              applyFitWindow(false);
+              return;
+            }
+          } else if (
+            isMacTarget &&
+            fresh?.supports_hi_dpi !== undefined &&
+            (!isVirtualDisplay || fresh.supports_hi_dpi !== false)
+          ) {
+            const sup = fresh.supports_hi_dpi !== false;
+            if (hostSupportsHiDpiMapRef.current[targetKey] !== sup) {
+              hostSupportsHiDpiMapRef.current = {
+                ...hostSupportsHiDpiMapRef.current,
+                [targetKey]: sup,
+              };
+              setHostSupportsHiDpiMap((prev) => ({
+                ...prev,
+                [targetKey]: sup,
+              }));
+            }
+          }
+
+          if (outcome === "retry") {
+            clearLastFitReqIfMatching(reqW, reqH);
+            fitOscillationGuardRef.current.reset(fitGuardKey);
+            if (reqSeq === applySeq && scheduleApplyRetry(fitGuardKey)) {
+              return;
+            }
+            void remoteApi.refreshHostTargets(hostId).catch(() => {});
+            void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+            return;
+          }
+
+          applyRetryAttempt = 0;
+          fitOscillationGuardRef.current.markAppliedSettled(fitGuardKey, Date.now());
+
           if (appliedW > 0 && appliedH > 0) {
             onDisplayResolutionAppliedRef.current?.();
             const exactLogicalMatch =
@@ -3197,29 +3402,29 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               Math.abs(appliedH - reqH * 2) <= 64;
             if (exactLogicalMatch && fresh?.current_hi_dpi === true) {
               fitOscillationGuardRef.current.acknowledgeSnappedResolution(
-                activeDesktopTargetKey,
+                fitGuardKey,
                 appliedW,
                 appliedH,
                 true
               );
             } else if (!exactLogicalMatch && !exactHiDpi2xMatch) {
-              if (!activeTarget.capabilities.desktop?.is_virtual) {
+              if (!isVirtualDisplay) {
                 fitOscillationGuardRef.current.acknowledgeSnappedResolution(
-                  activeDesktopTargetKey,
+                  fitGuardKey,
                   appliedW,
                   appliedH,
                   fresh?.current_hi_dpi
                 );
               }
               if (oneToOneFullscreenActiveRef.current) {
-                setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+                setFitWindowMap((prev) => ({ ...prev, [sessionKey]: false }));
                 onChangeStageScaleModeRef.current?.("actual_1_1", { transient: true });
                 onChangeStagePanOffsetRef.current?.({ x: 0, y: 0 });
               } else if (
-                !activeTarget.capabilities.desktop?.is_virtual &&
-                !fitWindowEdidHintShownRef.current.has(activeDesktopSessionKey)
+                !isVirtualDisplay &&
+                !fitWindowEdidHintShownRef.current.has(sessionKey)
               ) {
-                fitWindowEdidHintShownRef.current.add(activeDesktopSessionKey);
+                fitWindowEdidHintShownRef.current.add(sessionKey);
                 onShowToastRef.current?.(tRef.current("stage.fitWindowEdidSnappedToast"));
               }
             }
@@ -3228,17 +3433,28 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
         })
         .catch((err) => {
-          fitOscillationGuardRef.current.reset(activeDesktopTargetKey);
+          fitOscillationGuardRef.current.reset(fitGuardKey);
+          clearLastFitReqIfMatching(reqW, reqH);
           if (cancelled) return;
+          const outcome = classifyFitWindowApplyOutcome({
+            requestedWidth: reqW,
+            requestedHeight: reqH,
+            requestedHiDpi: fitEffHiDpi,
+            isVirtualDisplay,
+            error: err,
+          });
+          if (outcome === "retry" && reqSeq === applySeq && scheduleApplyRetry(fitGuardKey)) {
+            return;
+          }
           if (oneToOneFullscreenActiveRef.current) {
-            setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+            setFitWindowMap((prev) => ({ ...prev, [sessionKey]: false }));
             onChangeStageScaleModeRef.current?.("actual_1_1", { transient: true });
             onChangeStagePanOffsetRef.current?.({ x: 0, y: 0 });
           } else if (
             immediate ||
-            !fitWindowErrHintShownRef.current.has(activeDesktopSessionKey)
+            !fitWindowErrHintShownRef.current.has(sessionKey)
           ) {
-            fitWindowErrHintShownRef.current.add(activeDesktopSessionKey);
+            fitWindowErrHintShownRef.current.add(sessionKey);
             onShowToastRef.current?.(localizeRemoteError(err, tRef.current));
           }
           const shortEdge = Math.min(2160, Math.min(physW, physH));
@@ -3269,27 +3485,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         });
     };
 
-    const scheduleFit = () => {
-      settleRetries = 0;
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
-      }
-      if (settleTimer !== null) {
-        window.clearTimeout(settleTimer);
-        settleTimer = null;
-      }
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        applyFitWindow(false);
-      }, 380);
-    };
-
+    attachResizeObserverIfNeeded();
     applyFitWindow(true);
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined" && stageWrapRef?.current) {
-      ro = new ResizeObserver(scheduleFit);
-      ro.observe(stageWrapRef.current);
-    }
     window.addEventListener("resize", scheduleFit, { passive: true });
 
     return () => {
@@ -3300,6 +3497,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       if (settleTimer !== null) {
         window.clearTimeout(settleTimer);
       }
+      if (layoutSettleTimer !== null) {
+        window.clearTimeout(layoutSettleTimer);
+      }
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
       ro?.disconnect();
       window.removeEventListener("resize", scheduleFit);
     };
@@ -3309,7 +3512,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeDesktopSessionKey,
     activeDesktopTargetKey,
     activeHiDpiOverride,
-    activeTargetSupportsHiDpi,
     activeHost?.host_id,
     activeHost?.connected,
     activeTarget?.id,
@@ -3320,6 +3522,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     isFullscreen,
     cssRotated90,
     stageWrapRef,
+    reconnectStatus?.active,
+    handoffHold,
+    streamReconnectNonce,
   ]);
 
   const latestTargetResRef = useRef<[number, number] | null>(null);

@@ -485,3 +485,47 @@ describe("errorLocalizer OTA storage errors", () => {
     );
   });
 });
+
+describe("errorLocalizer E2EE sync vault crypto & lock errors", () => {
+  it("maps E2EE_SYNC_UNLOCK_REQUIRED and E2EE_SYNC_INIT_REQUIRED", () => {
+    assert.equal(
+      localizeRemoteError("E2EE_SYNC_UNLOCK_REQUIRED: enter passphrase", mockT),
+      "sshFallback.errSyncUnlockRequired"
+    );
+    assert.equal(
+      localizeRemoteError("E2EE_SYNC_INIT_REQUIRED: initialize vault", mockT),
+      "sshFallback.errSyncInitRequired"
+    );
+  });
+
+  it("maps sync vault AEAD decryption, integrity, and encryption errors ahead of generic OTA checksum rules", () => {
+    assert.equal(
+      localizeRemoteError("sync vault AEAD decryption failed: bad tag", mockT),
+      "sshFallback.errSyncVaultDecryptFailed"
+    );
+    assert.equal(
+      localizeRemoteError("sync vault SHA-256 checksum mismatch", mockT),
+      "sshFallback.errSyncVaultCorrupted"
+    );
+    assert.equal(
+      localizeRemoteError("sync vault ciphertext truncated (len=12)", mockT),
+      "sshFallback.errSyncVaultCorrupted"
+    );
+    assert.equal(
+      localizeRemoteError("decompress sync vault failed: corrupt gzip stream", mockT),
+      "sshFallback.errSyncVaultCorrupted"
+    );
+    assert.equal(
+      localizeRemoteError("parse VaultSyncDocument failed: unexpected EOF", mockT),
+      "sshFallback.errSyncVaultCorrupted"
+    );
+    assert.equal(
+      localizeRemoteError("sync vault AEAD seal failed", mockT),
+      "sshFallback.errSyncVaultEncryptFailed"
+    );
+    assert.equal(
+      localizeRemoteError("invalid sync_dek length", mockT),
+      "sshFallback.errSyncVaultEncryptFailed"
+    );
+  });
+});

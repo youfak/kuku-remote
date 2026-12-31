@@ -53,12 +53,101 @@ export function computeFullscreenTargetDimensions(
   return { width: wrapW, height: wrapH, needsSettleRetry: false };
 }
 
+export const FIT_WINDOW_RETRY_DELAYS_MS = [450, 900, 1600] as const;
+
+export interface FitWindowApplyOutcomeInput {
+  requestedWidth: number;
+  requestedHeight: number;
+  requestedHiDpi: boolean | null | undefined;
+  appliedWidth?: number | null;
+  appliedHeight?: number | null;
+  appliedHiDpi?: boolean | null;
+  isVirtualDisplay: boolean;
+  detail?: string | null;
+  error?: unknown;
+}
+
+export type FitWindowApplyOutcome = "accepted" | "retry";
+
+/**
+ * Classifies a `setRemoteDisplayResolution` + `listRemoteDisplayModes` round-trip for Fit-Window.
+ *
+ * Returns `"retry"` when:
+ * - the RPC failed (`error` present),
+ * - the host reported `detail === "superseded"`, or
+ * - a virtual display (`isVirtualDisplay === true`) stayed on a stale mode whose logical size
+ *   (within a 24px deadband) or HiDPI scale clearly does not match the request (e.g. an unpatched
+ *   macOS host staying on `1920x1080 1x` when `1200x674 2x` was requested).
+ *
+ * Non-virtual physical displays legitimately snap to EDID modes, so they return `"accepted"` as
+ * long as there was no RPC error and the request was not superseded.
+ */
+export function classifyFitWindowApplyOutcome(
+  input: FitWindowApplyOutcomeInput
+): FitWindowApplyOutcome {
+  if (input.error !== undefined && input.error !== null) {
+    return "retry";
+  }
+  const normalizedDetail =
+    typeof input.detail === "string" ? input.detail.trim().toLowerCase() : "";
+  if (normalizedDetail === "superseded") {
+    return "retry";
+  }
+  if (!input.isVirtualDisplay) {
+    return "accepted";
+  }
+  const appliedW = Number(input.appliedWidth ?? 0);
+  const appliedH = Number(input.appliedHeight ?? 0);
+  if (
+    !Number.isFinite(appliedW) ||
+    !Number.isFinite(appliedH) ||
+    appliedW <= 0 ||
+    appliedH <= 0
+  ) {
+    return "accepted";
+  }
+  const reqW = Math.max(0, Number(input.requestedWidth) || 0);
+  const reqH = Math.max(0, Number(input.requestedHeight) || 0);
+  if (reqW <= 0 || reqH <= 0) {
+    return "accepted";
+  }
+  const logicalMatch =
+    Math.abs(appliedW - reqW) <= 24 && Math.abs(appliedH - reqH) <= 24;
+  const hiDpi2xMatch =
+    input.requestedHiDpi === true &&
+    Math.abs(appliedW - reqW * 2) <= 48 &&
+    Math.abs(appliedH - reqH * 2) <= 48;
+
+  if (input.requestedHiDpi === true) {
+    if (input.appliedHiDpi === false) {
+      return "retry";
+    }
+    return logicalMatch || hiDpi2xMatch ? "accepted" : "retry";
+  }
+  if (input.requestedHiDpi === false) {
+    if (input.appliedHiDpi === true) {
+      return "retry";
+    }
+    return logicalMatch ? "accepted" : "retry";
+  }
+  return logicalMatch ? "accepted" : "retry";
+}
+
+export interface FitOscillationAppliedOptions {
+  allowHiDpi2x?: boolean;
+  inFlight?: boolean;
+  graceMs?: number;
+}
+
 interface SessionOscillationState {
   lastRequestedW: number;
   lastRequestedH: number;
   allowHiDpi2x: boolean;
   sawRequestedAfterApply: boolean;
   lastAppliedAtMs: number;
+  inFlight: boolean;
+  inFlightStartedAtMs: number;
+  graceMs: number;
   windowStartMs: number;
   reversionCount: number;
   lastObservedW: number;
@@ -68,6 +157,7 @@ interface SessionOscillationState {
 
 const OSCILLATION_WINDOW_MS = 15_000;
 const IN_FLIGHT_GRACE_MS = 900;
+const IN_FLIGHT_RPC_MAX_MS = 3_000;
 const REVERSION_TRIP_THRESHOLD = 2;
 
 /**
@@ -83,9 +173,19 @@ export class FitOscillationGuard {
     reqW: number,
     reqH: number,
     nowMs = Date.now(),
-    allowHiDpi2x = false
+    allowHiDpi2xOrOpts: boolean | FitOscillationAppliedOptions = false
   ): void {
     if (!sessionKey || reqW <= 0 || reqH <= 0) return;
+    const opts: FitOscillationAppliedOptions =
+      typeof allowHiDpi2xOrOpts === "boolean"
+        ? { allowHiDpi2x: allowHiDpi2xOrOpts }
+        : allowHiDpi2xOrOpts ?? {};
+    const allowHiDpi2x = Boolean(opts.allowHiDpi2x);
+    const inFlight = Boolean(opts.inFlight);
+    const graceMs =
+      typeof opts.graceMs === "number" && Number.isFinite(opts.graceMs) && opts.graceMs >= 0
+        ? opts.graceMs
+        : IN_FLIGHT_GRACE_MS;
     const prev = this.sessions.get(sessionKey);
     const inWindow = prev && nowMs - prev.windowStartMs <= OSCILLATION_WINDOW_MS;
     this.sessions.set(sessionKey, {
@@ -94,12 +194,33 @@ export class FitOscillationGuard {
       allowHiDpi2x,
       sawRequestedAfterApply: false,
       lastAppliedAtMs: nowMs,
+      inFlight,
+      inFlightStartedAtMs: inFlight ? nowMs : 0,
+      graceMs,
       windowStartMs: inWindow ? prev.windowStartMs : nowMs,
       reversionCount: inWindow ? prev.reversionCount : 0,
       lastObservedW: reqW,
       lastObservedH: reqH,
       tripped: prev?.tripped ?? false,
     });
+  }
+
+  markApplied(
+    sessionKey: string,
+    reqW: number,
+    reqH: number,
+    nowMs = Date.now(),
+    allowHiDpi2xOrOpts: boolean | FitOscillationAppliedOptions = false
+  ): void {
+    this.recordApplied(sessionKey, reqW, reqH, nowMs, allowHiDpi2xOrOpts);
+  }
+
+  markAppliedSettled(sessionKey: string, nowMs = Date.now()): void {
+    if (!sessionKey) return;
+    const st = this.sessions.get(sessionKey);
+    if (!st || st.tripped) return;
+    st.inFlight = false;
+    st.lastAppliedAtMs = nowMs;
   }
 
   observeHostResolution(
@@ -134,7 +255,13 @@ export class FitOscillationGuard {
       st.lastObservedH = hostH;
       return { tripped: false, justTripped: false };
     }
-    if (!st.sawRequestedAfterApply && nowMs - st.lastAppliedAtMs < IN_FLIGHT_GRACE_MS) {
+    if (st.inFlight) {
+      if (nowMs - st.inFlightStartedAtMs < IN_FLIGHT_RPC_MAX_MS) {
+        return { tripped: false, justTripped: false };
+      }
+      st.inFlight = false;
+    }
+    if (!st.sawRequestedAfterApply && nowMs - st.lastAppliedAtMs < st.graceMs) {
       return { tripped: false, justTripped: false };
     }
     const sameAsPreviousObservation =
@@ -176,6 +303,7 @@ export class FitOscillationGuard {
     st.lastObservedW = snappedW;
     st.lastObservedH = snappedH;
     st.sawRequestedAfterApply = true;
+    st.inFlight = false;
     if (typeof allowHiDpi2x === "boolean") {
       st.allowHiDpi2x = allowHiDpi2x;
     }
@@ -214,8 +342,12 @@ export function resolveScaleModeWithActiveFitWindow<T extends string>(
   persistedScaleMode: T,
   fitWindowMap: Readonly<Record<string, boolean>>,
   hostId: string | null | undefined,
-  targetId?: string | null
+  targetId?: string | null,
+  hasPendingFitWindowOnConnect?: boolean
 ): T | "adaptive" {
+  if (hasPendingFitWindowOnConnect) {
+    return "adaptive";
+  }
   return hasActiveFitWindowForSession(fitWindowMap, hostId, targetId)
     ? "adaptive"
     : persistedScaleMode;

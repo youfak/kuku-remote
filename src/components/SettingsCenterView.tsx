@@ -112,6 +112,7 @@ import {
   type BuildFlavorInfo,
   type ConnectedHostView,
   type ConnectionRouteMode,
+  isOAuthRelayEmail,
   type DesktopPermissionStatus,
   type DirectCipherMode,
   type DiscoveredPeer,
@@ -236,6 +237,13 @@ import {
   saveCorePeripheralPreferences,
   type CorePeripheralPreferences,
 } from "../utils/corePeripheralPreferences";
+import {
+  formatGamepadButtons,
+  readHtml5GamepadSnapshot,
+  VIGEMBUS_DOWNLOAD_URL,
+  type GamepadWireSnapshot,
+} from "../utils/gamepadBridge";
+import type { GamepadDriverInstallStatus, GamepadHostCapabilities } from "../types/remote";
 
 export type SettingsMenuSection =
   | CleanSettingsMenuSection
@@ -298,6 +306,13 @@ interface SettingsCenterViewProps {
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
   onOpenAccountManage: () => void;
+  onOpenEmailBind?: (info?: {
+    hasPassword?: boolean;
+    totpEnabled?: boolean;
+    isRelayEmail?: boolean;
+    emailOtpRequired?: boolean;
+  }) => void;
+  oauthRefreshNonce?: number;
   onSignOut: () => void;
   onEmergencyStopAgent: () => void;
   onDisconnectActiveAgent?: () => void;
@@ -531,6 +546,13 @@ interface OAuthIdentitiesSnapshotCompat {
   bindings?: OAuthBindingEntryCompat[];
   has_password?: boolean;
   hasPassword?: boolean;
+  email?: string | null;
+  is_oauth_relay_email?: boolean;
+  isOauthRelayEmail?: boolean;
+  email_otp_required?: boolean;
+  emailOtpRequired?: boolean;
+  totp_enabled?: boolean;
+  totpEnabled?: boolean;
 }
 
 interface OAuthBindStartResponseCompat {
@@ -721,6 +743,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onOpenQrScanner,
     onOpenAuthModal,
     onOpenAccountManage,
+    onOpenEmailBind,
+    oauthRefreshNonce = 0,
     onSignOut,
     onEmergencyStopAgent,
     onDisconnectActiveAgent,
@@ -820,6 +844,114 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const updateCorePeripheralPrefs = useCallback((patch: Partial<CorePeripheralPreferences>) => {
     setCorePeripheralPrefs(saveCorePeripheralPreferences(patch));
   }, []);
+  const [hostGamepadCaps, setHostGamepadCaps] = useState<GamepadHostCapabilities | null>(null);
+  const [gamepadInstallStatus, setGamepadInstallStatus] = useState<GamepadDriverInstallStatus | null>(
+    null
+  );
+  const [localGamepadDiag, setLocalGamepadDiag] = useState<GamepadWireSnapshot | null>(null);
+  const [gamepadProbeBusy, setGamepadProbeBusy] = useState(false);
+
+  const refreshHostGamepadCaps = useCallback(async (force = false) => {
+    if (isWebControllerRuntime()) return;
+    setGamepadProbeBusy(true);
+    try {
+      const [caps, installSt] = await Promise.all([
+        remoteApi.getGamepadHostCapabilities(force),
+        remoteApi.getGamepadDriverInstallStatus().catch(() => null),
+      ]);
+      setHostGamepadCaps(caps);
+      if (installSt) setGamepadInstallStatus(installSt);
+    } catch {
+      // Ignore on unsupported runtimes
+    } finally {
+      setGamepadProbeBusy(false);
+    }
+  }, []);
+
+  const startLocalGamepadDriverInstall = useCallback(async () => {
+    if (isWebControllerRuntime()) return;
+    try {
+      const st = await remoteApi.installLocalGamepadDriver();
+      setGamepadInstallStatus(st);
+      if (st.driver_ready) {
+        void refreshHostGamepadCaps(true);
+      }
+    } catch {
+      // Ignore on unsupported runtimes
+    }
+  }, [refreshHostGamepadCaps]);
+
+  useEffect(() => {
+    if (activeMenu !== "display") return;
+    void refreshHostGamepadCaps(false);
+    let cancelled = false;
+    let lastNativeAt = 0;
+    let unlistenInstall: (() => void) | undefined;
+
+    if (!isWebControllerRuntime()) {
+      void listenHostEvent<GamepadDriverInstallStatus>("gamepad-driver-install-progress", (ev) => {
+        if (cancelled || !ev.payload) return;
+        setGamepadInstallStatus(ev.payload);
+        if (ev.payload.driver_ready) {
+          void refreshHostGamepadCaps(true);
+        }
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenInstall = fn;
+      });
+    }
+
+    const onNativeSnap = (ev: Event) => {
+      const detail = (ev as CustomEvent<GamepadWireSnapshot | null>).detail;
+      lastNativeAt = performance.now();
+      setLocalGamepadDiag(detail && detail.connected ? detail : null);
+    };
+    window.addEventListener("kuku-native-gamepad-snapshot", onNativeSnap);
+
+    const pollOnce = () => {
+      if (cancelled) return;
+      if (flavorInfo?.os_platform === "macos" && !isWebControllerRuntime()) {
+        remoteApi
+          .pollLocalNativeGamepad()
+          .then((res) => {
+            if (cancelled) return;
+            if (res && res.connected) {
+              lastNativeAt = performance.now();
+              setLocalGamepadDiag({
+                connected: true,
+                name: res.name || "Gamepad",
+                source: "macos-native",
+                vendorId: res.vendor_id,
+                productId: res.product_id,
+                buttons: res.buttons >>> 0,
+                lx: res.lx | 0,
+                ly: res.ly | 0,
+                rx: res.rx | 0,
+                ry: res.ry | 0,
+                lt: res.lt & 0xffff,
+                rt: res.rt & 0xffff,
+              });
+              return;
+            }
+            const html5 = readHtml5GamepadSnapshot();
+            setLocalGamepadDiag(html5);
+          })
+          .catch(() => {
+            if (!cancelled) setLocalGamepadDiag(readHtml5GamepadSnapshot());
+          });
+      } else if (performance.now() - lastNativeAt > 2000) {
+        setLocalGamepadDiag(readHtml5GamepadSnapshot());
+      }
+    };
+    pollOnce();
+    const timer = window.setInterval(pollOnce, 120);
+    return () => {
+      cancelled = true;
+      unlistenInstall?.();
+      window.removeEventListener("kuku-native-gamepad-snapshot", onNativeSnap);
+      window.clearInterval(timer);
+    };
+  }, [activeMenu, flavorInfo?.os_platform, refreshHostGamepadCaps]);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
   const [exportRelayModalOpen, setExportRelayModalOpen] = useState(false);
@@ -2912,6 +3044,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     account?.cloud_url,
     activeMenu,
     isMobile,
+    oauthRefreshNonce,
     refreshOAuthIdentities,
   ]);
 
@@ -4145,11 +4278,91 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           <div style={{ fontSize: 14.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {account.display_name ?? account.email}
                           </div>
-                          {account.email && (
-                            <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {account.email}
-                            </div>
-                          )}
+                          {account.email && (() => {
+                            const relayEmail = Boolean(
+                              oauthSnapshot?.is_oauth_relay_email ??
+                                oauthSnapshot?.isOauthRelayEmail ??
+                                isOAuthRelayEmail(account.email)
+                            );
+                            const oauthHasPassword = oauthSnapshot
+                              ? Boolean(oauthSnapshot.has_password ?? oauthSnapshot.hasPassword)
+                              : undefined;
+                            const oauthTotpEnabled = Boolean(
+                              oauthSnapshot?.totp_enabled ??
+                                oauthSnapshot?.totpEnabled ??
+                                totpStatus?.totp_enabled
+                            );
+                            const oauthEmailOtpRequired =
+                              oauthSnapshot?.email_otp_required ??
+                              oauthSnapshot?.emailOtpRequired;
+                            return (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                  marginTop: 2,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    color: "var(--text-muted)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    maxWidth: "100%",
+                                  }}
+                                >
+                                  {account.email}
+                                </span>
+                                {relayEmail && (
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 600,
+                                      padding: "1px 6px",
+                                      borderRadius: 999,
+                                      background: "rgba(245, 158, 11, 0.14)",
+                                      border: "1px solid rgba(245, 158, 11, 0.4)",
+                                      color: "#d97706",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {t("accountEmail.relayBadge")}
+                                  </span>
+                                )}
+                                {account.cloud_url && onOpenEmailBind && (
+                                  <Button
+                                    type="button"
+                                    variant={relayEmail ? "default" : "outline"}
+                                    size="sm"
+                                    style={{
+                                      height: 22,
+                                      minHeight: 22,
+                                      padding: "0 8px",
+                                      fontSize: 11,
+                                      flexShrink: 0,
+                                    }}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      onOpenEmailBind({
+                                        hasPassword: oauthHasPassword,
+                                        totpEnabled: oauthTotpEnabled,
+                                        isRelayEmail: relayEmail,
+                                        emailOtpRequired: oauthEmailOtpRequired,
+                                      });
+                                    }}
+                                  >
+                                    {relayEmail
+                                      ? t("accountEmail.bindBtn")
+                                      : t("accountEmail.changeBtn")}
+                                  </Button>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                       {onOpenAvatarPicker && (
@@ -4166,6 +4379,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </Button>
                       )}
                     </div>
+                    {account.cloud_url &&
+                      Boolean(
+                        oauthSnapshot?.is_oauth_relay_email ??
+                          oauthSnapshot?.isOauthRelayEmail ??
+                          isOAuthRelayEmail(account.email)
+                      ) && (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            padding: "7px 10px",
+                            borderRadius: 8,
+                            background: "rgba(245, 158, 11, 0.08)",
+                            border: "1px solid rgba(245, 158, 11, 0.28)",
+                            color: "var(--text-secondary)",
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {t("accountEmail.relayHint")}
+                        </div>
+                      )}
                     {account.cloud_url && (() => {
                       const isLanOnlyPaused =
                         Boolean(agentHostStatus?.lan_only_mode) && !account.cloud_online;
@@ -13418,6 +13651,211 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         }}
                       />
                     </label>
+
+                    {/* Host Virtual Gamepad Driver Status & Live Physical Controller Tester (docs/31) */}
+                    <div
+                      style={{
+                        borderRadius: 10,
+                        border: "1px solid var(--border-subtle)",
+                        background: "var(--bg-subtle)",
+                        padding: "10px 12px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 600 }}>
+                            {localGamepadDiag?.connected
+                              ? t("pluginCatalog.gamepadVigem.localConnected", {
+                                  name: `${localGamepadDiag.name}${
+                                    localGamepadDiag.vendorId
+                                      ? ` (${localGamepadDiag.vendorId.toString(16).padStart(4, "0").toUpperCase()}:${(
+                                          localGamepadDiag.productId ?? 0
+                                        )
+                                          .toString(16)
+                                          .padStart(4, "0")
+                                          .toUpperCase()})`
+                                      : ""
+                                  }`,
+                                })
+                              : t("pluginCatalog.gamepadVigem.localDisconnected")}
+                          </div>
+                          {hostGamepadCaps && (
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                              {hostGamepadCaps.backend === "vigem_x360"
+                                ? t("pluginCatalog.gamepadVigem.hostReadyVigem", {
+                                    slots: hostGamepadCaps.virtual_gamepad_slots,
+                                  })
+                                : hostGamepadCaps.backend === "vigem_missing"
+                                  ? t("pluginCatalog.gamepadVigem.hostMissingVigem")
+                                  : hostGamepadCaps.backend === "uinput_x360"
+                                    ? t("pluginCatalog.gamepadVigem.hostReadyUinput")
+                                    : hostGamepadCaps.backend === "macos_desktop_fallback"
+                                      ? t("pluginCatalog.gamepadVigem.hostMacFallback")
+                                      : t("pluginCatalog.gamepadVigem.hostStatusGeneric", {
+                                          backend: hostGamepadCaps.backend,
+                                        })}
+                            </div>
+                          )}
+                        </div>
+                        {hostGamepadCaps?.backend === "vigem_missing" && (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="default"
+                              disabled={
+                                gamepadInstallStatus?.state === "downloading" ||
+                                gamepadInstallStatus?.state === "verifying" ||
+                                gamepadInstallStatus?.state === "installing"
+                              }
+                              onClick={() => void startLocalGamepadDriverInstall()}
+                            >
+                              {gamepadInstallStatus?.state === "downloading" ||
+                              gamepadInstallStatus?.state === "verifying" ||
+                              gamepadInstallStatus?.state === "installing"
+                                ? t("pluginCatalog.gamepadVigem.installingBtn", {
+                                    pct: gamepadInstallStatus.progress_pct,
+                                  })
+                                : t("pluginCatalog.gamepadVigem.oneClickInstallBtn")}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              onClick={() =>
+                                void remoteApi
+                                  .openExternalUrl(
+                                    hostGamepadCaps.driver_download_url || VIGEMBUS_DOWNLOAD_URL
+                                  )
+                                  .catch(() => {})
+                              }
+                            >
+                              {t("pluginCatalog.gamepadVigem.downloadVigem")}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={gamepadProbeBusy}
+                              onClick={() => void refreshHostGamepadCaps(true)}
+                            >
+                              {t("pluginCatalog.gamepadVigem.redetectDriver")}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+
+                      {gamepadInstallStatus &&
+                        hostGamepadCaps?.backend === "vigem_missing" &&
+                        gamepadInstallStatus.state !== "idle" && (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 5,
+                              paddingTop: 4,
+                              borderTop: "1px dashed var(--border-subtle)",
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color:
+                                  gamepadInstallStatus.state === "error"
+                                    ? "var(--danger, #e5484d)"
+                                    : "var(--text-secondary)",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <span>
+                                {gamepadInstallStatus.state === "downloading"
+                                  ? t("pluginCatalog.gamepadVigem.stageDownloading")
+                                  : gamepadInstallStatus.state === "verifying"
+                                    ? t("pluginCatalog.gamepadVigem.stageVerifying")
+                                    : gamepadInstallStatus.state === "installing"
+                                      ? t("pluginCatalog.gamepadVigem.stageInstalling")
+                                      : gamepadInstallStatus.state === "installed"
+                                        ? t("pluginCatalog.gamepadVigem.stageInstalled")
+                                        : t("pluginCatalog.gamepadVigem.stageError", {
+                                            detail: gamepadInstallStatus.message,
+                                          })}
+                              </span>
+                              {gamepadInstallStatus.progress_pct > 0 && (
+                                <span>{gamepadInstallStatus.progress_pct}%</span>
+                              )}
+                            </div>
+                            {(gamepadInstallStatus.state === "downloading" ||
+                              gamepadInstallStatus.state === "verifying" ||
+                              gamepadInstallStatus.state === "installing") && (
+                              <div
+                                style={{
+                                  height: 5,
+                                  borderRadius: 999,
+                                  background: "var(--border-subtle)",
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    height: "100%",
+                                    width: `${Math.max(4, Math.min(100, gamepadInstallStatus.progress_pct))}%`,
+                                    background: "var(--accent)",
+                                    transition: "width 180ms ease",
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                      {localGamepadDiag?.connected && (
+                        <div
+                          style={{
+                            fontSize: 11,
+                            fontFamily: "var(--font-mono, ui-monospace, monospace)",
+                            color: "var(--text-secondary)",
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: "6px 12px",
+                            paddingTop: 4,
+                            borderTop: "1px dashed var(--border-subtle)",
+                          }}
+                        >
+                          <span>
+                            LS ({(localGamepadDiag.lx / 32767).toFixed(2)},{" "}
+                            {(localGamepadDiag.ly / 32767).toFixed(2)})
+                          </span>
+                          <span>
+                            RS ({(localGamepadDiag.rx / 32767).toFixed(2)},{" "}
+                            {(localGamepadDiag.ry / 32767).toFixed(2)})
+                          </span>
+                          <span>
+                            LT {Math.round((localGamepadDiag.lt / 65535) * 100)}% / RT{" "}
+                            {Math.round((localGamepadDiag.rt / 65535) * 100)}%
+                          </span>
+                          <span>
+                            {t("pluginCatalog.gamepadVigem.buttonsLabel", {
+                              buttons:
+                                formatGamepadButtons(localGamepadDiag.buttons).join(" + ") ||
+                                t("pluginCatalog.gamepadVigem.buttonsNone"),
+                            })}
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
               </Card>
 

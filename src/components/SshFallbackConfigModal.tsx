@@ -60,6 +60,9 @@ export interface SshFallbackConfigModalProps {
   onOpenSshTerminal?: (deviceId: string) => void;
 }
 
+const SYNC_VAULT_RECOVERY_RE =
+  /E2EE_SYNC_UNLOCK_REQUIRED|E2EE_SYNC_INIT_REQUIRED|sync vault AEAD decryption failed|sync vault SHA-256/i;
+
 export function SshFallbackConfigModal({
   open,
   onOpenChange,
@@ -107,6 +110,15 @@ export function SshFallbackConfigModal({
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<ParsedSshHostKeyPrompt | null>(null);
 
+  const defaultHostHintRef = useRef(defaultHostHint);
+  defaultHostHintRef.current = defaultHostHint;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const deviceIdRef = useRef(deviceId);
+  deviceIdRef.current = deviceId;
+  const openRef = useRef(open);
+  openRef.current = open;
+
   const hydrateFromSummary = (
     cfg: DeviceSshFallbackSummary | null,
     hint: string
@@ -136,16 +148,46 @@ export function SshFallbackConfigModal({
     setHostKeyPrompt(null);
   };
 
+  const tryRecoverVaultLockState = async (
+    err: unknown,
+    localizedMsg: string,
+    targetDeviceId: string
+  ): Promise<boolean> => {
+    const raw =
+      err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+    if (!SYNC_VAULT_RECOVERY_RE.test(raw)) {
+      return false;
+    }
+    try {
+      const refreshed = await remoteApi.getE2eeSyncVaultStatus();
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) {
+        return true;
+      }
+      setVaultStatus(refreshed);
+      if (refreshed.signed_in && !refreshed.unlocked) {
+        setUnlockError(localizedMsg);
+        setFormError(null);
+        setTestResult(null);
+        setHostKeyPrompt(null);
+        setConfirmDelete(false);
+        return true;
+      }
+    } catch {
+      // Fall back to showing the localized error on the current form.
+    }
+    return false;
+  };
+
   useEffect(() => {
     if (!open || !deviceId) return;
     let cancelled = false;
+    const hint = defaultHostHintRef.current;
     setLoading(true);
+    setVaultStatus(null);
     setUnlockError(null);
     setSyncPassphrase("");
     setSyncPassphraseConfirm("");
-    setFormError(null);
-    setTestResult(null);
-    setHostKeyPrompt(null);
+    hydrateFromSummary(null, hint);
 
     void (async () => {
       try {
@@ -155,13 +197,17 @@ export function SshFallbackConfigModal({
         if (!status.signed_in || status.unlocked) {
           const cfg = await remoteApi.getDeviceSshFallback(deviceId);
           if (cancelled) return;
-          hydrateFromSummary(cfg, defaultHostHint);
+          hydrateFromSummary(cfg, defaultHostHintRef.current);
         } else {
-          hydrateFromSummary(null, defaultHostHint);
+          hydrateFromSummary(null, defaultHostHintRef.current);
         }
       } catch (err) {
         if (!cancelled) {
-          setFormError(localizeRemoteError(err, t));
+          const localized = localizeRemoteError(err, tRef.current);
+          const recovered = await tryRecoverVaultLockState(err, localized, deviceId);
+          if (!cancelled && !recovered) {
+            setFormError(localized);
+          }
         }
       } finally {
         if (!cancelled) {
@@ -173,7 +219,7 @@ export function SshFallbackConfigModal({
     return () => {
       cancelled = true;
     };
-  }, [open, deviceId, defaultHostHint, t]);
+  }, [open, deviceId]);
 
   const handleUnlockOrInitVault = async () => {
     if (unlockBusy || !vaultStatus) return;
@@ -186,22 +232,32 @@ export function SshFallbackConfigModal({
       setUnlockError(t("sshFallback.syncPassphraseMismatch"));
       return;
     }
+    const targetDeviceId = deviceId;
+    const hadRemoteKeyring = vaultStatus.has_remote_keyring;
     setUnlockBusy(true);
     setUnlockError(null);
     try {
       const nextStatus = await remoteApi.unlockOrInitE2eeSyncVault(pw);
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
       setVaultStatus(nextStatus);
       setSyncPassphrase("");
       setSyncPassphraseConfirm("");
-      const cfg = await remoteApi.getDeviceSshFallback(deviceId);
-      hydrateFromSummary(cfg, defaultHostHint);
+      if (!nextStatus.signed_in || nextStatus.unlocked) {
+        const cfg = await remoteApi.getDeviceSshFallback(targetDeviceId);
+        if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
+        hydrateFromSummary(cfg, defaultHostHintRef.current);
+      } else {
+        hydrateFromSummary(null, defaultHostHintRef.current);
+      }
       onShowToast?.(
-        vaultStatus.has_remote_keyring
+        hadRemoteKeyring
           ? t("sshFallback.vaultUnlockedToast")
           : t("sshFallback.vaultInitializedToast")
       );
     } catch (err) {
-      setUnlockError(localizeRemoteError(err, t));
+      if (openRef.current && deviceIdRef.current === targetDeviceId) {
+        setUnlockError(localizeRemoteError(err, t));
+      }
     } finally {
       setUnlockBusy(false);
     }
@@ -313,13 +369,16 @@ export function SshFallbackConfigModal({
 
   const handleTest = async (acceptFp?: string | null) => {
     if (testing) return;
+    setFormError(null);
     const payload = buildPayload(undefined, true);
     if (!payload) return;
+    const targetDeviceId = deviceId;
     setTesting(true);
     setTestResult(null);
     if (acceptFp) setHostKeyPrompt(null);
     try {
       const res = await remoteApi.testDeviceSshFallback(payload, acceptFp ?? null);
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
       if (res.host_key_fingerprint_sha256) {
         setPinnedFingerprint(res.host_key_fingerprint_sha256);
         setClearFingerprint(false);
@@ -334,15 +393,20 @@ export function SshFallbackConfigModal({
         }),
       });
     } catch (err) {
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
       const tofu = parseSshHostKeyError(err);
       if (tofu) {
         setHostKeyPrompt(tofu);
         return;
       }
-      setTestResult({
-        ok: false,
-        text: localizeRemoteError(err, t),
-      });
+      const localized = localizeRemoteError(err, t);
+      const recovered = await tryRecoverVaultLockState(err, localized, targetDeviceId);
+      if (!recovered && openRef.current && deviceIdRef.current === targetDeviceId) {
+        setTestResult({
+          ok: false,
+          text: localized,
+        });
+      }
     } finally {
       setTesting(false);
     }
@@ -350,12 +414,16 @@ export function SshFallbackConfigModal({
 
   const handleSave = async () => {
     if (saving) return;
+    setFormError(null);
+    setTestResult(null);
     const payload = buildPayload();
     if (!payload) return;
+    const targetDeviceId = deviceId;
     setSaving(true);
     try {
       const saved = await remoteApi.saveDeviceSshFallback(payload);
-      hydrateFromSummary(saved, defaultHostHint);
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
+      hydrateFromSummary(saved, defaultHostHintRef.current);
       onSaved?.(saved);
       onShowToast?.(
         saved.storage_scope === "cloud_e2ee"
@@ -364,7 +432,12 @@ export function SshFallbackConfigModal({
       );
       onOpenChange(false);
     } catch (err) {
-      setFormError(localizeRemoteError(err, t));
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
+      const localized = localizeRemoteError(err, t);
+      const recovered = await tryRecoverVaultLockState(err, localized, targetDeviceId);
+      if (!recovered && openRef.current && deviceIdRef.current === targetDeviceId) {
+        setFormError(localized);
+      }
     } finally {
       setSaving(false);
     }
@@ -372,15 +445,24 @@ export function SshFallbackConfigModal({
 
   const handleDelete = async () => {
     if (deleting || !existing) return;
+    const targetDeviceId = deviceId;
+    setFormError(null);
+    setTestResult(null);
     setDeleting(true);
     try {
-      await remoteApi.deleteDeviceSshFallback(deviceId);
-      hydrateFromSummary(null, defaultHostHint);
+      await remoteApi.deleteDeviceSshFallback(targetDeviceId);
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
+      hydrateFromSummary(null, defaultHostHintRef.current);
       onSaved?.(null);
       onShowToast?.(t("sshFallback.deletedToast"));
       onOpenChange(false);
     } catch (err) {
-      setFormError(localizeRemoteError(err, t));
+      if (!openRef.current || deviceIdRef.current !== targetDeviceId) return;
+      const localized = localizeRemoteError(err, t);
+      const recovered = await tryRecoverVaultLockState(err, localized, targetDeviceId);
+      if (!recovered && openRef.current && deviceIdRef.current === targetDeviceId) {
+        setFormError(localized);
+      }
     } finally {
       setDeleting(false);
     }
@@ -392,13 +474,17 @@ export function SshFallbackConfigModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Terminal className="size-4" aria-hidden="true" />
-            <span>{t("sshFallback.modalTitle", { name: deviceName || deviceId })}</span>
+      <DialogContent className="max-h-[90vh] grid-cols-1 min-w-0 overflow-x-hidden overflow-y-auto sm:max-w-[540px]">
+        <DialogHeader className="min-w-0">
+          <DialogTitle className="flex min-w-0 items-center gap-2 pr-8">
+            <Terminal className="size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words leading-snug">
+              {t("sshFallback.modalTitle", { name: deviceName || deviceId })}
+            </span>
           </DialogTitle>
-          <DialogDescription>{t("sshFallback.modalDesc")}</DialogDescription>
+          <DialogDescription className="min-w-0 break-words">
+            {t("sshFallback.modalDesc")}
+          </DialogDescription>
         </DialogHeader>
 
         {loading ? (
@@ -407,12 +493,12 @@ export function SshFallbackConfigModal({
             <span>{t("sshFallback.loading")}</span>
           </div>
         ) : (
-          <div className="grid gap-4 py-1">
+          <div className="grid min-w-0 grid-cols-1 gap-4 py-1">
             {/* Storage Scope Indicator */}
             {vaultStatus?.signed_in ? (
-              <Alert>
+              <Alert className="min-w-0">
                 <ShieldCheck className="size-4" aria-hidden="true" />
-                <AlertDescription className="text-xs leading-relaxed">
+                <AlertDescription className="min-w-0 break-words text-xs leading-relaxed">
                   {vaultStatus.unlocked
                     ? t("sshFallback.storageCloudUnlockedDesc")
                     : vaultStatus.has_remote_keyring
@@ -421,9 +507,9 @@ export function SshFallbackConfigModal({
                 </AlertDescription>
               </Alert>
             ) : (
-              <Alert>
+              <Alert className="min-w-0">
                 <LockKeyhole className="size-4" aria-hidden="true" />
-                <AlertDescription className="text-xs leading-relaxed">
+                <AlertDescription className="min-w-0 break-words text-xs leading-relaxed">
                   {t("sshFallback.storageLocalDesc")}
                 </AlertDescription>
               </Alert>
@@ -431,29 +517,30 @@ export function SshFallbackConfigModal({
 
             {needsVaultUnlock ? (
               isHardwareOnlyLocked ? (
-                <Alert>
+                <Alert className="min-w-0">
                   <KeyRound className="size-4" aria-hidden="true" />
-                  <AlertDescription className="text-xs leading-relaxed">
+                  <AlertDescription className="min-w-0 break-words text-xs leading-relaxed">
                     {t("sshFallback.hardwareOnlyVaultDesc")}
                   </AlertDescription>
                 </Alert>
               ) : (
-                <div className="grid gap-3 rounded-lg border bg-muted/30 p-3.5">
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <KeyRound className="size-4" aria-hidden="true" />
-                  <span>
+                <div className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border bg-muted/30 p-3.5">
+                <div className="flex min-w-0 items-center gap-2 text-sm font-medium">
+                  <KeyRound className="size-4 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 break-words">
                     {vaultStatus?.has_remote_keyring
                       ? t("sshFallback.unlockVaultTitle")
                       : t("sshFallback.initVaultTitle")}
                   </span>
                 </div>
-                <div className="grid gap-1.5">
+                <div className="grid min-w-0 gap-1.5">
                   <Label htmlFor="ssh-sync-passphrase">
                     {t("sshFallback.syncPassphraseLabel")}
                   </Label>
                   <Input
                     id="ssh-sync-passphrase"
                     type="password"
+                    className="min-w-0"
                     value={syncPassphrase}
                     onChange={(e) => setSyncPassphrase(e.target.value)}
                     placeholder={t("sshFallback.syncPassphrasePlaceholder")}
@@ -465,13 +552,14 @@ export function SshFallbackConfigModal({
                   />
                 </div>
                 {!vaultStatus?.has_remote_keyring && (
-                  <div className="grid gap-1.5">
+                  <div className="grid min-w-0 gap-1.5">
                     <Label htmlFor="ssh-sync-passphrase-confirm">
                       {t("sshFallback.syncPassphraseConfirmLabel")}
                     </Label>
                     <Input
                       id="ssh-sync-passphrase-confirm"
                       type="password"
+                      className="min-w-0"
                       value={syncPassphraseConfirm}
                       onChange={(e) => setSyncPassphraseConfirm(e.target.value)}
                       placeholder={t("sshFallback.syncPassphraseConfirmPlaceholder")}
@@ -484,7 +572,7 @@ export function SshFallbackConfigModal({
                   </div>
                 )}
                 {unlockError && (
-                  <p role="alert" className="text-xs text-destructive">
+                  <p role="alert" className="min-w-0 break-words text-xs text-destructive">
                     {unlockError}
                   </p>
                 )}
@@ -492,6 +580,7 @@ export function SshFallbackConfigModal({
                   <Button
                     type="button"
                     size="sm"
+                    className="shrink-0"
                     disabled={unlockBusy}
                     onClick={() => void handleUnlockOrInitVault()}
                   >
@@ -505,44 +594,47 @@ export function SshFallbackConfigModal({
               )
             ) : (
               <>
-                <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
-                  <div className="min-w-0">
+                <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
                     <Label htmlFor="ssh-enabled-switch" className="text-sm font-medium">
                       {t("sshFallback.enableLabel")}
                     </Label>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="break-words text-xs text-muted-foreground">
                       {t("sshFallback.enableHint")}
                     </p>
                   </div>
                   <Switch
                     id="ssh-enabled-switch"
+                    className="shrink-0"
                     checked={enabled}
                     onCheckedChange={setEnabled}
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
-                  <div className="min-w-0">
+                <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
                     <Label htmlFor="ssh-auto-switch" className="text-sm font-medium">
                       {t("sshFallback.autoFallbackLabel")}
                     </Label>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="break-words text-xs text-muted-foreground">
                       {t("sshFallback.autoFallbackHint")}
                     </p>
                   </div>
                   <Switch
                     id="ssh-auto-switch"
+                    className="shrink-0"
                     checked={autoFallback}
                     onCheckedChange={setAutoFallback}
                     disabled={!enabled}
                   />
                 </div>
 
-                <div className="grid grid-cols-[1fr_96px] gap-3">
-                  <div className="grid gap-1.5">
+                <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_96px] gap-3">
+                  <div className="grid min-w-0 gap-1.5">
                     <Label htmlFor="ssh-host">{t("sshFallback.hostLabel")}</Label>
                     <Input
                       id="ssh-host"
+                      className="min-w-0"
                       value={host}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -559,11 +651,12 @@ export function SshFallbackConfigModal({
                       placeholder="192.168.1.20"
                     />
                   </div>
-                  <div className="grid gap-1.5">
+                  <div className="grid min-w-0 gap-1.5">
                     <Label htmlFor="ssh-port">{t("sshFallback.portLabel")}</Label>
                     <Input
                       id="ssh-port"
                       type="number"
+                      className="min-w-0"
                       min={1}
                       max={65535}
                       value={port}
@@ -575,23 +668,24 @@ export function SshFallbackConfigModal({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="grid gap-1.5">
+                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid min-w-0 gap-1.5">
                     <Label htmlFor="ssh-username">{t("sshFallback.usernameLabel")}</Label>
                     <Input
                       id="ssh-username"
+                      className="min-w-0"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
                       placeholder="root"
                     />
                   </div>
-                  <div className="grid gap-1.5">
+                  <div className="grid min-w-0 gap-1.5">
                     <Label htmlFor="ssh-auth-kind">{t("sshFallback.authKindLabel")}</Label>
                     <Select
                       value={authKind}
                       onValueChange={(v) => setAuthKind(v as SshFallbackAuthKind)}
                     >
-                      <SelectTrigger id="ssh-auth-kind">
+                      <SelectTrigger id="ssh-auth-kind" className="w-full min-w-0">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -607,19 +701,19 @@ export function SshFallbackConfigModal({
                 </div>
 
                 {authKind === "password" ? (
-                  <div className="grid gap-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="grid min-w-0 gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                       <Label htmlFor="ssh-password">{t("sshFallback.passwordLabel")}</Label>
                       {existing?.has_password && !clearPassword && (
-                        <div className="flex items-center gap-1.5">
-                          <Badge variant="secondary" className="text-[10px]">
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <Badge variant="secondary" className="shrink-0 text-[10px]">
                             {t("sshFallback.secretSavedBadge")}
                           </Badge>
                           <Button
                             type="button"
                             size="xs"
                             variant="ghost"
-                            className="h-5 px-1.5 text-[11px] text-destructive"
+                            className="h-5 shrink-0 px-1.5 text-[11px] text-destructive"
                             onClick={() => setClearPassword(true)}
                           >
                             {t("sshFallback.clearSecretBtn")}
@@ -627,11 +721,11 @@ export function SshFallbackConfigModal({
                         </div>
                       )}
                     </div>
-                    <div className="relative flex items-center">
+                    <div className="relative flex min-w-0 items-center">
                       <Input
                         id="ssh-password"
                         type={showPassword ? "text" : "password"}
-                        className="pr-9"
+                        className="min-w-0 pr-9"
                         value={password}
                         onChange={(e) => {
                           setPassword(e.target.value);
@@ -665,12 +759,12 @@ export function SshFallbackConfigModal({
                   </div>
                 ) : (
                   <>
-                    <div className="grid gap-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="grid min-w-0 gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                         <Label htmlFor="ssh-key-pem">
                           {t("sshFallback.privateKeyLabel")}
                         </Label>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           <input
                             ref={keyFileInputRef}
                             type="file"
@@ -684,7 +778,7 @@ export function SshFallbackConfigModal({
                             type="button"
                             size="xs"
                             variant="outline"
-                            className="h-6 px-2 text-[11px]"
+                            className="h-6 shrink-0 px-2 text-[11px]"
                             onClick={() => keyFileInputRef.current?.click()}
                           >
                             <Upload className="size-3" aria-hidden="true" />
@@ -692,14 +786,14 @@ export function SshFallbackConfigModal({
                           </Button>
                           {existing?.has_private_key && !clearPrivateKey && (
                             <>
-                              <Badge variant="secondary" className="text-[10px]">
+                              <Badge variant="secondary" className="shrink-0 text-[10px]">
                                 {t("sshFallback.secretSavedBadge")}
                               </Badge>
                               <Button
                                 type="button"
                                 size="xs"
                                 variant="ghost"
-                                className="h-5 px-1.5 text-[11px] text-destructive"
+                                className="h-5 shrink-0 px-1.5 text-[11px] text-destructive"
                                 onClick={() => setClearPrivateKey(true)}
                               >
                                 {t("sshFallback.clearSecretBtn")}
@@ -711,7 +805,7 @@ export function SshFallbackConfigModal({
                       <Textarea
                         id="ssh-key-pem"
                         rows={4}
-                        className="font-mono text-xs"
+                        className="min-w-0 font-mono text-xs"
                         value={privateKeyPem}
                         onChange={(e) => {
                           setPrivateKeyPem(e.target.value);
@@ -724,21 +818,21 @@ export function SshFallbackConfigModal({
                         }
                       />
                     </div>
-                    <div className="grid gap-1.5">
-                      <div className="flex items-center justify-between gap-2">
+                    <div className="grid min-w-0 gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                         <Label htmlFor="ssh-key-pass">
                           {t("sshFallback.keyPassphraseLabel")}
                         </Label>
                         {existing?.has_private_key_passphrase && !clearKeyPassphrase && (
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant="secondary" className="text-[10px]">
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            <Badge variant="secondary" className="shrink-0 text-[10px]">
                               {t("sshFallback.secretSavedBadge")}
                             </Badge>
                             <Button
                               type="button"
                               size="xs"
                               variant="ghost"
-                              className="h-5 px-1.5 text-[11px] text-destructive"
+                              className="h-5 shrink-0 px-1.5 text-[11px] text-destructive"
                               onClick={() => setClearKeyPassphrase(true)}
                             >
                               {t("sshFallback.clearSecretBtn")}
@@ -746,11 +840,11 @@ export function SshFallbackConfigModal({
                           </div>
                         )}
                       </div>
-                      <div className="relative flex items-center">
+                      <div className="relative flex min-w-0 items-center">
                         <Input
                           id="ssh-key-pass"
                           type={showKeyPassphrase ? "text" : "password"}
-                          className="pr-9"
+                          className="min-w-0 pr-9"
                           value={privateKeyPassphrase}
                           onChange={(e) => {
                             setPrivateKeyPassphrase(e.target.value);
@@ -781,7 +875,7 @@ export function SshFallbackConfigModal({
                   </>
                 )}
 
-                <div className="grid gap-1.5">
+                <div className="grid min-w-0 gap-1.5">
                   <Label htmlFor="ssh-startup-cmd">
                     {t("sshFallback.startupCmdLabel")}
                   </Label>
@@ -790,23 +884,26 @@ export function SshFallbackConfigModal({
                     value={startupCommand}
                     onChange={(e) => setStartupCommand(e.target.value)}
                     placeholder="tmux attach || tmux"
-                    className="font-mono text-xs"
+                    className="min-w-0 font-mono text-xs"
                   />
                 </div>
 
                 {hostOrPortChanged && (
-                  <p className="text-xs text-amber-600 dark:text-amber-400">
+                  <p className="min-w-0 break-words text-xs text-amber-600 dark:text-amber-400">
                     {t("sshFallback.hostOrPortChangedResetHint")}
                   </p>
                 )}
 
                 {pinnedFingerprint && !clearFingerprint && (
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs">
-                    <div className="min-w-0">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs">
+                    <div className="min-w-0 flex-1">
                       <div className="font-medium text-foreground">
                         {t("sshFallback.pinnedFingerprintLabel")}
                       </div>
-                      <code className="block truncate text-[11px] text-muted-foreground">
+                      <code
+                        className="block min-w-0 truncate text-[11px] text-muted-foreground"
+                        title={pinnedFingerprint}
+                      >
                         {pinnedFingerprint}
                       </code>
                     </div>
@@ -814,6 +911,7 @@ export function SshFallbackConfigModal({
                       type="button"
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => setClearFingerprint(true)}
                     >
                       <RefreshCw className="size-3" aria-hidden="true" />
@@ -824,16 +922,17 @@ export function SshFallbackConfigModal({
 
                 {hostKeyPrompt && (
                   <Alert
+                    className="min-w-0"
                     variant={hostKeyPrompt.kind === "changed" ? "destructive" : "default"}
                   >
                     <AlertTriangle className="size-4" aria-hidden="true" />
-                    <AlertDescription className="grid gap-2 text-xs">
+                    <AlertDescription className="grid min-w-0 gap-2 text-xs">
                       <div className="font-semibold">
                         {hostKeyPrompt.kind === "changed"
                           ? t("sshFallback.hostKeyChangedTitle")
                           : t("sshFallback.hostKeyUntrustedTitle")}
                       </div>
-                      <div>
+                      <div className="min-w-0 break-all">
                         {hostKeyPrompt.kind === "changed"
                           ? t("sshFallback.hostKeyChangedDesc", {
                               algo: hostKeyPrompt.algo,
@@ -845,11 +944,12 @@ export function SshFallbackConfigModal({
                               fingerprint: hostKeyPrompt.fingerprint,
                             })}
                       </div>
-                      <div className="flex justify-end gap-2">
+                      <div className="flex flex-wrap justify-end gap-2">
                         <Button
                           type="button"
                           size="xs"
                           variant="outline"
+                          className="shrink-0"
                           onClick={() => setHostKeyPrompt(null)}
                         >
                           {t("sshFallback.cancelBtn")}
@@ -857,6 +957,7 @@ export function SshFallbackConfigModal({
                         <Button
                           type="button"
                           size="xs"
+                          className="shrink-0"
                           variant={hostKeyPrompt.kind === "changed" ? "destructive" : "default"}
                           onClick={() =>
                             void handleTest(
@@ -874,15 +975,15 @@ export function SshFallbackConfigModal({
                 )}
 
                 {testResult && (
-                  <Alert variant={testResult.ok ? "default" : "destructive"}>
-                    <AlertDescription className="break-all text-xs">
+                  <Alert className="min-w-0" variant={testResult.ok ? "default" : "destructive"}>
+                    <AlertDescription className="min-w-0 break-all text-xs">
                       {testResult.text}
                     </AlertDescription>
                   </Alert>
                 )}
 
                 {formError && (
-                  <p role="alert" className="text-xs text-destructive">
+                  <p role="alert" className="min-w-0 break-words text-xs text-destructive">
                     {formError}
                   </p>
                 )}
@@ -891,15 +992,16 @@ export function SshFallbackConfigModal({
           </div>
         )}
 
-        <DialogFooter className="flex flex-wrap items-center justify-between gap-2 sm:justify-between">
-          <div className="flex items-center gap-2">
+        <DialogFooter className="min-w-0 flex-row flex-wrap items-center justify-between gap-2 sm:justify-between">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {existing && !needsVaultUnlock && (
               confirmDelete ? (
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
                     size="sm"
                     variant="destructive"
+                    className="shrink-0"
                     disabled={deleting || saving}
                     onClick={() => void handleDelete()}
                   >
@@ -912,6 +1014,7 @@ export function SshFallbackConfigModal({
                     type="button"
                     size="sm"
                     variant="ghost"
+                    className="shrink-0"
                     disabled={deleting}
                     onClick={() => setConfirmDelete(false)}
                   >
@@ -923,7 +1026,7 @@ export function SshFallbackConfigModal({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="text-destructive hover:text-destructive"
+                  className="shrink-0 text-destructive hover:text-destructive"
                   disabled={deleting || saving}
                   onClick={() => setConfirmDelete(true)}
                 >
@@ -937,6 +1040,7 @@ export function SshFallbackConfigModal({
                 type="button"
                 size="sm"
                 variant="outline"
+                className="shrink-0"
                 onClick={() => {
                   onOpenChange(false);
                   onOpenSshTerminal(deviceId);
@@ -947,12 +1051,13 @@ export function SshFallbackConfigModal({
               </Button>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
             {!needsVaultUnlock && (
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
+                className="shrink-0"
                 disabled={testing || saving || loading}
                 onClick={() => void handleTest(null)}
               >
@@ -968,6 +1073,7 @@ export function SshFallbackConfigModal({
               type="button"
               size="sm"
               variant="ghost"
+              className="shrink-0"
               onClick={() => onOpenChange(false)}
             >
               {t("sshFallback.cancelBtn")}
@@ -976,6 +1082,7 @@ export function SshFallbackConfigModal({
               <Button
                 type="button"
                 size="sm"
+                className="shrink-0"
                 disabled={saving || loading}
                 onClick={() => void handleSave()}
               >

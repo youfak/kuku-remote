@@ -214,7 +214,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const [localDiscovered, setLocalDiscovered] = useState<DiscoveredPeer[]>([]);
   const [localScanning, setLocalScanning] = useState(false);
   const [linuxPresetName, setLinuxPresetName] = useState("");
-  const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop" | "user">("server");
+  const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop">("server");
   const [linuxMirror, setLinuxMirror] = useState<"cn" | "intl">(() =>
     normalizeLocaleCode(language) === "zh-CN" ? "cn" : "intl"
   );
@@ -344,10 +344,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     const args: string[] = [];
     if (linuxInstallMode === "server") {
       args.push("--agent", "--systemd");
-    } else if (linuxInstallMode === "desktop") {
-      args.push("--desktop", "--systemd");
     } else {
-      args.push("--user", "--agent");
+      args.push("--desktop", "--systemd");
     }
     if (enrollTokenView?.enroll_token) {
       args.push("--token", enrollTokenView.enroll_token);
@@ -368,7 +366,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     ) {
       args.push("--cloud-url", shellQuoteDouble(account.cloud_url));
     }
-    const runner = linuxInstallMode === "user" ? "bash -s --" : "sudo bash -s --";
+    // Headless server command omits `sudo` so install.sh auto-detects root / passwordless sudo
+    // vs non-root user-mode without failing or requiring separate UI tabs.
+    const runner = linuxInstallMode === "desktop" ? "sudo bash -s --" : "bash -s --";
     return `curl -fsSL ${scriptUrl} | ${runner} ${args.join(" ")}`;
   };
 
@@ -538,12 +538,11 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   </div>
 
                   {/* Mode selector */}
-                  <div className="grid min-w-0 grid-cols-1 gap-1.5 sm:grid-cols-3">
+                  <div className="grid min-w-0 grid-cols-1 gap-1.5 sm:grid-cols-2">
                     {(
                       [
                         ["server", "linuxEnroll.modeServer"],
                         ["desktop", "linuxEnroll.modeDesktop"],
-                        ["user", "linuxEnroll.modeUser"],
                       ] as const
                     ).map(([mKey, labelKey]) => (
                       <Button

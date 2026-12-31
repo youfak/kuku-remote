@@ -2085,13 +2085,12 @@ struct WinDxgiDuplicator {
     // Declare dependent child COM objects BEFORE `device`/`output`/`factory` so Rust's
     // top-to-bottom field drop order never releases a parent COM device/output ahead of children.
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
-    duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    duplication: Option<windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication>,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
-    uses_shared_device: bool,
-    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
+    adapter_luid: Option<u64>,
     staging_w: u32,
     staging_h: u32,
     staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -2346,16 +2345,13 @@ unsafe fn try_compute_dxgi_dirty_box(
 
 impl Drop for WinDxgiDuplicator {
     fn drop(&mut self) {
+        // Explicitly release `duplication` and `staging` BEFORE flushing/clearing `context` &
+        // `device` so DXGI desktop duplication surfaces always tear down ahead of D3D11 state.
+        self.duplication = None;
         self.staging = None;
         self.staging_mirror_rgba.clear();
-        let _d3d_guard = self
-            .shared_device_lock
-            .as_ref()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
-            if !self.uses_shared_device {
-                self.context.ClearState();
-            }
+            self.context.ClearState();
             self.context.Flush();
         }
     }
@@ -2387,10 +2383,10 @@ impl WinDxgiDuplicator {
         };
         use windows::Win32::Graphics::Direct3D11::{
             D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-            ID3D11Device, ID3D11DeviceContext,
+            ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
         };
         use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
+            CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
             IDXGIOutputDuplication,
         };
 
@@ -2488,55 +2484,49 @@ impl WinDxgiDuplicator {
                 .map(|d| d.ColorSpace.0)
                 .unwrap_or(-1);
 
-            type SharedD3d11OpLock = std::sync::Arc<std::sync::Mutex<()>>;
             type DupInitResult = (
                 ID3D11Device,
                 ID3D11DeviceContext,
                 IDXGIOutputDuplication,
-                bool,
-                Option<SharedD3d11OpLock>,
+                Option<u64>,
             );
             let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
                                 driver_type: D3D_DRIVER_TYPE|
              -> Option<DupInitResult> {
+                // Always create a dedicated local `ID3D11Device` isolated from NVENC's live
+                // `ID3D11Device` so `DuplicateOutput1` / `AcquireNextFrame` / `DXGI_ERROR_ACCESS_LOST`
+                // can never race against `nvEncodeAPI64.dll` (`crash_305bae71`).
                 let mut device_opt: Option<ID3D11Device> = None;
                 let mut context_opt: Option<ID3D11DeviceContext> = None;
-                let mut uses_shared_device = false;
-                let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
-                if driver_type == D3D_DRIVER_TYPE_UNKNOWN
-                    && dxgi_can_handoff_texture(hdr_params.is_hdr, output_rotation)
-                    && let Some(ad) = opt_adapter
-                    && let Ok(ad_desc) = ad.GetDesc()
-                {
-                    let luid = ((ad_desc.AdapterLuid.HighPart as u32 as u64) << 32)
-                        | u64::from(ad_desc.AdapterLuid.LowPart);
-                    if let Ok((sdev, sctx, slock)) =
-                        kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(luid)
-                    {
-                        device_opt = Some(sdev);
-                        context_opt = Some(sctx);
-                        uses_shared_device = true;
-                        shared_device_lock = Some(slock);
-                    }
-                }
-                if device_opt.is_none() || context_opt.is_none() {
-                    uses_shared_device = false;
-                    shared_device_lock = None;
-                    D3D11CreateDevice(
-                        opt_adapter,
-                        driver_type,
-                        HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        None,
-                        D3D11_SDK_VERSION,
-                        Some(&mut device_opt),
-                        None,
-                        Some(&mut context_opt),
-                    )
-                    .ok()?;
-                }
+                D3D11CreateDevice(
+                    opt_adapter,
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+                .ok()?;
                 let device = device_opt?;
                 let context = context_opt?;
+                if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                let adapter_luid = device
+                    .cast::<IDXGIDevice>()
+                    .ok()
+                    .and_then(|dxgi_dev| dxgi_dev.GetAdapter().ok())
+                    .and_then(|ad| ad.GetDesc().ok())
+                    .map(|ad_desc| {
+                        ((ad_desc.AdapterLuid.HighPart as u32 as u64) << 32)
+                            | u64::from(ad_desc.AdapterLuid.LowPart)
+                    });
                 let dup_formats = if hdr_params.is_hdr {
                     [
                         windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -2557,13 +2547,7 @@ impl WinDxgiDuplicator {
                     .ok()
                     .and_then(|out5| out5.DuplicateOutput1(&device, 0, &dup_formats).ok())
                     .or_else(|| output1.DuplicateOutput(&device).ok())?;
-                Some((
-                    device,
-                    context,
-                    duplication,
-                    uses_shared_device,
-                    shared_device_lock,
-                ))
+                Some((device, context, duplication, adapter_luid))
             };
 
             let mut active_adapter_name = ad_desc_opt
@@ -2642,8 +2626,7 @@ impl WinDxgiDuplicator {
                     dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
                 }
             }
-            let (device, context, duplication, uses_shared_device, shared_device_lock) =
-                dup_triple?;
+            let (device, context, duplication, adapter_luid) = dup_triple?;
             let dupl_desc = duplication.GetDesc();
             let rotation = if dupl_desc.Rotation.0 != 0 {
                 dupl_desc.Rotation.0
@@ -2664,12 +2647,11 @@ impl WinDxgiDuplicator {
                 adapter_name: active_adapter_name,
                 is_warp_adapter: used_warp_fallback,
                 factory,
-                uses_shared_device,
-                shared_device_lock,
+                adapter_luid,
                 output,
                 device,
                 context,
-                duplication,
+                duplication: Some(duplication),
                 staging: None,
                 staging_w: 0,
                 staging_h: 0,
@@ -2851,10 +2833,17 @@ impl WinDxgiDuplicator {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res_opt: Option<IDXGIResource> = None;
-            match self
-                .duplication
-                .AcquireNextFrame(eff_wait_ms, &mut frame_info, &mut res_opt)
-            {
+            let acquire_res = {
+                let Some(duplication) = self.duplication.as_ref() else {
+                    return (
+                        DxgiCaptureOutcome::FallbackGdi,
+                        DxgiLossReason::TransientError,
+                        0,
+                    );
+                };
+                duplication.AcquireNextFrame(eff_wait_ms, &mut frame_info, &mut res_opt)
+            };
+            match acquire_res {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     let now_topo_ms = win_monotonic_ms();
@@ -2901,6 +2890,23 @@ impl WinDxgiDuplicator {
                         || e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS =>
                 {
                     self.last_acquire_hr = e.code().0;
+                    if e.code() == DXGI_ERROR_ACCESS_LOST
+                        && let Err(removed_err) = self.device.GetDeviceRemovedReason()
+                    {
+                        if let Some(luid) = self.adapter_luid {
+                            kuku_remote::win_enc::evict_shared_d3d11_device_for_luid(luid);
+                        }
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "video.capture",
+                            &format!(
+                                "windows DXGI_ERROR_ACCESS_LOST observed D3D11 device removed on {} adapter=\"{}\" luid={:?} reason={removed_err:?}; evicted shared NVENC device",
+                                monitor.id,
+                                self.adapter_name,
+                                self.adapter_luid.map(|l| format!("0x{l:x}"))
+                            ),
+                        );
+                    }
                     let loss = if e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
                         || self.has_topology_or_bounds_changed(true)
                     {
@@ -2926,7 +2932,14 @@ impl WinDxgiDuplicator {
 
             // Measure true GPU staging + SIMD swizzle duration AFTER VBlank kernel wait returns.
             let t_readback = std::time::Instant::now();
-            let release_frame_guard = DxgiFrameReleaseGuard(&self.duplication);
+            let Some(duplication) = self.duplication.as_ref() else {
+                return (
+                    DxgiCaptureOutcome::FallbackGdi,
+                    DxgiLossReason::TransientError,
+                    0,
+                );
+            };
+            let release_frame_guard = DxgiFrameReleaseGuard(duplication);
 
             let now_frame_ms = win_monotonic_ms();
             let no_desktop_present =
@@ -3087,7 +3100,7 @@ impl WinDxgiDuplicator {
                         && !cursor_mode_toggled
                     {
                         try_compute_dxgi_dirty_box(
-                            &self.duplication,
+                            duplication,
                             &mut self.meta_scratch,
                             frame_info.TotalMetadataBufferSize,
                             desc.Width,
@@ -3099,10 +3112,6 @@ impl WinDxgiDuplicator {
                     };
                     self.last_gpu_move_delta = gpu_move_delta;
                     {
-                        let _d3d_guard = self
-                            .shared_device_lock
-                            .as_ref()
-                            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                         self.context.CopyResource(shared_tex.texture(), &src_tex);
                         self.context.Flush();
                     }
@@ -3194,7 +3203,7 @@ impl WinDxgiDuplicator {
                     && !cursor_mode_toggled
                 {
                     try_compute_dxgi_dirty_box(
-                        &self.duplication,
+                        duplication,
                         &mut self.meta_scratch,
                         frame_info.TotalMetadataBufferSize,
                         w,
@@ -3205,10 +3214,6 @@ impl WinDxgiDuplicator {
                 };
                 self.last_gpu_move_delta = gpu_move_delta;
                 {
-                    let _d3d_guard = self
-                        .shared_device_lock
-                        .as_ref()
-                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                     if let Some(dbox) = partial_box {
                         self.context.CopySubresourceRegion(
                             staging,
@@ -3240,10 +3245,6 @@ impl WinDxgiDuplicator {
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 };
                 let staging = self.staging.as_ref()?;
-                let _d3d_guard = self
-                    .shared_device_lock
-                    .as_ref()
-                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -3413,8 +3414,6 @@ struct WinWgcCapturer {
     d3d_winrt_dev: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    uses_shared_device: bool,
-    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     frame_arrived_token: i64,
     pool_w: i32,
     pool_h: i32,
@@ -3447,14 +3446,8 @@ impl Drop for WinWgcCapturer {
         let _ = self.frame_pool.Close();
         let _ = self.d3d_winrt_dev.Close();
         self.staging = None;
-        let _d3d_guard = self
-            .shared_device_lock
-            .as_ref()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
-            if !self.uses_shared_device {
-                self.context.ClearState();
-            }
+            self.context.ClearState();
             self.context.Flush();
         }
     }
@@ -3475,7 +3468,7 @@ impl WinWgcCapturer {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
         use windows::Win32::Graphics::Direct3D11::{
             D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-            ID3D11Device, ID3D11DeviceContext,
+            ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
         };
         use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
         use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -3490,37 +3483,31 @@ impl WinWgcCapturer {
         }
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            // Always create a dedicated local `ID3D11Device` isolated from NVENC's live
+            // `ID3D11Device` so WGC's `CreateFreeThreaded` background thread can never race
+            // against `nvEncodeAPI64.dll` (`crash_305bae71`).
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            let mut uses_shared_device = false;
-            let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
-            if let Some(nv_luid) = kuku_remote::win_enc::preferred_nvenc_adapter_luid()
-                && let Ok((sdev, sctx, slock)) =
-                    kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(nv_luid)
-            {
-                device_opt = Some(sdev);
-                context_opt = Some(sctx);
-                uses_shared_device = true;
-                shared_device_lock = Some(slock);
-            }
-            if device_opt.is_none() || context_opt.is_none() {
-                uses_shared_device = false;
-                shared_device_lock = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
-                .ok()?;
-            }
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )
+            .ok()?;
             let device = device_opt?;
             let context = context_opt?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
             let dxgi_dev: IDXGIDevice = device.cast().ok()?;
             if let Ok(dxgi_adapter) = dxgi_dev.GetAdapter()
                 && let Ok(adapter1) = dxgi_adapter.cast::<IDXGIAdapter1>()
@@ -3607,8 +3594,6 @@ impl WinWgcCapturer {
                 origin_y: monitor.origin_y,
                 device,
                 context,
-                uses_shared_device,
-                shared_device_lock,
                 d3d_winrt_dev,
                 frame_pool,
                 session,
@@ -3856,10 +3841,6 @@ impl WinWgcCapturer {
                             )
                             .ok()?;
                         {
-                            let _d3d_guard = self
-                                .shared_device_lock
-                                .as_ref()
-                                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                             self.context.CopyResource(shared_tex.texture(), &src_tex);
                             self.context.Flush();
                         }
@@ -3933,10 +3914,6 @@ impl WinWgcCapturer {
                         self.staging_fmt = desc.Format;
                     }
                     let staging = self.staging.as_ref()?;
-                    let _d3d_guard = self
-                        .shared_device_lock
-                        .as_ref()
-                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                     self.context.CopyResource(staging, &src_tex);
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     self.context
@@ -13214,6 +13191,9 @@ impl WinThreadLocalCaptureEngine {
                 }
                 return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
             }
+            // Keep DXGI and WGC strictly mutually exclusive: immediately drop any live WGC
+            // capturer so `CreateFreeThreaded`'s worker never runs concurrently with DXGI.
+            self.wgc.capturer = None;
             self.dxgi.created_at = Some(std::time::Instant::now());
             self.dxgi.last_init_fail = None;
             self.dxgi.last_frame_ms = win_monotonic_ms();
@@ -13385,6 +13365,9 @@ impl WinThreadLocalCaptureEngine {
                 self.wgc.last_init_fail = Some(std::time::Instant::now());
                 return DxgiCaptureOutcome::FallbackGdi;
             }
+            // Keep WGC and DXGI strictly mutually exclusive: drop any stale DXGI duplicator
+            // whenever WGC becomes active.
+            self.dxgi.duplicator = None;
             self.wgc.last_init_fail = None;
         }
         let wgc_res = {
@@ -17751,7 +17734,21 @@ fn dispatch_input_inner(
         KrpInputPacket::NavAction(NavActionCode::Back) => {
             send_blocked |= !send_vk_tap(0x1B);
         }
+        KrpInputPacket::Gamepad {
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+        } => {
+            let _ = crate::gamepad_host::dispatch_virtual_gamepad(
+                *buttons, *lx, *ly, *rx, *ry, *lt, *rt,
+            );
+        }
         KrpInputPacket::ReleaseAll => {
+            crate::gamepad_host::release_all();
             send_blocked |= !release_all_modifiers_with_state(Some(state));
         }
         _ => {}

@@ -71,3 +71,102 @@ export function partitionOnlineOffline<T>(
   }
   return { online, offline };
 }
+
+export interface SidebarCustomGroupDef {
+  id: string;
+  name: string;
+}
+
+export interface SidebarCustomGroupBucket<TItem> {
+  group: SidebarCustomGroupDef;
+  items: TItem[];
+}
+
+export interface SidebarCustomGroupPartition<TMy, TVm, TBookmark, TManager> {
+  customGroupBuckets: SidebarCustomGroupBucket<TManager>[];
+  ungroupedMyDevices: TMy[];
+  ungroupedVmDevices: TVm[];
+  ungroupedBookmarkItems: TBookmark[];
+  mySectionDeviceCount: number;
+  showUngroupedSubfolder: boolean;
+}
+
+/**
+ * Partitions desktop sidebar devices across user-defined custom groups and ungrouped
+ * buckets so that devices assigned to any active custom group are never rendered twice
+ * in the outer "My Devices", "Virtual Devices", or "Recent / Saved" sections.
+ */
+export function partitionSidebarCustomGroups<TMy, TVm, TBookmark, TManager>(params: {
+  customGroups: readonly SidebarCustomGroupDef[];
+  myDevices: readonly TMy[];
+  vmDevices: readonly TVm[];
+  bookmarkItems: readonly TBookmark[];
+  managerItems: readonly TManager[];
+  getDeviceId: (item: TMy | TVm | TBookmark | TManager) => string;
+  isDeviceInGroup: (deviceId: string, groupId: string) => boolean;
+  hasSearchQuery?: boolean;
+}): SidebarCustomGroupPartition<TMy, TVm, TBookmark, TManager> {
+  const {
+    customGroups,
+    myDevices,
+    vmDevices,
+    bookmarkItems,
+    managerItems,
+    getDeviceId,
+    isDeviceInGroup,
+    hasSearchQuery = false,
+  } = params;
+
+  if (customGroups.length === 0) {
+    return {
+      customGroupBuckets: [],
+      ungroupedMyDevices: [...myDevices],
+      ungroupedVmDevices: [...vmDevices],
+      ungroupedBookmarkItems: [...bookmarkItems],
+      mySectionDeviceCount: myDevices.length,
+      showUngroupedSubfolder: false,
+    };
+  }
+
+  const assignedDeviceIds = new Set<string>();
+  const allBuckets: SidebarCustomGroupBucket<TManager>[] = customGroups.map((group) => {
+    const items = managerItems.filter((item) => isDeviceInGroup(getDeviceId(item), group.id));
+    for (const item of items) {
+      assignedDeviceIds.add(getDeviceId(item));
+    }
+    return { group, items };
+  });
+
+  const customGroupBuckets = hasSearchQuery
+    ? allBuckets.filter((bucket) => bucket.items.length > 0)
+    : allBuckets;
+
+  const ungroupedMyDevices = myDevices.filter(
+    (item) => !assignedDeviceIds.has(getDeviceId(item))
+  );
+  const ungroupedVmDevices = vmDevices.filter(
+    (item) => !assignedDeviceIds.has(getDeviceId(item))
+  );
+  const ungroupedBookmarkItems = bookmarkItems.filter(
+    (item) => !assignedDeviceIds.has(getDeviceId(item))
+  );
+
+  const mySectionUniqueIds = new Set<string>();
+  for (const bucket of customGroupBuckets) {
+    for (const item of bucket.items) {
+      mySectionUniqueIds.add(getDeviceId(item));
+    }
+  }
+  for (const item of ungroupedMyDevices) {
+    mySectionUniqueIds.add(getDeviceId(item));
+  }
+
+  return {
+    customGroupBuckets,
+    ungroupedMyDevices,
+    ungroupedVmDevices,
+    ungroupedBookmarkItems,
+    mySectionDeviceCount: mySectionUniqueIds.size,
+    showUngroupedSubfolder: ungroupedMyDevices.length > 0 && customGroupBuckets.length > 0,
+  };
+}

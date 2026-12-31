@@ -445,6 +445,30 @@ pub fn open_sync_vault(
     serde_json::from_slice(&json).map_err(|e| format!("parse VaultSyncDocument failed: {e}"))
 }
 
+/// Opens a Plane B E2EE sync vault while maintaining one-shot backward compatibility for vaults
+/// previously uploaded by older clients that sealed AAD with `expected_rev` (server `revision - 1`)
+/// instead of the server-assigned `expected_rev + 1`.
+///
+/// Returns `(doc, healed_legacy_rev_offset)`. Strict `open_sync_vault` remains unchanged.
+pub fn open_sync_vault_compat(
+    sync_dek: &[u8; 32],
+    sync_policy: SyncPolicy,
+    payload: &EncryptedVaultSyncPayload,
+) -> Result<(VaultSyncDocument, bool), String> {
+    match open_sync_vault(sync_dek, sync_policy, payload) {
+        Ok(doc) => Ok((doc, false)),
+        Err(err) if err == "sync vault AEAD decryption failed" && payload.revision >= 1 => {
+            let mut legacy = payload.clone();
+            legacy.revision -= 1;
+            match open_sync_vault(sync_dek, sync_policy, &legacy) {
+                Ok(doc) => Ok((doc, true)),
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn sync_dek_wrap_context(keyring_version: u32, sync_policy: SyncPolicy) -> String {
     format!(
         "kuku-sync-dek-v1|{keyring_version}|{}",
@@ -1033,5 +1057,123 @@ mod tests {
         assert!(!sealed.ciphertext_b64.contains("pw-v2"));
         let reopened = open_sync_vault(&dek, SyncPolicy::PivOrPassphrase, &sealed).unwrap();
         assert_eq!(reopened, m1);
+    }
+
+    #[test]
+    fn open_sync_vault_compat_heals_legacy_rev_minus_one_vault() {
+        let mut doc = VaultSyncDocument {
+            schema_version: 1,
+            updated_at_ms: 42_000,
+            ..Default::default()
+        };
+        doc.ssh_fallbacks.insert(
+            "dev-legacy".into(),
+            VaultSyncSshFallbackItem {
+                config: DeviceSshFallbackConfig {
+                    device_id: "dev-legacy".into(),
+                    enabled: true,
+                    auto_fallback: true,
+                    host: "192.168.1.50".into(),
+                    port: 22,
+                    username: "root".into(),
+                    auth_kind: crate::ssh_fallback::SshFallbackAuthKind::PrivateKey,
+                    password: None,
+                    private_key_pem: Some(
+                        concat!(
+                            "-----BEGIN OPENSSH ",
+                            "PRIVATE KEY-----\nabc\n-----END OPENSSH ",
+                            "PRIVATE KEY-----"
+                        )
+                        .into(),
+                    ),
+                    private_key_passphrase: None,
+                    host_key_fingerprint_sha256: None,
+                    startup_command: None,
+                    updated_at_ms: 42_000,
+                },
+                updated_at_ms: 42_000,
+                deleted_at_ms: None,
+            },
+        );
+
+        let dek = new_random_32();
+        // Legacy client sealed with expected_rev = 0, server persisted and returned revision = 1
+        let mut server_payload =
+            seal_sync_vault(&dek, 1, SyncPolicy::PivOrPassphrase, 0, &doc, 42_000).unwrap();
+        server_payload.revision = 1;
+
+        // Strict open_sync_vault MUST still reject mismatched revision AAD
+        assert_eq!(
+            open_sync_vault(&dek, SyncPolicy::PivOrPassphrase, &server_payload).unwrap_err(),
+            "sync vault AEAD decryption failed"
+        );
+
+        // Compat helper heals rev - 1 and returns healed = true + exact document
+        let (opened, healed) =
+            open_sync_vault_compat(&dek, SyncPolicy::PivOrPassphrase, &server_payload).unwrap();
+        assert!(healed);
+        assert_eq!(opened, doc);
+
+        // Canonical vault (sealed at rev = 2, server returns rev = 2) opens with healed = false
+        let canonical =
+            seal_sync_vault(&dek, 1, SyncPolicy::PivOrPassphrase, 2, &doc, 43_000).unwrap();
+        let (opened_canon, healed_canon) =
+            open_sync_vault_compat(&dek, SyncPolicy::PivOrPassphrase, &canonical).unwrap();
+        assert!(!healed_canon);
+        assert_eq!(opened_canon, doc);
+    }
+
+    #[test]
+    fn open_sync_vault_compat_rejects_wrong_dek_tampered_ct_and_rev_plus_two() {
+        let mut doc = VaultSyncDocument {
+            schema_version: 1,
+            updated_at_ms: 9_999,
+            ..Default::default()
+        };
+        doc.bookmarks.insert(
+            "host-1".into(),
+            VaultSyncBookmarkItem {
+                bookmark: SavedHostBookmark {
+                    host_id: "host-1".into(),
+                    host_name: "Lab".into(),
+                    addr: "10.0.0.8:17580".into(),
+                    security_pin: Some("1234".into()),
+                    host_identity_pubkey_hex: None,
+                    ..Default::default()
+                },
+                updated_at_ms: 9_999,
+                deleted_at_ms: None,
+            },
+        );
+
+        let dek = new_random_32();
+        let wrong_dek = new_random_32();
+        let sealed =
+            seal_sync_vault(&dek, 1, SyncPolicy::PivOrPassphrase, 5, &doc, 9_999).unwrap();
+
+        // Wrong DEK must fail
+        assert!(open_sync_vault_compat(&wrong_dek, SyncPolicy::PivOrPassphrase, &sealed).is_err());
+
+        // Wrong policy must fail
+        assert!(open_sync_vault_compat(&dek, SyncPolicy::HardwareOnly, &sealed).is_err());
+
+        // Tampered ciphertext (even with recomputed SHA-256) must fail AEAD
+        let mut raw = decode_base64_standard(&sealed.ciphertext_b64).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x5A;
+        let mut tampered_ct = sealed.clone();
+        tampered_ct.ciphertext_b64 = encode_base64_standard(&raw);
+        tampered_ct.payload_sha256 = sha256_hex_bytes(&raw);
+        assert!(open_sync_vault_compat(&dek, SyncPolicy::PivOrPassphrase, &tampered_ct).is_err());
+
+        // rev + 2 tampering must fail (only rev and legacy rev - 1 are accepted)
+        let mut tampered_rev = sealed.clone();
+        tampered_rev.revision = 7;
+        assert!(open_sync_vault_compat(&dek, SyncPolicy::PivOrPassphrase, &tampered_rev).is_err());
+
+        // rev - 1 tampering (server returning lower revision than sealed) must fail
+        let mut downgraded_rev = sealed;
+        downgraded_rev.revision = 4;
+        assert!(open_sync_vault_compat(&dek, SyncPolicy::PivOrPassphrase, &downgraded_rev).is_err());
     }
 }

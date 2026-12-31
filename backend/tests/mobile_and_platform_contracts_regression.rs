@@ -584,9 +584,9 @@ fn issue_127_ios16_safe_area_webcontent_recovery_and_quality_rpc_contracts() {
         .expect("read crispCanvas.ts");
     assert!(
         crisp_ts.contains("private isIosLegacy: boolean;")
-            && crisp_ts.contains("const maxEdge = this.isIosLegacy ? 2560 : 4096;")
-            && crisp_ts.contains("const maxArea = this.isIosLegacy ? 2560 * 1440 : 16_777_216;"),
-        "Issue #127 regression: crispCanvas.ts must cap iOS < 17 2D backing canvas to 2560x1440"
+            && crisp_ts.contains("const maxEdge = this.isIosLegacy ? (legacy720 ? 1280 : 1920) : 4096;")
+            && crisp_ts.contains("private lastIosLegacyVideoFrame: VideoFrame | null = null;"),
+        "Issue #127 Round 19 regression: crispCanvas.ts must cap iOS < 17 2D backing canvas to 1920x1080 (1280x720 at <=720p) and defer 1-frame VideoFrame.close()"
     );
     let h264_ts = fs::read_to_string(root.join("kuku-remote/src/utils/h264Decoder.ts"))
         .expect("read h264Decoder.ts");
@@ -759,18 +759,19 @@ fn issue_127_ios16_v057_dynamic_island_specificity_and_fast_annexb_contracts() {
         "Issue #127 v0.1.9.057 regression: ios_bridge.m must schedule 120/350/650ms orientation resyncs, MAX win/webView insets, and enforce Dynamic Island landscape floor"
     );
 
-    // 4. h264Decoder.ts: Round 16 (#127) locks iOS < 17 WebKit on optimizeForLatency=true + avcC +
-    //    native SPS, blocks prefer-software & Annex-B fallback, gates keyframes on decodeQueueSize,
-    //    and enforces strict H.264 IDR (NAL 5) verification.
+    // 4. h264Decoder.ts: Round 19 (#127) keeps iOS < 17 WebKit strictly on prefer-hardware + avcC +
+    //    native SPS (never toggling to no-preference or prefer-software/Annex-B), sets
+    //    optimizeForLatency=false on iOS < 17 to avoid 15s GPUProcess IPC deadlocks, caps in-flight
+    //    queue to 2, gates keyframes on decodeQueueSize, and enforces strict H.264 IDR (NAL 5) verification.
     let h264_ts = fs::read_to_string(root.join("kuku-remote/src/utils/h264Decoder.ts"))
         .expect("read h264Decoder.ts");
     assert!(
         h264_ts.contains("!this.legacyIosWebKit &&")
-            && h264_ts.contains("this.recentH264ErrorTimestamps.length >= 3")
-            && h264_ts.contains("keeping avcC + native SPS, toggling hwAccel")
+            && h264_ts.contains("resolveEffectiveMaxInFlightForPlatform")
+            && !h264_ts.contains("keeping avcC + native SPS, toggling hwAccel")
             && h264_ts.contains("resetting decoder before IDR")
             && h264_ts.contains("without IDR NAL 5; downgrading to delta"),
-        "Issue #127 Round 16 regression: h264Decoder.ts must keep optimizeForLatency=true & avcC on iOS < 17, block prefer-software/Annex-B, guard IDR queue depth, and verify NAL 5"
+        "Issue #127 Round 19 regression: h264Decoder.ts must keep iOS < 17 locked to prefer-hardware + avcC, never toggle no-preference, cap in-flight queue, guard IDR queue depth, and verify NAL 5"
     );
 }
 
@@ -978,5 +979,88 @@ fn issue_136_android_zombie_virtual_display_watchdog_recreate_and_reauth_contrac
     assert!(
         src.contains("录屏授权已失效或被其他应用占用，请点击重新授权"),
         "Issue #136 regression: postReauthRequiredNotification must mention screen capture expiry or preemption by another app"
+    );
+}
+
+#[test]
+fn issue_137_macos_headless_fit_window_reconnect_and_modeset_contracts() {
+    let root = repo_root();
+
+    // 1. macos_capture.m:
+    //    - `kuku_macos_force_virtual_display_mode` must return non-zero (`-3`) when `!matched`
+    //      instead of unconditionally returning `0`.
+    //    - `kuku_macos_update_virtual_display_hidpi` must NOT falsely succeed via `anyMatchingDpi`
+    //      when the requested resolution never appeared, and must return `-3` when `!exactMatched`.
+    let macos_m = fs::read_to_string(root.join("kuku-remote/backend/src/macos_capture.m"))
+        .expect("read macos_capture.m");
+
+    let upd_start = macos_m
+        .find("int kuku_macos_update_virtual_display_hidpi(")
+        .expect("kuku_macos_update_virtual_display_hidpi definition");
+    let force_start = macos_m[upd_start..]
+        .find("int kuku_macos_force_virtual_display_mode(")
+        .map(|off| upd_start + off)
+        .expect("kuku_macos_force_virtual_display_mode definition");
+    let init_mode_start = macos_m[force_start..]
+        .find("static void kuku_ensure_virtual_display_initial_mode(")
+        .map(|off| force_start + off)
+        .expect("kuku_ensure_virtual_display_initial_mode definition");
+
+    let upd_body = &macos_m[upd_start..force_start];
+    assert!(
+        !upd_body.contains("anyMatchingDpi")
+            && upd_body.contains("exactTargetReady")
+            && upd_body.contains("return exactMatched ? 0 : -3;"),
+        "Issue #137 regression: kuku_macos_update_virtual_display_hidpi must require exactTargetReady (never falsely succeed on anyMatchingDpi) and return -3 when !exactMatched"
+    );
+
+    let force_body = &macos_m[force_start..init_mode_start];
+    assert!(
+        force_body.contains("if (!matched) {\n        return -3;\n    }")
+            && force_body.contains("kuku_macos_capture_notify_display_resized(displayId);"),
+        "Issue #137 regression: kuku_macos_force_virtual_display_mode must return non-zero (-3) when !matched instead of unconditionally returning 0"
+    );
+
+    // 2. desktop_host_macos.rs:
+    //    - Virtual display modeset fallback must validate live readback through
+    //      `verify_virtual_display_modeset_actual(...)` and set `apply_res = Err(err_rc)` when
+    //      the live mode still mismatches instead of silently returning `Ok(actual)`.
+    //    - `ensure_headless_virtual_display_inner` must serialize on `MAC_AUTO_HEADLESS_LOCK`
+    //      with poison recovery (`lock.lock().unwrap_or_else(|e| e.into_inner())`) instead of
+    //      failing fast on `try_lock()` and leaking a synthetic `1440x900 is_virtual: false` monitor.
+    let macos_rs = fs::read_to_string(root.join("kuku-remote/backend/src/desktop_host_macos.rs"))
+        .expect("read desktop_host_macos.rs");
+
+    assert!(
+        macos_rs.contains("pub(crate) fn verify_virtual_display_modeset_actual("),
+        "Issue #137 regression: desktop_host_macos.rs must expose pure helper verify_virtual_display_modeset_actual"
+    );
+
+    let force_call_start = macos_rs
+        .find("let force_rc =\n                    kuku_macos_force_virtual_display_mode(")
+        .expect("kuku_macos_force_virtual_display_mode fallback block in desktop_host_macos.rs");
+    let force_call_end = macos_rs[force_call_start..]
+        .find("} else if let Some(actual) = verified {")
+        .map(|off| force_call_start + off)
+        .expect("end of virtual display force-mode fallback block");
+    let force_fallback_body = &macos_rs[force_call_start..force_call_end];
+    assert!(
+        force_fallback_body.contains("verify_virtual_display_modeset_actual(")
+            && force_fallback_body.contains("apply_res = Err(err_rc);"),
+        "Issue #137 regression: virtual display modeset fallback must verify live mode via verify_virtual_display_modeset_actual and set apply_res = Err(err_rc) on mismatch"
+    );
+
+    let spawn_start = macos_rs
+        .find("fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool {")
+        .expect("ensure_headless_virtual_display_inner definition");
+    let spawn_end = macos_rs[spawn_start..]
+        .find("pub fn ensure_headless_virtual_display_if_needed() -> bool {")
+        .map(|off| spawn_start + off)
+        .expect("ensure_headless_virtual_display_if_needed after inner");
+    let spawn_body = &macos_rs[spawn_start..spawn_end];
+    assert!(
+        spawn_body.contains("lock.lock().unwrap_or_else(|e| e.into_inner())")
+            && !spawn_body.contains("try_lock()"),
+        "Issue #137 regression: ensure_headless_virtual_display_inner must serialize concurrent spawns via MAC_AUTO_HEADLESS_LOCK.lock().unwrap_or_else(...) instead of try_lock()"
     );
 }

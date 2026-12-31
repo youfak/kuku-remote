@@ -19,6 +19,7 @@ const assert: NodeAssertStrict = (
 import {
   compareDevicePriority,
   partitionOnlineOffline,
+  partitionSidebarCustomGroups,
   sortDevicesByPriority,
   type DeviceSortMeta,
 } from "./deviceGrouping.ts";
@@ -80,5 +81,165 @@ describe("deviceGrouping online-first sorting & partitioning", () => {
       ) < 0,
       true
     );
+  });
+});
+
+describe("partitionSidebarCustomGroups deduplication & hierarchy", () => {
+  interface SidebarMock {
+    deviceId: string;
+    section: "my" | "vm" | "bookmark";
+  }
+
+  const mk = (deviceId: string, section: "my" | "vm" | "bookmark" = "my"): SidebarMock => ({
+    deviceId,
+    section,
+  });
+
+  const makeMembership = (map: Record<string, string[]>) => (devId: string, grpId: string) =>
+    Boolean(map[devId]?.includes(grpId));
+
+  it("keeps flat My Devices layout when no custom groups exist", () => {
+    const my = [mk("srv-1"), mk("srv-2"), mk("phone-1")];
+    const res = partitionSidebarCustomGroups({
+      customGroups: [],
+      myDevices: my,
+      vmDevices: [],
+      bookmarkItems: [],
+      managerItems: my,
+      getDeviceId: (i) => i.deviceId,
+      isDeviceInGroup: () => false,
+    });
+
+    assert.equal(res.customGroupBuckets.length, 0);
+    assert.deepEqual(
+      res.ungroupedMyDevices.map((d) => d.deviceId),
+      ["srv-1", "srv-2", "phone-1"]
+    );
+    assert.equal(res.mySectionDeviceCount, 3);
+    assert.equal(res.showUngroupedSubfolder, false);
+  });
+
+  it("excludes devices assigned to custom groups from ungrouped My Devices (no duplicates)", () => {
+    const my = [
+      mk("srv-94"),
+      mk("srv-dli"),
+      mk("srv-ali"),
+      mk("redmi-1"),
+      mk("mac-2"),
+    ];
+    const res = partitionSidebarCustomGroups({
+      customGroups: [{ id: "grp_servers", name: "Servers" }],
+      myDevices: my,
+      vmDevices: [],
+      bookmarkItems: [],
+      managerItems: my,
+      getDeviceId: (i) => i.deviceId,
+      isDeviceInGroup: makeMembership({
+        "srv-94": ["grp_servers"],
+        "srv-dli": ["grp_servers"],
+        "srv-ali": ["grp_servers"],
+      }),
+    });
+
+    assert.equal(res.customGroupBuckets.length, 1);
+    assert.deepEqual(
+      res.customGroupBuckets[0].items.map((d) => d.deviceId),
+      ["srv-94", "srv-dli", "srv-ali"]
+    );
+    assert.deepEqual(
+      res.ungroupedMyDevices.map((d) => d.deviceId),
+      ["redmi-1", "mac-2"]
+    );
+    assert.equal(res.mySectionDeviceCount, 5);
+    assert.equal(res.showUngroupedSubfolder, true);
+  });
+
+  it("hides Ungrouped subfolder when every My Device is assigned to a custom group", () => {
+    const my = [mk("srv-1"), mk("srv-2")];
+    const res = partitionSidebarCustomGroups({
+      customGroups: [{ id: "grp_servers", name: "Servers" }],
+      myDevices: my,
+      vmDevices: [],
+      bookmarkItems: [],
+      managerItems: my,
+      getDeviceId: (i) => i.deviceId,
+      isDeviceInGroup: makeMembership({
+        "srv-1": ["grp_servers"],
+        "srv-2": ["grp_servers"],
+      }),
+    });
+
+    assert.equal(res.ungroupedMyDevices.length, 0);
+    assert.equal(res.mySectionDeviceCount, 2);
+    assert.equal(res.showUngroupedSubfolder, false);
+  });
+
+  it("deduplicates VM and bookmark devices moved into custom groups and counts multi-group devices once", () => {
+    const my = [mk("srv-1", "my"), mk("phone-1", "my")];
+    const vms = [mk("vm-1", "vm"), mk("vm-2", "vm")];
+    const bms = [mk("bm-1", "bookmark"), mk("bm-2", "bookmark")];
+    const res = partitionSidebarCustomGroups({
+      customGroups: [
+        { id: "grp_a", name: "Group A" },
+        { id: "grp_b", name: "Group B" },
+      ],
+      myDevices: my,
+      vmDevices: vms,
+      bookmarkItems: bms,
+      managerItems: [...my, ...vms, ...bms],
+      getDeviceId: (i) => i.deviceId,
+      isDeviceInGroup: makeMembership({
+        "srv-1": ["grp_a", "grp_b"],
+        "vm-1": ["grp_a"],
+        "bm-1": ["grp_b"],
+        "phone-1": ["grp_deleted_stale"],
+      }),
+    });
+
+    assert.deepEqual(
+      res.customGroupBuckets[0].items.map((d) => d.deviceId),
+      ["srv-1", "vm-1"]
+    );
+    assert.deepEqual(
+      res.customGroupBuckets[1].items.map((d) => d.deviceId),
+      ["srv-1", "bm-1"]
+    );
+    assert.deepEqual(
+      res.ungroupedMyDevices.map((d) => d.deviceId),
+      ["phone-1"]
+    );
+    assert.deepEqual(
+      res.ungroupedVmDevices.map((d) => d.deviceId),
+      ["vm-2"]
+    );
+    assert.deepEqual(
+      res.ungroupedBookmarkItems.map((d) => d.deviceId),
+      ["bm-2"]
+    );
+    // Unique count inside My Devices root: srv-1, vm-1, bm-1, phone-1 = 4
+    assert.equal(res.mySectionDeviceCount, 4);
+    assert.equal(res.showUngroupedSubfolder, true);
+  });
+
+  it("hides empty custom groups during search and flattens ungrouped matches when no group matches", () => {
+    const my = [mk("redmi-1")];
+    const res = partitionSidebarCustomGroups({
+      customGroups: [{ id: "grp_servers", name: "Servers" }],
+      myDevices: my,
+      vmDevices: [],
+      bookmarkItems: [],
+      managerItems: my,
+      getDeviceId: (i) => i.deviceId,
+      isDeviceInGroup: makeMembership({ "srv-94": ["grp_servers"] }),
+      hasSearchQuery: true,
+    });
+
+    assert.equal(res.customGroupBuckets.length, 0);
+    assert.deepEqual(
+      res.ungroupedMyDevices.map((d) => d.deviceId),
+      ["redmi-1"]
+    );
+    assert.equal(res.mySectionDeviceCount, 1);
+    assert.equal(res.showUngroupedSubfolder, false);
   });
 });

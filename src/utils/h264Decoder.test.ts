@@ -23,6 +23,7 @@ import {
   BACKGROUND_RAF_STALL_ESCAPE_MS,
   FOREGROUND_RAF_STALL_ESCAPE_MS,
   HardwareH264StreamDecoder,
+  LEGACY_IOS_DIRECT_TIMER_LATCH_MS,
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
   buildAvcCDecoderConfig,
@@ -31,6 +32,7 @@ import {
   minHevcLevelIdcForResolution,
   nextKeyframeRequestBackoffMs,
   resolveAvcCodecLevelIdc,
+  resolveEffectiveMaxInFlightForPlatform,
   parseAv1SequenceHeaderCodec,
   pickAv1CodecForSize,
   pickVp9CodecForSize,
@@ -39,7 +41,10 @@ import {
   rewriteH264SpsForZeroLatency,
   rewriteHevcSpsForHybridColor,
   shouldEscapeWedgedRafDraw,
+  shouldTriggerHardwareDecodeCapExceeded,
+  shouldUseIosLegacyDirectTimer,
 } from "./h264Decoder.ts";
+import { CrispFrameRenderer } from "./crispCanvas.ts";
 
 class BitWriter {
   private readonly bits: number[] = [];
@@ -1650,7 +1655,7 @@ describe("AVC level floor and keyframe backoff", () => {
     dec.dispose();
   });
 
-  it("keeps optimizeForLatency=true, avcC, and blocks prefer-software & Annex-B on iOS < 17 (#127)", () => {
+  it("keeps optimizeForLatency=false, avcC, prefer-hardware, maxInFlight=2, and steps down >720p on iOS < 17 (fb_7b04c0e6)", () => {
     const g = globalThis as unknown as {
       navigator?: { userAgent: string; maxTouchPoints?: number };
       VideoDecoder?: unknown;
@@ -1665,6 +1670,14 @@ describe("AVC level floor and keyframe backoff", () => {
       optimizeForLatency?: boolean;
       description?: Uint8Array;
     }> = [];
+    const capExceededEvents: Array<{
+      width: number;
+      height: number;
+      codec: string;
+      streak: number;
+    }> = [];
+    let lastMockDecoder: MockVideoDecoder | null = null;
+    let decoderCloseCount = 0;
 
     class MockEncodedVideoChunk {
       public readonly type: string;
@@ -1679,6 +1692,12 @@ describe("AVC level floor and keyframe backoff", () => {
     class MockVideoDecoder {
       public state: "unconfigured" | "configured" | "closed" = "unconfigured";
       public decodeQueueSize = 0;
+      constructor() {
+        const trackInstance = (inst: MockVideoDecoder): void => {
+          lastMockDecoder = inst;
+        };
+        trackInstance(this);
+      }
       public configure(cfg: {
         codec: string;
         hardwareAcceleration?: HardwareAcceleration;
@@ -1696,6 +1715,7 @@ describe("AVC level floor and keyframe backoff", () => {
       public decode(): void {}
       public close(): void {
         this.state = "closed";
+        decoderCloseCount++;
       }
     }
 
@@ -1736,6 +1756,13 @@ describe("AVC level floor and keyframe backoff", () => {
         return pkt;
       };
 
+      // In-flight depth is strictly capped to 2 on iOS < 17 (never primes to 6)
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 0, true), 2);
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 10, true), 2);
+      // Non-legacy platforms retain priming to 6 and steady-state baseHwMax
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 0, false), 6);
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 10, false), 4);
+
       // Constructor MUST coerce persisted `prefer-software` to `prefer-hardware` on iOS < 17
       const dec = new HardwareH264StreamDecoder(
         "avc1.64002a",
@@ -1745,7 +1772,10 @@ describe("AVC level floor and keyframe backoff", () => {
         "prefer-software",
         null,
         undefined,
-        { decoderMode: "software" }
+        {
+          decoderMode: "software",
+          onHardwareDecodeCapExceeded: (info) => capExceededEvents.push(info),
+        }
       );
       const internals = dec as unknown as {
         legacyIosWebKit: boolean;
@@ -1761,6 +1791,8 @@ describe("AVC level floor and keyframe backoff", () => {
         configuredCodecKind: string;
         chunksSinceLastOutput: number;
         consecutiveSilentStalls: number;
+        lastHwCapExceededKey: string;
+        lastHwCapExceededAt: number;
         handleH264DecoderError: (w: number, h: number, closeFirst: boolean) => boolean;
         handleSilentStall: (reason: string) => boolean;
       };
@@ -1771,37 +1803,52 @@ describe("AVC level floor and keyframe backoff", () => {
       assert.equal(internals.hardwareAcceleration, "prefer-hardware");
       assert.equal(internals.initialHardwareAcceleration, "prefer-hardware");
 
-      // Initial configure on iOS < 17 keeps `optimizeForLatency: true` + `avcC` description
+      // Initial configure on iOS < 17 uses `optimizeForLatency: false` + `avcC` + `prefer-hardware`
       assert.equal(dec.decodePacket(makeH264KeyPkt(1)), true);
       assert.equal(configuredCfgs.length, 1);
-      assert.equal(configuredCfgs[0].optimizeForLatency, true);
+      assert.equal(configuredCfgs[0].optimizeForLatency, false);
       assert.ok(configuredCfgs[0].description);
       assert.equal(configuredCfgs[0].hardwareAcceleration, "prefer-hardware");
 
-      // 1st error keeps avcC + prefer-hardware; 2nd error in 60s toggles prefer-hardware -> no-preference
-      // without ever enabling Annex-B or prefer-software; 3rd toggles no-preference -> prefer-hardware.
+      // Keyframe arriving when decodeQueueSize >= 2 MUST reset the decoder on iOS < 17
+      const activeMock = lastMockDecoder as MockVideoDecoder | null;
+      assert.ok(activeMock);
+      activeMock.decodeQueueSize = 2;
+      const closesBeforeKeyframe = decoderCloseCount;
+      assert.equal(dec.decodePacket(makeH264KeyPkt(2)), true);
+      assert.ok(decoderCloseCount > closesBeforeKeyframe);
+      assert.equal(configuredCfgs.length, 2);
+      assert.equal(configuredCfgs[1].optimizeForLatency, false);
+      assert.equal(configuredCfgs[1].hardwareAcceleration, "prefer-hardware");
+
+      // 1st error keeps avcC + prefer-hardware; 2nd error in 60s STILL keeps `prefer-hardware`
+      // (NEVER toggles to `no-preference`, `prefer-software`, or Annex-B) AND triggers host downscale > 720p!
       internals.hasDecodedAnyFrame = true;
       internals.errorCount = 0;
       internals.handleH264DecoderError(1920, 1080, true);
       assert.equal(internals.useAnnexBFallback, false);
       assert.equal(internals.hardwareAcceleration, "prefer-hardware");
       assert.equal(internals.recentH264ErrorTimestamps.length, 1);
+      assert.equal(capExceededEvents.length, 0);
 
       internals.errorCount = 0;
       internals.handleH264DecoderError(1920, 1080, true);
       assert.equal(internals.useAnnexBFallback, false);
       assert.equal(internals.bypassSpsVuiRewrite, true);
-      assert.equal(internals.hardwareAcceleration, "no-preference");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
       assert.equal(internals.recentH264ErrorTimestamps.length, 2);
+      assert.equal(capExceededEvents.length, 1);
+      assert.equal(capExceededEvents[0].width, 1920);
+      assert.equal(capExceededEvents[0].height, 1080);
 
-      // Next keyframe STILL configures ISO-BMFF avcC with `optimizeForLatency: true` + `no-preference`
-      assert.equal(dec.decodePacket(makeH264KeyPkt(2)), true);
-      assert.equal(configuredCfgs.length, 2);
-      assert.ok(configuredCfgs[1].description);
-      assert.equal(configuredCfgs[1].optimizeForLatency, true);
-      assert.equal(configuredCfgs[1].hardwareAcceleration, "no-preference");
+      // Next keyframe STILL configures ISO-BMFF avcC with `optimizeForLatency: false` + `prefer-hardware`
+      assert.equal(dec.decodePacket(makeH264KeyPkt(3)), true);
+      assert.equal(configuredCfgs.length, 3);
+      assert.ok(configuredCfgs[2].description);
+      assert.equal(configuredCfgs[2].optimizeForLatency, false);
+      assert.equal(configuredCfgs[2].hardwareAcceleration, "prefer-hardware");
 
-      // 3rd error toggles back to prefer-hardware (never prefer-software, never Annex-B)
+      // 3rd error STILL stays prefer-hardware (never no-preference, never prefer-software, never Annex-B)
       internals.errorCount = 0;
       internals.handleH264DecoderError(1920, 1080, true);
       assert.equal(internals.useAnnexBFallback, false);
@@ -1812,26 +1859,46 @@ describe("AVC level floor and keyframe backoff", () => {
       internals.errorCount = 3;
       internals.handleH264DecoderError(1920, 1080, false);
       assert.equal(internals.useAnnexBFallback, false);
-      assert.notEqual(internals.hardwareAcceleration, "prefer-software");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
 
-      // `setDecoderMode("software", ...)` coerces away from `prefer-software` on iOS < 17
+      // `setDecoderMode("software", ...)` coerces to `prefer-hardware` on iOS < 17
       dec.setDecoderMode("software", "prefer-hardware");
       assert.equal(internals.hardwareAcceleration, "prefer-hardware");
       assert.equal(internals.useAnnexBFallback, false);
       assert.equal(internals.bypassSpsVuiRewrite, true);
       dec.setDecoderMode("software", "prefer-software");
-      assert.equal(internals.hardwareAcceleration, "no-preference");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
 
-      // Silent stall escalation NEVER switches iOS < 17 to `prefer-software` or Annex-B
+      // Silent stall streak >= 1 at > 720p triggers `onHardwareDecodeCapExceeded` immediately on iOS < 17
       internals.hasDecodedAnyFrame = true;
       internals.configuredW = 1920;
       internals.configuredH = 1080;
       internals.configuredCodecKind = "h264";
       internals.chunksSinceLastOutput = 4;
-      internals.consecutiveSilentStalls = 2;
+      internals.consecutiveSilentStalls = 0;
+      internals.lastHwCapExceededKey = "";
+      internals.lastHwCapExceededAt = 0;
       internals.handleSilentStall("output_watchdog");
-      assert.notEqual(internals.hardwareAcceleration, "prefer-software");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
       assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(capExceededEvents.length, 2);
+      assert.equal(capExceededEvents[1].height, 1080);
+
+      // Should NOT trigger downscale at <= 720p
+      const at720 = shouldTriggerHardwareDecodeCapExceeded({
+        action: "reopen_same",
+        streak: 1,
+        width: 1280,
+        height: 720,
+        allowSoftwareFallback: false,
+        isAndroid: false,
+        hardwareAcceleration: "prefer-hardware",
+        lastKey: "",
+        lastEmittedAtMs: 0,
+        nowMs: 10_000,
+        legacyIosWebKit: true,
+      });
+      assert.equal(at720.trigger, false);
       dec.dispose();
     } finally {
       if (origNavDesc) {
@@ -2226,5 +2293,144 @@ describe("AVC level floor and keyframe backoff", () => {
       }),
       "background"
     );
+  });
+
+  it("latches iosLegacyDirectTimerMode only on iOS < 17 while within the latch window (fb_7b04c0e6)", () => {
+    const start = 5000;
+    const until = start + LEGACY_IOS_DIRECT_TIMER_LATCH_MS;
+    assert.equal(shouldUseIosLegacyDirectTimer(true, 0, start), false);
+    assert.equal(shouldUseIosLegacyDirectTimer(true, until, start + 100), true);
+    assert.equal(shouldUseIosLegacyDirectTimer(true, until, until - 1), true);
+    assert.equal(shouldUseIosLegacyDirectTimer(true, until, until), false);
+    // Non-legacy platforms NEVER enter direct timer mode even if until > now
+    assert.equal(shouldUseIosLegacyDirectTimer(false, until, start + 100), false);
+  });
+
+  it("defers VideoFrame.close() by 1 frame and removes transform churn only on iOS < 17 (fb_7b04c0e6)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number; platform?: string };
+      window?: unknown;
+    };
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const origWinDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+    const createMockCanvas = () => {
+      const styleState = { transform: "" };
+      let transformWrites = 0;
+      const style = new Proxy(styleState, {
+        set(target, prop, value) {
+          if (prop === "transform") transformWrites++;
+          (target as Record<PropertyKey, unknown>)[prop] = value;
+          return true;
+        },
+      });
+      const mockCtx2d = {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: "high",
+        drawImage: () => {},
+        clearRect: () => {},
+      };
+      const canvas = {
+        width: 0,
+        height: 0,
+        dataset: {} as Record<string, string>,
+        style,
+        getBoundingClientRect: () => ({ width: 390, height: 844 }),
+        getContext: (kind: string) => (kind === "2d" ? mockCtx2d : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      return {
+        canvas: canvas as unknown as HTMLCanvasElement,
+        getTransformWrites: () => transformWrites,
+        getTransform: () => styleState.transform,
+      };
+    };
+
+    const makeMockFrame = (w: number, h: number) => {
+      let closed = 0;
+      return {
+        frame: {
+          displayWidth: w,
+          displayHeight: h,
+          codedWidth: w,
+          codedHeight: h,
+          close: () => {
+            closed++;
+          },
+        } as unknown as VideoFrame,
+        closedCount: () => closed,
+      };
+    };
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          devicePixelRatio: 3,
+          cancelAnimationFrame: () => {},
+          clearTimeout: () => {},
+        },
+        configurable: true,
+      });
+
+      // 1. iOS 16.4 (legacy): defers close by 1 frame, keeps one-time GPU layer transform with zero per-frame churn,
+      // and caps backing buffer to 1920x1080 (and 1280x720 for <=720p).
+      Object.defineProperty(globalThis, "navigator", {
+        value: {
+          userAgent:
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+          maxTouchPoints: 5,
+          platform: "iPhone",
+        },
+        configurable: true,
+      });
+      const legacyMock = createMockCanvas();
+      const legacyRenderer = new CrispFrameRenderer(legacyMock.canvas, true);
+      assert.equal(legacyMock.getTransform(), "translate3d(0,0,0)");
+      assert.equal(legacyMock.getTransformWrites(), 1);
+
+      const f1 = makeMockFrame(1920, 1080);
+      const f2 = makeMockFrame(1280, 720);
+      legacyRenderer.presentAndRetainVideoFrame(f1.frame, true, 1920, 1080, 1);
+      assert.equal(f1.closedCount(), 0);
+      assert.equal(legacyMock.getTransformWrites(), 1); // no per-frame transform churn!
+
+      legacyRenderer.presentAndRetainVideoFrame(f2.frame, true, 1280, 720, 2);
+      assert.equal(f1.closedCount(), 1);
+      assert.equal(f2.closedCount(), 0);
+      assert.equal(legacyMock.getTransformWrites(), 1);
+
+      legacyRenderer.clear();
+      assert.equal(f2.closedCount(), 1);
+      legacyRenderer.dispose();
+
+      // 2. iOS 17+ (non-legacy): closes VideoFrame synchronously in finally.
+      Object.defineProperty(globalThis, "navigator", {
+        value: {
+          userAgent:
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+          maxTouchPoints: 5,
+          platform: "iPhone",
+        },
+        configurable: true,
+      });
+      const modernMock = createMockCanvas();
+      const modernRenderer = new CrispFrameRenderer(modernMock.canvas, true);
+      const f3 = makeMockFrame(1920, 1080);
+      modernRenderer.presentAndRetainVideoFrame(f3.frame, true, 1920, 1080, 1);
+      assert.equal(f3.closedCount(), 1);
+      modernRenderer.dispose();
+    } finally {
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, "navigator", origNavDesc);
+      } else {
+        delete g.navigator;
+      }
+      if (origWinDesc) {
+        Object.defineProperty(globalThis, "window", origWinDesc);
+      } else {
+        delete g.window;
+      }
+    }
   });
 });

@@ -1351,6 +1351,7 @@ impl LocalAgentHostBackend {
         if had_any_held || force_modifiers {
             desktop_host::release_all_modifiers();
         }
+        crate::gamepad_host::release_all();
         self.last_desktop_input_ms.store(0, Ordering::Relaxed);
     }
 
@@ -2846,6 +2847,7 @@ impl LocalAgentHostBackend {
             "touch_control" => "正在触控屏幕".to_owned(),
             "system_nav" => "触发系统导航操作".to_owned(),
             "gamepad_input" => "手柄操控中".to_owned(),
+            "gamepad_driver_prompt" => "主控端提醒安装虚拟手柄驱动".to_owned(),
             "clipboard_sync" => "正在同步系统剪贴板".to_owned(),
             "file_upload" => match short_detail {
                 Some(d) => format!("正在发送文件: {d}"),
@@ -4963,6 +4965,57 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.host_identity_key.as_ref()
     }
 
+    fn prompt_gamepad_driver_install(
+        &self,
+        session_id: &str,
+        controller_name: Option<&str>,
+    ) -> kuku_proto::KrpRpcMessage {
+        let caps = crate::gamepad_host::refresh_host_capabilities();
+        if caps.driver_ready {
+            return kuku_proto::KrpRpcMessage::GamepadDriverInstallPromptResult {
+                status: "already_installed".to_owned(),
+                driver_ready: true,
+                backend: caps.backend,
+                detail: "virtual gamepad backend is already ready".to_owned(),
+            };
+        }
+        if caps.backend == "vigem_missing" {
+            let clean_ctrl = controller_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Remote Controller")
+                .chars()
+                .take(64)
+                .collect::<String>();
+            self.on_controller_activity(session_id, "gamepad_driver_prompt", Some(&clean_ctrl));
+            if let Some(ui) = self.ui_port.read().ok().and_then(|g| g.clone()) {
+                ui.emit_json(
+                    "gamepad-driver-install-prompt",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "controller_name": clean_ctrl,
+                        "backend": caps.backend,
+                        "driver_version": crate::gamepad_host::VIGEMBUS_VERSION,
+                        "installer_size_bytes": crate::gamepad_host::VIGEMBUS_INSTALLER_SIZE_BYTES,
+                        "download_url": crate::gamepad_host::VIGEMBUS_DOWNLOAD_URL,
+                    }),
+                );
+            }
+            return kuku_proto::KrpRpcMessage::GamepadDriverInstallPromptResult {
+                status: "prompted".to_owned(),
+                driver_ready: false,
+                backend: caps.backend,
+                detail: "prompt displayed on controlled Windows host".to_owned(),
+            };
+        }
+        kuku_proto::KrpRpcMessage::GamepadDriverInstallPromptResult {
+            status: "unsupported".to_owned(),
+            driver_ready: caps.driver_ready,
+            backend: caps.backend,
+            detail: "driver download prompt is only applicable to Windows ViGEmBus hosts".to_owned(),
+        }
+    }
+
     fn export_diagnostic_logs_bundle(
         &self,
         include_crash_reports: bool,
@@ -6598,6 +6651,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             });
         let (supports_mic_uplink, mic_uplink_codecs, mic_sample_rates) =
             self.mic_uplink.capabilities();
+            let gamepad_caps = crate::gamepad_host::probe_host_capabilities();
             let (supports_hide_cursor, vdd_ready) = self.refresh_capabilities();
             if monitors.is_empty() {
                 let (screen_ok, _) = self.permission_grants();
@@ -6605,6 +6659,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 if kind == RemoteNodeKind::WindowsDesktop && desktop_host::supports_native_multitouch() {
                     caps.input.multitouch_slots = 10;
                 }
+                caps.input.gamepad = gamepad_caps.supported;
+                caps.input.virtual_gamepad_slots = gamepad_caps.virtual_gamepad_slots;
+                caps.input.gamepad_backend = Some(gamepad_caps.backend.clone());
                 caps.media.codecs = probed_desktop_video_codecs();
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
@@ -6645,6 +6702,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         relative_mouse: false,
                         cursor_shape_sync: false,
                         trackpad_gestures: false,
+                        virtual_gamepad_slots: 0,
+                        gamepad_backend: None,
                         ext: kuku_proto::KrpExtBag::new(),
                     };
                     ((0, 0), 0)
@@ -6679,6 +6738,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     {
                         caps.input.multitouch_slots = 10;
                     }
+                    caps.input.gamepad = gamepad_caps.supported;
+                    caps.input.virtual_gamepad_slots = gamepad_caps.virtual_gamepad_slots;
+                    caps.input.gamepad_backend = Some(gamepad_caps.backend.clone());
                     caps.media.codecs = probed_desktop_video_codecs();
                     caps.media.supports_mic_uplink = supports_mic_uplink;
                     caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
@@ -6733,6 +6795,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 {
                     caps.input.multitouch_slots = 10;
                 }
+                caps.input.gamepad = gamepad_caps.supported;
+                caps.input.virtual_gamepad_slots = gamepad_caps.virtual_gamepad_slots;
+                caps.input.gamepad_backend = Some(gamepad_caps.backend.clone());
                 caps.media.codecs = probed_desktop_video_codecs();
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();

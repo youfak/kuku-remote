@@ -829,9 +829,16 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     unsafe {
         kuku_macos_install_display_reconfig_observer(macos_display_reconfig_cb);
     }
-    let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
-    if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
-        return false;
+    // Issue #137: serialize concurrent callers (`list_monitors` / `list_targets` /
+    // `resolve_desktop_monitor`) while another thread is actively creating `KuKu Headless Display`
+    // (~0.5–1.6s) instead of failing fast on a non-blocking lock attempt and falling through to a
+    // synthetic `1440x900 is_virtual: false` fallback monitor. Recover poisoned mutexes per BUG-CR-16.
+    let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let auto_did_recheck =
+        MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+    if auto_did_recheck != 0 && unsafe { kuku_macos_is_virtual_display(auto_did_recheck) != 0 } {
+        return true;
     }
     let check_needs_spawn = || -> bool {
         let mut ids = [0u32; 16];
@@ -900,22 +907,6 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     if !check_needs_spawn() {
         return false;
     }
-    let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let Ok(guard) = (if allow_when_online_asleep {
-        lock.lock().map_err(|_| ())
-    } else {
-        lock.try_lock().map_err(|_| ())
-    }) else {
-        return false;
-    };
-    let auto_did_recheck =
-        MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
-    if auto_did_recheck != 0 && unsafe { kuku_macos_is_virtual_display(auto_did_recheck) != 0 } {
-        return false;
-    }
-    if !check_needs_spawn() {
-        return false;
-    }
     let cname = std::ffi::CString::new("KuKu Headless Display").ok();
     let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
     let mut out_did = 0u32;
@@ -924,9 +915,9 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
         MAC_AUTO_HEADLESS_DISPLAY_ID.store(out_did, std::sync::atomic::Ordering::Release);
         let vbase_lock = MAC_VIRTUAL_BASE_SIZES
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut g) = vbase_lock.lock() {
-            g.insert(out_did, (1920, 1080));
-        }
+        let mut g = vbase_lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(out_did, (1920, 1080));
+        drop(g);
         drop(guard);
         invalidate_monitor_topology_cache();
         kuku_proto::record_diag(
@@ -952,9 +943,7 @@ pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
         let _ = ensure_headless_virtual_display_if_needed();
     } else {
         let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-        let Ok(guard) = lock.lock() else {
-            return;
-        };
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.swap(0, std::sync::atomic::Ordering::AcqRel);
         if auto_did != 0 {
             let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
@@ -2154,6 +2143,37 @@ fn merge_virtual_display_preset_modes(
     }
 }
 
+/// Pure validator for virtual display modeset readback (`Issue #137`).
+///
+/// Compares the live logical `(actual_w, actual_h, actual_hi_dpi)` reported by
+/// `read_live_macos_display_mode` against the requested `(req_w, req_h, req_hi_dpi)`.
+/// Also accepts exact `2x` HiDPI logical half-dimensions when a caller passed backing pixels
+/// (e.g. `req = (3840, 2160, true)` -> `actual = (1920, 1080, true)`), while strictly rejecting
+/// stale `1x` modes such as `(1920, 1080, false)`.
+pub(crate) fn verify_virtual_display_modeset_actual(
+    actual_w: u32,
+    actual_h: u32,
+    actual_hi_dpi: bool,
+    req_w: u32,
+    req_h: u32,
+    req_hi_dpi: bool,
+    strict_hi_dpi: bool,
+) -> bool {
+    if actual_w == 0 || actual_h == 0 || req_w == 0 || req_h == 0 {
+        return false;
+    }
+    if strict_hi_dpi && actual_hi_dpi != req_hi_dpi {
+        return false;
+    }
+    if actual_w == req_w && actual_h == req_h {
+        return true;
+    }
+    actual_hi_dpi
+        && req_hi_dpi
+        && actual_w.saturating_mul(2) == req_w
+        && actual_h.saturating_mul(2) == req_h
+}
+
 unsafe fn verify_active_mode_matches(
     did: u32,
     target: &MacDisplayModeSpec,
@@ -2162,9 +2182,15 @@ unsafe fn verify_active_mode_matches(
     // Allow a brief WindowServer commit window for virtual display mode switches.
     for attempt in 0..6 {
         if let Some(actual) = read_live_macos_display_mode(did)
-            && actual.width == target.width
-            && actual.height == target.height
-            && (!strict_hidpi || actual.is_hidpi() == target.is_hidpi())
+            && verify_virtual_display_modeset_actual(
+                actual.width,
+                actual.height,
+                actual.is_hidpi(),
+                target.width,
+                target.height,
+                target.is_hidpi(),
+                strict_hidpi,
+            )
         {
             return Some(actual);
         }
@@ -2898,14 +2924,44 @@ pub fn set_monitor_display_resolution(
                 let hz = monitor.refresh_rate.clamp(30, 144);
                 let force_w = chosen_spec.width;
                 let force_h = chosen_spec.height;
-                let force_hi = i32::from(chosen_spec.is_hidpi());
-                if kuku_macos_force_virtual_display_mode(did, force_w, force_h, hz, force_hi) == 0
-                    && let Some(actual) = read_live_macos_display_mode(did)
-                {
-                    if actual.width == force_w && actual.height == force_h {
-                        apply_res = Ok(());
-                    }
+                let force_hi_bool = chosen_spec.is_hidpi();
+                let force_hi = i32::from(force_hi_bool);
+                let force_rc =
+                    kuku_macos_force_virtual_display_mode(did, force_w, force_h, hz, force_hi);
+                let live_matched = if force_rc == 0 {
+                    read_live_macos_display_mode(did).filter(|actual| {
+                        verify_virtual_display_modeset_actual(
+                            actual.width,
+                            actual.height,
+                            actual.is_hidpi(),
+                            force_w,
+                            force_h,
+                            force_hi_bool,
+                            strict_hi,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(actual) = live_matched {
+                    apply_res = Ok(());
                     chosen_spec = actual;
+                } else {
+                    // Issue #137: never silently return Ok(1920x1080 1x) when WindowServer left
+                    // the freshly created virtual display on a stale mode; surface Err so the
+                    // controller knows the switch failed and retries cleanly.
+                    let err_rc = if force_rc != 0 { force_rc } else { -3 };
+                    let live_desc = read_live_macos_display_mode(did)
+                        .map(|a| format!("{}x{} hidpi={}", a.width, a.height, a.is_hidpi()))
+                        .unwrap_or_else(|| "none".to_string());
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "video.display",
+                        &format!(
+                            "virtual display modeset did not take effect (did={did}, req={force_w}x{force_h} hidpi={force_hi_bool}, live={live_desc}, force_rc={force_rc})"
+                        ),
+                    );
+                    apply_res = Err(err_rc);
                 }
             } else if let Some(actual) = verified {
                 chosen_spec = actual;
@@ -6682,8 +6738,34 @@ pub fn dispatch_input(
             },
             _ => {}
         },
-        KrpInputPacket::Gamepad { .. } => {}
+        KrpInputPacket::Gamepad {
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+        } => {
+            crate::gamepad_host::macos_desktop_fallback::handle_gamepad(
+                monitor,
+                state,
+                *buttons,
+                *lx,
+                *ly,
+                *rx,
+                *ry,
+                *lt,
+                *rt,
+                dispatch_input,
+            );
+        }
         KrpInputPacket::ReleaseAll => {
+            crate::gamepad_host::macos_desktop_fallback::release_all_with_dispatch(
+                monitor,
+                state,
+                dispatch_input,
+            );
             release_all_modifiers();
             state.held_modifier_mask = 0;
             state.fn_globe_held = false;
@@ -9263,5 +9345,61 @@ mod macos_host_tests {
         let after = mark_mac_capture_active_stream_reused();
         assert_ne!(after, before);
         assert!(!mac_capture_has_pending_stop());
+    }
+
+    #[test]
+    fn issue_137_verify_virtual_display_modeset_actual_rejects_stale_default_mode() {
+        // Stale 1920x1080 1x right after headless display creation MUST NOT be accepted as
+        // a successful switch to 1200x674 HiDPI (strict or non-strict).
+        assert!(
+            !verify_virtual_display_modeset_actual(1920, 1080, false, 1200, 674, true, true),
+            "stale 1920x1080 1x must fail verification against requested 1200x674 HiDPI (strict)"
+        );
+        assert!(
+            !verify_virtual_display_modeset_actual(1920, 1080, false, 1200, 674, true, false),
+            "stale 1920x1080 1x must fail verification against requested 1200x674 HiDPI (non-strict)"
+        );
+        assert!(
+            !verify_virtual_display_modeset_actual(1920, 1080, false, 1200, 674, false, true),
+            "stale 1920x1080 1x must fail verification against requested 1200x674 1x"
+        );
+
+        // Exact logical match + HiDPI match succeeds.
+        assert!(verify_virtual_display_modeset_actual(
+            1200, 674, true, 1200, 674, true, true
+        ));
+        assert!(verify_virtual_display_modeset_actual(
+            1200, 674, false, 1200, 674, false, true
+        ));
+
+        // Strict HiDPI rejects 1x actual when 2x was requested (and vice versa),
+        // while non-strict accepts exact logical match.
+        assert!(!verify_virtual_display_modeset_actual(
+            1200, 674, false, 1200, 674, true, true
+        ));
+        assert!(!verify_virtual_display_modeset_actual(
+            1200, 674, true, 1200, 674, false, true
+        ));
+        assert!(verify_virtual_display_modeset_actual(
+            1200, 674, false, 1200, 674, true, false
+        ));
+
+        // 2x HiDPI logical half-dimensions match backing-pixel requests (3840x2160 HiDPI ->
+        // 1920x1080 @ 2x), whereas a stale 1920x1080 1x display MUST still be rejected.
+        assert!(verify_virtual_display_modeset_actual(
+            1920, 1080, true, 3840, 2160, true, true
+        ));
+        assert!(
+            !verify_virtual_display_modeset_actual(1920, 1080, false, 3840, 2160, true, false),
+            "stale 1920x1080 1x must never satisfy a 3840x2160 HiDPI request"
+        );
+
+        // Zero dimensions always fail.
+        assert!(!verify_virtual_display_modeset_actual(
+            0, 0, false, 0, 0, false, false
+        ));
+        assert!(!verify_virtual_display_modeset_actual(
+            1200, 0, true, 1200, 674, true, true
+        ));
     }
 }

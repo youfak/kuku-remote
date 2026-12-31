@@ -8215,6 +8215,7 @@ pub fn dispatch_input(
     packet: &KrpInputPacket,
 ) -> Result<(), String> {
     if matches!(packet, KrpInputPacket::ReleaseAll) {
+        crate::gamepad_host::release_all();
         let held_btns = state.last_buttons;
         state.last_buttons = 0;
         state.multitouch_down = false;
@@ -8264,6 +8265,20 @@ pub fn dispatch_input(
 
     #[cfg(target_os = "linux")]
     {
+        if let KrpInputPacket::Gamepad {
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+        } = packet
+        {
+            return crate::gamepad_host::dispatch_virtual_gamepad(
+                *buttons, *lx, *ly, *rx, *ry, *lt, *rt,
+            );
+        }
         let live_all;
         let monitor = if !cfg!(test)
             && monitor.id == super::ALL_MONITORS_TARGET_ID

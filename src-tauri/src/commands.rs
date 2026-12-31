@@ -6835,6 +6835,72 @@ pub fn send_remote_gamepad(
     client.send_gamepad(buttons, lx, ly, rx, ry, lt, rt)
 }
 
+#[tauri::command]
+pub fn get_gamepad_host_capabilities(
+    refresh: Option<bool>,
+) -> kuku_remote_backend::gamepad_host::GamepadHostCapabilities {
+    if refresh.unwrap_or(false) {
+        kuku_remote_backend::gamepad_host::refresh_host_capabilities()
+    } else {
+        kuku_remote_backend::gamepad_host::probe_host_capabilities()
+    }
+}
+
+#[tauri::command]
+pub fn poll_local_native_gamepad() -> kuku_remote_backend::gamepad_host::LocalGamepadSnapshot {
+    kuku_remote_backend::gamepad_host::read_local_native_gamepad()
+}
+
+#[tauri::command]
+pub fn get_gamepad_driver_install_status()
+-> kuku_remote_backend::gamepad_host::GamepadDriverInstallStatus {
+    kuku_remote_backend::gamepad_host::get_driver_install_status()
+}
+
+#[tauri::command]
+pub fn install_local_gamepad_driver(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote_backend::gamepad_host::GamepadDriverInstallStatus {
+    kuku_remote_backend::gamepad_host::start_local_driver_install(Some(state.ui_port()))
+}
+
+#[derive(serde::Serialize)]
+pub struct RemoteGamepadDriverPromptResult {
+    pub status: String,
+    pub driver_ready: bool,
+    pub backend: String,
+    pub detail: String,
+}
+
+#[tauri::command]
+pub async fn prompt_remote_gamepad_driver_install(
+    host_id: String,
+    controller_name: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteGamepadDriverPromptResult, String> {
+    let client = get_client(&state, &host_id)?;
+    let reply = client.prompt_gamepad_driver_install(controller_name).await?;
+    match reply {
+        kuku_proto::KrpRpcMessage::GamepadDriverInstallPromptResult {
+            status,
+            driver_ready,
+            backend,
+            detail,
+        } => {
+            if driver_ready {
+                let _ = client.refresh_targets().await;
+            }
+            Ok(RemoteGamepadDriverPromptResult {
+                status,
+                driver_ready,
+                backend,
+                detail,
+            })
+        }
+        other => Err(format!("unexpected remote gamepad driver prompt reply: {other:?}")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn parse_stream_quality_preset_arg(
     preset: &str,

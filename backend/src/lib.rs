@@ -19,6 +19,7 @@ pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod gamepad_host;
 pub mod keep_awake;
 pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]
@@ -58,6 +59,21 @@ pub(crate) static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 static CLIPBOARD_FILE_SYNC_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static IOS_WEBCONTENT_CRASH_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Returns the cumulative number of iOS `WKWebView` `webViewWebContentProcessDidTerminate`
+/// recoveries observed in this process (`0` on non-iOS platforms).
+pub fn ios_webcontent_crash_count() -> u32 {
+    IOS_WEBCONTENT_CRASH_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn note_ios_webview_diag_message(msg: &str) {
+    if msg.contains("webViewWebContentProcessDidTerminate") {
+        IOS_WEBCONTENT_CRASH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Returns whether explicit clipboard file-URL synchronization is enabled (default `false` so
 /// macOS never triggers Desktop/Documents/Downloads TCC prompts unless the user opts in).
@@ -3829,6 +3845,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ios_webcontent_crash_count_increments_only_on_termination_diag() {
+        let before = ios_webcontent_crash_count();
+        note_ios_webview_diag_message("viewport_sync ok scale=1.0");
+        assert_eq!(ios_webcontent_crash_count(), before);
+        note_ios_webview_diag_message(
+            "webViewWebContentProcessDidTerminate total=1 burst=1 delay_ms=150 url=tauri://localhost/",
+        );
+        assert_eq!(ios_webcontent_crash_count(), before + 1);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -3883,6 +3910,7 @@ pub unsafe extern "C" fn kuku_ios_record_webview_diag(
             .to_owned()
     };
     if !msg_str.is_empty() {
+        note_ios_webview_diag_message(&msg_str);
         kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, &tag_str, &msg_str);
     }
 }

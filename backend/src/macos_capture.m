@@ -7,6 +7,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
@@ -8722,11 +8723,12 @@ int kuku_macos_update_virtual_display_hidpi(
         uint32_t expectH = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
             ? ((h / 2) & ~1u)
             : h;
+        BOOL expectHiDpi = (useHiDpi && expectW * 2 <= effectiveMaxW && expectH * 2 <= effectiveMaxH) ? YES : NO;
         // Let WindowServer commit the newly submitted CGVirtualDisplaySettings before polling.
         struct timespec initWait = { 0, 40 * 1000 * 1000 };
         nanosleep(&initWait, NULL);
+        BOOL exactMatched = NO;
         for (int iter = 0; iter < 32; iter++) {
-            BOOL anyMatchingDpi = NO;
             BOOL anyHiDpi = NO;
             BOOL exactTargetReady = NO;
             BOOL tableChanged = (prevModeCount == 0);
@@ -8747,11 +8749,8 @@ int kuku_macos_update_virtual_display_hidpi(
                     if (modeIsHiDpi) {
                         anyHiDpi = YES;
                     }
-                    if (modeIsHiDpi == useHiDpi) {
-                        anyMatchingDpi = YES;
-                        if (lw == (size_t)expectW && lh == (size_t)expectH) {
-                            exactTargetReady = YES;
-                        }
+                    if (modeIsHiDpi == expectHiDpi && lw == (size_t)expectW && lh == (size_t)expectH) {
+                        exactTargetReady = YES;
                     }
                 }
                 CFRelease(arr);
@@ -8769,24 +8768,24 @@ int kuku_macos_update_virtual_display_hidpi(
                     if (modeIsHiDpi) {
                         anyHiDpi = YES;
                     }
-                    if (modeIsHiDpi == useHiDpi) {
-                        anyMatchingDpi = YES;
-                        if (cgsModes[i].width == expectW && cgsModes[i].height == expectH) {
-                            exactTargetReady = YES;
-                        }
+                    if (modeIsHiDpi == expectHiDpi && cgsModes[i].width == expectW && cgsModes[i].height == expectH) {
+                        exactTargetReady = YES;
                     }
                 }
                 if (cgsCount != prevModeCount || curHash != prevTableHash) {
                     tableChanged = YES;
                 }
             }
-            BOOL ready = useHiDpi
-                ? ((tableChanged && exactTargetReady) || (iter >= 16 && anyMatchingDpi))
-                : ((tableChanged && exactTargetReady) || (iter >= 16 && anyMatchingDpi && !anyHiDpi));
+            // Issue #137: never falsely succeed on stale same-DPI modes when the
+            // requested target resolution has not actually been published by WindowServer yet.
+            BOOL ready = expectHiDpi
+                ? (exactTargetReady && (tableChanged || iter >= 4))
+                : (exactTargetReady && (tableChanged || iter >= 4) && (!anyHiDpi || iter >= 8));
             if (ready) {
+                exactMatched = YES;
                 break;
             }
-            if (!tableChanged && (iter == 6 || iter == 14)) {
+            if ((!tableChanged || !exactTargetReady) && (iter == 6 || iter == 14 || iter == 22)) {
                 CGDisplayConfigRef flushCfg2 = NULL;
                 if (CGBeginDisplayConfiguration(&flushCfg2) == kCGErrorSuccess && flushCfg2) {
                     (void)CGCompleteDisplayConfiguration(flushCfg2, kCGConfigureForAppOnly);
@@ -8795,7 +8794,7 @@ int kuku_macos_update_virtual_display_hidpi(
             struct timespec ts = { 0, 25 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
-        return 0;
+        return exactMatched ? 0 : -3;
     }
     return -2;
     }
@@ -8856,6 +8855,7 @@ int kuku_macos_force_virtual_display_mode(
     uint32_t expectH = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
         ? ((h / 2) & ~1u)
         : h;
+    BOOL expectHiDpi = (useHiDpi && expectW * 2 <= effectiveMaxW && expectH * 2 <= effectiveMaxH) ? YES : NO;
     BOOL matched = NO;
     for (int iter = 0; iter < 16; iter++) {
         BOOL haveCur = NO;
@@ -8878,11 +8878,11 @@ int kuku_macos_force_virtual_display_mode(
                 haveCur = YES;
             }
         }
-        if (haveCur && lw == expectW && lh == expectH && (!useHiDpi || modeIsHiDpi == useHiDpi)) {
+        if (haveCur && lw == expectW && lh == expectH && modeIsHiDpi == expectHiDpi) {
             matched = YES;
             break;
         }
-        if (iter == 2) {
+        if (iter == 2 || iter == 8) {
             // On macOS, `applySettings:` alone does not switch between same-aspect-ratio modes
             // (e.g. 1920x1080 -> 2560x1440); apply the exact live SkyLight mode number explicitly.
             KukuMacDisplayModeInfo cgsModes[256];
@@ -8890,21 +8890,23 @@ int kuku_macos_force_virtual_display_mode(
             int32_t bestNum = -1;
             for (int i = 0; i < cgsCount; i++) {
                 BOOL mHi = (cgsModes[i].pixel_width > cgsModes[i].width) ? YES : NO;
-                if (cgsModes[i].width == expectW && cgsModes[i].height == expectH && mHi == useHiDpi) {
+                if (cgsModes[i].width == expectW && cgsModes[i].height == expectH && mHi == expectHiDpi) {
                     bestNum = cgsModes[i].mode_number;
                     break;
                 }
             }
             if (bestNum >= 0) {
-                (void)kuku_macos_cgs_set_display_mode(displayId, bestNum, kCGConfigureForAppOnly);
+                uint32_t cfgOpt = (iter == 2) ? kCGConfigureForAppOnly : kCGConfigureForSession;
+                (void)kuku_macos_cgs_set_display_mode(displayId, bestNum, cfgOpt);
             }
         }
         struct timespec ts = { 0, 25 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
-    if (matched) {
-        kuku_macos_capture_notify_display_resized(displayId);
+    if (!matched) {
+        return -3;
     }
+    kuku_macos_capture_notify_display_resized(displayId);
     return 0;
     }
 }
@@ -12283,4 +12285,338 @@ void kuku_macos_stop_relative_mouse_monitor(void) {
     } else {
         dispatch_sync(dispatch_get_main_queue(), work);
     }
+}
+
+// =============================================================================
+// Native macOS IOHIDManager Gamepad Reader (Zero-entitlement, Xbox / DS4 / HID)
+// =============================================================================
+
+typedef struct {
+    int32_t connected;
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint32_t buttons;
+    int16_t lx;
+    int16_t ly;
+    int16_t rx;
+    int16_t ry;
+    uint16_t lt;
+    uint16_t rt;
+    char name[128];
+} kuku_macos_gamepad_state_t;
+
+static os_unfair_lock s_kuku_gp_lock = OS_UNFAIR_LOCK_INIT;
+static IOHIDManagerRef s_kuku_gp_mgr = NULL;
+static IOHIDDeviceRef s_kuku_gp_active_dev = NULL;
+static kuku_macos_gamepad_state_t s_kuku_gp_state;
+static uint32_t s_kuku_gp_digital_btns = 0;
+static uint32_t s_kuku_gp_hat_btns = 0;
+static int32_t s_kuku_gp_max_button_usage = 0;
+
+static int16_t kuku_gp_norm_axis(CFIndex raw, CFIndex lmin, CFIndex lmax) {
+    if (lmax <= lmin) return 0;
+    double mid = 0.5 * ((double)lmin + (double)lmax);
+    double half = 0.5 * ((double)lmax - (double)lmin);
+    if (half <= 0.0) return 0;
+    double n = ((double)raw - mid) / half;
+    if (n < -1.0) n = -1.0;
+    if (n > 1.0) n = 1.0;
+    if (fabs(n) < 0.08) return 0;
+    long v = lrint(n * 32767.0);
+    if (v < -32767) v = -32767;
+    if (v > 32767) v = 32767;
+    return (int16_t)v;
+}
+
+static uint16_t kuku_gp_norm_trigger(CFIndex raw, CFIndex lmin, CFIndex lmax) {
+    if (lmax <= lmin) return 0;
+    double n = ((double)raw - (double)lmin) / ((double)lmax - (double)lmin);
+    if (n < 0.0) n = 0.0;
+    if (n > 1.0) n = 1.0;
+    if (n < 0.03) return 0;
+    long v = lrint(n * 65535.0);
+    if (v < 0) v = 0;
+    if (v > 65535) v = 65535;
+    return (uint16_t)v;
+}
+
+static uint32_t kuku_gp_map_button_usage(uint16_t vid, int32_t max_btn_usage, uint32_t usage) {
+    if (vid == 0x045E && max_btn_usage >= 14) {
+        // Xbox One S / Series X|S newer BLE HID descriptor (15-button sparse layout)
+        switch (usage) {
+            case 1: return 1u << 0;   // A
+            case 2: return 1u << 1;   // B
+            case 4: return 1u << 2;   // X
+            case 5: return 1u << 3;   // Y
+            case 7: return 1u << 4;   // LB
+            case 8: return 1u << 5;   // RB
+            case 11: return 1u << 8;  // View / Back
+            case 12: return 1u << 9;  // Menu / Start
+            case 13: return 1u << 16; // Guide
+            case 14: return 1u << 10; // L3
+            case 15: return 1u << 11; // R3
+            default: return 0;
+        }
+    }
+    if (vid == 0x054C) {
+        // Sony DualShock 4 / DualSense HID layout
+        switch (usage) {
+            case 1: return 1u << 2;   // Square -> X
+            case 2: return 1u << 0;   // Cross -> A
+            case 3: return 1u << 1;   // Circle -> B
+            case 4: return 1u << 3;   // Triangle -> Y
+            case 5: return 1u << 4;   // L1 -> LB
+            case 6: return 1u << 5;   // R1 -> RB
+            case 7: return 1u << 6;   // L2 -> LT
+            case 8: return 1u << 7;   // R2 -> RT
+            case 9: return 1u << 8;   // Share -> Back
+            case 10: return 1u << 9;  // Options -> Start
+            case 11: return 1u << 10; // L3
+            case 12: return 1u << 11; // R3
+            case 13: return 1u << 16; // PS -> Guide
+            default: return 0;
+        }
+    }
+    // Standard Xbox Wireless Controller (`045E:02E0` fw 1.x, 10 buttons) & generic HID gamepads
+    switch (usage) {
+        case 1: return 1u << 0;   // A
+        case 2: return 1u << 1;   // B
+        case 3: return 1u << 2;   // X
+        case 4: return 1u << 3;   // Y
+        case 5: return 1u << 4;   // LB
+        case 6: return 1u << 5;   // RB
+        case 7: return 1u << 8;   // View / Back
+        case 8: return 1u << 9;   // Menu / Start
+        case 9: return 1u << 10;  // L3
+        case 10: return 1u << 11; // R3
+        case 11: return 1u << 16; // Guide
+        default: return 0;
+    }
+}
+
+static void kuku_gp_recompute_buttons_locked(void) {
+    uint32_t mask = s_kuku_gp_digital_btns | s_kuku_gp_hat_btns;
+    if (s_kuku_gp_state.lt >= 10000) mask |= (1u << 6);
+    if (s_kuku_gp_state.rt >= 10000) mask |= (1u << 7);
+    s_kuku_gp_state.buttons = mask;
+}
+
+static void kuku_gp_inspect_device_locked(IOHIDDeviceRef device) {
+    s_kuku_gp_active_dev = device;
+    memset(&s_kuku_gp_state, 0, sizeof(s_kuku_gp_state));
+    s_kuku_gp_digital_btns = 0;
+    s_kuku_gp_hat_btns = 0;
+    s_kuku_gp_max_button_usage = 0;
+    if (device == NULL) return;
+
+    s_kuku_gp_state.connected = 1;
+    CFNumberRef vidRef = (CFNumberRef)IOHIDDeviceGetProperty(device, CFSTR(kIOHIDVendorIDKey));
+    CFNumberRef pidRef = (CFNumberRef)IOHIDDeviceGetProperty(device, CFSTR(kIOHIDProductIDKey));
+    CFStringRef prodRef = (CFStringRef)IOHIDDeviceGetProperty(device, CFSTR(kIOHIDProductKey));
+    int v = 0, p = 0;
+    if (vidRef) CFNumberGetValue(vidRef, kCFNumberIntType, &v);
+    if (pidRef) CFNumberGetValue(pidRef, kCFNumberIntType, &p);
+    s_kuku_gp_state.vendor_id = (uint16_t)v;
+    s_kuku_gp_state.product_id = (uint16_t)p;
+    if (prodRef) {
+        CFStringGetCString(prodRef, s_kuku_gp_state.name, sizeof(s_kuku_gp_state.name), kCFStringEncodingUTF8);
+    }
+    CFArrayRef elems = IOHIDDeviceCopyMatchingElements(device, NULL, kIOHIDOptionsTypeNone);
+    if (elems) {
+        CFIndex count = CFArrayGetCount(elems);
+        for (CFIndex i = 0; i < count; i++) {
+            IOHIDElementRef el = (IOHIDElementRef)CFArrayGetValueAtIndex(elems, i);
+            if (IOHIDElementGetUsagePage(el) == kHIDPage_Button) {
+                uint32_t u = IOHIDElementGetUsage(el);
+                if ((int32_t)u > s_kuku_gp_max_button_usage && u <= 32) {
+                    s_kuku_gp_max_button_usage = (int32_t)u;
+                }
+            }
+        }
+        CFRelease(elems);
+    }
+}
+
+static void kuku_gp_device_matched_cb(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
+    (void)ctx; (void)result; (void)sender;
+    os_unfair_lock_lock(&s_kuku_gp_lock);
+    if (s_kuku_gp_active_dev == NULL) {
+        kuku_gp_inspect_device_locked(device);
+    }
+    os_unfair_lock_unlock(&s_kuku_gp_lock);
+}
+
+static void kuku_gp_device_removed_cb(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
+    (void)ctx; (void)result; (void)sender;
+    os_unfair_lock_lock(&s_kuku_gp_lock);
+    if (s_kuku_gp_active_dev == device) {
+        kuku_gp_inspect_device_locked(NULL);
+        if (s_kuku_gp_mgr != NULL) {
+            CFSetRef set = IOHIDManagerCopyDevices(s_kuku_gp_mgr);
+            if (set) {
+                CFIndex n = CFSetGetCount(set);
+                if (n > 0) {
+                    const void *vals[8];
+                    CFIndex take = n < 8 ? n : 8;
+                    CFSetGetValues(set, vals);
+                    for (CFIndex i = 0; i < take; i++) {
+                        IOHIDDeviceRef cand = (IOHIDDeviceRef)vals[i];
+                        if (cand != device) {
+                            kuku_gp_inspect_device_locked(cand);
+                            break;
+                        }
+                    }
+                }
+                CFRelease(set);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&s_kuku_gp_lock);
+}
+
+static void kuku_gp_input_value_cb(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
+    (void)ctx; (void)result; (void)sender;
+    if (value == NULL) return;
+    IOHIDElementRef el = IOHIDValueGetElement(value);
+    if (el == NULL) return;
+    IOHIDDeviceRef dev = IOHIDElementGetDevice(el);
+    uint32_t page = IOHIDElementGetUsagePage(el);
+    uint32_t usage = IOHIDElementGetUsage(el);
+    CFIndex raw = IOHIDValueGetIntegerValue(value);
+    CFIndex lmin = IOHIDElementGetLogicalMin(el);
+    CFIndex lmax = IOHIDElementGetLogicalMax(el);
+
+    os_unfair_lock_lock(&s_kuku_gp_lock);
+    if (s_kuku_gp_active_dev == NULL && dev != NULL) {
+        kuku_gp_inspect_device_locked(dev);
+    }
+    if (dev != s_kuku_gp_active_dev) {
+        os_unfair_lock_unlock(&s_kuku_gp_lock);
+        return;
+    }
+
+    uint16_t vid = s_kuku_gp_state.vendor_id;
+    if (page == kHIDPage_GenericDesktop) {
+        switch (usage) {
+            case kHIDUsage_GD_X:
+                s_kuku_gp_state.lx = kuku_gp_norm_axis(raw, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Y:
+                s_kuku_gp_state.ly = kuku_gp_norm_axis(raw, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Rx:
+                s_kuku_gp_state.rx = kuku_gp_norm_axis(raw, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Ry:
+                s_kuku_gp_state.ry = kuku_gp_norm_axis(raw, lmin, lmax);
+                break;
+            case kHIDUsage_GD_Z:
+                if (vid == 0x045E || (lmin == 0 && lmax <= 1023)) {
+                    s_kuku_gp_state.lt = kuku_gp_norm_trigger(raw, lmin, lmax);
+                } else {
+                    s_kuku_gp_state.rx = kuku_gp_norm_axis(raw, lmin, lmax);
+                }
+                break;
+            case kHIDUsage_GD_Rz:
+                if (vid == 0x045E || (lmin == 0 && lmax <= 1023)) {
+                    s_kuku_gp_state.rt = kuku_gp_norm_trigger(raw, lmin, lmax);
+                } else {
+                    s_kuku_gp_state.ry = kuku_gp_norm_axis(raw, lmin, lmax);
+                }
+                break;
+            case kHIDUsage_GD_Hatswitch: {
+                uint32_t hat = 0;
+                if (raw >= lmin && raw <= lmax) {
+                    CFIndex dir = raw - lmin;
+                    // 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW
+                    if (dir == 0 || dir == 1 || dir == 7) hat |= (1u << 12); // Up
+                    if (dir == 3 || dir == 4 || dir == 5) hat |= (1u << 13); // Down
+                    if (dir == 5 || dir == 6 || dir == 7) hat |= (1u << 14); // Left
+                    if (dir == 1 || dir == 2 || dir == 3) hat |= (1u << 15); // Right
+                }
+                s_kuku_gp_hat_btns = hat;
+                break;
+            }
+            case kHIDUsage_GD_SystemMainMenu:
+                if (raw != 0) s_kuku_gp_digital_btns |= (1u << 16);
+                else s_kuku_gp_digital_btns &= ~(1u << 16);
+                break;
+            default:
+                break;
+        }
+    } else if (page == kHIDPage_Simulation) {
+        if (usage == 0xC5) { // Simulation Brake -> LT (Xbox Series BLE)
+            s_kuku_gp_state.lt = kuku_gp_norm_trigger(raw, lmin, lmax);
+        } else if (usage == 0xC4) { // Simulation Accelerator -> RT (Xbox Series BLE)
+            s_kuku_gp_state.rt = kuku_gp_norm_trigger(raw, lmin, lmax);
+        }
+    } else if (page == kHIDPage_Button) {
+        uint32_t bit = kuku_gp_map_button_usage(vid, s_kuku_gp_max_button_usage, usage);
+        if (bit != 0) {
+            if (raw != 0) s_kuku_gp_digital_btns |= bit;
+            else s_kuku_gp_digital_btns &= ~bit;
+        }
+    } else if (page == kHIDPage_Consumer) {
+        if (usage == 0x0224) { // AC Back -> View/Back
+            if (raw != 0) s_kuku_gp_digital_btns |= (1u << 8);
+            else s_kuku_gp_digital_btns &= ~(1u << 8);
+        } else if (usage == 0x0223) { // AC Home -> Guide
+            if (raw != 0) s_kuku_gp_digital_btns |= (1u << 16);
+            else s_kuku_gp_digital_btns &= ~(1u << 16);
+        }
+    }
+    kuku_gp_recompute_buttons_locked();
+    os_unfair_lock_unlock(&s_kuku_gp_lock);
+}
+
+static void kuku_gp_ensure_initialized(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+            if (mgr == NULL) return;
+            NSArray *matching = @[
+                @{
+                    @(kIOHIDDeviceUsagePageKey): @(kHIDPage_GenericDesktop),
+                    @(kIOHIDDeviceUsageKey): @(kHIDUsage_GD_GamePad),
+                },
+                @{
+                    @(kIOHIDDeviceUsagePageKey): @(kHIDPage_GenericDesktop),
+                    @(kIOHIDDeviceUsageKey): @(kHIDUsage_GD_MultiAxisController),
+                },
+            ];
+            IOHIDManagerSetDeviceMatchingMultiple(mgr, (__bridge CFArrayRef)matching);
+            IOHIDManagerRegisterDeviceMatchingCallback(mgr, kuku_gp_device_matched_cb, NULL);
+            IOHIDManagerRegisterDeviceRemovalCallback(mgr, kuku_gp_device_removed_cb, NULL);
+            IOHIDManagerRegisterInputValueCallback(mgr, kuku_gp_input_value_cb, NULL);
+            dispatch_queue_t q = dispatch_queue_create("com.kukuvm.macos.gamepad.hid", DISPATCH_QUEUE_SERIAL);
+            IOHIDManagerSetDispatchQueue(mgr, q);
+            if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
+                os_unfair_lock_lock(&s_kuku_gp_lock);
+                s_kuku_gp_mgr = mgr;
+                CFSetRef set = IOHIDManagerCopyDevices(mgr);
+                if (set) {
+                    if (CFSetGetCount(set) > 0) {
+                        const void *vals[1];
+                        CFSetGetValues(set, vals);
+                        kuku_gp_inspect_device_locked((IOHIDDeviceRef)vals[0]);
+                    }
+                    CFRelease(set);
+                }
+                os_unfair_lock_unlock(&s_kuku_gp_lock);
+                IOHIDManagerActivate(mgr);
+            } else {
+                CFRelease(mgr);
+            }
+        }
+    });
+}
+
+int32_t kuku_macos_read_gamepad_state(kuku_macos_gamepad_state_t *out) {
+    if (out == NULL) return 0;
+    kuku_gp_ensure_initialized();
+    os_unfair_lock_lock(&s_kuku_gp_lock);
+    *out = s_kuku_gp_state;
+    os_unfair_lock_unlock(&s_kuku_gp_lock);
+    return out->connected ? 1 : 0;
 }

@@ -1090,6 +1090,73 @@ pub async fn change_cloud_password(
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
 
+#[tauri::command]
+pub fn get_ios_webcontent_crash_count() -> Result<u32, String> {
+    Ok(kuku_remote_backend::ios_webcontent_crash_count())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn send_account_email_change_code(
+    new_email: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::cloud::AccountEmailChangeCodeResponse, String> {
+    Box::pin(kuku_remote_backend::ops::send_account_email_change_code(
+        &state, new_email,
+    ))
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn send_account_email_change_code(
+    new_email: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = new_email;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn change_account_email(
+    app: AppHandle,
+    new_email: String,
+    code: Option<String>,
+    current_password: Option<String>,
+    set_password: Option<String>,
+    totp_code: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::cloud::AccountEmailChangeResponse, String> {
+    let res = Box::pin(kuku_remote_backend::ops::change_account_email(
+        &state,
+        new_email,
+        code,
+        current_password,
+        set_password,
+        totp_code,
+    ))
+    .await?;
+    let updated = kuku_remote_backend::ops::get_account_session(&state);
+    let _ = app.emit("account-profile-updated", &updated);
+    Ok(res)
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn change_account_email(
+    _app: AppHandle,
+    new_email: String,
+    code: Option<String>,
+    current_password: Option<String>,
+    set_password: Option<String>,
+    totp_code: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (new_email, code, current_password, set_password, totp_code);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
 #[cfg(feature = "cloud")]
 #[tauri::command]
 pub async fn request_cloud_password_reset(
