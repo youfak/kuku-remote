@@ -363,7 +363,8 @@ fn crash_ec407d25_ota_boot_guard_early_health_confirm_30s_win_grace_and_marker_c
     // 3. ota_rollback.rs must wire WINDOWS_BOOT_GUARD_GRACE_MS on Windows and clear
     //    crash_guard/active_<pid>.json immediately before every terminate_pid_best_effort(pid) call.
     let ota_rb = fs::read_to_string(root.join("kuku-remote/backend/src/ota_rollback.rs"))
-        .expect("read ota_rollback.rs");
+        .expect("read ota_rollback.rs")
+        .replace("\r\n", "\n");
     assert!(
         ota_rb.contains("#[cfg(target_os = \"windows\")]\npub const BOOT_GUARD_GRACE_MS: u64 = WINDOWS_BOOT_GUARD_GRACE_MS;"),
         "crash_ec407d25 regression: Windows BOOT_GUARD_GRACE_MS must bind to WINDOWS_BOOT_GUARD_GRACE_MS"

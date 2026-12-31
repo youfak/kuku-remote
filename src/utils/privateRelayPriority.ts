@@ -71,6 +71,13 @@ export function shouldReconnectViaPrivatePool(
     !lanOnly && !pinnedEndpoint;
 }
 
+// 节点池负责自己的退避；Android 仅在上次实际拨号失败后才重置网络。
+export function shouldResetNetworkOnRetry(
+  attempt: number, usePool: boolean, isAndroidMobile: boolean, dialFailed: boolean
+): boolean {
+  return attempt >= 2 && !usePool && (!isAndroidMobile || dialFailed);
+}
+
 export function canRetryPrivatePool(error: unknown): boolean {
   if (!isSwitchableConnectError(error)) return false;
   const message = String(error);

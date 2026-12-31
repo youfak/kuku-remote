@@ -280,6 +280,7 @@ export function isSwitchableConnectError(err: unknown): boolean {
     "auth_failed",
     "auth_host_key_mismatch",
     "host_identity_mismatch",
+    "reconnect_host_mismatch",
     "totp",
     "kicked_by_host_user",
     "self_connection_forbidden",

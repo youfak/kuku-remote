@@ -541,6 +541,7 @@ import {
   poolRetryDelay,
   resolveSelfHostedPriority,
   shouldReconnectViaPrivatePool,
+  shouldResetNetworkOnRetry,
 } from "./utils/privateRelayPriority";
 import {
   computeClipboardContentSignature,
@@ -7012,9 +7013,7 @@ export default function App() {
             Boolean(agentHostStatusRef.current?.lan_only_mode), Boolean(getDevicePreferredEndpoint(hostId))
           );
           const usePool = poolEligible();
-          // Fork: never reset the NIC stack on the private-pool path (relay reconnect owns the socket).
-          // Upstream: on Android only reset after a real dial failure, so the first attempt is not disturbed.
-          if (attempt >= 2 && !usePool && (!isAndroidMobile || dialFailed)) {
+          if (shouldResetNetworkOnRetry(attempt, usePool, isAndroidMobile, dialFailed)) {
             await remoteApi.resetNetworkStack(hostId, false).catch(() => {});
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
             if (yieldToActiveRelayFailover()) return;

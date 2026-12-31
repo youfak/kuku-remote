@@ -791,6 +791,7 @@ fn is_terminal_or_auth_connect_error(err: &str) -> bool {
     }
     let low = err.to_ascii_lowercase();
     low.contains("host_identity_mismatch")
+        || low.contains("reconnect_host_mismatch")
         || low.contains("auth_host_key_mismatch")
         || low.contains("host_key_changed")
         || low.contains("kicked_by_host_user")
@@ -1358,7 +1359,7 @@ async fn connect_private_cloud_peer_id_attempt(
             Err(err) if !private_pool::stop_on_error(&err) && private_pool::allow_direct(state, route) => {
                 // 所有目录都不可达也不等于局域网设备离线。只试局域网，不回退到官方。
                 return match Box::pin(try_direct_lan_peer_connect_by_code(
-                    raw_trimmed, clean_code, effective_code_hint, &local_client_name, true,
+                    raw_trimmed, clean_code, peer_target, &local_client_name, true,
                     allow_overlay, 450, pin_opt, state, app,
                 )).await {
                     DirectLanPeerLookupOutcome::Connected(view) => Ok(*view),
@@ -1370,7 +1371,7 @@ async fn connect_private_cloud_peer_id_attempt(
         };
         let addr = (kind == TransportPathKind::DirectP2p).then(|| client.active_addr());
         return finalize_peer_id_connect(
-            state, app, client, kind, (addr, None), effective_code_hint, pin_opt,
+            state, app, client, kind, (addr, None), peer_target, pin_opt,
         );
     }
 
@@ -2335,7 +2336,11 @@ async fn saved_host_presence_inner(
         })
     });
     let Some(code) = code else { return Ok(None) };
-    Ok(kuku_remote::cloud::self_hosted_peer_presence(&relay, &host_id, &code).await)
+    let presence = kuku_remote::cloud::self_hosted_peer_presence(&relay, &host_id, &code).await;
+    // 轮询单个首选中继时，未发现设备不代表其它节点离线。避免每 30 秒探测整个池。
+    let multi_node = presence == Some(false)
+        && kuku_remote_backend::ops::private_pool_nodes(&state).len() > 1;
+    Ok(if multi_node { None } else { presence })
 }
 
 #[tauri::command]
@@ -4770,7 +4775,7 @@ async fn reconnect_host_via_relay_inner(
                             DirectLanPeerLookupOutcome::AuthOrFatal(DIRECT_CONNECT_CANCELLED_ERR.to_owned()),
                         found = Box::pin(kuku_remote::with_auto_reconnect_connect(
                             true, try_direct_lan_peer_connect_by_code(
-                                &clean_hid, &peer_code, &peer_code, &local_client_name,
+                                &clean_hid, &peer_code, &clean_hid, &local_client_name,
                                 true, state.is_lan_allow_overlay_mesh(), 300,
                                 &mut pin_opt, &state, &app,
                             ),
@@ -18585,6 +18590,12 @@ mod cross_window_stage_pointer_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn private_pool_host_mismatch_stops_retries() {
+        assert!(is_terminal_or_auth_connect_error("reconnect_host_mismatch"));
+        assert!(private_pool::stop_on_error("reconnect_host_mismatch"));
     }
 
     #[test]

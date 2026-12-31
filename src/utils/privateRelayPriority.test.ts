@@ -9,6 +9,7 @@ import {
   poolRetryDelay,
   resolveSelfHostedPriority,
   shouldReconnectViaPrivatePool,
+  shouldResetNetworkOnRetry,
 } from "./privateRelayPriority.ts";
 
 const testModule: string = "node:test";
@@ -102,4 +103,14 @@ test("history references the current list by ordinal, never by ID, token or URL"
   assert.equal(poolEventRoute(nodes, "two", "two"), "#2");
   assert.equal(poolEventRoute(nodes, "two", "unknown"), "— → #2");
   assert.equal(poolEventRoute(nodes, "wss://example.invalid?token=hidden"), "—");
+});
+
+test("reconnect reset respects pool backoff and actual Android dial failures", () => {
+  assert.equal(shouldResetNetworkOnRetry(1, false, false, true), false);
+  assert.equal(shouldResetNetworkOnRetry(2, false, false, false), true);
+  assert.equal(shouldResetNetworkOnRetry(2, false, true, false), false);
+  assert.equal(shouldResetNetworkOnRetry(2, false, true, true), true);
+  assert.equal(shouldResetNetworkOnRetry(3, true, false, true), false);
+  assert.equal(shouldResetNetworkOnRetry(3, true, true, true), false);
+  assert.equal(canRetryPrivatePool("reconnect_host_mismatch"), false);
 });

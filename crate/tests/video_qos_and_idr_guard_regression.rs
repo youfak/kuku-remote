@@ -1696,8 +1696,14 @@ async fn fb_df9c2f06_r18_probe_krp_endpoint_alive_detailed_returns_structured_er
     let closed_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_ln.local_addr().unwrap().to_string();
     drop(closed_ln);
+    // Windows 的回环端口拒绝可能在 TCP 重试后才返回；不要让测试超时抢先覆盖拒绝原因。
+    let refusal_timeout = if cfg!(windows) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(400)
+    };
     assert_eq!(
-        probe_krp_endpoint_alive_detailed(&closed_addr, None, Duration::from_millis(400)).await,
+        probe_krp_endpoint_alive_detailed(&closed_addr, None, refusal_timeout).await,
         Err("connection_refused")
     );
 
