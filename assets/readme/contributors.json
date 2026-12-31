@@ -11,8 +11,8 @@
     "kukuvm/kuku-apk",
     "kukuvm/kuku-gfx"
   ],
-  "manifestHash": "b46625de31f3c441228daf1dc3ea05370c3e4277927cbf163b1af13b61eb7236",
-  "count": 14,
+  "manifestHash": "f8506834549563d4ec00414b45d85e9f9ce41d6e60a16cd5a7e9963c0172d48c",
+  "count": 15,
   "contributors": [
     {
       "githubLogin": "WilliamWang1721",
@@ -175,6 +175,17 @@
       "firstContributionAt": null,
       "source": "community_acknowledgement",
       "note": "PR #129 integrated (headless file transfer decoupled from remote desktop sessions)"
+    },
+    {
+      "githubLogin": "yixing233",
+      "githubId": 66261780,
+      "profileUrl": "https://github.com/yixing233",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/66261780?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #134 integrated (Android external mouse wheel event forwarding to remote desktop)"
     }
   ]
 }

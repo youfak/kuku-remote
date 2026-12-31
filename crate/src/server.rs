@@ -4960,11 +4960,12 @@ pub fn compute_perceptual_bitrate_cap_bps(
     ((anchor_bps * area_scale * fps_scale * codec_factor).round() as u32).clamp(450_000, 100_000_000)
 }
 
-/// Minimum perceptual bitrate ceiling floor for `>= 1080p`-class displays on verified low-RTT
-/// (`< 45ms`), uncongested `LanDirect` / `WanP2pDirect` / Overlay (EasyTier / Tailscale /
-/// ZeroTier) sessions (`!data_saver`, `!relay`) so desktop text stays crisp (`~5.1–5.4 Mbps`
-/// at `30 FPS` and `~7.2–7.6 Mbps` at `60 FPS` H.264 for `1920x1020`–`1920x1080`) instead of
-/// smearing white text PDFs (`fb_df9c2f06`).
+/// Minimum perceptual bitrate ceiling floor for `>= 1366x768` (`>= 1_000_000` px) displays on
+/// verified low-RTT (`< 45ms`), uncongested `LanDirect` / `WanP2pDirect` / Overlay (EasyTier /
+/// Tailscale / ZeroTier) sessions (`!data_saver`, `!relay`) so desktop text stays crisp
+/// (`~4.2 Mbps` at `60 FPS` / `~3.0 Mbps` at `30 FPS` for `1366x768`, and `~5.1–5.4 Mbps` at
+/// `30 FPS` / `~7.2–7.6 Mbps` at `60 FPS` H.264 for `1920x1020`–`1920x1080`) instead of smearing
+/// white text PDFs (`fb_df9c2f06`). `1280x720` (`921_600` px) remains exempt (`0`).
 /// Note: callers still bound the output by BBR `raw_bps`, so tight links are never overshot.
 #[inline]
 pub fn compute_low_rtt_direct_clarity_floor_bps(
@@ -4972,7 +4973,7 @@ pub fn compute_low_rtt_direct_clarity_floor_bps(
     fps: u32,
     codec: VideoFrameCodec,
 ) -> u32 {
-    if coded_pixels < 1_500_000 {
+    if coded_pixels < 1_000_000 {
         return 0;
     }
     let area_vs_1080 = (coded_pixels as f64) / (1920.0 * 1080.0);
@@ -23757,12 +23758,16 @@ impl VideoQosController {
         };
         let low_fps = !self.data_saver && cap >= 24 && self.current_fps < 24;
         let low_bps = !self.data_saver && eff_bps < 1_200_000.0;
+        let healthy_low_rtt_lan = self.link_profile == QosLinkProfile::LanDirect
+            && self.srtt_ms > 0.0
+            && self.srtt_ms < 25.0
+            && !self.fec.is_active()
+            && self.congested_streak == 0
+            && self.telemetry_delay_streak == 0;
+        let tier_degraded = !healthy_low_rtt_lan
+            && (self.quality_tier > initial_tier || self.ceiling_tier.is_some());
         if self.preset == StreamQualityPreset::Auto
-            && (self.quality_tier > initial_tier
-                || self.ceiling_tier.is_some()
-                || actively_congested
-                || low_fps
-                || low_bps)
+            && (tier_degraded || actively_congested || low_fps || low_bps)
         {
             flags |= QOS_TELEMETRY_FLAG_DEGRADED;
         }
@@ -41706,6 +41711,55 @@ mod tests {
         assert_eq!(
             compute_low_rtt_direct_clarity_floor_bps(1280 * 720, 60, VideoFrameCodec::H264AnnexB),
             0
+        );
+        let floor_1366_60 =
+            compute_low_rtt_direct_clarity_floor_bps(1366 * 768, 60, VideoFrameCodec::H264AnnexB);
+        let floor_1366_30 =
+            compute_low_rtt_direct_clarity_floor_bps(1366 * 768, 30, VideoFrameCodec::H264AnnexB);
+        assert!(
+            (3_500_000..=4_600_000).contains(&floor_1366_60),
+            "1366x768@60fps H.264 clarity floor expected in 3.5..=4.6 Mbps, got {floor_1366_60}"
+        );
+        assert!(
+            (2_600_000..=3_400_000).contains(&floor_1366_30),
+            "1366x768@30fps H.264 clarity floor expected in 2.6..=3.4 Mbps, got {floor_1366_30}"
+        );
+    }
+
+    #[test]
+    fn snapshot_telemetry_healthy_low_rtt_lan_direct_never_marks_degraded_from_tier_alone() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::LanDirect);
+        qos.set_fps_cap(60);
+        qos.current_fps = 60;
+        qos.srtt_ms = 3.0;
+        qos.congested_streak = 0;
+        qos.telemetry_delay_streak = 0;
+        qos.in_active_congestion = false;
+        // Simulate elevated quality_tier / lingering ceiling_tier after a transient bump on a
+        // now-healthy 3ms LAN session with zero FEC and zero congestion.
+        qos.quality_tier = 2;
+        qos.ceiling_tier = Some((2, Instant::now()));
+
+        let healthy_telem = qos.snapshot_telemetry(false);
+        assert!(
+            !healthy_telem.is_degraded(),
+            "healthy 3ms LanDirect session must NOT set QOS_TELEMETRY_FLAG_DEGRADED solely from quality_tier > initial_tier (flags={:#x})",
+            healthy_telem.flags
+        );
+
+        // Once packet loss activates FEC or RTT rises >= 25ms or congestion recurs, degraded MUST engage.
+        qos.fec.on_packet_loss(false);
+        assert!(
+            qos.snapshot_telemetry(false).is_degraded(),
+            "LanDirect with active FEC packet loss must report degraded"
+        );
+        qos.fec.reset();
+
+        qos.srtt_ms = 30.0;
+        assert!(
+            qos.snapshot_telemetry(false).is_degraded(),
+            "LanDirect with srtt >= 25ms and elevated tier must report degraded"
         );
     }
 }

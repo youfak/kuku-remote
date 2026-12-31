@@ -89,6 +89,7 @@ export interface EndpointSwitchListProps {
   defaultPort?: number;
   selectedAddr: string | null;
   isForceRelay?: boolean;
+  liveRttMs?: number;
   autoProbeOnMount?: boolean;
   showAddCustom?: boolean;
   allowRelayOption?: boolean;
@@ -105,6 +106,7 @@ export function EndpointSwitchList({
   defaultPort = 17582,
   selectedAddr,
   isForceRelay = false,
+  liveRttMs,
   autoProbeOnMount = false,
   showAddCustom = true,
   allowRelayOption = true,
@@ -254,19 +256,38 @@ export function EndpointSwitchList({
               !isForceRelay && matchesEndpointAddr(selectedAddr, cand.addr, defaultPort);
             const probe = probeMap[cand.addr.toLowerCase()];
             const browserUnsupported = probe?.error === "browser_unsupported";
-            const rttText = browserUnsupported
+            const liveRttRounded =
+              liveRttMs != null && Number.isFinite(liveRttMs) && liveRttMs > 0
+                ? Math.round(liveRttMs)
+                : null;
+            const probeOk = Boolean(probe?.reachable && probe.rtt_ms != null);
+            const activeLiveFallback = Boolean(
+              cand.isActive && liveRttRounded != null && !probeOk
+            );
+            const effectiveRttMs = probeOk
+              ? (probe?.rtt_ms ?? 0)
+              : activeLiveFallback
+              ? (liveRttRounded ?? 0)
+              : null;
+            const probeErr = probe?.error ?? "";
+            const rttText = activeLiveFallback
+              ? `~${liveRttRounded} ms`
+              : browserUnsupported
               ? null
               : probing && !probe
               ? t("endpointSwitch.probingShort")
-              : probe?.reachable && probe.rtt_ms != null
-              ? `${probe.rtt_ms} ms`
+              : probeOk
+              ? `${probe?.rtt_ms} ms`
               : probe && !probe.reachable
-              ? /timeout/i.test(probe.error ?? "")
+              ? /timeout/i.test(probeErr)
                 ? t("endpointSwitch.probeTimeout")
+                : /refused/i.test(probeErr)
+                ? t("endpointSwitch.probeRefused")
                 : t("endpointSwitch.probeUnreachable")
               : null;
-            const rttTone = probe?.reachable
-              ? (probe.rtt_ms ?? 0) <= 30
+            const showHealthyDot = probeOk || activeLiveFallback;
+            const rttTone = showHealthyDot
+              ? (effectiveRttMs ?? 0) <= 30
                 ? isDarkHud
                   ? "text-emerald-300"
                   : "text-emerald-600 dark:text-emerald-400"
@@ -274,6 +295,8 @@ export function EndpointSwitchList({
                 ? "text-amber-300"
                 : "text-amber-600 dark:text-amber-400"
               : mutedText;
+            const rttTitle =
+              !probeOk && probeErr && !browserUnsupported ? probeErr : undefined;
 
             return (
               <button
@@ -314,12 +337,15 @@ export function EndpointSwitchList({
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {rttText && (
-                    <span className={cn("font-mono text-[10.5px] tabular-nums", rttTone)}>
-                      {probe?.reachable && (
+                    <span
+                      className={cn("font-mono text-[10.5px] tabular-nums", rttTone)}
+                      title={rttTitle}
+                    >
+                      {showHealthyDot && (
                         <span
                           className={cn(
                             "mr-1 inline-block size-1.5 rounded-full align-middle",
-                            (probe.rtt_ms ?? 0) <= 30 ? "bg-emerald-500" : "bg-amber-500"
+                            (effectiveRttMs ?? 0) <= 30 ? "bg-emerald-500" : "bg-amber-500"
                           )}
                         />
                       )}
@@ -411,6 +437,7 @@ export interface EndpointSwitchPopoverProps {
   defaultPort?: number;
   selectedAddr: string | null;
   isForceRelay?: boolean;
+  liveRttMs?: number;
   variant?: "default" | "dark-hud";
   align?: "start" | "center" | "end";
   triggerClassName?: string;
@@ -428,6 +455,7 @@ export function EndpointSwitchPopover({
   defaultPort = 17582,
   selectedAddr,
   isForceRelay = false,
+  liveRttMs,
   variant = "default",
   align = "end",
   triggerClassName,
@@ -486,6 +514,7 @@ export function EndpointSwitchPopover({
           defaultPort={defaultPort}
           selectedAddr={selectedAddr}
           isForceRelay={isForceRelay}
+          liveRttMs={liveRttMs}
           autoProbeOnMount={open}
           showAddCustom={showAddCustom}
           allowRelayOption={allowRelayOption}

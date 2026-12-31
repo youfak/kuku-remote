@@ -37,11 +37,13 @@ export function createSignalBarsStabilityState(
  */
 export function computeRawSignalBars(input: RawSignalBarsInput): SignalBarsLevel {
   const degraded = input.sessionState === "degraded";
+  const hasHealthyLowRtt = input.effRttMs > 0 && input.effRttMs < 40;
   if (
     !input.connected ||
     input.streamStale ||
     input.effRttMs > 150 ||
-    (input.autoEquilibriumTier >= 4 && (input.effRttMs > 90 || degraded))
+    (input.autoEquilibriumTier >= 4 &&
+      (input.effRttMs > 90 || (degraded && !hasHealthyLowRtt)))
   ) {
     return 1;
   }

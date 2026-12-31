@@ -117,9 +117,12 @@ import {
   type DualYuv444Planes,
   HardwareH264StreamDecoder,
   type H264CodecSupport,
+  isLegacyIosWebKitUa,
+  LEGACY_IOS_RAF_WATCHDOG_MS,
   LIVE_H264_PACKET_MAGIC,
   probeWebCodecsH264,
   resolveDecoderHardwareAcceleration,
+  shouldEscapeWedgedRafDraw,
 } from "./utils/h264Decoder";
 import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
@@ -160,6 +163,7 @@ import {
   clientToRemoteNorm,
   computeTrackpadDelta,
   DEFAULT_VIEWPORT,
+  dispatchAndroidMouseWheel,
   isViewportPannable,
   loadDesktopTouchMode,
   normalizeDesktopWheel,
@@ -4844,6 +4848,9 @@ export default function App() {
             ? cur.t("kuku.hostPowerSuspendedToast")
             : kickReasonCode === "host_power_shutdown"
             ? cur.t("kuku.hostPowerShutdownToast")
+            : kickReasonCode === "media_projection_stopped" ||
+              (kickReason && /media_projection_stopped/i.test(kickReason))
+            ? cur.t("kuku.mediaProjectionStoppedToast")
             : kickReason && /lan_only_mode|lan_overlay_disabled/i.test(kickReason)
             ? localizeRemoteError(kickReason, cur.t)
             : cur.t("kuku.kickedByHostToast");
@@ -13086,6 +13093,15 @@ export default function App() {
 
     let cancelled = false;
     let rafId = 0;
+    const isIosLegacyRaf = isLegacyIosWebKitUa();
+    let iosRafWatchdogTimer = 0;
+    let lastFgRafStallLogAt = 0;
+    const clearIosRafWatchdog = () => {
+      if (iosRafWatchdogTimer) {
+        window.clearTimeout(iosRafWatchdogTimer);
+        iosRafWatchdogTimer = 0;
+      }
+    };
     let pollTimer: number | null = null;
     let wsLaggingCheckTimer: number | null = null;
     let firstFrameWatchdogTimer = 0;
@@ -13523,6 +13539,7 @@ export default function App() {
 
     const drawLatest = () => {
       rafId = 0;
+      clearIosRafWatchdog();
       drawScheduled = false;
       drawScheduledAt = 0;
       if (cancelled) return;
@@ -13600,9 +13617,7 @@ export default function App() {
             glRenderer.presentHybridCanvas();
           }
           if (pendingTileBatches.length > 0 && !drawScheduled && !cancelled) {
-            drawScheduled = true;
-            drawScheduledAt = performance.now();
-            rafId = window.requestAnimationFrame(drawLatest);
+            armScheduledDrawRaf(performance.now());
           }
           syncHybridMetricsUi(glRenderer);
         }
@@ -13640,9 +13655,7 @@ export default function App() {
           glRenderer.presentHybridCanvas();
         }
         if (pendingTileBatches.length > 0 && !drawScheduled && !cancelled) {
-          drawScheduled = true;
-          drawScheduledAt = performance.now();
-          rafId = window.requestAnimationFrame(drawLatest);
+          armScheduledDrawRaf(performance.now());
         }
         if (anyApplied) {
           lastFrameAt = performance.now();
@@ -13685,21 +13698,25 @@ export default function App() {
       recordFrameDelivered(w, h);
     };
 
-    const scheduleDrawLatest = (nowDraw: number, isTileOnly = false) => {
-      if (isTileOnly && !pendingVideoFrame && !pendingYuv444) {
-        // Never cancel an active rAF or drain tile-only batches synchronously inside ws.onmessage.
-        if (!drawScheduled && !cancelled) {
-          drawScheduled = true;
-          drawScheduledAt = nowDraw;
-          rafId = requestAnimationFrame(drawLatest);
-        }
-        return;
-      }
-      const isBg =
-        (typeof document !== "undefined" && document.hidden) ||
-        inSystemPipRef.current;
-      if (drawScheduled) {
-        if (isBg && nowDraw - drawScheduledAt >= 90) {
+    const armScheduledDrawRaf = (nowMs: number) => {
+      drawScheduled = true;
+      drawScheduledAt = nowMs;
+      rafId = window.requestAnimationFrame(drawLatest);
+      if (isIosLegacyRaf) {
+        clearIosRafWatchdog();
+        iosRafWatchdogTimer = window.setTimeout(() => {
+          iosRafWatchdogTimer = 0;
+          if (cancelled || !drawScheduled) return;
+          const nowWd = performance.now();
+          const stalledMs = Math.round(nowWd - drawScheduledAt);
+          if (nowWd - lastFgRafStallLogAt >= 10000) {
+            lastFgRafStallLogAt = nowWd;
+            logDiag(
+              "warn",
+              "video.render",
+              `iOS legacy rAF watchdog fired after ${stalledMs}ms; cancelling wedged rAF and forcing drawLatest()`
+            );
+          }
           if (rafId) {
             cancelAnimationFrame(rafId);
             rafId = 0;
@@ -13707,15 +13724,53 @@ export default function App() {
           drawScheduled = false;
           drawScheduledAt = 0;
           drawLatest();
+        }, LEGACY_IOS_RAF_WATCHDOG_MS);
+      }
+    };
+
+    const scheduleDrawLatest = (nowDraw: number, isTileOnly = false) => {
+      if (isTileOnly && !pendingVideoFrame && !pendingYuv444) {
+        // Never cancel an active rAF or drain tile-only batches synchronously inside ws.onmessage.
+        if (!drawScheduled && !cancelled) {
+          armScheduledDrawRaf(nowDraw);
+        }
+        return;
+      }
+      const isBg =
+        (typeof document !== "undefined" && document.hidden) ||
+        inSystemPipRef.current;
+      if (drawScheduled) {
+        const escapeKind = shouldEscapeWedgedRafDraw({
+          drawScheduled,
+          drawScheduledAt,
+          nowMs: nowDraw,
+          isBackground: isBg,
+        });
+        if (escapeKind !== "none") {
+          const stalledMs = Math.round(nowDraw - drawScheduledAt);
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+          clearIosRafWatchdog();
+          drawScheduled = false;
+          drawScheduledAt = 0;
+          if (escapeKind === "foreground" && nowDraw - lastFgRafStallLogAt >= 10000) {
+            lastFgRafStallLogAt = nowDraw;
+            logDiag(
+              "warn",
+              "video.render",
+              `foreground rAF stall escape after ${stalledMs}ms; cancelling wedged rAF and forcing drawLatest()`
+            );
+          }
+          drawLatest();
         }
         return;
       }
       if (isBg) {
         drawLatest();
       } else if (!cancelled) {
-        drawScheduled = true;
-        drawScheduledAt = nowDraw;
-        rafId = requestAnimationFrame(drawLatest);
+        armScheduledDrawRaf(nowDraw);
       }
     };
 
@@ -15274,6 +15329,7 @@ export default function App() {
           cancelAnimationFrame(rafId);
           rafId = 0;
         }
+        clearIosRafWatchdog();
         drawLatest();
       }
       const nowResume = performance.now();
@@ -15449,6 +15505,7 @@ export default function App() {
         wsLaggingCheckTimer = null;
       }
       if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
+      clearIosRafWatchdog();
       if (rafId) cancelAnimationFrame(rafId);
       if (ws) {
         remoteApi.unregisterLiveFrameSocket(activeHostId, ws);
@@ -18454,6 +18511,21 @@ export default function App() {
       cancelAnimationFrame(rafId);
     };
   }, [gamepadConnected, streamShouldRun, activeHostId, activeHostConnected]);
+
+  useEffect(() => {
+    if (!isAndroidMobile || !activeIsDesktop || !activeHost?.connected || viewOnlyMode) return;
+    const win = window as Window & {
+      __kukuOnNativeMouseWheel?: (x: number, y: number, horizontal: number, vertical: number) => boolean;
+    };
+    win.__kukuOnNativeMouseWheel = (x, y, horizontal, vertical) => {
+      const stage = stageWrapRef.current;
+      if (!stage || viewOnlyModeRef.current) return false;
+      return dispatchAndroidMouseWheel(stage, x, y, horizontal, vertical);
+    };
+    return () => {
+      delete win.__kukuOnNativeMouseWheel;
+    };
+  }, [isAndroidMobile, activeIsDesktop, activeHost?.connected, viewOnlyMode]);
 
   const handleCanvasWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {

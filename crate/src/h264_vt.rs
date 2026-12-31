@@ -409,10 +409,12 @@ pub fn compute_win_mft_normal_peak_and_vbv(
 
 /// Resolves hardware MFT `SetOutputType` `MF_MT_FRAME_RATE` candidate order.
 ///
-/// On legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`), forcing `60fps` when the
-/// requested / EasyTier slow-start FPS is `<= 35` halves the per-frame bit budget and increases
-/// MFT pipeline contention (`fb_df9c2f06`). Honor `24..=35fps` upfront on legacy Intel while
-/// keeping modern GPUs and `> 35fps` sessions unchanged.
+/// On legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`):
+/// - When requested / EasyTier slow-start FPS is `<= 35`, honor `24..=35fps` upfront so the
+///   driver doesn't halve the per-frame bit budget by locking `60fps`.
+/// - When requested FPS is `> 60` (e.g. `120`/`144fps` high-refresh display), strictly cap to
+///   `[60, 60, 30, 30]` so a 60Hz legacy Intel QSV MFT never divides a narrow bitrate budget by
+///   `144` (`fb_df9c2f06`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn resolve_win_mft_output_fps_candidates(
     is_legacy_intel_igpu: bool,
@@ -420,6 +422,8 @@ pub fn resolve_win_mft_output_fps_candidates(
 ) -> [u32; 4] {
     if is_legacy_intel_igpu && nominal_mft_fps <= 35 {
         [nominal_mft_fps.clamp(24, 35), 30, 60, 60]
+    } else if is_legacy_intel_igpu {
+        [60, 60, 30, 30]
     } else if nominal_mft_fps > 60 {
         [nominal_mft_fps, 120, 60, 30]
     } else {
@@ -648,6 +652,7 @@ pub fn win_mft_is_legacy_intel_igpu(adapter_name: &str, mft_name: &str) -> bool 
         return false;
     }
     const LEGACY_MODELS: &[&str] = &[
+        "hd graphics 2500",
         "hd graphics 4000",
         "hd graphics 4200",
         "hd graphics 4400",
@@ -659,6 +664,9 @@ pub fn win_mft_is_legacy_intel_igpu(adapter_name: &str, mft_name: &str) -> bool 
         "hd graphics 5500",
         "hd graphics 5600",
         "hd graphics 6000",
+        "hd graphics p4000",
+        "hd graphics p4600",
+        "hd graphics p4700",
         "iris(tm) graphics 5100",
         "iris(tm) graphics 5200",
         "iris(tm) graphics 6100",
@@ -666,6 +674,62 @@ pub fn win_mft_is_legacy_intel_igpu(adapter_name: &str, mft_name: &str) -> bool 
         "iris(tm) pro graphics 6200",
     ];
     LEGACY_MODELS.iter().any(|model| ad.contains(model))
+        || (ad.contains("hd graphics") && (ad.contains("p4600") || ad.contains("p4700")))
+}
+
+/// Returns `true` when Auto encoder selection should deprioritize/skip Gen 7 / 7.5 ultra-legacy
+/// Intel Quick Sync hardware MFTs (IvyBridge / Haswell `HD Graphics 2500/4000/4200/4400/4600/
+/// 5000/5100/5200/P4600/P4700`, `Iris 5100/5200`) so `Microsoft H264 Encoder MFT` (CPU) is chosen
+/// cleanly (`fb_df9c2f06`).
+///
+/// Gen 7/7.5 `mfx_mft_h264ve_64.dll` silently rejects `AVEncVideoMinQP`/`MaxQP` and collapses
+/// row 1 to QP=51 under `AVLowLatencyMode`. When the user explicitly selects MFT/hardware or pins
+/// an adapter (non-`Auto`), Intel QSV HW MFT remains permitted; Gen 8+ / Gen 9+ / UHD / Iris Xe /
+/// Arc Intel GPUs stay on HW QSV in `Auto` as before.
+pub fn win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+    adapter_name: &str,
+    enc_pref: &crate::win_enc::HostVideoEncoderPreference,
+) -> bool {
+    let is_auto = enc_pref.backend == crate::win_enc::HostVideoEncoderBackendPref::Auto
+        && enc_pref
+            .adapter_key
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+    if !is_auto {
+        return false;
+    }
+    let ad = adapter_name.to_ascii_lowercase();
+    if !ad.contains("intel") {
+        return false;
+    }
+    if ad.contains("uhd")
+        || ad.contains("iris xe")
+        || ad.contains("iris(r) xe")
+        || ad.contains("arc")
+    {
+        return false;
+    }
+    const GEN7_ULTRA_LEGACY_MODELS: &[&str] = &[
+        "hd graphics 2500",
+        "hd graphics 4000",
+        "hd graphics 4200",
+        "hd graphics 4400",
+        "hd graphics 4600",
+        "hd graphics 5000",
+        "hd graphics 5100",
+        "hd graphics 5200",
+        "hd graphics p4000",
+        "hd graphics p4600",
+        "hd graphics p4700",
+        "iris(tm) graphics 5100",
+        "iris(tm) graphics 5200",
+        "iris(tm) pro graphics 5200",
+        "iris graphics 5100",
+        "iris graphics 5200",
+        "iris pro graphics 5200",
+    ];
+    GEN7_ULTRA_LEGACY_MODELS.iter().any(|model| ad.contains(model))
+        || (ad.contains("hd graphics") && (ad.contains("p4600") || ad.contains("p4700")))
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -6210,18 +6274,37 @@ mod win_mf {
                 // Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`): set
                 // `AVEncCommonQuality` / `MinQP` / `MaxQP` at encoder initialization ONLY;
                 // mutating them mid-stream triggers `MFXVideoENCODE_Reset()` -> `MEError`.
+                let is_init_quality = *prev_quality_pct == 0;
                 if super::win_mft_allows_dynamic_quality_qp_update(
                     is_legacy_intel_igpu,
-                    *prev_quality_pct != 0,
+                    !is_init_quality,
                 ) && *prev_quality_pct != target_quality_pct
                 {
                     let v_qual = make_variant_u32(target_quality_pct);
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+                    if let Err(err) = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual)
+                        && is_hw_mft
+                        && is_init_quality
+                    {
+                        static LOGGED_HW_QUALITY_REJECT: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_HW_QUALITY_REJECT
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.encoder",
+                                &format!(
+                                    "windows HW MFT rejected CODECAPI_AVEncCommonQuality={target_quality_pct} at init (qsv={is_intel_qsv} legacy_intel={is_legacy_intel_igpu}): {err}"
+                                ),
+                            );
+                        }
+                    }
                     *prev_quality_pct = target_quality_pct;
                 }
+                let is_init_qp = *prev_qp == (0, 0);
                 if super::win_mft_allows_dynamic_quality_qp_update(
                     is_legacy_intel_igpu,
-                    *prev_qp != (0, 0),
+                    !is_init_qp,
                 ) && !matches!(
                     target_codec,
                     kuku_proto::VideoFrameCodec::Vp9 | kuku_proto::VideoFrameCodec::Av1
@@ -6230,8 +6313,52 @@ mod win_mf {
                     let v_qmin = make_variant_u32(qp_min);
                     let v_qmax = make_variant_u32(qp_max);
                     let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &v_qmin);
-                    let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &v_qmax);
+                    if let Err(err) = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &v_qmax)
+                        && is_hw_mft
+                        && is_init_qp
+                    {
+                        static LOGGED_HW_MAXQP_REJECT: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_HW_MAXQP_REJECT
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.encoder",
+                                &format!(
+                                    "windows HW MFT rejected CODECAPI_AVEncVideoMaxQP={qp_max} (min={qp_min}) at init (qsv={is_intel_qsv} legacy_intel={is_legacy_intel_igpu}): {err}"
+                                ),
+                            );
+                        }
+                    }
                     *prev_qp = (qp_min, qp_max);
+                }
+            }
+        }
+
+        unsafe fn apply_rate_control_mode(api: &ICodecAPI, is_hw_mft: bool) {
+            unsafe {
+                let rc_order = if is_hw_mft {
+                    [
+                        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                        eAVEncCommonRateControlMode_CBR.0 as u32,
+                        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
+                    ]
+                } else {
+                    [
+                        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
+                        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                        eAVEncCommonRateControlMode_CBR.0 as u32,
+                    ]
+                };
+                for rc_mode in rc_order {
+                    let v_rc = make_variant_u32(rc_mode);
+                    if api
+                        .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc)
+                        .is_ok()
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -6329,25 +6456,7 @@ mod win_mf {
                 let v_kdist = make_variant_u32(max_kdist);
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxKeyframeDistance, &v_kdist);
 
-                let rc_order = if is_hw_mft {
-                    [
-                        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-                        eAVEncCommonRateControlMode_CBR.0 as u32,
-                        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
-                    ]
-                } else {
-                    [
-                        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
-                        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-                        eAVEncCommonRateControlMode_CBR.0 as u32,
-                    ]
-                };
-                for rc_mode in rc_order {
-                    let v_rc = make_variant_u32(rc_mode);
-                    if api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc).is_ok() {
-                        break;
-                    }
-                }
+                Self::apply_rate_control_mode(api, is_hw_mft);
 
                 *qp_state = (0, 0);
                 *rate_state = (0, 0, 0, 0);
@@ -6546,7 +6655,11 @@ mod win_mf {
                         explicit_qp_bounds
                     };
                     let nominal_mft_fps = if is_hw {
-                        hw_nominal_mft_fps
+                        if is_legacy_intel_igpu {
+                            hw_nominal_mft_fps.min(60)
+                        } else {
+                            hw_nominal_mft_fps
+                        }
                     } else {
                         cpu_nominal_mft_fps
                     };
@@ -6867,6 +6980,8 @@ mod win_mf {
                 let mut fallback_capped_hw: Option<SelectedMftInstance> = None;
                 let mut fallback_winner: Option<CachedMftWinner> = None;
                 let desired_hw_fps = hw_nominal_mft_fps.min(144);
+                let enc_pref = crate::win_enc::active_win_encoder_preference();
+                let mut skipped_legacy_intel_qsv = false;
 
                 if prefer_hw_mft {
                     match Self::enumerate_mft_candidates(
@@ -6888,6 +7003,31 @@ mod win_mf {
                                     mft_name,
                                 } = cand;
                                 if selected.is_some() || (is_sw_cpu && fallback_capped_hw.is_some()) {
+                                    let _ = act.ShutdownObject();
+                                    continue;
+                                }
+                                if target_is_h264
+                                    && !is_sw_cpu
+                                    && super::win_mft_is_intel_qsv(&mft_name, &adapter_name)
+                                    && super::win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+                                        &adapter_name,
+                                        &enc_pref,
+                                    )
+                                {
+                                    static LOGGED_LEGACY_QSV_AUTO_SKIP: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    if !LOGGED_LEGACY_QSV_AUTO_SKIP
+                                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "video.encoder",
+                                            &format!(
+                                                "deprioritizing Gen 7/7.5 legacy Intel QSV HW MFT in Auto mode (name=\"{mft_name}\" adapter=\"{adapter_name}\"); selecting Microsoft H264 CPU MFT for LowDelayVBR/QP fidelity"
+                                            ),
+                                        );
+                                    }
+                                    skipped_legacy_intel_qsv = true;
                                     let _ = act.ShutdownObject();
                                     continue;
                                 }
@@ -7143,9 +7283,14 @@ mod win_mf {
                                             mft_name,
                                             cfg,
                                         };
+                                        let desired_for_cand = if cand_is_legacy_intel_igpu {
+                                            desired_hw_fps.min(60)
+                                        } else {
+                                            desired_hw_fps
+                                        };
                                         if !is_sw_cpu
-                                            && desired_hw_fps > 30
-                                            && inst.cfg.accepted_fps < desired_hw_fps
+                                            && desired_for_cand > 30
+                                            && inst.cfg.accepted_fps < desired_for_cand
                                         {
                                             kuku_proto::record_diag_verbose(
                                                 "video.encoder",
@@ -7207,7 +7352,7 @@ mod win_mf {
                                     cache.remove(&(target_codec as u8));
                                 }
                             }
-                            if selected.is_none() {
+                            if selected.is_none() && !skipped_legacy_intel_qsv {
                                 record_mft_warn_once(&format!(
                                     "windows MFT all {cand_count} hw/sync candidates failed for {orig_even_w}x{orig_even_h}; falling back to CPU MFT"
                                 ));
@@ -7622,6 +7767,9 @@ mod win_mf {
                     explicit_qp_bounds
                 };
 
+                let final_is_legacy_intel_igpu = !is_sw_cpu_mft
+                    && super::win_mft_is_legacy_intel_igpu(&adapter_name, &mft_name);
+
                 Ok(Self {
                     transform,
                     activate,
@@ -7635,8 +7783,7 @@ mod win_mf {
                     is_sw_cpu_mft,
                     is_intel_qsv: !is_sw_cpu_mft
                         && super::win_mft_is_intel_qsv(&mft_name, &adapter_name),
-                    is_legacy_intel_igpu: !is_sw_cpu_mft
-                        && super::win_mft_is_legacy_intel_igpu(&adapter_name, &mft_name),
+                    is_legacy_intel_igpu: final_is_legacy_intel_igpu,
                     hw_cooldown_fallback: is_sw_cpu_mft
                         && !prefer_hw_mft
                         && crate::net_profile::active_network_profile().win_prefer_hw_mft,
@@ -7647,7 +7794,8 @@ mod win_mf {
                     pending_sw_original_reinit: false,
                     configured_fps: accepted_fps,
                     pending_high_fps_reinit: false,
-                    reinit_attempted_high_fps: !is_sw_cpu_mft && fps > 60 && accepted_fps <= 60,
+                    reinit_attempted_high_fps: (!is_sw_cpu_mft && fps > 60 && accepted_fps <= 60)
+                        || final_is_legacy_intel_igpu,
                     is_shut_down: false,
                     provides_output_samples,
                     input_ring,
@@ -7687,7 +7835,11 @@ mod win_mf {
                     coded_width: coded_w,
                     coded_height: coded_h,
                     fps: if !is_sw_cpu_mft {
-                        hw_runtime_fps
+                        if final_is_legacy_intel_igpu {
+                            hw_runtime_fps.min(60)
+                        } else {
+                            hw_runtime_fps
+                        }
                     } else {
                         cpu_runtime_fps
                     },
@@ -8155,23 +8307,35 @@ mod win_mf {
                     .read()
                     .ok()
                     .and_then(|g| g.get(&(target_codec as u8)).cloned());
-                let pref_luid = {
-                    let pref = crate::win_enc::active_win_encoder_preference();
-                    if pref.adapter_key.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                        let hw_ads = crate::win_enc::dxgi_adapters::enumerate_hardware_adapters();
-                        crate::win_enc::resolve_preferred_adapter_luid(
-                            &hw_ads,
-                            pref.adapter_key.as_deref(),
-                        )
-                    } else {
-                        None
-                    }
+                let pref = crate::win_enc::active_win_encoder_preference();
+                let pref_luid = if pref
+                    .adapter_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    let hw_ads = crate::win_enc::dxgi_adapters::enumerate_hardware_adapters();
+                    crate::win_enc::resolve_preferred_adapter_luid(
+                        &hw_ads,
+                        pref.adapter_key.as_deref(),
+                    )
+                } else {
+                    None
                 };
                 candidates.sort_by_key(|c| {
-                    let is_cached_winner = cached_winner.as_ref().is_some_and(|w| {
-                        w.adapter_luid == c.adapter_luid
-                            && w.key == mft_candidate_cache_key(c.clsid, &c.mft_name)
-                    });
+                    let deprioritize_legacy_qsv = target_codec
+                        == kuku_proto::VideoFrameCodec::H264AnnexB
+                        && !c.is_sw_cpu
+                        && super::win_mft_is_intel_qsv(&c.mft_name, &c.adapter_name)
+                        && super::win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+                            &c.adapter_name,
+                            &pref,
+                        );
+                    let deprioritize_rank = u8::from(deprioritize_legacy_qsv);
+                    let is_cached_winner = !deprioritize_legacy_qsv
+                        && cached_winner.as_ref().is_some_and(|w| {
+                            w.adapter_luid == c.adapter_luid
+                                && w.key == mft_candidate_cache_key(c.clsid, &c.mft_name)
+                        });
                     let cache_rank = u8::from(!is_cached_winner);
                     let pref_rank = match pref_luid {
                         Some(target) => u8::from(c.adapter_luid != Some(target)),
@@ -8184,7 +8348,14 @@ mod win_mf {
                         0x1002 => 2u8,
                         _ => 3u8,
                     };
-                    (cache_rank, c.is_sw_cpu, pref_rank, display_rank, vendor_rank)
+                    (
+                        deprioritize_rank,
+                        cache_rank,
+                        c.is_sw_cpu,
+                        pref_rank,
+                        display_rank,
+                        vendor_rank,
+                    )
                 });
                 if candidates.is_empty() {
                     Err("No matching MFT candidates enumerated".into())
@@ -8357,12 +8528,15 @@ mod win_mf {
         pub fn set_fps(&mut self, fps: u32) {
             let allow_original_sw =
                 self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
-            let (_, runtime_fps, _) = super::compute_win_mft_ceilings_for_mode(
+            let (_, mut runtime_fps, _) = super::compute_win_mft_ceilings_for_mode(
                 self.is_sw_cpu_mft,
                 allow_original_sw,
                 fps,
                 self.bitrate_bps,
             );
+            if self.is_legacy_intel_igpu {
+                runtime_fps = runtime_fps.min(60);
+            }
             if super::should_reinit_win_mft_for_fps(
                 self.is_sw_cpu_mft,
                 self.configured_fps,
@@ -9200,7 +9374,44 @@ mod win_mf {
                 let Some(new_out) = chosen_mt.or(fallback_mt) else {
                     return;
                 };
-                if self.transform.SetOutputType(0, &new_out, 0).is_ok() {
+                let orig_bitrate = new_out.GetUINT32(&MF_MT_AVG_BITRATE).ok();
+                let orig_fps = new_out.GetUINT64(&MF_MT_FRAME_RATE).ok();
+                let mut mutated_out = false;
+                if self.bitrate_bps > 0 {
+                    let _ = new_out.SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate_bps);
+                    mutated_out = true;
+                }
+                if self.configured_fps > 0 {
+                    let _ = new_out.SetUINT64(
+                        &MF_MT_FRAME_RATE,
+                        (u64::from(self.configured_fps) << 32) | 1u64,
+                    );
+                    mutated_out = true;
+                }
+                let set_ok = if self.transform.SetOutputType(0, &new_out, 0).is_ok() {
+                    true
+                } else if mutated_out {
+                    match orig_bitrate {
+                        Some(b) => {
+                            let _ = new_out.SetUINT32(&MF_MT_AVG_BITRATE, b);
+                        }
+                        None => {
+                            let _ = new_out.DeleteItem(&MF_MT_AVG_BITRATE);
+                        }
+                    }
+                    match orig_fps {
+                        Some(f) => {
+                            let _ = new_out.SetUINT64(&MF_MT_FRAME_RATE, f);
+                        }
+                        None => {
+                            let _ = new_out.DeleteItem(&MF_MT_FRAME_RATE);
+                        }
+                    }
+                    self.transform.SetOutputType(0, &new_out, 0).is_ok()
+                } else {
+                    false
+                };
+                if set_ok {
                     if let Ok(out_info) = self.transform.GetOutputStreamInfo(0) {
                         self.provides_output_samples = self.is_async_mft
                             || (out_info.dwFlags
@@ -9283,6 +9494,7 @@ mod win_mf {
                         );
                         let v_speed = make_variant_u32(qvs);
                         let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
+                        Self::apply_rate_control_mode(api, !self.is_sw_cpu_mft);
                         self.applied_qp_bounds = (0, 0);
                         self.applied_mean_bps = 0;
                         self.applied_max_bps = 0;
@@ -13402,6 +13614,90 @@ mod cross_platform_h264_tests {
         assert_eq!(modern_qsv_static.max_bps, modern_peak_475);
         assert_eq!(modern_qsv_static.vbv_bytes, modern_vbv_475);
         assert!(modern_qsv_static.quality_pct >= 85);
+    }
+
+    #[test]
+    fn fb_df9c2f06_r18_legacy_intel_qsv_auto_deprioritize_and_60fps_cap() {
+        use crate::win_enc::{HostVideoEncoderBackendPref, HostVideoEncoderPreference};
+
+        let auto_pref = HostVideoEncoderPreference::default();
+        let forced_mft_pref = HostVideoEncoderPreference {
+            backend: HostVideoEncoderBackendPref::Mft,
+            adapter_key: None,
+            fallback_on_failure: true,
+        };
+        let pinned_adapter_pref = HostVideoEncoderPreference {
+            backend: HostVideoEncoderBackendPref::Auto,
+            adapter_key: Some("8086:0412:00000000#0".to_owned()),
+            fallback_on_failure: true,
+        };
+
+        // Gen 7 / 7.5 IvyBridge & Haswell iGPUs are deprioritized in Auto mode.
+        for adapter in [
+            "Intel(R) HD Graphics 2500",
+            "Intel(R) HD Graphics 4000",
+            "Intel(R) HD Graphics 4200",
+            "Intel(R) HD Graphics 4400",
+            "Intel(R) HD Graphics 4600",
+            "Intel(R) HD Graphics 5000",
+            "Intel(R) HD Graphics 5100",
+            "Intel(R) HD Graphics 5200",
+            "Intel(R) HD Graphics P4600/P4700",
+            "Intel(R) Iris(TM) Pro Graphics 5200",
+        ] {
+            assert!(
+                win_mft_should_deprioritize_legacy_intel_qsv_in_auto(adapter, &auto_pref),
+                "Auto must deprioritize Gen 7/7.5 QSV for {adapter}"
+            );
+            assert!(
+                !win_mft_should_deprioritize_legacy_intel_qsv_in_auto(adapter, &forced_mft_pref),
+                "Explicit MFT backend must keep Intel QSV allowed for {adapter}"
+            );
+            assert!(
+                !win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+                    adapter,
+                    &pinned_adapter_pref
+                ),
+                "Pinned adapter_key must keep Intel QSV allowed for {adapter}"
+            );
+        }
+
+        // Gen 8 Broadwell, Gen 9+ Skylake/KabyLake/UHD, Iris Xe, Arc, and non-Intel GPUs
+        // remain on hardware QSV / HW MFT in Auto mode.
+        for adapter in [
+            "Intel(R) HD Graphics 5300",
+            "Intel(R) HD Graphics 5500",
+            "Intel(R) HD Graphics 6000",
+            "Intel(R) HD Graphics 530",
+            "Intel(R) HD Graphics 630",
+            "Intel(R) UHD Graphics 770",
+            "Intel(R) Iris(R) Xe Graphics",
+            "Intel(R) Arc(TM) A770 Graphics",
+            "NVIDIA GeForce RTX 4060",
+            "AMD Radeon RX 7800 XT",
+        ] {
+            assert!(
+                !win_mft_should_deprioritize_legacy_intel_qsv_in_auto(adapter, &auto_pref),
+                "Auto must NOT deprioritize {adapter}"
+            );
+        }
+
+        // Legacy Intel iGPU output FPS candidates strictly cap <= 60 (never 144/120fps!).
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(true, 144),
+            [60, 60, 30, 30]
+        );
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(true, 120),
+            [60, 60, 30, 30]
+        );
+        assert!(resolve_win_mft_output_fps_candidates(true, 144)
+            .into_iter()
+            .all(|f| f <= 60));
+        assert_eq!(
+            resolve_win_mft_output_fps_candidates(false, 144),
+            [144, 120, 60, 30]
+        );
     }
 }
 

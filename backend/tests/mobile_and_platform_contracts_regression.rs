@@ -849,3 +849,134 @@ fn issue_131_view_only_mode_embedded_remote_cursor_contracts() {
         "Issue #131 regression: RemoteStageView.tsx must keep desktopCanvasCursor = \"default\" in desktop viewOnlyMode"
     );
 }
+
+#[test]
+fn issue_136_android_zombie_virtual_display_watchdog_recreate_and_reauth_contracts() {
+    let mp_path = repo_root().join(
+        "kuku-remote/plugins/tauri-plugin-kuku-android/src/agentMain/kotlin/com/kukuvm/remote/agent/KukuMediaProjectionService.kt",
+    );
+    let src = fs::read_to_string(&mp_path).expect("read KukuMediaProjectionService.kt");
+
+    // 1. State tracking & watchdog entrypoints
+    for needle in [
+        "private val zombieRecoveryInProgress = AtomicBoolean(false)",
+        "private val vdRecreateAttempted = AtomicBoolean(false)",
+        "private val rgbaFallbackPendingFirstFrame = AtomicBoolean(false)",
+        "private val rgbaFramesSinceFallback = AtomicLong(0L)",
+        "private fun cancelZombieDisplayWatchdog(",
+        "private fun scheduleZombieDisplayWatchdog()",
+        "private fun handleZombieProjectionDetected(reason: String)",
+    ] {
+        assert!(
+            src.contains(needle),
+            "Issue #136 regression: KukuMediaProjectionService.kt missing `{needle}`"
+        );
+    }
+
+    // 2. scheduleZombieDisplayWatchdog: API 34+ single-use guard + false-positive guards
+    let sched_start = src
+        .find("private fun scheduleZombieDisplayWatchdog()")
+        .expect("scheduleZombieDisplayWatchdog definition");
+    let handle_start = src[sched_start..]
+        .find("private fun handleZombieProjectionDetected(reason: String)")
+        .map(|off| sched_start + off)
+        .expect("handleZombieProjectionDetected definition");
+    let sched_body = &src[sched_start..handle_start];
+    assert!(
+        sched_body.contains("Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE")
+            && sched_body.contains("vdRecreateAttempted.compareAndSet(false, true)")
+            && sched_body.contains("mp.createVirtualDisplay(")
+            && sched_body.contains("handleZombieProjectionDetected(\"vd_recreate_failed\")")
+            && sched_body.contains("handleZombieProjectionDetected(\"zero_layer_zombie_display\")"),
+        "Issue #136 regression: scheduleZombieDisplayWatchdog must guard VirtualDisplay recreate strictly to API < UPSIDE_DOWN_CAKE (API <= 33) and escalate failures to handleZombieProjectionDetected"
+    );
+    assert!(
+        sched_body.contains("isDisplayInteractiveAndOn()")
+            && sched_body.contains("SensitiveAppPrivacyShield.isShieldActive()")
+            && sched_body.contains("currentActiveSessionCount()")
+            && sched_body.contains("rgbaFramesSinceFallback.get() > 0L"),
+        "Issue #136 regression: scheduleZombieDisplayWatchdog must guard against screen-off, 0-session idle, privacy shield, and active RGBA frames false positives"
+    );
+
+    // 3. handleZombieProjectionDetected: idempotent teardown + controller notify + reauth notice + stopSelf
+    let handle_end = src[handle_start..]
+        .find("private fun dispatchEncodedAccessUnit(")
+        .map(|off| handle_start + off)
+        .expect("dispatchEncodedAccessUnit after handleZombieProjectionDetected");
+    let handle_body = &src[handle_start..handle_end];
+    assert!(
+        handle_body.contains("zombieRecoveryInProgress.compareAndSet(false, true)")
+            && handle_body.contains(
+                "KukuAccessibilityService.triggerEmergencyDisconnect(\"media_projection_stopped\")"
+            )
+            && handle_body.contains("stopCaptureInternal()")
+            && handle_body.contains("postReauthRequiredNotification()")
+            && handle_body.contains("stopSelf()"),
+        "Issue #136 regression: handleZombieProjectionDetected must be idempotent, trigger media_projection_stopped emergency disconnect, stop capture, post reauth notification, and stopSelf"
+    );
+
+    // 4. Prevent infinite stalled-H264 reset & DPI-wiggle loop during RGBA fallback / zombie recovery
+    let wake_start = src
+        .find("private val postWakeRecoverRunnable = Runnable {")
+        .expect("postWakeRecoverRunnable");
+    let bounds_start = src[wake_start..]
+        .find("private fun reconfigureIfBoundsChanged()")
+        .map(|off| wake_start + off)
+        .expect("reconfigureIfBoundsChanged");
+    let rot_start = src[bounds_start..]
+        .find("private fun scheduleRotationChecks(")
+        .map(|off| bounds_start + off)
+        .expect("scheduleRotationChecks");
+    let wake_body = &src[wake_start..bounds_start];
+    let bounds_body = &src[bounds_start..rot_start];
+    assert!(
+        wake_body.contains("!zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()")
+            && bounds_body.contains("!zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()"),
+        "Issue #136 regression: postWakeRecoverRunnable & reconfigureIfBoundsChanged must not reset h264RuntimeStalled while RGBA fallback watchdog or zombie recovery is active"
+    );
+
+    let shape_start = src
+        .find("private fun updateStreamShapeInternal(")
+        .expect("updateStreamShapeInternal");
+    let mode_start = src[shape_start..]
+        .find("private fun setCaptureModeInternal(")
+        .map(|off| shape_start + off)
+        .expect("setCaptureModeInternal");
+    let shape_body = &src[shape_start..mode_start];
+    assert!(
+        shape_body.contains("!zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()"),
+        "Issue #136 regression: updateStreamShapeInternal must not reset h264RuntimeStalled while RGBA fallback watchdog or zombie recovery is active"
+    );
+
+    // 5. Watchdog cancellation on ACTION_SCREEN_OFF, 0 sessions, and real RGBA frames
+    let screen_off_pos = src
+        .find("Intent.ACTION_SCREEN_OFF ->")
+        .expect("ACTION_SCREEN_OFF");
+    let screen_on_pos = src[screen_off_pos..]
+        .find("Intent.ACTION_SCREEN_ON")
+        .map(|off| screen_off_pos + off)
+        .expect("ACTION_SCREEN_ON");
+    assert!(
+        src[screen_off_pos..screen_on_pos].contains("cancelZombieDisplayWatchdog()"),
+        "Issue #136 regression: ACTION_SCREEN_OFF must cancel zombie display watchdog"
+    );
+
+    let extract_start = src
+        .find("private fun extractLatestFrame(")
+        .expect("extractLatestFrame");
+    let ensure_notif_start = src[extract_start..]
+        .find("private fun ensureNotificationChannel()")
+        .map(|off| extract_start + off)
+        .expect("ensureNotificationChannel");
+    let extract_body = &src[extract_start..ensure_notif_start];
+    assert!(
+        extract_body.contains("rgbaFramesSinceFallback.incrementAndGet()")
+            && extract_body.contains("cancelZombieDisplayWatchdog()"),
+        "Issue #136 regression: extractLatestFrame must increment rgbaFramesSinceFallback and cancel zombie watchdog once real frames flow"
+    );
+
+    assert!(
+        src.contains("录屏授权已失效或被其他应用占用，请点击重新授权"),
+        "Issue #136 regression: postReauthRequiredNotification must mention screen capture expiry or preemption by another app"
+    );
+}

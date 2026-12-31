@@ -74,6 +74,7 @@ Environment=\"KUKU_REMOTE_DATA_DIR={LINUX_SYSTEM_HOST_DATA_DIR}\"\n\
 ExecStart=\"{escaped}\" --linux-prelogin-service\n\
 Restart=always\n\
 RestartSec=2\n\
+TimeoutStopSec=10\n\
 UMask=0077\n\
 OOMScoreAdjust=-500\n\
 RuntimeDirectory=kuku-remote\n\
@@ -763,8 +764,18 @@ fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "cloud"))]
+async fn wait_for_service_stop_requested() {
+    while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState) {
+    if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
     #[cfg(not(feature = "cloud"))]
     {
         let _ = state;
@@ -777,13 +788,18 @@ async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState)
         let Some(_maint_guard) = state.cloud.try_begin_session_maintenance() else {
             return;
         };
-        match crate::ops::maintain_cloud_session_health(state).await {
-            crate::ops::CloudSessionHealthAction::Refreshed(_)
-            | crate::ops::CloudSessionHealthAction::SignedOut(_) => {
-                sync_cloud_session_back_to_user_dir(&state.data_dir);
+        tokio::select! {
+            _ = wait_for_service_stop_requested() => {}
+            action = crate::ops::maintain_cloud_session_health(state) => {
+                match action {
+                    crate::ops::CloudSessionHealthAction::Refreshed(_)
+                    | crate::ops::CloudSessionHealthAction::SignedOut(_) => {
+                        sync_cloud_session_back_to_user_dir(&state.data_dir);
+                    }
+                    crate::ops::CloudSessionHealthAction::Unchanged
+                    | crate::ops::CloudSessionHealthAction::TransientFailure(_) => {}
+                }
             }
-            crate::ops::CloudSessionHealthAction::Unchanged
-            | crate::ops::CloudSessionHealthAction::TransientFailure(_) => {}
         }
     }
 }
@@ -1343,9 +1359,11 @@ pub fn run_linux_prelogin_service() {
                 prelogin_hosting_flag.store(true, Ordering::Release);
                 last_nic_hash = crate::ops::compute_local_nic_hash_uncached();
                 broadcast_prelogin_lan_beacon_once(&state).await;
-                if !state.is_lan_only_mode() {
+                if !state.is_lan_only_mode() && !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
                     refresh_linux_headless_session_if_needed(&state).await;
-                    crate::ops::sync_cloud_mesh_registration_inner(&state);
+                    if !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                        crate::ops::sync_cloud_mesh_registration_inner(&state);
+                    }
                 }
                 tracing::info!("Linux pre-login KRP host active (DRM/KMS + uinput)");
             } else {
@@ -1362,22 +1380,29 @@ pub fn run_linux_prelogin_service() {
                             "Linux pre-login detected NIC change; rebroadcasting LAN beacon and resyncing Cloud Mesh"
                         );
                         broadcast_prelogin_lan_beacon_once(&state).await;
-                        if !state.is_lan_only_mode() {
+                        if !state.is_lan_only_mode()
+                            && !SERVICE_STOP_REQUESTED.load(Ordering::Acquire)
+                        {
                             refresh_linux_headless_session_if_needed(&state).await;
-                            crate::ops::sync_cloud_mesh_registration_inner(&state);
+                            if !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                                crate::ops::sync_cloud_mesh_registration_inner(&state);
+                            }
                         }
                     }
                 }
                 #[cfg(feature = "role-agent")]
                 let restarted_krp = if tick.is_multiple_of(125)
                     && state.agent_backend.krp_port() == 0
+                    && !SERVICE_STOP_REQUESTED.load(Ordering::Acquire)
                 {
                     // Every ~10s, ensure LAN listener stays alive after DHCP/network up.
                     crate::ops::force_start_loginwindow_hosting(&state);
                     broadcast_prelogin_lan_beacon_once(&state).await;
-                    if !state.is_lan_only_mode() {
+                    if !state.is_lan_only_mode() && !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
                         refresh_linux_headless_session_if_needed(&state).await;
-                        crate::ops::sync_cloud_mesh_registration_inner(&state);
+                        if !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                            crate::ops::sync_cloud_mesh_registration_inner(&state);
+                        }
                     }
                     true
                 } else {
@@ -1386,18 +1411,25 @@ pub fn run_linux_prelogin_service() {
                 #[cfg(not(feature = "role-agent"))]
                 let restarted_krp = false;
 
-                if tick.is_multiple_of(375) && !nic_changed && !restarted_krp {
+                if tick.is_multiple_of(375)
+                    && !nic_changed
+                    && !restarted_krp
+                    && !SERVICE_STOP_REQUESTED.load(Ordering::Acquire)
+                {
                     // Every ~30s, proactively broadcast LAN discovery beacon and keep Cloud Mesh synced.
                     broadcast_prelogin_lan_beacon_once(&state).await;
-                    if !state.is_lan_only_mode() {
+                    if !state.is_lan_only_mode() && !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
                         refresh_linux_headless_session_if_needed(&state).await;
-                        crate::ops::sync_cloud_mesh_registration_inner(&state);
+                        if !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                            crate::ops::sync_cloud_mesh_registration_inner(&state);
+                        }
                     }
                 }
             }
         }
     });
     ipc_state_final.begin_privacy_shutdown();
+    rt.shutdown_timeout(Duration::from_secs(2));
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1419,6 +1451,7 @@ mod tests {
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("plymouth-quit.service plymouth-quit-wait.service"));
         assert!(unit.contains("StartLimitIntervalSec=0"));
+        assert!(unit.contains("TimeoutStopSec=10"));
     }
 
     #[test]

@@ -3180,7 +3180,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       )}
                       <span
                         className="kr-pro-hud-metric kr-pro-hud-rtt"
-                        style={{ color: signalBars === 1 ? "#ef4444" : undefined }}
+                        style={{
+                          color:
+                            effRtt > 150
+                              ? "#ef4444"
+                              : effRtt >= 65
+                              ? "#D97706"
+                              : undefined,
+                        }}
                         title={t("stage.hudRttTooltip", {
                           rtt: effRtt || 1,
                         })}
@@ -3458,6 +3465,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               defaultPort={endpointDefaultPort}
                               selectedAddr={preferredEndpoint}
                               isForceRelay={deviceRouteMode === "force_relay"}
+                              liveRttMs={effRtt}
                               align="end"
                               showAddCustom={Boolean(onAddCustomEndpoint)}
                               onShowToast={onShowToast}

@@ -31,8 +31,9 @@ use kuku_remote::h264_vt::{
     compute_win_mft_static_refinement_rate_override_for_vendor,
     copy_packed_nv12_padded_into_strided, effective_win_hw_qp_max_for_step,
     extract_sps_pps_from_annex_b, normalize_mf_h264_annex_b_with_clean_point,
-    patch_h264_sps_frame_crop_for_visible_dims_detailed, resolve_win_mft_quality_vs_speed,
-    rgba_to_nv12_padded_strided_into_slice, win_mft_is_legacy_intel_igpu,
+    patch_h264_sps_frame_crop_for_visible_dims_detailed, resolve_win_mft_output_fps_candidates,
+    resolve_win_mft_quality_vs_speed, rgba_to_nv12_padded_strided_into_slice,
+    win_mft_is_legacy_intel_igpu, win_mft_should_deprioritize_legacy_intel_qsv_in_auto,
 };
 use kuku_remote::p2p::scheduler::{
     FramePriorityClass, FrameScheduler, classify_binary_frame,
@@ -57,13 +58,15 @@ use kuku_remote::vault::{
 };
 use kuku_remote::ws::{
     SavedEndpointProbeBackoffTracker, compute_saved_endpoint_probe_backoff,
+    probe_krp_endpoint_alive_detailed,
 };
 use kuku_remote::udp_fast::{
     KrpUdpCipher, LEGACY_MAX_VIDEO_FRAGS_PER_FRAME, MAX_UDP_VIDEO_CHUNK,
     MAX_VIDEO_FRAGS_PER_FRAME, fragment_and_seal_video_frame_with_fec_capped,
 };
 use kuku_remote::win_enc::{
-    AdapterFingerprint, GpuDriverFingerprint, GpuEncoderBreakerState, HostVideoEncoderPreference,
+    AdapterFingerprint, GpuDriverFingerprint, GpuEncoderBreakerState, HostVideoEncoderBackendPref,
+    HostVideoEncoderPreference,
     NVENC_BREAKER_FILE, NVENC_INFLIGHT_FILE, NvencInflightGuard, NvencInflightSentinel,
     NvencProbeExitDecision, VENDOR_ID_AMD, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
     WIN_NVENC_DEMOTION_COOLDOWN, WinAdapterCandidate, WinNvencDemotions,
@@ -1582,4 +1585,133 @@ fn fb_df9c2f06_r17_direct_lan_and_low_rtt_h264_clarity_budget_guards() {
         sync_window.contains("qos.is_abundant_network_for_stream_hub()"),
         "fb_df9c2f06 R17 regression: sync_qos_to_stream_hub_and_backend must pass qos.is_abundant_network_for_stream_hub()"
     );
+}
+
+#[test]
+fn fb_df9c2f06_r18_legacy_intel_qsv_deprioritize_1366_clarity_floor_and_stream_change_guards() {
+    let auto_pref = HostVideoEncoderPreference::default();
+    let mft_pref = HostVideoEncoderPreference {
+        backend: HostVideoEncoderBackendPref::Mft,
+        adapter_key: None,
+        fallback_on_failure: true,
+    };
+
+    // 1. Gen 7 / 7.5 Intel HD Graphics deprioritized in Auto, preserved when explicitly forced,
+    //    and modern Intel UHD/Iris Xe/Arc untouched.
+    assert!(win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) HD Graphics 4600",
+        &auto_pref,
+    ));
+    assert!(win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) HD Graphics 4000",
+        &auto_pref,
+    ));
+    assert!(win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) HD Graphics 4400",
+        &auto_pref,
+    ));
+    assert!(!win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) HD Graphics 4600",
+        &mft_pref,
+    ));
+    assert!(!win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) UHD Graphics 770",
+        &auto_pref,
+    ));
+    assert!(!win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) Iris(R) Xe Graphics",
+        &auto_pref,
+    ));
+    assert!(!win_mft_should_deprioritize_legacy_intel_qsv_in_auto(
+        "Intel(R) Arc(TM) A750 Graphics",
+        &auto_pref,
+    ));
+
+    // 2. Legacy Intel iGPU caps SetOutputType FPS candidates to <= 60 (never 144fps!).
+    let legacy_144 = resolve_win_mft_output_fps_candidates(true, 144);
+    assert_eq!(legacy_144, [60, 60, 30, 30]);
+    assert!(legacy_144.into_iter().all(|fps| fps <= 60));
+
+    // 3. 1366x768 laptop panels receive >= 3.5 Mbps H.264 clarity floor at 60fps while
+    //    1280x720 remains exempt (0).
+    let floor_1366_60 =
+        compute_low_rtt_direct_clarity_floor_bps(1366 * 768, 60, VideoFrameCodec::H264AnnexB);
+    assert!(
+        floor_1366_60 >= 3_500_000,
+        "1366x768@60fps H.264 clarity floor must be >= 3.5 Mbps, got {floor_1366_60}"
+    );
+    assert_eq!(
+        compute_low_rtt_direct_clarity_floor_bps(1280 * 720, 60, VideoFrameCodec::H264AnnexB),
+        0,
+        "1280x720 clarity floor must stay 0"
+    );
+
+    // 4. Source invariants: handle_output_stream_change preserves bitrate/FPS & re-applies RC mode;
+    //    snapshot_telemetry guards healthy low-RTT LanDirect against stale tier DEGRADED flag.
+    let h264_vt_rs = include_str!("../src/h264_vt.rs");
+    let sc_pos = h264_vt_rs
+        .find("unsafe fn handle_output_stream_change(&mut self)")
+        .expect("handle_output_stream_change definition");
+    let sc_end = h264_vt_rs[sc_pos..]
+        .find("unsafe fn drain_async_outputs_once(")
+        .map(|off| sc_pos + off)
+        .unwrap_or((sc_pos + 9000).min(h264_vt_rs.len()));
+    let sc_window = &h264_vt_rs[sc_pos..sc_end];
+    assert!(
+        sc_window.contains("MF_MT_AVG_BITRATE")
+            && sc_window.contains("MF_MT_FRAME_RATE")
+            && sc_window.contains("apply_rate_control_mode"),
+        "fb_df9c2f06 R18 regression: handle_output_stream_change must preserve bitrate/FPS and re-apply rate control mode"
+    );
+
+    let server_rs = include_str!("../src/server.rs");
+    let st_pos = server_rs
+        .find("pub fn snapshot_telemetry(&self, still_mode: bool)")
+        .expect("snapshot_telemetry definition");
+    let st_window = &server_rs[st_pos..(st_pos + 2200).min(server_rs.len())];
+    assert!(
+        st_window.contains("healthy_low_rtt_lan"),
+        "fb_df9c2f06 R18 regression: snapshot_telemetry must guard healthy low-RTT LanDirect from DEGRADED"
+    );
+}
+
+#[tokio::test]
+async fn fb_df9c2f06_r18_probe_krp_endpoint_alive_detailed_returns_structured_errors() {
+    // 1. Hanging/silent TCP listener -> "timeout"
+    let hang_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_addr = hang_ln.local_addr().unwrap().to_string();
+    let hang_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = hang_ln.accept().await {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            drop(sock);
+        }
+    });
+    assert_eq!(
+        probe_krp_endpoint_alive_detailed(&hang_addr, None, Duration::from_millis(200)).await,
+        Err("timeout")
+    );
+    hang_task.abort();
+
+    // 2. Closed port -> "connection_refused"
+    let closed_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_ln.local_addr().unwrap().to_string();
+    drop(closed_ln);
+    assert_eq!(
+        probe_krp_endpoint_alive_detailed(&closed_addr, None, Duration::from_millis(400)).await,
+        Err("connection_refused")
+    );
+
+    // 3. Immediate EOF -> "not_krp"
+    let eof_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eof_addr = eof_ln.local_addr().unwrap().to_string();
+    let eof_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = eof_ln.accept().await {
+            drop(sock);
+        }
+    });
+    assert_eq!(
+        probe_krp_endpoint_alive_detailed(&eof_addr, None, Duration::from_millis(400)).await,
+        Err("not_krp")
+    );
+    let _ = eof_task.await;
 }

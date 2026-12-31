@@ -1,10 +1,21 @@
 #!/bin/sh
 set -e
 
+run_sc() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 15 systemctl "$@" </dev/null >/dev/null 2>&1 || true
+  else
+    systemctl "$@" </dev/null >/dev/null 2>&1 || true
+  fi
+}
+
 case "$1" in
   configure)
+    if [ -n "${DPKG_ROOT:-}" ] || [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
+      exit 0
+    fi
     UNIT="/etc/systemd/system/kuku-remote.service"
-    if [ -f "$UNIT" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ -f "$UNIT" ]; then
       if ! grep -q "plymouth-quit-wait.service" "$UNIT" 2>/dev/null; then
         sed -i.bak -E 's|^After=network-online\.target systemd-logind\.service display-manager\.service$|After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service|' "$UNIT" 2>/dev/null || true
         rm -f "${UNIT}.bak" 2>/dev/null || true
@@ -12,6 +23,11 @@ case "$1" in
       if ! grep -q "^StartLimitIntervalSec=" "$UNIT" 2>/dev/null; then
         sed -i.bak '/^\[Unit\]/a\
 StartLimitIntervalSec=0' "$UNIT" 2>/dev/null || true
+        rm -f "${UNIT}.bak" 2>/dev/null || true
+      fi
+      if ! grep -q "^TimeoutStopSec=" "$UNIT" 2>/dev/null; then
+        sed -i.bak '/^\[Service\]/a\
+TimeoutStopSec=10' "$UNIT" 2>/dev/null || true
         rm -f "${UNIT}.bak" 2>/dev/null || true
       fi
       if grep -q "^PrivateTmp=yes" "$UNIT" 2>/dev/null; then
@@ -46,12 +62,12 @@ StartLimitIntervalSec=0' "$UNIT" 2>/dev/null || true
           rm -f "${UNIT}.bak" 2>/dev/null || true
         fi
       fi
-      systemctl daemon-reload >/dev/null 2>&1 || true
-      systemctl reset-failed kuku-remote.service >/dev/null 2>&1 || true
-      if systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
-        systemctl restart kuku-remote.service >/dev/null 2>&1 || true
-      elif systemctl is-active --quiet kuku-remote.service 2>/dev/null; then
-        systemctl try-restart kuku-remote.service >/dev/null 2>&1 || true
+      run_sc daemon-reload
+      run_sc reset-failed kuku-remote.service
+      if systemctl is-enabled --quiet kuku-remote.service </dev/null 2>/dev/null; then
+        run_sc restart --no-block kuku-remote.service
+      elif systemctl is-active --quiet kuku-remote.service </dev/null 2>/dev/null; then
+        run_sc try-restart --no-block kuku-remote.service
       fi
     fi
     ;;

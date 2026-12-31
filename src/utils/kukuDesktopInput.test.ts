@@ -1,6 +1,8 @@
 import {
   DESKTOP_TOUCH_MODE_KEY,
+  dispatchAndroidMouseWheel,
   loadDesktopTouchMode,
+  normalizeDesktopWheel,
   normalizeDesktopMouseButtons,
   resolveDesktopMouseButtonMask,
   saveDesktopTouchMode,
@@ -93,6 +95,66 @@ describe("kukuDesktopInput desktop touch mode persistence", () => {
     assert.equal(loadDesktopTouchMode(), "touch");
     assert.equal(loadDesktopTouchMode("trackpad"), "trackpad");
     assert.equal(loadDesktopTouchMode("multitouch"), "multitouch");
+  });
+});
+
+describe("Android mouse wheel handoff", () => {
+  function fixture() {
+    const events: WheelEvent[] = [];
+    const hit = {
+      closest: (_selector: string): object | null => null,
+      dispatchEvent: (event: WheelEvent) => events.push(event),
+    };
+    const doc = {
+      hidden: false,
+      defaultView: {
+        innerWidth: 800, innerHeight: 600,
+        WheelEvent: class {
+          constructor(type: string, init: WheelEventInit) {
+            Object.assign(this, { type, deltaMode: 0 }, init);
+          }
+        },
+      },
+      elementFromPoint: (x: number, y: number) => x === 200 && y === 300 ? hit : null,
+    };
+    const stage = { ownerDocument: doc, contains: (el: object) => el === hit };
+    const send = (h: number, v: number) =>
+      dispatchAndroidMouseWheel(stage as unknown as HTMLElement, 0.25, 0.5, h, v);
+    return { events, hit, doc, stage, send };
+  }
+
+  it("hands off exactly one bubbling wheel event per tick, including fractional axes", () => {
+    const { send, events } = fixture();
+    assert.equal(send(0, 1), true);
+    assert.equal(send(0.5, -0.25), true);
+    assert.equal(events.length, 2);
+    assert.equal(events[0].type, "wheel");
+    assert.equal(events[0].bubbles, true);
+    assert.equal(events[0].clientX, 200);
+    assert.equal(events[0].clientY, 300);
+    assert.equal(normalizeDesktopWheel(events[0]).dy, 120);
+    assert.equal(normalizeDesktopWheel(events[1]).dx, -60);
+    assert.equal(normalizeDesktopWheel(events[1]).dy, -30);
+  });
+
+  it("leaves local UI and off-stage scrolling to WebView", () => {
+    const { send, events, hit, stage } = fixture();
+    hit.closest = (selector) => selector.includes(".kr-kuku-floating-ctl") ? hit : null;
+    assert.equal(send(0, 1), false);
+    hit.closest = () => null;
+    stage.contains = () => false;
+    assert.equal(send(0, 1), false);
+    assert.equal(events.length, 0);
+  });
+
+  it("ignores empty or invalid deltas and hidden documents", () => {
+    const { send, events, doc } = fixture();
+    assert.equal(send(0, 0), false);
+    assert.equal(send(NaN, 1), false);
+    assert.equal(send(0, Infinity), false);
+    doc.hidden = true;
+    assert.equal(send(0, 1), false);
+    assert.equal(events.length, 0);
   });
 });
 

@@ -45,13 +45,46 @@ describe("signalBarsStability", () => {
     assert.equal(
       computeRawSignalBars({
         ...HEALTHY_LAN,
+        effRttMs: 40,
         autoEquilibriumTier: 4,
         sessionState: "degraded",
       }),
       1
     );
+    assert.equal(
+      computeRawSignalBars({
+        ...HEALTHY_LAN,
+        effRttMs: 0,
+        autoEquilibriumTier: 4,
+        sessionState: "degraded",
+      }),
+      1
+    );
+    // Healthy low-RTT connected non-stale links (<40ms) cap at 2 (orange) instead of dropping to 1 red bar (fb_df9c2f06)
+    assert.equal(
+      computeRawSignalBars({
+        ...HEALTHY_LAN,
+        effRttMs: 3,
+        autoEquilibriumTier: 4,
+        sessionState: "degraded",
+      }),
+      2
+    );
+    assert.equal(
+      computeRawSignalBars({
+        ...HEALTHY_LAN,
+        effRttMs: 39,
+        autoEquilibriumTier: 4,
+        sessionState: "degraded",
+      }),
+      2
+    );
     assert.equal(computeRawSignalBars({ ...HEALTHY_LAN, connected: false }), 1);
     assert.equal(computeRawSignalBars({ ...HEALTHY_LAN, streamStale: true }), 1);
+    assert.equal(
+      computeRawSignalBars({ ...HEALTHY_LAN, effRttMs: 3, streamStale: true }),
+      1
+    );
   });
 
   it("snaps immediately to 1 bar on disconnect or streamStale", () => {

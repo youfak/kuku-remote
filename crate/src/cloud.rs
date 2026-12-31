@@ -424,29 +424,32 @@ pub async fn probe_direct_endpoints(
             }
             let started = Instant::now();
             // S08 / GH #97: Upgrade direct endpoint probing from naive `GET /krp-probe` (which
-            // transparent proxies spoof with HTTP 400/502) to `probe_krp_endpoint_alive` requiring
-            // a real KRP WebSocket `101 Switching Protocols` + `X-KuKu-Host-Proof` handshake.
-            let res = if crate::ws::probe_krp_endpoint_alive(
+            // transparent proxies spoof with HTTP 400/502) to `probe_krp_endpoint_alive_detailed`
+            // requiring a real KRP WebSocket `101 Switching Protocols` + E2EE handshake while
+            // preserving structured `"timeout"` / `"connection_refused"` / `"not_krp"` reasons and
+            // skipping physical-NIC TUN-bypass headstarts on non-local RFC1918/overlay addresses.
+            let res = match crate::ws::probe_krp_endpoint_alive_detailed(
                 &normalized,
                 None,
                 clamped_timeout,
             )
             .await
             {
-                let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                DirectEndpointProbeResult {
-                    addr,
-                    reachable: true,
-                    rtt_ms: Some(ms.max(1)),
-                    error: None,
+                Ok(()) => {
+                    let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    DirectEndpointProbeResult {
+                        addr,
+                        reachable: true,
+                        rtt_ms: Some(ms.max(1)),
+                        error: None,
+                    }
                 }
-            } else {
-                DirectEndpointProbeResult {
+                Err(err_code) => DirectEndpointProbeResult {
                     addr,
                     reachable: false,
                     rtt_ms: None,
-                    error: Some("not_krp".to_owned()),
-                }
+                    error: Some(err_code.to_owned()),
+                },
             };
             (idx, res)
         });
@@ -21636,7 +21639,7 @@ mod tests {
         assert_eq!(results[1].error.as_deref(), Some("invalid_addr"));
         assert_eq!(results[2].addr, spoof_addr);
         assert!(!results[2].reachable);
-        assert_eq!(results[2].error.as_deref(), Some("not_krp"));
+        assert_eq!(results[2].error.as_deref(), Some("timeout"));
         assert_eq!(results[3].addr, eof_addr);
         assert!(!results[3].reachable);
         assert_eq!(results[3].error.as_deref(), Some("not_krp"));

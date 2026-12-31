@@ -680,6 +680,38 @@ export function projectStagePointToRemoteNorm(
   };
 }
 
+/** Return false to leave scrolling to the Android WebView (e.g. over local controls). */
+export function dispatchAndroidMouseWheel(
+  stage: HTMLElement,
+  x: number,
+  y: number,
+  horizontal: number,
+  vertical: number
+): boolean {
+  const doc = stage.ownerDocument;
+  const win = doc.defaultView;
+  if (!win || doc.hidden || ![x, y, horizontal, vertical].every(Number.isFinite)) return false;
+  if (horizontal === 0 && vertical === 0) return false;
+  const clientX = x * win.innerWidth;
+  const clientY = y * win.innerHeight;
+  const hit = doc.elementFromPoint(clientX, clientY);
+  if (!hit || !stage.contains(hit) || hit.closest(".kr-kuku-floating-ctl, input, textarea, select")) {
+    return false;
+  }
+
+  // Android reports positive up/right. Reuse the stage wheel handler for scaling,
+  // rotation and session checks, with one notch matching Chromium's 100 CSS pixels.
+  hit.dispatchEvent(new win.WheelEvent("wheel", {
+    bubbles: true,
+    cancelable: true,
+    clientX,
+    clientY,
+    deltaX: horizontal * 100,
+    deltaY: -vertical * 100,
+  }));
+  return true;
+}
+
 /**
  * Normalizes browser `WheelEvent` deltas across macOS trackpads (`deltaMode=0`),
  * Windows discrete mouse wheels (`deltaMode=0` 100/120px ticks or `deltaMode=1` lines),

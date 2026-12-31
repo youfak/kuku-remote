@@ -1,19 +1,23 @@
-# KuKu Remote `v0.1.9.060` (2026-12-30)
+# KuKu Remote `v0.1.9.061` (2026-12-31)
 
-**Unlock Direct LAN H.264 clarity bitrate, fix Haswell Intel QSV macroblocks & Windows OTA boot-guard race**  
-*解锁直连局域网与低延迟 H.264 清晰度码率，根治老 Intel QSV 宏块涂抹与 Windows OTA 启动守卫误杀*
+**Fix iOS 16.4 rAF freeze, Haswell QSV/LAN signal & speedtest, Ubuntu deb hang (#135), Android zombie VD (#136) & merge PR #134**  
+*修复 iOS 16.4 渲染挂起、Haswell QSV/局域网信号测速、Ubuntu deb 升级卡死（#135）、Android 僵尸屏（#136）并合入 PR #134*
 
 ### 🐛 Bug Fixes
-- **`win-qsv-lan-qos-ota`**: 1) Fix Direct LAN cold-start, Wi-Fi (srtt<=15ms), and clean TCP sessions being throttled to 4.88 Mbps by is_abundant_network, and upgrade low-RTT direct/overlay H.264 clarity floor with FPS scaling (1080p >= 5.0 Mbps @ 30fps / >= 6.5 Mbps @ 60fps) while preserving OfficialRelay/data_saver caps; 2) Fix Haswell Intel HD 4600 QSV mid-frame macroblock smearing & static-refinement freeze via crisp desktop-text init bounds (Quality>=82, MinQP<=15, MaxQP<=30), 1.8x peak / 250ms VBV headroom, honoring <=35fps OutputType, and safe bitrate-only static refinement (zero MEError); 3) Fix Windows OTA 15s Boot Guardian kill race & false abnormal_exit(exit_code=1) reports on slow elevated WebView2 laptops by spawning the 6s health confirm before synchronous window build, widening Windows grace to 30s, and clearing active_<pid>.json before guard termination.
+- **`ios-haswell-android-linux`**: 1) Fix iOS 16.4 rAF/2D canvas stall (fb_7b04c0e6) via foreground >=50ms rAF escape, 64ms legacy iOS watchdog, and zero-reflow GPU compositor nudge; 2) Fix Haswell HD 4600 macroblocks & LAN UX (fb_df9c2f06): deprioritize Gen 7/7.5 Intel QSV below Microsoft H264 MFT in Auto mode, cap legacy Intel at <=60fps, extend clarity floor to 1366x768, decouple RTT color & healthy <40ms LAN signal bars, and add structured endpoint speedtest errors + live RTT fallback; 3) Merge PR #134 (@yixing233) forwarding Android external mouse wheel events to remote desktop; 4) Fix Ubuntu 24 .deb upgrade hang (#135) via non-blocking timed postinst systemctl, TimeoutStopSec=10 + 2s runtime shutdown, and synced --reinstall --allow-downgrades noninteractive install.sh; 5) Fix Android 13/MIUI 14 zombie VirtualDisplay (#136) with 3.5s RGBA 0-frame watchdog, 1x API<=33 VirtualDisplay recreate, automatic reauth notification, and localized controller disconnect toast.
 
 ### 📋 中文更新说明
-- **[修复 · `win-qsv-lan-qos-ota`]** 1) 修复直连局域网在冷启动未探测、Wi-Fi（srtt<=15ms）与干净 TCP 下被 is_abundant_network 误限速至 4.88 Mbps 的问题，并按帧率提升低延迟直连/虚拟组网 H.264 清晰度底线（1080p 30fps >= 5.0 Mbps / 60fps >= 6.5 Mbps），同时保持官方中继与省流模式窄带保护不变；2) 根治 Haswell Intel HD 4600 QSV 编码白底 PDF 出现帧内巨型 16x16 宏块且停滚不回锐的问题：初始化锁定文字高清晰度下界（Quality>=82, MinQP<=15, MaxQP<=30）、峰均比扩至 1.8x 与 250ms VBV 缓冲、<=35fps 时遵循原生帧率不再强锁 60fps，并改为纯码率静态精修冲刺（零 MEError）；3) 修复 Windows 老本 OTA 升级后因提权 WebView2 冷启超 15s 被启动守卫误杀并上报假 abnormal_exit(exit_code=1) 的竞态：提前启动 6s 核心健康确认、Windows 守卫宽限扩至 30s 并在超时强杀前清理 active_<pid>.json。
+- **[修复 · `ios-haswell-android-linux`]** 1) iOS 16.4 渲染唤醒（fb_7b04c0e6）：前台 scheduleDrawLatest 新增 >=50ms rAF 卡死逃生直绘与 iOS < 17 64ms 单帧看门狗，2D Canvas 提升 GPU 层并在 drawImage 后触发零回流合成 nudge，彻底消除需双指缩放才刷帧与速率归零；2) Haswell QSV 与局域网体验（fb_df9c2f06）：Auto 模式下 Gen 7/7.5 老 Intel 核显（HD 2500/4000..5200）默认退让 Microsoft H264 MFT 彻底根治首行以下 QP=51 巨型宏块（保留手动强选 QSV），老 Intel 封顶 <=60fps，清晰度底线覆盖 1366x768，修复 3ms 局域网误显红字/1 红格及测速细分超时/拒绝并回显活跃 RTT；3) 合入社区 PR #134（@yixing233）：支持 Android 外接鼠标滚轮事件精准转发至远端桌面；4) Ubuntu 24 .deb 升级卡死（#135）：postinst 改非阻塞超时 systemctl --no-block </dev/null，linux_service.rs 加 TimeoutStopSec=10 与 2s 停机超时，双份 install.sh 补 --reinstall --allow-downgrades 与非交互参数并修正 ku-ku-remote 包名；5) Android 13/MIUI 14 僵尸屏（#136）：KukuMediaProjectionService 补齐 RGBA 0 帧看门狗与 API <= 33 单次安全重建 VirtualDisplay，确认录屏被抢占后即时发重授权通知并在主控端弹窗提示。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@yixing233](https://github.com/yixing233)** ([#134](https://github.com/kukuvm/kuku-remote/pull/134)): Fix Android external mouse wheel forwarding to remote desktop · 修复 Android 外接鼠标滚轮事件向远端桌面转发
 
 ### 📦 Official Build Artifacts & Verification
 
 - **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.060-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.060-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.061-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.061-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`

@@ -20,6 +20,8 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  BACKGROUND_RAF_STALL_ESCAPE_MS,
+  FOREGROUND_RAF_STALL_ESCAPE_MS,
   HardwareH264StreamDecoder,
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
@@ -36,6 +38,7 @@ import {
   resolveMaxPendingJsChunks,
   rewriteH264SpsForZeroLatency,
   rewriteHevcSpsForHybridColor,
+  shouldEscapeWedgedRafDraw,
 } from "./h264Decoder.ts";
 
 class BitWriter {
@@ -2164,5 +2167,64 @@ describe("AVC level floor and keyframe backoff", () => {
       g.VideoDecoder = origVideoDecoder;
       g.EncodedVideoChunk = origEncodedChunk;
     }
+  });
+
+  it("escapes wedged foreground and background rAF draws once stall thresholds elapse (fb_7b04c0e6)", () => {
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: false,
+        drawScheduledAt: 1000,
+        nowMs: 2000,
+        isBackground: false,
+      }),
+      "none"
+    );
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 0,
+        nowMs: 2000,
+        isBackground: false,
+      }),
+      "none"
+    );
+    // Foreground: wait until >= 50ms before forcing synchronous drawLatest
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + FOREGROUND_RAF_STALL_ESCAPE_MS - 1,
+        isBackground: false,
+      }),
+      "none"
+    );
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + FOREGROUND_RAF_STALL_ESCAPE_MS,
+        isBackground: false,
+      }),
+      "foreground"
+    );
+    // Background: wait until >= 90ms before forcing synchronous drawLatest
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + BACKGROUND_RAF_STALL_ESCAPE_MS - 1,
+        isBackground: true,
+      }),
+      "none"
+    );
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + BACKGROUND_RAF_STALL_ESCAPE_MS,
+        isBackground: true,
+      }),
+      "background"
+    );
   });
 });

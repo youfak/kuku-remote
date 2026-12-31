@@ -75,6 +75,45 @@ object KukuHardwareInputBridge {
         webViewRef = WeakReference(webView)
         touchSlopPx = ViewConfiguration.get(webView.context).scaledTouchSlop
         syncAndroidTvFlag(webView, force = true)
+        webView.setOnGenericMotionListener { _, event -> dispatchMouseWheel(webView, event) }
+    }
+
+    // A WebView may consume ACTION_SCROLL without delivering a DOM wheel event.
+    // Intercept at the view so x/y are local even with window insets or split screen.
+    private fun dispatchMouseWheel(view: WebView, event: MotionEvent): Boolean {
+        if (event.actionMasked != MotionEvent.ACTION_SCROLL ||
+            !event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            !isRemoteDesktopStageFocused() || !view.isAttachedToWindow ||
+            view.width <= 0 || view.height <= 0
+        ) return false
+
+        val horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        val vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        if (horizontal == 0f && vertical == 0f) return false
+        val x = event.x / view.width
+        val y = event.y / view.height
+        if (!x.isFinite() || !y.isFinite() || !horizontal.isFinite() || !vertical.isFinite()) return false
+
+        // Defer WebView's default path until the page has hit-tested the pointer.
+        // Calling onGenericMotionEvent directly avoids re-entering this listener.
+        val copy = MotionEvent.obtain(event)
+        val js = "typeof window.__kukuOnNativeMouseWheel==='function'&&" +
+            "window.__kukuOnNativeMouseWheel($x,$y,$horizontal,$vertical);"
+        try {
+            view.evaluateJavascript(js) { handled ->
+                try {
+                    if (handled != "true" && view.isAttachedToWindow && view.hasWindowFocus()) {
+                        view.onGenericMotionEvent(copy)
+                    }
+                } finally {
+                    copy.recycle()
+                }
+            }
+        } catch (_: Throwable) {
+            copy.recycle()
+            return false
+        }
+        return true
     }
 
     fun setActivityFocused(focused: Boolean) {

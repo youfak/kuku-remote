@@ -335,3 +335,99 @@ fn gh_133_linux_wayland_in_process_gtk_clipboard_and_wl_paste_serialization_cont
         );
     }
 }
+
+#[test]
+fn issue_135_ubuntu_deb_postinst_nonblocking_restart_and_install_script_reinstall_contracts() {
+    let root = repo_root();
+
+    // 1. debian/postinst must guard DPKG_ROOT & /run/systemd/system, patch TimeoutStopSec=10,
+    //    and use timeout-bounded, stdin-closed, --no-block systemctl calls (never bare synchronous restart).
+    let postinst = fs::read_to_string(root.join("kuku-remote/src-tauri/debian/postinst"))
+        .expect("read src-tauri/debian/postinst");
+    for required in [
+        "DPKG_ROOT",
+        "/run/systemd/system",
+        "TimeoutStopSec=10",
+        "timeout 15 systemctl",
+        "</dev/null",
+        "restart --no-block kuku-remote.service",
+        "try-restart --no-block kuku-remote.service",
+    ] {
+        assert!(
+            postinst.contains(required),
+            "GH #135 regression: debian/postinst missing `{required}`"
+        );
+    }
+    for forbidden in [
+        "systemctl restart kuku-remote.service",
+        "systemctl try-restart kuku-remote.service",
+    ] {
+        assert!(
+            !postinst.contains(forbidden),
+            "GH #135 regression: debian/postinst must never run bare synchronous `{forbidden}`"
+        );
+    }
+
+    // 2. linux_service.rs must emit TimeoutStopSec=10 in systemd unit and call rt.shutdown_timeout.
+    let unit = format_linux_systemd_unit("/usr/bin/kuku-remote-app");
+    assert!(
+        unit.contains("TimeoutStopSec=10"),
+        "GH #135 regression: format_linux_systemd_unit must include TimeoutStopSec=10"
+    );
+    let linux_service_rs = fs::read_to_string(root.join("kuku-remote/backend/src/linux_service.rs"))
+        .expect("read backend/src/linux_service.rs");
+    for required in [
+        "TimeoutStopSec=10",
+        "rt.shutdown_timeout(",
+        "wait_for_service_stop_requested",
+    ] {
+        assert!(
+            linux_service_rs.contains(required),
+            "GH #135 regression: linux_service.rs missing `{required}`"
+        );
+    }
+
+    // 3. install-linux.sh (and kuku-remote-web/public/install.sh in monorepo) must force non-interactive
+    //    .deb reinstalls with stdin closed, non-blocking systemd restart, and recognize `ku-ku-remote`.
+    let install_linux = fs::read_to_string(root.join("kuku-remote/scripts/install-linux.sh"))
+        .expect("read scripts/install-linux.sh");
+    let check_install_script = |label: &str, body: &str| {
+        for required in [
+            "DEBIAN_FRONTEND=noninteractive",
+            "--reinstall",
+            "--allow-downgrades",
+            "--force-downgrade",
+            "</dev/null",
+            "timeout 15 systemctl restart --no-block kuku-remote.service",
+            "timeout 15 systemctl try-restart --no-block kuku-remote.service",
+            "TimeoutStopSec=10",
+            "ku-ku-remote",
+        ] {
+            assert!(
+                body.contains(required),
+                "GH #135 regression: {label} missing `{required}`"
+            );
+        }
+        for forbidden in [
+            "systemctl restart kuku-remote.service",
+            "systemctl try-restart kuku-remote.service",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "GH #135 regression: {label} must never run bare synchronous `{forbidden}`"
+            );
+        }
+    };
+    check_install_script("kuku-remote/scripts/install-linux.sh", &install_linux);
+
+    if let Some(mono) = &root.mono_root {
+        let web_install_path = mono.join("kuku-remote-web/public/install.sh");
+        let web_install =
+            fs::read_to_string(&web_install_path).expect("read kuku-remote-web/public/install.sh");
+        check_install_script("kuku-remote-web/public/install.sh", &web_install);
+        assert_eq!(
+            install_linux, web_install,
+            "GH #135 regression: kuku-remote-web/public/install.sh must stay synchronized with kuku-remote/scripts/install-linux.sh"
+        );
+    }
+}

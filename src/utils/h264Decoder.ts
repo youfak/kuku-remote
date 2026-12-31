@@ -1467,7 +1467,32 @@ export function parseH264SpsDimensions(
   }
 }
 
-function isLegacyIosWebKitUa(): boolean {
+export const FOREGROUND_RAF_STALL_ESCAPE_MS = 50;
+export const BACKGROUND_RAF_STALL_ESCAPE_MS = 90;
+export const LEGACY_IOS_RAF_WATCHDOG_MS = 64;
+
+/**
+ * Decides whether a previously scheduled `requestAnimationFrame` video draw has stalled
+ * long enough to cancel the wedged rAF and flush synchronously (`fb_7b04c0e6`: iOS 16.4
+ * WKWebView can wedge foreground rAF until a pinch-zoom gesture nudges the compositor).
+ */
+export function shouldEscapeWedgedRafDraw(params: {
+  drawScheduled: boolean;
+  drawScheduledAt: number;
+  nowMs: number;
+  isBackground: boolean;
+}): "none" | "background" | "foreground" {
+  if (!params.drawScheduled || params.drawScheduledAt <= 0) {
+    return "none";
+  }
+  const elapsed = params.nowMs - params.drawScheduledAt;
+  if (params.isBackground) {
+    return elapsed >= BACKGROUND_RAF_STALL_ESCAPE_MS ? "background" : "none";
+  }
+  return elapsed >= FOREGROUND_RAF_STALL_ESCAPE_MS ? "foreground" : "none";
+}
+
+export function isLegacyIosWebKitUa(): boolean {
   if (
     typeof document !== "undefined" &&
     document.documentElement?.dataset?.iosLegacyBackdrop === "1"
@@ -3026,7 +3051,7 @@ export class HardwareH264StreamDecoder {
       logDiag(
         "info",
         "video.decoder",
-        `external_stall ignored on freshly reopened h264 decoder (chunks=0 qSize=0); requesting keyframe`
+        `external_stall ignored on freshly reopened h264 decoder (chunks=0 qSize=0 decoded=${this.decodedFramesInCurrentDecoder} waitingKey=${this.waitingForKey}); requesting keyframe`
       );
       this.requestKeyframeThrottled();
       return false;

@@ -145,6 +145,17 @@ class KukuMediaProjectionService : Service() {
     private val h264RuntimeStalled = AtomicBoolean(false)
     private val lastVclEmittedAtMs = AtomicLong(0L)
     private val lastStaticNudgeAtMs = AtomicLong(0L)
+    private val zombieWatchdogLock = Any()
+    private val zombieRecoveryInProgress = AtomicBoolean(false)
+    private val vdRecreateAttempted = AtomicBoolean(false)
+    private val rgbaFallbackPendingFirstFrame = AtomicBoolean(false)
+    private val rgbaFramesSinceFallback = AtomicLong(0L)
+
+    @Volatile
+    private var zombieDisplayWatchdogRunnable: Runnable? = null
+
+    @Volatile
+    private var zombieDisplayNudgeRunnable: Runnable? = null
 
     private fun shouldUseH264ForSession(): Boolean =
         preferH264.get() && !h264RuntimeStalled.get()
@@ -266,7 +277,7 @@ class KukuMediaProjectionService : Service() {
     }
 
     private val postWakeRecoverRunnable = Runnable {
-        if (!capturing.get() || captureStopping.get() || !runningEncoder.get()) return@Runnable
+        if (!capturing.get() || captureStopping.get() || zombieRecoveryInProgress.get() || !runningEncoder.get()) return@Runnable
         if (!isDisplayInteractiveAndOn()) {
             if (explicitRemoteScreenLockActive) {
                 return@Runnable
@@ -282,7 +293,7 @@ class KukuMediaProjectionService : Service() {
         pushNativeAgentStatus(true)
         if (litVclSequence.get() == seqAtScreenOn.get()) {
             Log.i(TAG, "Post-wake MediaCodec recovery: rebuilding encoder onto existing VirtualDisplay")
-            if (preferH264.get()) {
+            if (preferH264.get() && !zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()) {
                 h264RuntimeStalled.set(false)
             }
             reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, shouldUseH264ForSession())
@@ -298,11 +309,13 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun reconfigureIfBoundsChanged() {
-        if (!capturing.get() || !isDisplayInteractiveAndOn()) return
+        if (!capturing.get() || zombieRecoveryInProgress.get() || !isDisplayInteractiveAndOn()) return
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         if (newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
-            h264RuntimeStalled.set(false)
+            if (!zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()) {
+                h264RuntimeStalled.set(false)
+            }
             reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
         }
     }
@@ -324,10 +337,10 @@ class KukuMediaProjectionService : Service() {
     }
 
     private val deferredShapeReconfigRunnable = Runnable {
-        if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
+        if (!capturing.get() || zombieRecoveryInProgress.get() || !isDisplayInteractiveAndOn()) return@Runnable
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         val boundsChanged = newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi
-        if (boundsChanged) {
+        if (boundsChanged && !zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()) {
             h264RuntimeStalled.set(false)
         }
         val wantH264 = shouldUseH264ForSession()
@@ -544,6 +557,10 @@ class KukuMediaProjectionService : Service() {
         captureStopping.set(false)
         h264RuntimeStalled.set(false)
         userRequestedStop.set(false)
+        zombieRecoveryInProgress.set(false)
+        vdRecreateAttempted.set(false)
+        rgbaFallbackPendingFirstFrame.set(false)
+        rgbaFramesSinceFallback.set(0L)
         cancelReauthRequiredNotification()
         val manager = getSystemService(MediaProjectionManager::class.java) ?: run {
             abortForegroundStartup()
@@ -649,6 +666,9 @@ class KukuMediaProjectionService : Service() {
                         // Respect local user power-button / auto-sleep immediately by releasing
                         // any session screen wakelock instead of fighting OS sleep (fb_6b524e2c).
                         releaseSessionScreenWakeLock()
+                        if (!zombieRecoveryInProgress.get()) {
+                            cancelZombieDisplayWatchdog()
+                        }
                         val handler = captureHandler
                         handler?.removeCallbacks(rotationReconfigRunnable)
                         handler?.removeCallbacks(settledRotationReconfigRunnable)
@@ -916,7 +936,7 @@ class KukuMediaProjectionService : Service() {
     private fun reconfigureSurfaceForSize(width: Int, height: Int, useH264: Boolean) {
         val handler = captureHandler ?: return
         val dpi = currentDpi
-        if (useH264) {
+        if (useH264 && !zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()) {
             h264RuntimeStalled.set(false)
         }
         if (Thread.currentThread() !== captureThread) {
@@ -930,9 +950,9 @@ class KukuMediaProjectionService : Service() {
 
     private fun reconfigureSurfaceImmediate(width: Int, height: Int, dpi: Int, useH264: Boolean) {
         synchronized(captureLifecycleLock) {
-            if (!capturing.get() || captureStopping.get()) return
+            if (!capturing.get() || captureStopping.get() || zombieRecoveryInProgress.get()) return
             val vd = virtualDisplay ?: return
-            if (useH264) {
+            if (useH264 && !rgbaFallbackPendingFirstFrame.get()) {
                 h264RuntimeStalled.set(false)
             }
             // Android 14/15+ rule: NEVER recreate MediaProjection or call createVirtualDisplay twice!
@@ -1453,6 +1473,16 @@ class KukuMediaProjectionService : Service() {
                             val isKey = ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) || isFirstFrame
                             emittedAnyVcl = true
                             lastVclEmittedAtMs.set(SystemClock.uptimeMillis())
+                            if (vdRecreateAttempted.get()) {
+                                vdRecreateAttempted.set(false)
+                            }
+                            if ((rgbaFallbackPendingFirstFrame.get() ||
+                                    zombieDisplayWatchdogRunnable != null ||
+                                    zombieDisplayNudgeRunnable != null) &&
+                                !zombieRecoveryInProgress.get()
+                            ) {
+                                cancelZombieDisplayWatchdog()
+                            }
                             if (isDisplayInteractiveAndOn()) {
                                 litVclSequence.incrementAndGet()
                             }
@@ -1508,20 +1538,186 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun triggerH264RuntimeStallFallback(gen: Long, startedAtMs: Long) {
-        if (encoderGeneration.get() != gen || captureStopping.get() || !capturing.get()) return
+        if (encoderGeneration.get() != gen || captureStopping.get() || !capturing.get() || zombieRecoveryInProgress.get()) return
         if (!isDisplayInteractiveAndOn()) return
         val elapsedMs = SystemClock.uptimeMillis() - startedAtMs
         if (h264RuntimeStalled.compareAndSet(false, true)) {
+            rgbaFallbackPendingFirstFrame.set(true)
+            rgbaFramesSinceFallback.set(0L)
             Log.w(
                 TAG,
                 "MediaCodec 0-frame stall watchdog triggered after ${elapsedMs}ms; switching VirtualDisplay to RGBA ImageReader",
             )
             captureHandler?.post {
-                if (capturing.get() && !captureStopping.get() && encoderGeneration.get() == gen) {
+                if (capturing.get() && !captureStopping.get() && !zombieRecoveryInProgress.get() && encoderGeneration.get() == gen) {
                     reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, useH264 = false)
+                    if (capturing.get() &&
+                        !captureStopping.get() &&
+                        !zombieRecoveryInProgress.get() &&
+                        isDisplayInteractiveAndOn() &&
+                        currentActiveSessionCount() > 0
+                    ) {
+                        scheduleZombieDisplayWatchdog()
+                    } else {
+                        rgbaFallbackPendingFirstFrame.set(false)
+                    }
+                } else {
+                    rgbaFallbackPendingFirstFrame.set(false)
                 }
             }
         }
+    }
+
+    private fun cancelZombieDisplayWatchdog(clearRecoveryFlag: Boolean = true) {
+        val handler = captureHandler
+        val prevWatchdog: Runnable?
+        val prevNudge: Runnable?
+        synchronized(zombieWatchdogLock) {
+            prevWatchdog = zombieDisplayWatchdogRunnable
+            prevNudge = zombieDisplayNudgeRunnable
+            zombieDisplayWatchdogRunnable = null
+            zombieDisplayNudgeRunnable = null
+        }
+        if (handler != null) {
+            prevNudge?.let { handler.removeCallbacks(it) }
+            prevWatchdog?.let { handler.removeCallbacks(it) }
+        }
+        rgbaFallbackPendingFirstFrame.set(false)
+        if (clearRecoveryFlag) {
+            zombieRecoveryInProgress.set(false)
+        }
+    }
+
+    private fun scheduleZombieDisplayWatchdog() {
+        if (!capturing.get() || captureStopping.get() || zombieRecoveryInProgress.get()) return
+        val handler = captureHandler ?: return
+        cancelZombieDisplayWatchdog(clearRecoveryFlag = false)
+        rgbaFramesSinceFallback.set(0L)
+        rgbaFallbackPendingFirstFrame.set(true)
+
+        val nudge = Runnable {
+            if (!capturing.get() || captureStopping.get() || zombieRecoveryInProgress.get()) return@Runnable
+            if (rgbaFramesSinceFallback.get() > 0L) return@Runnable
+            if (!isDisplayInteractiveAndOn() ||
+                currentActiveSessionCount() <= 0 ||
+                SensitiveAppPrivacyShield.isShieldActive()
+            ) {
+                return@Runnable
+            }
+            val vd = virtualDisplay ?: return@Runnable
+            val w = currentWidth
+            val h = currentHeight
+            val dpi = currentDpi
+            if (w > 0 && h > 0) {
+                val nudgeDpi = if (dpi < 640) dpi + 1 else dpi - 1
+                Log.d(TAG, "Zombie display watchdog gentle DPI nudge $dpi->$nudgeDpi (${w}x${h})")
+                runCatching { vd.resize(w, h, nudgeDpi) }
+                captureHandler?.postDelayed({
+                    if (capturing.get() &&
+                        !captureStopping.get() &&
+                        !zombieRecoveryInProgress.get() &&
+                        virtualDisplay === vd &&
+                        currentWidth == w &&
+                        currentHeight == h
+                    ) {
+                        runCatching { vd.resize(w, h, currentDpi) }
+                    }
+                }, 32L)
+            }
+        }
+
+        val watchdog = Runnable {
+            if (!capturing.get() || captureStopping.get() || zombieRecoveryInProgress.get()) return@Runnable
+            if (rgbaFramesSinceFallback.get() > 0L ||
+                !isDisplayInteractiveAndOn() ||
+                currentActiveSessionCount() <= 0 ||
+                SensitiveAppPrivacyShield.isShieldActive()
+            ) {
+                rgbaFallbackPendingFirstFrame.set(false)
+                return@Runnable
+            }
+            // Android 14+ (API 34+) MediaProjection tokens are strictly single-use:
+            // NEVER call createVirtualDisplay() a second time on UPSIDE_DOWN_CAKE+.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                vdRecreateAttempted.compareAndSet(false, true)
+            ) {
+                var aborted = false
+                var recreatedOk = false
+                synchronized(captureLifecycleLock) {
+                    if (!capturing.get() || captureStopping.get() || zombieRecoveryInProgress.get()) {
+                        aborted = true
+                    } else {
+                        val mp = projection
+                        val activeSurface = imageReader?.surface?.takeIf { it.isValid }
+                            ?: codecInputSurface?.takeIf { it.isValid }
+                        val prev = virtualDisplay
+                        if (prev != null) {
+                            runCatching { prev.surface = null }
+                            runCatching { prev.release() }
+                            virtualDisplay = null
+                        }
+                        if (mp != null && activeSurface != null) {
+                            val recreated = try {
+                                mp.createVirtualDisplay(
+                                    "kuku-remote-capture",
+                                    currentWidth.coerceAtLeast(2),
+                                    currentHeight.coerceAtLeast(2),
+                                    currentDpi.coerceIn(120, 640),
+                                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                                    activeSurface,
+                                    null,
+                                    captureHandler,
+                                )
+                            } catch (t: Throwable) {
+                                Log.w(
+                                    TAG,
+                                    "Android <=13 VirtualDisplay recreate failed: ${t.javaClass.simpleName}: ${t.message}",
+                                )
+                                null
+                            }
+                            if (recreated != null) {
+                                virtualDisplay = recreated
+                                recreatedOk = true
+                            }
+                        }
+                    }
+                }
+                if (aborted) return@Runnable
+                if (recreatedOk) {
+                    Log.w(
+                        TAG,
+                        "Recreated VirtualDisplay once on API ${Build.VERSION.SDK_INT} after 0-frame RGBA fallback; re-arming 3500ms zombie watchdog",
+                    )
+                    scheduleZombieDisplayWatchdog()
+                } else {
+                    handleZombieProjectionDetected("vd_recreate_failed")
+                }
+            } else {
+                handleZombieProjectionDetected("zero_layer_zombie_display")
+            }
+        }
+
+        synchronized(zombieWatchdogLock) {
+            zombieDisplayNudgeRunnable = nudge
+            zombieDisplayWatchdogRunnable = watchdog
+        }
+        handler.postDelayed(nudge, ZOMBIE_DISPLAY_NUDGE_DELAY_MS)
+        handler.postDelayed(watchdog, ZOMBIE_DISPLAY_WATCHDOG_DELAY_MS)
+    }
+
+    private fun handleZombieProjectionDetected(reason: String) {
+        if (captureStopping.get() || !capturing.get()) return
+        if (!zombieRecoveryInProgress.compareAndSet(false, true)) return
+        cancelZombieDisplayWatchdog(clearRecoveryFlag = false)
+        Log.w(
+            TAG,
+            "MediaProjection/VirtualDisplay became zombie ($reason); tearing down and requesting re-authorization",
+        )
+        KukuAccessibilityService.triggerEmergencyDisconnect("media_projection_stopped")
+        stopCaptureInternal()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        postReauthRequiredNotification()
+        stopSelf()
     }
 
     private fun dispatchEncodedAccessUnit(
@@ -1744,6 +1940,9 @@ class KukuMediaProjectionService : Service() {
     private fun stopCaptureInternal() {
         captureStopping.set(true)
         capturing.set(false)
+        cancelZombieDisplayWatchdog()
+        vdRecreateAttempted.set(false)
+        rgbaFramesSinceFallback.set(0L)
         lastActiveSessionCount.set(0)
         explicitRemoteScreenLockActive = false
         releaseSessionScreenWakeLock()
@@ -2012,7 +2211,7 @@ class KukuMediaProjectionService : Service() {
             }
         }
         val hevcChanged = useHevc != null && preferHevc.getAndSet(useHevc) != useHevc
-        if ((edgeChanged || hevcChanged) && capturing.get()) {
+        if ((edgeChanged || hevcChanged) && capturing.get() && !zombieRecoveryInProgress.get()) {
             val handler = captureHandler
             val sinceLast = if (lastShapeReconfigMs <= 0L) Long.MAX_VALUE else (now - lastShapeReconfigMs)
             if (hevcChanged || startupUpgradeImmediate || sinceLast >= 3000L) {
@@ -2020,9 +2219,13 @@ class KukuMediaProjectionService : Service() {
                 val (newW, newH, newDpi) = computeEvenCaptureBounds()
                 if (newW != lastRequestedWidth || newH != lastRequestedHeight || hevcChanged) {
                     lastShapeReconfigMs = now
-                    h264RuntimeStalled.set(false)
+                    if (!zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()) {
+                        h264RuntimeStalled.set(false)
+                    }
                     handler?.post {
-                        reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
+                        if (!zombieRecoveryInProgress.get()) {
+                            reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
+                        }
                     }
                 }
             } else if (handler != null) {
@@ -2035,9 +2238,13 @@ class KukuMediaProjectionService : Service() {
 
     private fun setCaptureModeInternal(useH264: Boolean) {
         val prev = preferH264.getAndSet(useH264)
-        val wasStalled = if (useH264) h264RuntimeStalled.getAndSet(false) else false
+        val wasStalled = if (useH264 && !zombieRecoveryInProgress.get() && !rgbaFallbackPendingFirstFrame.get()) {
+            h264RuntimeStalled.getAndSet(false)
+        } else {
+            false
+        }
         if (prev == useH264 && !wasStalled) return
-        if (!capturing.get()) return
+        if (!capturing.get() || zombieRecoveryInProgress.get()) return
         val effective = useH264 && !h264RuntimeStalled.get()
         reconfigureSurfaceForSize(currentWidth, currentHeight, effective)
     }
@@ -2063,6 +2270,18 @@ class KukuMediaProjectionService : Service() {
                 buffer.get(rowScratch, 0, copyLen)
                 System.arraycopy(rowScratch, 0, rgba, row * width * 4, minOf(width * 4, copyLen))
             }
+        }
+
+        rgbaFramesSinceFallback.incrementAndGet()
+        if (vdRecreateAttempted.get()) {
+            vdRecreateAttempted.set(false)
+        }
+        if ((rgbaFallbackPendingFirstFrame.get() ||
+                zombieDisplayWatchdogRunnable != null ||
+                zombieDisplayNudgeRunnable != null) &&
+            !zombieRecoveryInProgress.get()
+        ) {
+            cancelZombieDisplayWatchdog()
         }
 
         if (SensitiveAppPrivacyShield.isShieldActive()) {
@@ -2105,7 +2324,7 @@ class KukuMediaProjectionService : Service() {
             "KuKu Remote Screen Capture Notice",
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Tap to restore Android screen capture authorization after lock"
+            description = "Tap to restore Android screen capture authorization after expiry or preemption"
             setShowBadge(true)
         }
         manager.createNotificationChannel(channel)
@@ -2125,7 +2344,7 @@ class KukuMediaProjectionService : Service() {
         )
         val notice = Notification.Builder(this, REAUTH_CHANNEL_ID)
             .setContentTitle("KuKu 远程录屏授权已失效")
-            .setContentText("锁屏后系统回收了屏幕录制权限，点击此处一键恢复被控待机")
+            .setContentText("录屏授权已失效或被其他应用占用，请点击重新授权")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setAutoCancel(true)
             .setContentIntent(pending)
@@ -2205,6 +2424,9 @@ class KukuMediaProjectionService : Service() {
         if (cleanCount <= 0) {
             explicitRemoteScreenLockActive = false
             releaseSessionScreenWakeLock()
+            if (!zombieRecoveryInProgress.get()) {
+                cancelZombieDisplayWatchdog()
+            }
         } else if (isNewSessionConnect) {
             explicitRemoteScreenLockActive = false
         }
@@ -2219,6 +2441,14 @@ class KukuMediaProjectionService : Service() {
                 if (isNewSessionConnect && wasScreenOff) {
                     schedulePostWakeEncoderRecovery(immediateSyncIfOn = false)
                 }
+            }
+            if (isNewSessionConnect &&
+                !h264Active.get() &&
+                h264RuntimeStalled.get() &&
+                rgbaFramesSinceFallback.get() == 0L &&
+                isDisplayInteractiveAndOn()
+            ) {
+                scheduleZombieDisplayWatchdog()
             }
             postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
         } else {
@@ -2264,6 +2494,8 @@ class KukuMediaProjectionService : Service() {
         private const val RGBA_FALLBACK_MAX_LONG_EDGE = 1280
         private const val WAKEUP_PULSE_TIMEOUT_MS = 5_000L
         private const val SESSION_SCREEN_WAKELOCK_TIMEOUT_MS = 90_000L
+        private const val ZOMBIE_DISPLAY_NUDGE_DELAY_MS = 1_200L
+        private const val ZOMBIE_DISPLAY_WATCHDOG_DELAY_MS = 3_500L
 
         @Volatile
         private var activeService: KukuMediaProjectionService? = null

@@ -311,14 +311,14 @@ run_uninstall() {
     fi
   fi
   if [[ "$USER_MODE" -eq 0 ]] && command -v dpkg >/dev/null 2>&1; then
-    if dpkg -s kuku-remote-app >/dev/null 2>&1; then
-      $SUDO apt-get remove -y kuku-remote-app || $SUDO dpkg -r kuku-remote-app || true
-    elif dpkg -s kuku-remote >/dev/null 2>&1; then
-      $SUDO apt-get remove -y kuku-remote || $SUDO dpkg -r kuku-remote || true
-    fi
-    if dpkg -s kuku-remote-lite >/dev/null 2>&1; then
-      $SUDO apt-get remove -y kuku-remote-lite || $SUDO dpkg -r kuku-remote-lite || true
-    fi
+    local pkg
+    for pkg in ku-ku-remote kuku-remote-app kuku-remote kuku-remote-lite; do
+      if dpkg -s "$pkg" >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get remove -y "$pkg" </dev/null \
+          || DEBIAN_FRONTEND=noninteractive $SUDO env DEBIAN_FRONTEND=noninteractive dpkg -r "$pkg" </dev/null \
+          || true
+      fi
+    done
   fi
   if [[ "$USER_MODE" -eq 1 ]]; then
     rm -f "${BIN_DIR}/kuku-remote-agent" "${BIN_DIR}/kuku" "${BIN_DIR}/kuku-remote" "${BIN_DIR}/kuku-remote-lite" "${DESKTOP_DIR}/kuku-remote.desktop" "${DESKTOP_DIR}/kuku-remote-lite.desktop"
@@ -602,7 +602,7 @@ install_binary_file() {
 
 refresh_kuku_prelogin_service_if_installed() {
   local unit="/etc/systemd/system/kuku-remote.service"
-  [[ "$USER_MODE" -eq 0 && -f "$unit" ]] || return 0
+  [[ "$USER_MODE" -eq 0 && -f "$unit" && -d /run/systemd/system ]] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
   if ! grep -q "plymouth-quit-wait.service" "$unit" 2>/dev/null; then
     $SUDO sed -i.bak -E 's|^After=network-online\.target systemd-logind\.service display-manager\.service$|After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service|' "$unit" 2>/dev/null || true
@@ -611,6 +611,11 @@ refresh_kuku_prelogin_service_if_installed() {
   if ! grep -q "^StartLimitIntervalSec=" "$unit" 2>/dev/null; then
     $SUDO sed -i.bak '/^\[Unit\]/a\
 StartLimitIntervalSec=0' "$unit" 2>/dev/null || true
+    $SUDO rm -f "${unit}.bak" 2>/dev/null || true
+  fi
+  if ! grep -q "^TimeoutStopSec=" "$unit" 2>/dev/null; then
+    $SUDO sed -i.bak '/^\[Service\]/a\
+TimeoutStopSec=10' "$unit" 2>/dev/null || true
     $SUDO rm -f "${unit}.bak" 2>/dev/null || true
   fi
   if grep -q "^PrivateTmp=yes" "$unit" 2>/dev/null; then
@@ -645,13 +650,26 @@ StartLimitIntervalSec=0' "$unit" 2>/dev/null || true
       $SUDO rm -f "${unit}.bak" 2>/dev/null || true
     fi
   fi
-  $SUDO systemctl daemon-reload 2>/dev/null || true
-  $SUDO systemctl reset-failed kuku-remote.service >/dev/null 2>&1 || true
-  if $SUDO systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
-    $SUDO systemctl restart kuku-remote.service 2>/dev/null || true
+  if command -v timeout >/dev/null 2>&1; then
+    $SUDO timeout 15 systemctl daemon-reload </dev/null >/dev/null 2>&1 || true
+    $SUDO timeout 15 systemctl reset-failed kuku-remote.service </dev/null >/dev/null 2>&1 || true
+  else
+    $SUDO systemctl daemon-reload </dev/null >/dev/null 2>&1 || true
+    $SUDO systemctl reset-failed kuku-remote.service </dev/null >/dev/null 2>&1 || true
+  fi
+  if $SUDO systemctl is-enabled --quiet kuku-remote.service </dev/null 2>/dev/null; then
+    if command -v timeout >/dev/null 2>&1; then
+      $SUDO timeout 15 systemctl restart --no-block kuku-remote.service </dev/null >/dev/null 2>&1 || true
+    else
+      $SUDO systemctl restart --no-block kuku-remote.service </dev/null >/dev/null 2>&1 || true
+    fi
     log_ok "Refreshed and restarted systemd pre-login service: kuku-remote.service"
-  elif $SUDO systemctl is-active --quiet kuku-remote.service 2>/dev/null; then
-    $SUDO systemctl try-restart kuku-remote.service 2>/dev/null || true
+  elif $SUDO systemctl is-active --quiet kuku-remote.service </dev/null 2>/dev/null; then
+    if command -v timeout >/dev/null 2>&1; then
+      $SUDO timeout 15 systemctl try-restart --no-block kuku-remote.service </dev/null >/dev/null 2>&1 || true
+    else
+      $SUDO systemctl try-restart --no-block kuku-remote.service </dev/null >/dev/null 2>&1 || true
+    fi
     log_ok "Refreshed and restarted systemd pre-login service: kuku-remote.service"
   fi
 }
@@ -669,13 +687,13 @@ if [[ "$MODE" == "deb" ]]; then
   else
     log_info "Installing ${DEB_FILE} via apt/dpkg..."
     DEB_OK=0
-    if $SUDO apt-get install -y "$DEB_TMP"; then
+    if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --reinstall --allow-downgrades "$DEB_TMP" </dev/null; then
       DEB_OK=1
     else
-      $SUDO apt-get update -qq || true
-      if $SUDO dpkg -i "$DEB_TMP" && $SUDO apt-get install -f -y; then
+      DEBIAN_FRONTEND=noninteractive $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null || true
+      if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i --force-downgrade "$DEB_TMP" </dev/null && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y </dev/null; then
         DEB_OK=1
-      elif $SUDO apt-get install -f -y && dpkg -s kuku-remote-app >/dev/null 2>&1; then
+      elif DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y </dev/null && { dpkg -s ku-ku-remote >/dev/null 2>&1 || dpkg -s kuku-remote-app >/dev/null 2>&1; }; then
         DEB_OK=1
       fi
     fi
@@ -684,8 +702,8 @@ if [[ "$MODE" == "deb" ]]; then
       refresh_kuku_prelogin_service_if_installed
     else
       log_warn "Desktop GUI (.deb) lacks compatible GTK/WebKit/GLIBC libraries on this host; rolling back partial dpkg entry and continuing with static musl kuku-remote-agent + systemd service."
-      $SUDO dpkg --purge kuku-remote-app >/dev/null 2>&1 || true
-      $SUDO apt-get install -f -y >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive $SUDO env DEBIAN_FRONTEND=noninteractive dpkg --purge ku-ku-remote kuku-remote-app </dev/null >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y </dev/null >/dev/null 2>&1 || true
       MODE="agent"
     fi
   fi
@@ -740,13 +758,13 @@ elif [[ "$MODE" == "lite-deb" ]]; then
   else
     log_info "Installing ${LITE_DEB_FILE} via apt/dpkg..."
     LITE_DEB_OK=0
-    if $SUDO apt-get install -y "$LITE_DEB_TMP"; then
+    if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --reinstall --allow-downgrades "$LITE_DEB_TMP" </dev/null; then
       LITE_DEB_OK=1
     else
-      $SUDO apt-get update -qq || true
-      if $SUDO dpkg -i "$LITE_DEB_TMP" && $SUDO apt-get install -f -y; then
+      DEBIAN_FRONTEND=noninteractive $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null || true
+      if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i --force-downgrade "$LITE_DEB_TMP" </dev/null && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y </dev/null; then
         LITE_DEB_OK=1
-      elif $SUDO apt-get install -f -y && dpkg -s kuku-remote-lite >/dev/null 2>&1; then
+      elif DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y </dev/null && dpkg -s kuku-remote-lite >/dev/null 2>&1; then
         LITE_DEB_OK=1
       fi
     fi
@@ -755,8 +773,8 @@ elif [[ "$MODE" == "lite-deb" ]]; then
       refresh_kuku_prelogin_service_if_installed
     else
       log_warn "KuKu Remote Lite (.deb) failed dependency check; rolling back partial entry and falling back to kuku-remote-agent."
-      $SUDO dpkg --purge kuku-remote-lite >/dev/null 2>&1 || true
-      $SUDO apt-get install -f -y >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive $SUDO env DEBIAN_FRONTEND=noninteractive dpkg --purge kuku-remote-lite </dev/null >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y </dev/null >/dev/null 2>&1 || true
       MODE="agent"
     fi
   fi
