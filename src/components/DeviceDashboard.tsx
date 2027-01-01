@@ -42,6 +42,7 @@ import {
   useDeviceLocalMeta,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
+import { summarizeDashboardDeviceCounts } from "../utils/workspaceSidebarState";
 import {
   partitionOnlineOffline,
   sortDevicesByPriority,
@@ -946,23 +947,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const totalPhones =
     phoneHostEntries.length +
     unconnectedDiscovered.filter((d) => !isDesktopPeerPlatform(d.beacon.platform)).length;
-  const totalDevices =
-    totalVms +
-    totalDesktops +
-    phoneHostEntries.length +
-    unconnectedDiscovered.length +
-    unconnectedBookmarks.length;
-  const onlineDevices =
-    vmHostEntries.reduce((acc, e) => {
-      if (e.kind === "connected") {
-        return acc + e.host.targets.filter((tg) => tg.status === "running" || tg.status === "online").length;
-      }
-      return acc + (e.node.online ? Math.max(e.node.targets.length, 1) : 0);
-    }, 0) +
-    desktopHostEntries.filter((e) => e.kind === "connected" || e.node.online).length +
-    phoneHostEntries.filter((e) => e.kind === "connected" || e.node.online).length +
-    unconnectedDiscovered.length +
-    onlineBookmarkCount;
+  const { totalDevices, onlineDevices } = summarizeDashboardDeviceCounts({
+    vmHostsOnlineFlags: vmHostEntries.map((e) => e.kind === "connected" || e.node.online),
+    desktopHostsOnlineFlags: desktopHostEntries.map((e) => e.kind === "connected" || e.node.online),
+    phoneHostsOnlineFlags: phoneHostEntries.map((e) => e.kind === "connected" || e.node.online),
+    unconnectedDiscoveredCount: unconnectedDiscovered.length,
+    unconnectedBookmarksCount: unconnectedBookmarks.length,
+    onlineBookmarkCount,
+    emulatorSupportEnabled,
+  });
 
   const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
 

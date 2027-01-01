@@ -20,6 +20,8 @@ use kuku_remote::sync::decode_32_hex;
 #[cfg(feature = "cloud")]
 use kuku_remote::vault::open_pin;
 use kuku_remote::vault::{atomic_write_string, seal_pin};
+#[cfg(any(feature = "ssh-fallback", test))]
+use kuku_remote::SshFallbackAuthKind;
 use kuku_remote::{
     DeviceSshFallbackConfig, DeviceSshFallbackPublicSummary, DeviceSshFallbackSaveInput,
     SshTestConnectionResult, now_epoch_ms, save_local_ssh_fallbacks,
@@ -188,7 +190,7 @@ pub async fn try_auto_unlock_cloud_ssh_vault(state: &RemoteAppState) -> bool {
             if pushed_rev > local_rev {
                 let _ = crate::piv_auth::trigger_two_plane_sync(state, None).await;
             }
-            return true;
+            return crate::piv_auth::has_unlocked_sync_dek(state);
         }
         let (signed_in, uid_opt, cloud_url_opt, tok_opt, trust_mode) = current_account_auth(state);
         if !signed_in || trust_mode != "trusted" || is_portable_mode() {
@@ -313,15 +315,31 @@ pub async fn list_device_ssh_fallbacks(
         if !status.unlocked {
             Vec::new()
         } else {
-            state
+            let mut seen = std::collections::HashSet::new();
+            let mut list: Vec<DeviceSshFallbackPublicSummary> = state
                 .cloud_ssh_fallbacks
                 .read()
                 .map(|g| {
-                    g.values()
-                        .map(|c| c.to_public_summary("cloud_e2ee"))
+                    g.iter()
+                        .map(|(did, c)| {
+                            seen.insert(did.clone());
+                            c.to_public_summary("cloud_e2ee")
+                        })
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if !is_portable_mode()
+                && let Ok(local_g) = state.local_ssh_fallbacks.read()
+            {
+                for (did, cfg) in local_g.iter() {
+                    if !seen.contains(did)
+                        && !crate::piv_auth::has_ssh_fallback_tombstone(state, did)
+                    {
+                        list.push(cfg.to_public_summary("local"));
+                    }
+                }
+            }
+            list
         }
     } else {
         state
@@ -350,11 +368,22 @@ pub async fn get_device_ssh_fallback(
         if !crate::piv_auth::has_unlocked_sync_dek(state) {
             return Ok(None);
         }
-        Ok(state
+        if let Some(cloud_summary) = state
             .cloud_ssh_fallbacks
             .read()
             .ok()
-            .and_then(|g| g.get(did).map(|c| c.to_public_summary("cloud_e2ee"))))
+            .and_then(|g| g.get(did).map(|c| c.to_public_summary("cloud_e2ee")))
+        {
+            return Ok(Some(cloud_summary));
+        }
+        if !is_portable_mode() && !crate::piv_auth::has_ssh_fallback_tombstone(state, did) {
+            return Ok(state
+                .local_ssh_fallbacks
+                .read()
+                .ok()
+                .and_then(|g| g.get(did).map(|c| c.to_public_summary("local"))));
+        }
+        Ok(None)
     } else {
         Ok(state
             .local_ssh_fallbacks
@@ -365,19 +394,52 @@ pub async fn get_device_ssh_fallback(
 }
 
 #[cfg(feature = "ssh-fallback")]
+fn input_relies_on_saved_secret(input: &DeviceSshFallbackSaveInput) -> bool {
+    match input.auth_kind {
+        SshFallbackAuthKind::Password => {
+            !input.clear_password && input.password.as_deref().is_none_or(str::is_empty)
+        }
+        SshFallbackAuthKind::PrivateKey => {
+            !input.clear_private_key
+                && input
+                    .private_key_pem
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+        }
+    }
+}
+
+#[cfg(any(feature = "ssh-fallback", test))]
 fn load_effective_config_for_device(
     state: &RemoteAppState,
     device_id: &str,
 ) -> Option<(DeviceSshFallbackConfig, bool)> {
     let did = device_id.trim();
+    if did.is_empty() {
+        return None;
+    }
     let (signed_in, _, _, _, _) = current_account_auth(state);
     if signed_in {
-        state
+        if let Some(cloud_cfg) = state
             .cloud_ssh_fallbacks
             .read()
             .ok()
             .and_then(|g| g.get(did).cloned())
-            .map(|c| (c, true))
+        {
+            return Some((cloud_cfg, true));
+        }
+        if crate::piv_auth::has_unlocked_sync_dek(state)
+            && !is_portable_mode()
+            && !crate::piv_auth::has_ssh_fallback_tombstone(state, did)
+        {
+            return state
+                .local_ssh_fallbacks
+                .read()
+                .ok()
+                .and_then(|g| g.get(did).cloned())
+                .map(|c| (c, false));
+        }
+        None
     } else {
         state
             .local_ssh_fallbacks
@@ -436,14 +498,27 @@ pub async fn save_device_ssh_fallback(
         save_trusted_sync_dek_cache_if_allowed(state);
     }
 
-    let (prev_opt, merged) = {
+    let (prev_cloud_opt, merged) = {
         let g = state
             .cloud_ssh_fallbacks
             .read()
             .map_err(|_| "cloud SSH fallbacks lock poisoned".to_owned())?;
-        let prev = g.get(&did).cloned();
-        let next = DeviceSshFallbackConfig::from_save_input(prev.as_ref(), &input, now)?;
-        (prev, next)
+        let prev_cloud = g.get(&did).cloned();
+        let prev_local_fallback = if prev_cloud.is_none()
+            && !is_portable_mode()
+            && !crate::piv_auth::has_ssh_fallback_tombstone(state, &did)
+        {
+            state
+                .local_ssh_fallbacks
+                .read()
+                .ok()
+                .and_then(|lg| lg.get(&did).cloned())
+        } else {
+            None
+        };
+        let prev_for_merge = prev_cloud.as_ref().or(prev_local_fallback.as_ref());
+        let next = DeviceSshFallbackConfig::from_save_input(prev_for_merge, &input, now)?;
+        (prev_cloud, next)
     };
     let summary = merged.to_public_summary("cloud_e2ee");
     {
@@ -461,7 +536,7 @@ pub async fn save_device_ssh_fallback(
     if let Err(err) = crate::piv_auth::trigger_two_plane_sync(state, sync_pw).await {
         // Roll back in-memory mutation & RAM timestamps/tombstones if cloud upload fails
         if let Ok(mut g) = state.cloud_ssh_fallbacks.write() {
-            if let Some(prev) = prev_opt {
+            if let Some(prev) = prev_cloud_opt {
                 if let Some(mut cur) = g.insert(did.clone(), prev) {
                     cur.zeroize_secrets();
                 }
@@ -471,6 +546,14 @@ pub async fn save_device_ssh_fallback(
         }
         crate::piv_auth::restore_ssh_fallback_ram_state(state, &did, prev_ram);
         return Err(err);
+    }
+
+    if !is_portable_mode()
+        && let Ok(mut lg) = state.local_ssh_fallbacks.write()
+        && let Some(mut migrated) = lg.remove(&did)
+    {
+        migrated.zeroize_secrets();
+        let _ = save_local_ssh_fallbacks(&state.data_dir, &lg);
     }
 
     save_trusted_sync_dek_cache_if_allowed(state);
@@ -543,6 +626,13 @@ pub async fn delete_device_ssh_fallback(
     if let Some(mut removed) = prev_opt {
         removed.zeroize_secrets();
     }
+    if !is_portable_mode()
+        && let Ok(mut lg) = state.local_ssh_fallbacks.write()
+        && let Some(mut removed_local) = lg.remove(&did)
+    {
+        removed_local.zeroize_secrets();
+        let _ = save_local_ssh_fallbacks(&state.data_dir, &lg);
+    }
     save_trusted_sync_dek_cache_if_allowed(state);
     emit_ssh_fallbacks_updated(state);
     Ok(())
@@ -566,6 +656,16 @@ pub async fn test_device_ssh_fallback(
             let _ = try_auto_unlock_cloud_ssh_vault(state).await;
         }
         let existing = load_effective_config_for_device(state, &did).map(|(c, _)| c);
+        if existing.is_none()
+            && signed_in
+            && !crate::piv_auth::has_unlocked_sync_dek(state)
+            && input_relies_on_saved_secret(&input)
+        {
+            return Err(
+                "E2EE_SYNC_UNLOCK_REQUIRED: 请先解锁云端加密同步库以读取已保存的 SSH 凭据"
+                    .into(),
+            );
+        }
         let mut candidate =
             DeviceSshFallbackConfig::from_save_input(existing.as_ref(), &input, now_epoch_ms())?;
         // Ensure auth secret is checked even if testing before toggling `enabled` on.
@@ -855,6 +955,22 @@ pub fn record_accepted_host_key_fingerprint(
         if updated {
             crate::piv_auth::record_ssh_fallback_timestamp(state, did, now);
             emit_ssh_fallbacks_updated(state);
+        } else if !is_portable_mode() && !crate::piv_auth::has_ssh_fallback_tombstone(state, did) {
+            if let Ok(mut lg) = state.local_ssh_fallbacks.write() {
+                if let Some(cfg) = lg.get_mut(did)
+                    && cfg.host_key_fingerprint_sha256.as_deref() != Some(fp)
+                {
+                    cfg.host_key_fingerprint_sha256 = Some(fp.to_owned());
+                    cfg.updated_at_ms = now;
+                    updated = true;
+                }
+                if updated {
+                    let _ = save_local_ssh_fallbacks(&state.data_dir, &lg);
+                }
+            }
+            if updated {
+                emit_ssh_fallbacks_updated(state);
+            }
         }
         updated
     } else {
@@ -932,6 +1048,180 @@ mod tests {
             .expect("delete local ssh fallback");
         let list_after = list_device_ssh_fallbacks(&state).await.unwrap();
         assert!(list_after.items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ssh-fallback")]
+    #[tokio::test]
+    async fn test_device_ssh_fallback_requires_unlock_when_signed_in_locked_and_key_blank() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-ssh-locked-test-{}-{}",
+            std::process::id(),
+            rand::rng().next_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        {
+            let mut acc = state.account.write().unwrap();
+            acc.signed_in = true;
+            acc.access_token = Some("tok_test".into());
+            acc.trust_mode = "ephemeral".into();
+        }
+        assert!(!crate::piv_auth::has_unlocked_sync_dek(&state));
+
+        let err = test_device_ssh_fallback(
+            &state,
+            DeviceSshFallbackSaveInput {
+                device_id: "dev-key".into(),
+                enabled: true,
+                auto_fallback: false,
+                host: "192.168.10.9".into(),
+                port: 22,
+                username: "root".into(),
+                auth_kind: SshFallbackAuthKind::PrivateKey,
+                private_key_pem: None,
+                clear_private_key: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("locked cloud vault with blank private key must ask for unlock");
+        assert!(
+            err.starts_with("E2EE_SYNC_UNLOCK_REQUIRED:"),
+            "expected E2EE_SYNC_UNLOCK_REQUIRED, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_effective_config_reuses_cloud_and_non_portable_local_and_respects_tombstones() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-ssh-fallback-merge-{}-{}",
+            std::process::id(),
+            rand::rng().next_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        {
+            let mut acc = state.account.write().unwrap();
+            acc.signed_in = true;
+            acc.access_token = Some("tok_signed_in".into());
+        }
+
+        let cloud_cfg = DeviceSshFallbackConfig {
+            device_id: "dev-cloud".into(),
+            enabled: true,
+            auto_fallback: false,
+            host: "10.1.0.1".into(),
+            port: 22,
+            username: "clouduser".into(),
+            auth_kind: SshFallbackAuthKind::PrivateKey,
+            password: None,
+            private_key_pem: Some(
+                concat!(
+                    "-----BEGIN OPENSSH ",
+                    "PRIVATE KEY-----\ncloud\n-----END OPENSSH ",
+                    "PRIVATE KEY-----"
+                )
+                .into(),
+            ),
+            private_key_passphrase: None,
+            host_key_fingerprint_sha256: None,
+            startup_command: None,
+            updated_at_ms: 1000,
+        };
+        let local_cfg = DeviceSshFallbackConfig {
+            device_id: "dev-local".into(),
+            enabled: true,
+            auto_fallback: false,
+            host: "10.1.0.2".into(),
+            port: 2222,
+            username: "localuser".into(),
+            auth_kind: SshFallbackAuthKind::PrivateKey,
+            password: None,
+            private_key_pem: Some(
+                concat!(
+                    "-----BEGIN OPENSSH ",
+                    "PRIVATE KEY-----\nlocal\n-----END OPENSSH ",
+                    "PRIVATE KEY-----"
+                )
+                .into(),
+            ),
+            private_key_passphrase: None,
+            host_key_fingerprint_sha256: None,
+            startup_command: None,
+            updated_at_ms: 1000,
+        };
+        state
+            .cloud_ssh_fallbacks
+            .write()
+            .unwrap()
+            .insert("dev-cloud".into(), cloud_cfg);
+        state
+            .local_ssh_fallbacks
+            .write()
+            .unwrap()
+            .insert("dev-local".into(), local_cfg);
+
+        // While vault is locked, local fallback is NOT exposed under signed-in mode
+        assert!(load_effective_config_for_device(&state, "dev-local").is_none());
+
+        // Unlock vault in RAM
+        crate::piv_auth::set_unlocked_sync_dek_in_ram(
+            &state,
+            [0x42; 32],
+            1,
+            SyncPolicy::PivOrPassphrase,
+        );
+
+        // Cloud config resolves and merges blank private key
+        let (eff_cloud, is_cloud) =
+            load_effective_config_for_device(&state, "dev-cloud").expect("cloud config");
+        assert!(is_cloud);
+        let merged_cloud = DeviceSshFallbackConfig::from_save_input(
+            Some(&eff_cloud),
+            &DeviceSshFallbackSaveInput {
+                device_id: "dev-cloud".into(),
+                enabled: true,
+                host: "10.1.0.1".into(),
+                port: 22,
+                username: "clouduser".into(),
+                auth_kind: SshFallbackAuthKind::PrivateKey,
+                private_key_pem: None,
+                ..Default::default()
+            },
+            2000,
+        )
+        .expect("reuse saved cloud private key");
+        assert!(merged_cloud.private_key_pem.is_some());
+
+        // Non-portable local fallback resolves when unlocked and not tombstoned
+        let (eff_local, is_local_cloud) =
+            load_effective_config_for_device(&state, "dev-local").expect("local fallback");
+        assert!(!is_local_cloud);
+        let merged_local = DeviceSshFallbackConfig::from_save_input(
+            Some(&eff_local),
+            &DeviceSshFallbackSaveInput {
+                device_id: "dev-local".into(),
+                enabled: true,
+                host: "10.1.0.2".into(),
+                port: 2222,
+                username: "localuser".into(),
+                auth_kind: SshFallbackAuthKind::PrivateKey,
+                private_key_pem: None,
+                ..Default::default()
+            },
+            2000,
+        )
+        .expect("reuse saved local private key");
+        assert!(merged_local.private_key_pem.is_some());
+
+        // Once tombstoned in cloud, local fallback MUST NOT resurrect
+        crate::piv_auth::record_ssh_fallback_tombstone(&state, "dev-local");
+        assert!(load_effective_config_for_device(&state, "dev-local").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

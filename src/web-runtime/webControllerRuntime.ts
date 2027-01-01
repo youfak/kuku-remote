@@ -2192,6 +2192,96 @@ async function tryInvokeCloudCommand<T>(
       return { handled: true, value: undefined as unknown as T };
     }
 
+    case "send_account_email_change_code": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const newEmail = String(args.newEmail ?? args.new_email ?? "").trim();
+      const res = await cloudFetchJson<{
+        ok?: boolean;
+        message?: string;
+        target_email?: string;
+        expires_in_secs?: number;
+        resend_after_secs?: number;
+        smtp_otp_required?: boolean;
+      }>(
+        `${cur.cloud_base_url}/v1/auth/email/send-code`,
+        {
+          method: "POST",
+          body: JSON.stringify({ new_email: newEmail }),
+        },
+        cur.access_token
+      );
+      return {
+        handled: true,
+        value: {
+          ok: Boolean(res.ok ?? true),
+          message: String(res.message ?? ""),
+          target_email: String(res.target_email ?? newEmail),
+          expires_in_secs: Number(res.expires_in_secs ?? 600),
+          resend_after_secs: Number(res.resend_after_secs ?? 60),
+          smtp_otp_required: Boolean(res.smtp_otp_required ?? true),
+        } as unknown as T,
+      };
+    }
+
+    case "change_account_email": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const newEmail = String(args.newEmail ?? args.new_email ?? "").trim();
+      const code =
+        typeof args.code === "string" && args.code.trim() ? args.code.trim() : undefined;
+      const currentPassword =
+        typeof args.currentPassword === "string" && args.currentPassword
+          ? args.currentPassword
+          : undefined;
+      const setPassword =
+        typeof args.setPassword === "string" && args.setPassword
+          ? args.setPassword
+          : undefined;
+      const totpCode =
+        typeof args.totpCode === "string" && args.totpCode.trim()
+          ? args.totpCode.trim()
+          : undefined;
+      const res = await cloudFetchJson<{
+        ok?: boolean;
+        email?: string;
+        has_password?: boolean;
+        is_oauth_relay_email?: boolean;
+      }>(
+        `${cur.cloud_base_url}/v1/auth/email/change`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            new_email: newEmail,
+            ...(code ? { code } : {}),
+            ...(currentPassword ? { current_password: currentPassword } : {}),
+            ...(setPassword ? { set_password: setPassword } : {}),
+            ...(totpCode ? { totp_code: totpCode } : {}),
+          }),
+        },
+        cur.access_token
+      );
+      const nextEmail =
+        typeof res.email === "string" && res.email.trim() ? res.email.trim() : newEmail;
+      saveWebAuthSession({
+        ...cur,
+        email: nextEmail,
+      });
+      return {
+        handled: true,
+        value: {
+          ok: Boolean(res.ok ?? true),
+          email: nextEmail,
+          has_password: Boolean(res.has_password),
+          is_oauth_relay_email: Boolean(res.is_oauth_relay_email),
+        } as unknown as T,
+      };
+    }
+
+    case "get_ios_webcontent_crash_count": {
+      return { handled: true, value: 0 as unknown as T };
+    }
+
     case "request_cloud_password_reset": {
       const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
       const res = await cloudFetchJson<{ cooldown_secs?: number }>(
@@ -2410,6 +2500,13 @@ async function tryInvokeCloudCommand<T>(
         bindings?: Array<Record<string, unknown>>;
         has_password?: boolean;
         hasPassword?: boolean;
+        email?: string | null;
+        is_oauth_relay_email?: boolean;
+        isOauthRelayEmail?: boolean;
+        email_otp_required?: boolean;
+        emailOtpRequired?: boolean;
+        totp_enabled?: boolean;
+        totpEnabled?: boolean;
       }>(
         `${controlOrigin}/v1/auth/oauth/identities?product=kuku-remote`,
         { credentials: "include" },
@@ -2447,6 +2544,16 @@ async function tryInvokeCloudCommand<T>(
           providers,
           bindings,
           has_password: Boolean(raw.has_password ?? raw.hasPassword),
+          ...(typeof raw.email === "string" ? { email: raw.email } : {}),
+          ...(raw.is_oauth_relay_email !== undefined || raw.isOauthRelayEmail !== undefined
+            ? { is_oauth_relay_email: Boolean(raw.is_oauth_relay_email ?? raw.isOauthRelayEmail) }
+            : {}),
+          ...(raw.email_otp_required !== undefined || raw.emailOtpRequired !== undefined
+            ? { email_otp_required: Boolean(raw.email_otp_required ?? raw.emailOtpRequired) }
+            : {}),
+          ...(raw.totp_enabled !== undefined || raw.totpEnabled !== undefined
+            ? { totp_enabled: Boolean(raw.totp_enabled ?? raw.totpEnabled) }
+            : {}),
         } satisfies OAuthIdentitiesSnapshot as unknown as T,
       };
     }
@@ -4277,6 +4384,63 @@ export async function webInvoke<T>(
       dv.setUint16(15, Number(args.rt ?? 0) & 0xffff, true);
       await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
       return undefined as unknown as T;
+    }
+
+    case "get_gamepad_host_capabilities": {
+      return {
+        supported: false,
+        virtual_gamepad_slots: 0,
+        backend: "web_controller",
+        driver_ready: false,
+      } as unknown as T;
+    }
+
+    case "poll_local_native_gamepad": {
+      return {
+        connected: false,
+        name: "",
+        vendor_id: 0,
+        product_id: 0,
+        buttons: 0,
+        lx: 0,
+        ly: 0,
+        rx: 0,
+        ry: 0,
+        lt: 0,
+        rt: 0,
+      } as unknown as T;
+    }
+
+    case "get_gamepad_driver_install_status":
+    case "install_local_gamepad_driver": {
+      return {
+        state: "unsupported",
+        progress_pct: 0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        driver_ready: false,
+        backend: "web_controller",
+        message: "web_controller_only",
+      } as unknown as T;
+    }
+
+    case "prompt_remote_gamepad_driver_install": {
+      const reply = await callWorker<Record<string, unknown>>("call_rpc", {
+        hostId: args.hostId,
+        request: {
+          method: "prompt_gamepad_driver_install",
+          params: {
+            controller_name: args.controllerName ?? null,
+          },
+        },
+        timeoutSecs: 15,
+      });
+      return {
+        status: String(reply?.status ?? "prompted"),
+        driver_ready: Boolean(reply?.driver_ready),
+        backend: String(reply?.backend ?? ""),
+        detail: String(reply?.detail ?? ""),
+      } as unknown as T;
     }
 
     case "send_remote_text": {

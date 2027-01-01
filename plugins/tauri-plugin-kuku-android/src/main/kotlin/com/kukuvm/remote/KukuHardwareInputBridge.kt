@@ -71,10 +71,26 @@ object KukuHardwareInputBridge {
     private val lastMotionRightUpAtMs = AtomicLong(-1L)
     private val nativeRightBtnKeyDownSent = AtomicBoolean(false)
 
+    // Native physical gamepad state (Xbox / DualSense / Switch / 8BitDo over Bluetooth or USB-OTG).
+    private val gamepadLock = Any()
+    private var gamepadDigitalMask: Int = 0
+    private var gamepadDpadKeyMask: Int = 0
+    private var gamepadHatMask: Int = 0
+    private var gamepadLx: Int = 0
+    private var gamepadLy: Int = 0
+    private var gamepadRx: Int = 0
+    private var gamepadRy: Int = 0
+    private var gamepadLt: Int = 0
+    private var gamepadRt: Int = 0
+    private var lastGamepadDeviceName: String = ""
+    private var lastGamepadSig: String = ""
+    private var lastGamepadEmitMs: Long = 0L
+
     fun attachWebView(webView: WebView) {
         webViewRef = WeakReference(webView)
         touchSlopPx = ViewConfiguration.get(webView.context).scaledTouchSlop
         syncAndroidTvFlag(webView, force = true)
+        syncConnectedGamepadDevice(webView)
         webView.setOnGenericMotionListener { _, event -> dispatchMouseWheel(webView, event) }
     }
 
@@ -124,9 +140,11 @@ object KukuHardwareInputBridge {
                 dispatchNativeMouseButtonToJs(button = 2, pressed = false)
             }
             pushTrackpadFlagToJs(false, 0)
+            resetNativeGamepadStateAndEmit()
         } else {
             webViewRef?.get()?.let { wv ->
                 syncAndroidTvFlag(wv, force = true)
+                syncConnectedGamepadDevice(wv)
             }
         }
     }
@@ -176,6 +194,220 @@ object KukuHardwareInputBridge {
                 runCatching { webView.evaluateJavascript(js, null) }
             }
         }
+    }
+
+    private fun isGamepadDevice(device: InputDevice?): Boolean {
+        if (device == null || device.isVirtual) return false
+        val src = device.sources
+        return (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+    }
+
+    private fun findFirstConnectedGamepadName(): String? {
+        for (id in InputDevice.getDeviceIds()) {
+            val dev = runCatching { InputDevice.getDevice(id) }.getOrNull() ?: continue
+            if (isGamepadDevice(dev)) {
+                return dev.name?.takeIf { it.isNotBlank() } ?: "Gamepad"
+            }
+        }
+        return null
+    }
+
+    private fun escapeJsSingleQuoted(raw: String): String =
+        raw.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", " ")
+            .replace("\r", " ")
+
+    private fun syncConnectedGamepadDevice(webView: WebView) {
+        val name = findFirstConnectedGamepadName()
+        val connected = name != null
+        val safeName = escapeJsSingleQuoted(name ?: "")
+        synchronized(gamepadLock) {
+            lastGamepadDeviceName = name ?: ""
+        }
+        val js =
+            "typeof window.__kukuOnNativeGamepadDevice==='function'&&" +
+                "window.__kukuOnNativeGamepadDevice($connected,'$safeName');"
+        evaluateJsAsync(webView, js)
+    }
+
+    private fun mapAndroidGamepadKeyBit(keyCode: Int, fromGamepadDevice: Boolean): Int = when (keyCode) {
+        KeyEvent.KEYCODE_BUTTON_A -> 1 shl 0
+        KeyEvent.KEYCODE_BUTTON_B -> 1 shl 1
+        KeyEvent.KEYCODE_BUTTON_X -> 1 shl 2
+        KeyEvent.KEYCODE_BUTTON_Y -> 1 shl 3
+        KeyEvent.KEYCODE_BUTTON_L1 -> 1 shl 4
+        KeyEvent.KEYCODE_BUTTON_R1 -> 1 shl 5
+        KeyEvent.KEYCODE_BUTTON_L2 -> 1 shl 6
+        KeyEvent.KEYCODE_BUTTON_R2 -> 1 shl 7
+        KeyEvent.KEYCODE_BUTTON_SELECT -> 1 shl 8
+        KeyEvent.KEYCODE_BACK -> if (fromGamepadDevice) (1 shl 8) else 0
+        KeyEvent.KEYCODE_BUTTON_START -> 1 shl 9
+        KeyEvent.KEYCODE_BUTTON_THUMBL -> 1 shl 10
+        KeyEvent.KEYCODE_BUTTON_THUMBR -> 1 shl 11
+        KeyEvent.KEYCODE_DPAD_UP -> if (fromGamepadDevice) (1 shl 12) else 0
+        KeyEvent.KEYCODE_DPAD_DOWN -> if (fromGamepadDevice) (1 shl 13) else 0
+        KeyEvent.KEYCODE_DPAD_LEFT -> if (fromGamepadDevice) (1 shl 14) else 0
+        KeyEvent.KEYCODE_DPAD_RIGHT -> if (fromGamepadDevice) (1 shl 15) else 0
+        KeyEvent.KEYCODE_BUTTON_MODE -> 1 shl 16
+        else -> 0
+    }
+
+    private fun quantizeAndroidAxis(event: MotionEvent, device: InputDevice?, axis: Int): Int {
+        val raw = event.getAxisValue(axis)
+        if (!raw.isFinite()) return 0
+        val flat = device?.getMotionRange(axis, event.source)?.flat ?: 0f
+        val dz = maxOf(0.08f, flat)
+        if (kotlin.math.abs(raw) < dz) return 0
+        val clamped = raw.coerceIn(-1f, 1f)
+        return kotlin.math.round(clamped * 32767f).toInt().coerceIn(-32767, 32767)
+    }
+
+    private fun quantizeAndroidTrigger(value: Float): Int {
+        if (!value.isFinite() || value < 0.03f) return 0
+        return kotlin.math.round(value.coerceIn(0f, 1f) * 65535f).toInt().coerceIn(0, 65535)
+    }
+
+    private fun emitGamepadStateToJsLocked(force: Boolean) {
+        val wv = webViewRef?.get() ?: return
+        var buttons = gamepadDigitalMask or gamepadDpadKeyMask or gamepadHatMask
+        if (gamepadLt >= 10000) buttons = buttons or (1 shl 6)
+        if (gamepadRt >= 10000) buttons = buttons or (1 shl 7)
+        val sig = "$buttons:$gamepadLx:$gamepadLy:$gamepadRx:$gamepadRy:$gamepadLt:$gamepadRt"
+        val now = SystemClock.elapsedRealtime()
+        if (!force && sig == lastGamepadSig) return
+        // Always flush button/zero transitions immediately; cap pure analog jitter at ~120Hz.
+        val isZero = buttons == 0 && gamepadLx == 0 && gamepadLy == 0 &&
+            gamepadRx == 0 && gamepadRy == 0 && gamepadLt == 0 && gamepadRt == 0
+        if (!force && !isZero && (now - lastGamepadEmitMs) < 8L) return
+        lastGamepadSig = sig
+        lastGamepadEmitMs = now
+        val safeName = escapeJsSingleQuoted(lastGamepadDeviceName.ifEmpty { "Gamepad" })
+        val js =
+            "typeof window.__kukuOnNativeGamepadState==='function'&&" +
+                "window.__kukuOnNativeGamepadState($buttons,$gamepadLx,$gamepadLy,$gamepadRx,$gamepadRy,$gamepadLt,$gamepadRt,'$safeName');"
+        evaluateJsAsync(wv, js)
+    }
+
+    private fun resetNativeGamepadStateAndEmit() {
+        synchronized(gamepadLock) {
+            val hadAny = gamepadDigitalMask != 0 || gamepadDpadKeyMask != 0 || gamepadHatMask != 0 ||
+                gamepadLx != 0 || gamepadLy != 0 || gamepadRx != 0 || gamepadRy != 0 ||
+                gamepadLt != 0 || gamepadRt != 0
+            if (!hadAny) return
+            gamepadDigitalMask = 0
+            gamepadDpadKeyMask = 0
+            gamepadHatMask = 0
+            gamepadLx = 0
+            gamepadLy = 0
+            gamepadRx = 0
+            gamepadRy = 0
+            gamepadLt = 0
+            gamepadRt = 0
+            emitGamepadStateToJsLocked(force = true)
+        }
+    }
+
+    /**
+     * Intercepts physical gamepad button events (`Xbox Wireless Controller`, DualSense, Switch, etc.)
+     * in `MainActivity.dispatchKeyEvent`. Consumes events when the remote desktop stage is focused
+     * so `BUTTON_B` never triggers Android Back navigation and D-pad never shifts WebView focus.
+     */
+    fun onGamepadKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null) return false
+        val action = event.action
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false
+        val src = event.source
+        val dev = event.device
+        val fromGamepadSource =
+            (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                isGamepadDevice(dev)
+        if (!fromGamepadSource) return false
+
+        val bit = mapAndroidGamepadKeyBit(event.keyCode, fromGamepadDevice = true)
+        if (bit == 0) return false
+
+        // Ignore key-repeat noise once the button bit is already latched.
+        if (action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
+            return isRemoteDesktopStageFocused()
+        }
+
+        val isDpadKey = bit in (1 shl 12)..(1 shl 15)
+        synchronized(gamepadLock) {
+            dev?.name?.takeIf { it.isNotBlank() }?.let { lastGamepadDeviceName = it }
+            if (isDpadKey) {
+                if (action == KeyEvent.ACTION_DOWN) gamepadDpadKeyMask = gamepadDpadKeyMask or bit
+                else gamepadDpadKeyMask = gamepadDpadKeyMask and bit.inv()
+            } else {
+                if (action == KeyEvent.ACTION_DOWN) gamepadDigitalMask = gamepadDigitalMask or bit
+                else gamepadDigitalMask = gamepadDigitalMask and bit.inv()
+            }
+            emitGamepadStateToJsLocked(force = true)
+        }
+        return isRemoteDesktopStageFocused()
+    }
+
+    /**
+     * Intercepts physical gamepad analog sticks, triggers (`LTRIGGER`/`BRAKE`, `RTRIGGER`/`GAS`),
+     * and D-pad HAT axes (`AXIS_HAT_X`/`AXIS_HAT_Y`) in `MainActivity.dispatchGenericMotionEvent`.
+     */
+    fun onGamepadMotionEvent(event: MotionEvent?): Boolean {
+        if (event == null) return false
+        if (event.actionMasked != MotionEvent.ACTION_MOVE) return false
+        val src = event.source
+        val isJoystick = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (!isJoystick) return false
+
+        val dev = event.device
+        val lx = quantizeAndroidAxis(event, dev, MotionEvent.AXIS_X)
+        val ly = quantizeAndroidAxis(event, dev, MotionEvent.AXIS_Y)
+        val hasAxisZ = dev?.getMotionRange(MotionEvent.AXIS_Z, src) != null
+        val hasAxisRz = dev?.getMotionRange(MotionEvent.AXIS_RZ, src) != null
+        val rx = quantizeAndroidAxis(
+            event,
+            dev,
+            if (hasAxisZ) MotionEvent.AXIS_Z else MotionEvent.AXIS_RX,
+        )
+        val ry = quantizeAndroidAxis(
+            event,
+            dev,
+            if (hasAxisRz) MotionEvent.AXIS_RZ else MotionEvent.AXIS_RY,
+        )
+        val rawLt = maxOf(
+            event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+            event.getAxisValue(MotionEvent.AXIS_BRAKE),
+        )
+        val rawRt = maxOf(
+            event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+            event.getAxisValue(MotionEvent.AXIS_GAS),
+        )
+        val lt = quantizeAndroidTrigger(rawLt)
+        val rt = quantizeAndroidTrigger(rawRt)
+
+        val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        var hatMask = 0
+        if (hatY < -0.5f) hatMask = hatMask or (1 shl 12)
+        if (hatY > 0.5f) hatMask = hatMask or (1 shl 13)
+        if (hatX < -0.5f) hatMask = hatMask or (1 shl 14)
+        if (hatX > 0.5f) hatMask = hatMask or (1 shl 15)
+
+        synchronized(gamepadLock) {
+            dev?.name?.takeIf { it.isNotBlank() }?.let { lastGamepadDeviceName = it }
+            val hatChanged = hatMask != gamepadHatMask
+            gamepadHatMask = hatMask
+            gamepadLx = lx
+            gamepadLy = ly
+            gamepadRx = rx
+            gamepadRy = ry
+            gamepadLt = lt
+            gamepadRt = rt
+            emitGamepadStateToJsLocked(force = hatChanged)
+        }
+        return isRemoteDesktopStageFocused()
     }
 
     private fun isExternalHardwareKeyboard(event: KeyEvent): Boolean {

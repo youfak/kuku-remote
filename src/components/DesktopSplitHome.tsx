@@ -12,6 +12,7 @@ import {
   isAppleShortcutPlatform,
   isEditableKeyboardTarget,
   loadWorkspaceRailCollapsed,
+  pickPreferredVmTarget,
   saveWorkspaceRailCollapsed,
   selectCollapsedRailQuickDevices,
   shouldToggleWorkspaceRailOnKeydown,
@@ -53,6 +54,7 @@ import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
 import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   partitionOnlineOffline,
+  partitionSidebarCustomGroups,
   sortDevicesByPriority,
   type DeviceSortMeta,
 } from "../utils/deviceGrouping";
@@ -467,6 +469,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
+  const [selectedVmTargetByHost, setSelectedVmTargetByHost] = useState<Record<string, string>>({});
+  const handleSelectVmTarget = useCallback((hostId: string, targetId: string) => {
+    setSelectedVmTargetByHost((prev) =>
+      prev[hostId] === targetId ? prev : { ...prev, [hostId]: targetId }
+    );
+  }, []);
   const [mgrRemarkModal, setMgrRemarkModal] = useState<{
     deviceId: string;
     rawTitle: string;
@@ -672,26 +680,61 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         continue;
       }
       if (vmHost) {
-        for (const tg of h.targets) {
-          const devId = `${h.host_id}:${tg.id}`;
-          const meta = deviceMetaMap[devId] ?? deviceMetaMap[h.host_id];
-          const rawTitle = tg.name || h.host_name;
-          out.push({
-            key: `dev:${h.host_id}:${tg.id}`,
-            deviceId: devId,
-            group: "vm",
-            kind: "connected",
-            host: h,
-            target: tg,
-            platformKind: "vm",
-            rawTitle,
-            displayTitle: meta?.remark || rawTitle,
-            remark: meta?.remark,
-            favorite: Boolean(meta?.favorite),
-            online: tg.status === "running" || tg.status === "online",
-            controlledBySelf: true,
-          });
-        }
+        const chosenVm: RemoteTargetSummary =
+          pickPreferredVmTarget(h.targets, selectedVmTargetByHost[h.host_id]) ?? {
+            id: "vm-0",
+            name: h.host_name,
+            status: "stopped",
+            resolution: [1080, 2400] as [number, number],
+            refresh_rate: 120,
+            android_api: null,
+            capabilities: {
+              node_kind: "kuku_vm_instance",
+              media: {
+                codecs: ["h264"],
+                supports_yuv444: false,
+                supports_audio_capture: false,
+                max_refresh_rate: 120,
+              },
+              input: {
+                multitouch_slots: 10,
+                hid_keyboard: true,
+                gamepad: true,
+                relative_mouse: false,
+                cursor_shape_sync: false,
+              },
+              transfer: {
+                clipboard_sync: true,
+                chunked_file_transfer: true,
+              },
+              android: {
+                silent_apk_install: true,
+                split_apks_install: true,
+                launch_package: true,
+                supports_root_su: false,
+                supports_vm_lifecycle: true,
+                supports_vm_hardware_ctl: true,
+                supports_amoled_blackout_keepawake: false,
+              },
+              desktop: null,
+            },
+          };
+        const meta = deviceMetaMap[h.host_id];
+        out.push({
+          key: `dev:${h.host_id}:primary`,
+          deviceId: h.host_id,
+          group: "vm",
+          kind: "connected",
+          host: h,
+          target: chosenVm,
+          platformKind: "vm",
+          rawTitle: h.host_name,
+          displayTitle: meta?.remark || h.host_name,
+          remark: meta?.remark,
+          favorite: Boolean(meta?.favorite),
+          online: true,
+          controlledBySelf: true,
+        });
       } else {
         const primary: RemoteTargetSummary = h.targets[0] ?? {
           id: "display-0",
@@ -793,53 +836,35 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       ) {
         continue;
       }
-      if (vmHost && effectiveNode.targets.length > 0) {
-        for (const tg of effectiveNode.targets) {
-          const devId = `${effectiveNode.device_id}:${tg.id}`;
-          const meta = deviceMetaMap[devId] ?? deviceMetaMap[effectiveNode.device_id];
-          const rawTitle = tg.name || effectiveNode.display_name;
-          out.push({
-            key: `dev:${effectiveNode.device_id}:${tg.id}`,
-            deviceId: devId,
-            group: "vm",
-            kind: "cloud",
-            node: effectiveNode,
-            target: tg,
-            platformKind: "vm",
-            rawTitle,
-            displayTitle: meta?.remark || rawTitle,
-            remark: meta?.remark,
-            favorite: Boolean(meta?.favorite),
-            online: effectiveNode.online && (tg.status === "running" || tg.status === "online"),
-            hostDisabled: false,
-            lastSeenMs: effectiveNode.last_seen_ms,
-          });
-        }
-      } else {
-        const pKind = detectPlatformKind(
-          effectiveNode.os_platform,
-          effectiveNode.node_kind,
-          vmHost,
-          effectiveNode.display_name
-        );
-        const meta = deviceMetaMap[effectiveNode.device_id];
-        out.push({
-          key: `dev:${effectiveNode.device_id}:primary`,
-          deviceId: effectiveNode.device_id,
-          group: vmHost ? "vm" : "my",
-          kind: "cloud",
-          node: effectiveNode,
-          target: effectiveNode.targets[0] ?? null,
-          platformKind: pKind,
-          rawTitle: effectiveNode.display_name,
-          displayTitle: meta?.remark || effectiveNode.display_name,
-          remark: meta?.remark,
-          favorite: Boolean(meta?.favorite),
-          online: effectiveNode.online,
-          hostDisabled: effectiveNode.online && effectiveNode.krp_port <= 0 && pKind !== "vm",
-          lastSeenMs: effectiveNode.last_seen_ms,
-        });
-      }
+      const pKind = detectPlatformKind(
+        effectiveNode.os_platform,
+        effectiveNode.node_kind,
+        vmHost,
+        effectiveNode.display_name
+      );
+      const meta = deviceMetaMap[effectiveNode.device_id];
+      const primaryTarget = vmHost
+        ? pickPreferredVmTarget(
+            effectiveNode.targets,
+            selectedVmTargetByHost[effectiveNode.device_id]
+          )
+        : (effectiveNode.targets[0] ?? null);
+      out.push({
+        key: `dev:${effectiveNode.device_id}:primary`,
+        deviceId: effectiveNode.device_id,
+        group: vmHost ? "vm" : "my",
+        kind: "cloud",
+        node: effectiveNode,
+        target: primaryTarget,
+        platformKind: pKind,
+        rawTitle: effectiveNode.display_name,
+        displayTitle: meta?.remark || effectiveNode.display_name,
+        remark: meta?.remark,
+        favorite: Boolean(meta?.favorite),
+        online: effectiveNode.online,
+        hostDisabled: effectiveNode.online && effectiveNode.krp_port <= 0 && pKind !== "vm",
+        lastSeenMs: effectiveNode.last_seen_ms,
+      });
     }
 
     return sortDevicesByPriority(out, (item) => ({
@@ -850,7 +875,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
       title: item.displayTitle,
     }));
-  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap, pluginSnap]);
+  }, [
+    hosts,
+    cloudNodes,
+    discoveredById,
+    selfDeviceId,
+    account?.device_id,
+    deviceMetaMap,
+    pluginSnap,
+    selectedVmTargetByHost,
+  ]);
 
   const filteredItems = useMemo(
     () =>
@@ -860,10 +894,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           item.kind === "connected"
             ? item.host.addr
             : item.node.lan_addrs.join(" ");
+        const targets = item.kind === "connected" ? item.host.targets : item.node.targets;
         return (
           item.displayTitle.toLowerCase().includes(q) ||
           item.rawTitle.toLowerCase().includes(q) ||
-          ipTxt.toLowerCase().includes(q)
+          ipTxt.toLowerCase().includes(q) ||
+          targets.some((tg) => tg.name.toLowerCase().includes(q))
         );
       }),
     [sidebarItems, q]
@@ -964,9 +1000,39 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     [bookmarkItems, q]
   );
 
-  const filteredManagerItems = useMemo<WorkbenchDeviceItem[]>(
-    () => [...filteredItems, ...filteredBookmarkItems],
-    [filteredItems, filteredBookmarkItems]
+  const filteredManagerItems = useMemo<WorkbenchDeviceItem[]>(() => {
+    const visibleFiltered = emulatorSupportEnabled
+      ? filteredItems
+      : filteredItems.filter((item) => item.group !== "vm");
+    return [...visibleFiltered, ...filteredBookmarkItems];
+  }, [emulatorSupportEnabled, filteredItems, filteredBookmarkItems]);
+
+  const sidebarGroupPartition = useMemo(
+    () =>
+      partitionSidebarCustomGroups({
+        customGroups,
+        myDevices,
+        vmDevices,
+        bookmarkItems: filteredBookmarkItems,
+        managerItems: filteredManagerItems,
+        getDeviceId: (item) =>
+          item.kind === "connected"
+            ? item.host.host_id
+            : item.kind === "cloud"
+            ? item.node.device_id
+            : item.deviceId,
+        isDeviceInGroup,
+        hasSearchQuery: Boolean(q),
+      }),
+    [
+      customGroups,
+      myDevices,
+      vmDevices,
+      filteredBookmarkItems,
+      filteredManagerItems,
+      isDeviceInGroup,
+      q,
+    ]
   );
 
   const assignableDevices = useMemo<AssignableDeviceSummary[]>(() => {
@@ -1041,11 +1107,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
   // Load Quick Launch apps automatically when a connected Android / KuKuVM target is selected
   useEffect(() => {
+    const isSelectedTargetRunning =
+      selectedItem?.kind === "connected" &&
+      (selectedItem.platformKind !== "vm" ||
+        selectedItem.target.status === "running" ||
+        selectedItem.target.status === "online");
     if (
       !selectedItem ||
       selectedItem.kind !== "connected" ||
       !selectedAndroidCapable ||
-      !selectedItem.online
+      !selectedItem.online ||
+      !isSelectedTargetRunning
     ) {
       setRemoteApps([]);
       return;
@@ -1070,6 +1142,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     selectedItem?.key,
     selectedItem?.kind,
     selectedItem?.online,
+    selectedItem?.kind === "connected" ? selectedItem.target.id : "",
+    selectedItem?.kind === "connected" ? selectedItem.target.status : "",
     selectedAndroidCapable,
   ]);
 
@@ -1147,9 +1221,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   ) => {
     if (item.kind === "connected") {
       const chosenTarget = preferredTarget ?? item.target;
-      if (
+      const isChosenVmStopped =
         item.platformKind === "vm" &&
-        !item.online &&
+        chosenTarget.status !== "running" &&
+        chosenTarget.status !== "online";
+      if (
+        isChosenVmStopped &&
         chosenTarget.capabilities.android?.supports_vm_lifecycle
       ) {
         onControlTarget(item.host.host_id, chosenTarget.id, "start");
@@ -1883,7 +1960,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 >
                   <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.my ? "" : " is-open"}`} />
                   <span>
-                    {t("proHome.sectionMyDevices")} ({myDevices.length})
+                    {t("proHome.sectionMyDevices")} ({sidebarGroupPartition.mySectionDeviceCount})
                   </span>
                 </Button>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -1906,49 +1983,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 </div>
               </div>
 
-              {customGroups.map((grp) => {
-                const grpItems = filteredManagerItems.filter((item) => {
-                  const devId =
-                    item.kind === "connected"
-                      ? item.host.host_id
-                      : item.kind === "cloud"
-                      ? item.node.device_id
-                      : item.deviceId;
-                  return isDeviceInGroup(devId, grp.id);
-                });
-                const secKey = `custom_${grp.id}`;
-                return (
-                  <div key={grp.id} style={{ marginBottom: 4 }}>
-                    <Button variant="ghost"
-                      type="button"
-                      className="kr-pro-sec-toggle"
-                      style={{ padding: "4px 8px", width: "100%" }}
-                      aria-expanded={!collapsedSec[secKey]}
-                      onClick={() => setCollapsedSec((p) => ({ ...p, [secKey]: !p[secKey] }))}
-                    >
-                      <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec[secKey] ? "" : " is-open"}`} />
-                      <span>
-                        {grp.name} ({grpItems.length})
-                      </span>
-                    </Button>
-                    <div
-                      className="ku-sec-accordion"
-                      data-open={!collapsedSec[secKey] ? "true" : "false"}
-                      aria-hidden={collapsedSec[secKey] || undefined}
-                      inert={collapsedSec[secKey] || undefined}
-                    >
-                      <div className="ku-sec-accordion-inner">
-                        {renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
-                          item.kind === "bookmark"
-                            ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
-                            : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
               <div
                 className="ku-sec-accordion"
                 data-open={!collapsedSec.my ? "true" : "false"}
@@ -1957,7 +1991,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               >
                 <div className="ku-sec-accordion-inner">
                   {cloudNodesLoading &&
-                    myDevices.length === 0 && (
+                    sidebarGroupPartition.mySectionDeviceCount === 0 && (
                       <div
                         style={{
                           padding: "10px 12px",
@@ -1969,15 +2003,84 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </div>
                     )}
 
-                  {renderSidebarSubgroups(myDevices, sidebarItemSortMeta, (item, isOffline) =>
-                    renderMySidebarRow(item, "", 32, isOffline)
+                  {sidebarGroupPartition.customGroupBuckets.map(({ group: grp, items: grpItems }) => {
+                    const secKey = `custom_${grp.id}`;
+                    return (
+                      <div key={grp.id} className="mb-1 pl-2">
+                        <Button variant="ghost"
+                          type="button"
+                          className="kr-pro-sec-toggle"
+                          style={{ padding: "4px 6px", width: "100%" }}
+                          aria-expanded={!collapsedSec[secKey]}
+                          onClick={() => setCollapsedSec((p) => ({ ...p, [secKey]: !p[secKey] }))}
+                        >
+                          <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec[secKey] ? "" : " is-open"}`} />
+                          <span className="truncate">
+                            {grp.name} ({grpItems.length})
+                          </span>
+                        </Button>
+                        <div
+                          className="ku-sec-accordion"
+                          data-open={!collapsedSec[secKey] ? "true" : "false"}
+                          aria-hidden={collapsedSec[secKey] || undefined}
+                          inert={collapsedSec[secKey] || undefined}
+                        >
+                          <div className="ku-sec-accordion-inner">
+                            {renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
+                              item.kind === "bookmark"
+                                ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
+                                : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {sidebarGroupPartition.showUngroupedSubfolder ? (
+                    <div className="mb-1 pl-2">
+                      <Button variant="ghost"
+                        type="button"
+                        className="kr-pro-sec-toggle"
+                        style={{ padding: "4px 6px", width: "100%" }}
+                        aria-expanded={!collapsedSec.my_ungrouped}
+                        onClick={() =>
+                          setCollapsedSec((p) => ({ ...p, my_ungrouped: !p.my_ungrouped }))
+                        }
+                      >
+                        <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.my_ungrouped ? "" : " is-open"}`} />
+                        <span className="truncate">
+                          {t("proHome.subgroupUngrouped")} ({sidebarGroupPartition.ungroupedMyDevices.length})
+                        </span>
+                      </Button>
+                      <div
+                        className="ku-sec-accordion"
+                        data-open={!collapsedSec.my_ungrouped ? "true" : "false"}
+                        aria-hidden={collapsedSec.my_ungrouped || undefined}
+                        inert={collapsedSec.my_ungrouped || undefined}
+                      >
+                        <div className="ku-sec-accordion-inner">
+                          {renderSidebarSubgroups(
+                            sidebarGroupPartition.ungroupedMyDevices,
+                            sidebarItemSortMeta,
+                            (item, isOffline) => renderMySidebarRow(item, "", 30, isOffline)
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    renderSidebarSubgroups(
+                      sidebarGroupPartition.ungroupedMyDevices,
+                      sidebarItemSortMeta,
+                      (item, isOffline) => renderMySidebarRow(item, "", 32, isOffline)
+                    )
                   )}
                 </div>
               </div>
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
-            {emulatorSupportEnabled && vmDevices.length > 0 && (
+            {emulatorSupportEnabled && sidebarGroupPartition.ungroupedVmDevices.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -1990,7 +2093,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   >
                     <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.vm ? "" : " is-open"}`} />
                     <span>
-                      {t("proHome.sectionVmDevices")} ({vmDevices.length})
+                      {t("proHome.sectionVmDevices")} ({sidebarGroupPartition.ungroupedVmDevices.length})
                     </span>
                   </Button>
                 </div>
@@ -2002,7 +2105,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   inert={collapsedSec.vm || undefined}
                 >
                   <div className="ku-sec-accordion-inner">
-                    {renderSidebarSubgroups(vmDevices, sidebarItemSortMeta, (item, isOffline) => {
+                    {renderSidebarSubgroups(sidebarGroupPartition.ungroupedVmDevices, sidebarItemSortMeta, (item, isOffline) => {
                       const selected =
                         (activeSection === "devices" &&
                           paneMode === "device" &&
@@ -2042,6 +2145,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                   ? t("proHome.statusOnline")
                                   : t("proHome.statusOffline")}
                               </span>
+                              {(() => {
+                                const vmTargets =
+                                  item.kind === "connected" ? item.host.targets : item.node.targets;
+                                if (vmTargets.length === 0) return null;
+                                const runningVms = vmTargets.filter(
+                                  (tg) => tg.status === "running" || tg.status === "online"
+                                ).length;
+                                return (
+                                  <span style={{ opacity: 0.8 }}>
+                                    · {item.online ? `${runningVms}/${vmTargets.length}` : vmTargets.length}
+                                  </span>
+                                );
+                              })()}
                               {item.kind === "connected" && (() => {
                                 const chip = resolveHostTransportSummary(t, item.host, {
                                   compact: true,
@@ -2066,7 +2182,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             )}
 
             {/* Group 3: Recent / Saved Bookmarks (Peer ID & direct saved hosts not in cloudNodes) */}
-            {filteredBookmarkItems.length > 0 && (
+            {sidebarGroupPartition.ungroupedBookmarkItems.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -2079,7 +2195,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   >
                     <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.saved ? "" : " is-open"}`} />
                     <span>
-                      {t("hosts.recentSavedTitle")} ({filteredBookmarkItems.length})
+                      {t("hosts.recentSavedTitle")} ({sidebarGroupPartition.ungroupedBookmarkItems.length})
                     </span>
                   </Button>
                 </div>
@@ -2092,7 +2208,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 >
                   <div className="ku-sec-accordion-inner">
                     {renderSidebarSubgroups(
-                      filteredBookmarkItems,
+                      sidebarGroupPartition.ungroupedBookmarkItems,
                       sidebarItemSortMeta,
                       (item, isOffline) => renderBookmarkSidebarRow(item, "", 32, isOffline)
                     )}
@@ -2642,6 +2758,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       loadingApps={loadingApps}
                       apkInstalling={apkInstalling}
                       onSelectDevice={(key) => setSelectedItemKey(key)}
+                      onSelectVmTarget={handleSelectVmTarget}
                       onJumpToDeviceManager={() => setPaneMode("manager")}
                       onPrimaryEnter={(item, viewOnly, preferredTarget) =>
                         handlePrimaryEnter(item, viewOnly, preferredTarget)
@@ -2843,38 +2960,47 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </div>
 
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                        <Button variant="default" size="sm"
-                          type="button"
-                          className="ku-classic-primary"
-                          style={{ height: 38, padding: "0 20px", fontSize: 13.5 }}
-                          disabled={
-                            (!selectedItem.online && !isVm && !selectedOfflineDirectAddr) ||
-                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
-                            connecting
-                          }
-                          title={
-                            !selectedItem.online && !isVm && selectedOfflineDirectAddr
-                              ? t("proHome.forceDirectConnectHint", {
-                                  addr: selectedOfflineDirectAddr,
-                                })
-                              : undefined
-                          }
-                          onClick={() => handlePrimaryEnter(selectedItem, false)}
-                        >
-                          {isVm && !selectedItem.online
-                            ? t("proHome.bootVmBtn")
-                            : !selectedItem.online && selectedOfflineDirectAddr
-                            ? t("proHome.forceDirectConnectBtn")
-                            : (selectedItem.kind === "connected" &&
-                                (selectedItem.target.capabilities.node_kind === "linux_server" ||
-                                  selectedItem.target.resolution[0] === 0)) ||
-                              (selectedItem.kind === "cloud" &&
-                                selectedItem.node.node_kind === "linux_server")
-                            ? t("terminal.enterTerminalBtn")
-                            : isDesktop
-                            ? t("proHome.enterDesktopBtn")
-                            : t("proHome.enterPhoneBtn")}
-                        </Button>
+                        {(() => {
+                          const isClassicSelectedVmStopped =
+                            isVm &&
+                            selectedItem.kind === "connected" &&
+                            selectedItem.target.status !== "running" &&
+                            selectedItem.target.status !== "online";
+                          return (
+                            <Button variant="default" size="sm"
+                              type="button"
+                              className="ku-classic-primary"
+                              style={{ height: 38, padding: "0 20px", fontSize: 13.5 }}
+                              disabled={
+                                (!selectedItem.online && !selectedOfflineDirectAddr) ||
+                                (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
+                                connecting
+                              }
+                              title={
+                                !selectedItem.online && !isVm && selectedOfflineDirectAddr
+                                  ? t("proHome.forceDirectConnectHint", {
+                                      addr: selectedOfflineDirectAddr,
+                                    })
+                                  : undefined
+                              }
+                              onClick={() => handlePrimaryEnter(selectedItem, false)}
+                            >
+                              {isClassicSelectedVmStopped
+                                ? t("proHome.bootVmBtn")
+                                : !selectedItem.online && selectedOfflineDirectAddr
+                                ? t("proHome.forceDirectConnectBtn")
+                                : (selectedItem.kind === "connected" &&
+                                    (selectedItem.target.capabilities.node_kind === "linux_server" ||
+                                      selectedItem.target.resolution[0] === 0)) ||
+                                  (selectedItem.kind === "cloud" &&
+                                    selectedItem.node.node_kind === "linux_server")
+                                ? t("terminal.enterTerminalBtn")
+                                : isDesktop
+                                ? t("proHome.enterDesktopBtn")
+                                : t("proHome.enterPhoneBtn")}
+                            </Button>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -3016,29 +3142,34 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                       {isVm &&
                         selectedItem.kind === "connected" &&
-                        selectedItem.target.capabilities.android?.supports_vm_lifecycle && (
-                          <Button variant="ghost" size="xs"
-                            type="button"
-                            className="kr-pro-tool-btn"
-                            onClick={() =>
-                              onControlTarget(
-                                selectedItem.host.host_id,
-                                selectedItem.target.id,
-                                selectedItem.online ? "stop" : "start"
-                              )
-                            }
-                          >
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
-                              <line x1="12" y1="2" x2="12" y2="12" />
-                            </svg>
-                            <span>
-                              {selectedItem.online
-                                ? t("proHome.stopVmBtn")
-                                : t("proHome.bootVmBtn")}
-                            </span>
-                          </Button>
-                        )}
+                        selectedItem.target.capabilities.android?.supports_vm_lifecycle && (() => {
+                          const isClassicVmRunning =
+                            selectedItem.target.status === "running" ||
+                            selectedItem.target.status === "online";
+                          return (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tool-btn"
+                              onClick={() =>
+                                onControlTarget(
+                                  selectedItem.host.host_id,
+                                  selectedItem.target.id,
+                                  isClassicVmRunning ? "stop" : "start"
+                                )
+                              }
+                            >
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+                                <line x1="12" y1="2" x2="12" y2="12" />
+                              </svg>
+                              <span>
+                                {isClassicVmRunning
+                                  ? t("proHome.stopVmBtn")
+                                  : t("proHome.bootVmBtn")}
+                              </span>
+                            </Button>
+                          );
+                        })()}
 
                       <Button variant="ghost" size="xs"
                         type="button"
@@ -3183,6 +3314,40 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         </div>
                       )}
                     </div>
+
+                    {isVm && (() => {
+                      const vmList =
+                        selectedItem.kind === "connected"
+                          ? selectedItem.host.targets
+                          : selectedItem.node.targets;
+                      if (vmList.length <= 1) return null;
+                      const hostId =
+                        selectedItem.kind === "connected"
+                          ? selectedItem.host.host_id
+                          : selectedItem.node.device_id;
+                      const activeTid = selectedItem.target?.id ?? vmList[0]?.id;
+                      return (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+                          {vmList.map((vm) => {
+                            const vmOn = vm.status === "running" || vm.status === "online";
+                            const active = vm.id === activeTid;
+                            return (
+                              <Button
+                                key={vm.id}
+                                type="button"
+                                variant={active ? "default" : "outline"}
+                                size="sm"
+                                style={{ height: 30, fontSize: 12, gap: 6 }}
+                                onClick={() => handleSelectVmTarget(hostId, vm.id)}
+                              >
+                                <span className={`kr-pro-state-dot ${vmOn ? "online" : "offline"}`} />
+                                <span>{vm.name}</span>
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
 
                     {selectedAndroidCapable ? (
                       selectedItem.kind === "connected" && remoteApps.length > 0 ? (

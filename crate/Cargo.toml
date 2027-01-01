@@ -42,6 +42,9 @@ uuid.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

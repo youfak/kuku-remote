@@ -430,6 +430,9 @@ class MainActivity : TauriActivity() {
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (KukuHardwareInputBridge.onGamepadKeyEvent(event)) {
+      return true
+    }
     if (KukuHardwareInputBridge.observeKeyEvent(event)) {
       return true
     }
@@ -447,6 +450,9 @@ class MainActivity : TauriActivity() {
   }
 
   override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    if (KukuHardwareInputBridge.onGamepadMotionEvent(ev)) {
+      return true
+    }
     if (KukuHardwareInputBridge.observePointerMotion(ev)) {
       return true
     }

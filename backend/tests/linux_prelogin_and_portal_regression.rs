@@ -431,3 +431,60 @@ fn issue_135_ubuntu_deb_postinst_nonblocking_restart_and_install_script_reinstal
         );
     }
 }
+
+#[test]
+fn linux_headless_auto_privilege_and_daemon_liveness_contract() {
+    let root = repo_root();
+    let install_linux = fs::read_to_string(root.join("kuku-remote/scripts/install-linux.sh"))
+        .expect("read scripts/install-linux.sh");
+
+    for required in [
+        "AUTO_USER_MODE=1",
+        "sudo -n true",
+        "loginctl show-user",
+        "loginctl enable-linger",
+        "verify_systemd_service_active",
+        "start_detached_agent_daemon",
+        "stop_pidfile_daemon",
+        "--data-dir \"$AGENT_DATA_DIR\"",
+        "[[ -d /run/systemd/system ]]",
+    ] {
+        assert!(
+            install_linux.contains(required),
+            "install-linux.sh must implement auto-privilege & daemon liveness guard: missing `{required}`"
+        );
+    }
+
+    assert!(
+        !install_linux.contains("systemctl --user restart kuku-remote-agent.service 2>/dev/null || true"),
+        "install-linux.sh must never silently swallow user systemd restart failures"
+    );
+
+    let remote_modals = fs::read_to_string(root.join("kuku-remote/src/components/RemoteModals.tsx"))
+        .expect("read kuku-remote/src/components/RemoteModals.tsx");
+    assert!(
+        !remote_modals.contains("linuxEnroll.modeUser"),
+        "RemoteModals.tsx must unify headless server & rootless into one auto-detecting mode"
+    );
+    assert!(
+        remote_modals.contains("const runner = linuxInstallMode === \"desktop\" ? \"sudo bash -s --\" : \"bash -s --\";"),
+        "RemoteModals.tsx must run headless server install via `bash -s --` (no hardcoded sudo) so install.sh auto-detects root vs non-root"
+    );
+
+    if let Some(mono) = &root.mono_root {
+        let web_install = fs::read_to_string(mono.join("kuku-remote-web/public/install.sh"))
+            .expect("read kuku-remote-web/public/install.sh");
+        assert_eq!(install_linux, web_install);
+
+        let portal = fs::read_to_string(mono.join("kuku-remote-web/src/components/RemotePortal.tsx"))
+            .expect("read kuku-remote-web/src/components/RemotePortal.tsx");
+        assert!(
+            !portal.contains("pack.downloads.linuxTabUser"),
+            "RemotePortal.tsx must unify headless server & rootless tabs"
+        );
+        assert!(
+            portal.contains("| bash -s -- --agent --systemd"),
+            "RemotePortal.tsx headless server one-liner must omit hardcoded sudo"
+        );
+    }
+}

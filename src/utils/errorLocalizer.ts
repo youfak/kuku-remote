@@ -562,6 +562,19 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/E2EE_SYNC_UNLOCK_REQUIRED/i.test(raw)) {
     return t("sshFallback.errSyncUnlockRequired");
   }
+  if (/sync vault AEAD decryption failed/i.test(raw)) {
+    return t("sshFallback.errSyncVaultDecryptFailed");
+  }
+  if (
+    /sync vault SHA-256 checksum mismatch|sync vault ciphertext truncated|decompress sync vault failed|parse VaultSyncDocument failed/i.test(
+      raw
+    )
+  ) {
+    return t("sshFallback.errSyncVaultCorrupted");
+  }
+  if (/sync vault AEAD seal failed|invalid sync_dek/i.test(raw)) {
+    return t("sshFallback.errSyncVaultEncryptFailed");
+  }
   if (/SSH_CONNECT_TIMEOUT/i.test(raw)) {
     return t("sshFallback.errConnectTimeout");
   }

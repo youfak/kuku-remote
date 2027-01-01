@@ -2360,6 +2360,11 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   content-visibility: hidden;
 }
 
+.ku-sec-accordion[data-open="false"] .ku-sec-accordion {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* Connection Panel Comfort & Mobile Safety */
 .ku-conn-card {
   background: var(--card);

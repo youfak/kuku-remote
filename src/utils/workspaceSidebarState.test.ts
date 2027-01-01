@@ -4,6 +4,7 @@ interface NodeTestApi {
 }
 
 interface NodeAssertStrict {
+  ok(value: unknown, message?: string): void;
   equal<T>(actual: T, expected: T, message?: string): void;
   deepEqual<T>(actual: T, expected: T, message?: string): void;
 }
@@ -24,11 +25,13 @@ import {
   isAppleShortcutPlatform,
   isEditableKeyboardTarget,
   loadWorkspaceRailCollapsed,
+  pickPreferredVmTarget,
   resolveWorkspaceRailVisibility,
   saveWorkspaceRailCollapsed,
   selectCollapsedRailQuickDevices,
   shouldExitWallFullscreenOnEscape,
   shouldToggleWorkspaceRailOnKeydown,
+  summarizeDashboardDeviceCounts,
   type StorageLike,
 } from "./workspaceSidebarState.ts";
 
@@ -221,5 +224,97 @@ describe("workspaceSidebarState", () => {
     assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, shiftKey: true }), false);
     assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, altKey: true }), false);
     assert.equal(shouldToggleWorkspaceRailOnKeydown({ ...baseMac, repeat: true }), false);
+  });
+
+  it("counts each KuKuVM host as strictly 1 device slot regardless of VM instance count", () => {
+    // 1 online KuKuVM host (even with 5 VMs inside) + 2 desktops (1 online) + 1 phone (online)
+    assert.deepEqual(
+      summarizeDashboardDeviceCounts({
+        vmHostsOnlineFlags: [true],
+        desktopHostsOnlineFlags: [true, false],
+        phoneHostsOnlineFlags: [true],
+        unconnectedDiscoveredCount: 0,
+        unconnectedBookmarksCount: 1,
+        onlineBookmarkCount: 0,
+        emulatorSupportEnabled: true,
+      }),
+      {
+        totalDevices: 5,
+        onlineDevices: 3,
+        visibleVmHostCount: 1,
+        onlineVmHostCount: 1,
+      }
+    );
+
+    // When emulator plugin is disabled, KuKuVM host is hidden from counts
+    assert.deepEqual(
+      summarizeDashboardDeviceCounts({
+        vmHostsOnlineFlags: [true, false],
+        desktopHostsOnlineFlags: [true],
+        phoneHostsOnlineFlags: [],
+        unconnectedDiscoveredCount: 1,
+        unconnectedBookmarksCount: 0,
+        onlineBookmarkCount: 0,
+        emulatorSupportEnabled: false,
+      }),
+      {
+        totalDevices: 2,
+        onlineDevices: 2,
+        visibleVmHostCount: 0,
+        onlineVmHostCount: 0,
+      }
+    );
+  });
+
+  it("picks preferred VM target cleanly for single-slot KuKuVM host entries", () => {
+    assert.equal(pickPreferredVmTarget([]), null);
+
+    const vms = [
+      { id: "vm-1", status: "stopped" },
+      { id: "vm-2", status: "running" },
+      { id: "vm-3", status: "online" },
+    ];
+    // Defaults to first running/online VM when no explicit target is selected
+    assert.deepEqual(pickPreferredVmTarget(vms), { id: "vm-2", status: "running" });
+    // Honors explicit user selection even if that VM is stopped (so user can boot it)
+    assert.deepEqual(pickPreferredVmTarget(vms, "vm-1"), { id: "vm-1", status: "stopped" });
+    // Falls back to first running VM if stale preferredTargetId no longer exists
+    assert.deepEqual(pickPreferredVmTarget(vms, "vm-deleted"), {
+      id: "vm-2",
+      status: "running",
+    });
+    // Falls back to targets[0] when all VMs are stopped
+    const allStopped = [
+      { id: "vm-a", status: "stopped" },
+      { id: "vm-b", status: "stopped" },
+    ];
+    assert.deepEqual(pickPreferredVmTarget(allStopped), { id: "vm-a", status: "stopped" });
+  });
+
+  it("locks DesktopSplitHome and DeviceDashboard against expanding VM instances into multiple device slots", async () => {
+    const nodeFsSpec: string = "node:fs";
+    const nodeUrlSpec: string = "node:url";
+    const fsMod = (await import(nodeFsSpec)) as { readFileSync(p: string, enc: string): string };
+    const urlMod = (await import(nodeUrlSpec)) as { fileURLToPath(u: URL): string };
+    const splitHomeSrc = fsMod.readFileSync(
+      urlMod.fileURLToPath(new URL("../components/DesktopSplitHome.tsx", import.meta.url)),
+      "utf8"
+    );
+    const dashboardSrc = fsMod.readFileSync(
+      urlMod.fileURLToPath(new URL("../components/DeviceDashboard.tsx", import.meta.url)),
+      "utf8"
+    );
+
+    assert.ok(
+      splitHomeSrc.includes("pickPreferredVmTarget(") &&
+        !splitHomeSrc.includes("key: `dev:${h.host_id}:${tg.id}`") &&
+        !splitHomeSrc.includes("key: `dev:${effectiveNode.device_id}:${tg.id}`"),
+      "DesktopSplitHome must emit 1 SidebarItem per KuKuVM host rather than 1 item per VM target"
+    );
+    assert.ok(
+      dashboardSrc.includes("summarizeDashboardDeviceCounts(") &&
+        !dashboardSrc.includes("totalDevices =\n    totalVms +"),
+      "DeviceDashboard must count KuKuVM hosts (1 device slot per host) rather than totalVms"
+    );
   });
 });

@@ -9,7 +9,7 @@
 //! encode H.264/HEVC natively even when Media Foundation NVIDIA MFTs are absent.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
@@ -52,22 +52,768 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::nvenc_abi::{
+    FnNvEncCreateBitstreamBuffer, FnNvEncDestroyBitstreamBuffer, FnNvEncDestroyEncoder,
+    FnNvEncEncodePicture, FnNvEncGetEncodeCaps, FnNvEncGetEncodeGuidCount, FnNvEncGetEncodeGuids,
+    FnNvEncGetEncodePresetConfig, FnNvEncGetEncodePresetConfigEx, FnNvEncGetLastErrorString,
+    FnNvEncInitializeEncoder, FnNvEncLockBitstream, FnNvEncMapInputResource,
+    FnNvEncOpenEncodeSessionEx, FnNvEncReconfigureEncoder, FnNvEncRegisterResource,
+    FnNvEncUnlockBitstream, FnNvEncUnmapInputResource, FnNvEncUnregisterResource,
     FnNvEncodeApiCreateInstance, FnNvEncodeApiGetMaxSupportedVersion, Guid,
-    NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
-    NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE, NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CODEC_AV1_GUID,
-    NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_DEVICE_TYPE_DIRECTX,
-    NV_ENC_ERR_INVALID_PARAM, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_ERR_UNSUPPORTED_PARAM,
-    NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_PIC_FLAG_FORCEIDR,
-    NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
+    NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE,
+    NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
+    NV_ENC_CODEC_HEVC_GUID, NV_ENC_DEVICE_TYPE_DIRECTX, NV_ENC_ERR_INVALID_PARAM,
+    NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_ERR_UNSUPPORTED_PARAM, NV_ENC_INPUT_IMAGE,
+    NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
+    NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
     NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_SUCCESS,
     NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_TUNING_INFO_UNDEFINED, NvEncCapsParam,
     NvEncConfig, NvEncCreateBitstreamBuffer, NvEncInitializeParams, NvEncLockBitstream,
     NvEncMapInputResource, NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig,
-    NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList, NvencApiProfile,
-    apply_nvenc_rc_and_codec_params_with_h264_level, is_session_limit_error,
+    NvEncReconfigureParams, NvEncRegisterResource, NvEncStatus, NvEncodeApiFunctionList,
+    NvencApiProfile, apply_nvenc_rc_and_codec_params_with_h264_level, is_session_limit_error,
     nvenc_effective_pinned_h264_level, nvenc_pinned_h264_level, nvenc_reconfig_flags,
     nvenc_status_name, select_nvenc_realtime_preset_for_effort,
 };
+
+/// Synthetic `NvEncStatus` returned by `nvenc_seh.c` when `nvEncodeAPI64.dll` raises a native
+/// Windows Structured Exception (e.g. `0xC0000005` access violation) inside `__try / __except`.
+pub(crate) const NV_ENC_ERR_SEH_CRASH: NvEncStatus = 0x7FFF_0001;
+
+mod raw_seh {
+    use super::*;
+
+    #[cfg(target_env = "msvc")]
+    unsafe extern "C" {
+        pub(super) fn kuku_nvenc_seh_open_session_ex(
+            f: FnNvEncOpenEncodeSessionEx,
+            params: *mut NvEncOpenEncodeSessionExParams,
+            out_encoder: *mut *mut c_void,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_init_encoder(
+            f: FnNvEncInitializeEncoder,
+            encoder: *mut c_void,
+            params: *mut NvEncInitializeParams,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_create_bitstream(
+            f: FnNvEncCreateBitstreamBuffer,
+            encoder: *mut c_void,
+            params: *mut NvEncCreateBitstreamBuffer,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_destroy_bitstream(
+            f: FnNvEncDestroyBitstreamBuffer,
+            encoder: *mut c_void,
+            bitstream_buf: *mut c_void,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_reconfigure(
+            f: FnNvEncReconfigureEncoder,
+            encoder: *mut c_void,
+            params: *mut NvEncReconfigureParams,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_register_resource(
+            f: FnNvEncRegisterResource,
+            encoder: *mut c_void,
+            params: *mut NvEncRegisterResource,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_unregister_resource(
+            f: FnNvEncUnregisterResource,
+            encoder: *mut c_void,
+            registered_resource: *mut c_void,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_map_input(
+            f: FnNvEncMapInputResource,
+            encoder: *mut c_void,
+            params: *mut NvEncMapInputResource,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_unmap_input(
+            f: FnNvEncUnmapInputResource,
+            encoder: *mut c_void,
+            mapped_resource: *mut c_void,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_encode_picture(
+            f: FnNvEncEncodePicture,
+            encoder: *mut c_void,
+            pic_params: *mut NvEncPicParams,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_lock_bitstream(
+            f: FnNvEncLockBitstream,
+            encoder: *mut c_void,
+            lock_params: *mut NvEncLockBitstream,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_unlock_bitstream(
+            f: FnNvEncUnlockBitstream,
+            encoder: *mut c_void,
+            bitstream_buf: *mut c_void,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_destroy_encoder(
+            f: FnNvEncDestroyEncoder,
+            encoder: *mut c_void,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_max_supported_version(
+            f: FnNvEncodeApiGetMaxSupportedVersion,
+            out_version: *mut u32,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_create_instance(
+            f: FnNvEncodeApiCreateInstance,
+            fn_list: *mut NvEncodeApiFunctionList,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_last_error_string(
+            f: FnNvEncGetLastErrorString,
+            encoder: *mut c_void,
+            out_buf: *mut c_char,
+            out_buf_cap: usize,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_encode_guid_count(
+            f: FnNvEncGetEncodeGuidCount,
+            encoder: *mut c_void,
+            out_count: *mut u32,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_encode_guids(
+            f: FnNvEncGetEncodeGuids,
+            encoder: *mut c_void,
+            guids: *mut Guid,
+            guid_array_size: u32,
+            out_guid_count: *mut u32,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_encode_caps(
+            f: FnNvEncGetEncodeCaps,
+            encoder: *mut c_void,
+            codec_guid: *const Guid,
+            caps_param: *mut NvEncCapsParam,
+            out_caps_val: *mut c_int,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_encode_preset_config(
+            f: FnNvEncGetEncodePresetConfig,
+            encoder: *mut c_void,
+            codec_guid: *const Guid,
+            preset_guid: *const Guid,
+            preset_cfg: *mut NvEncPresetConfig,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+        pub(super) fn kuku_nvenc_seh_get_encode_preset_config_ex(
+            f: FnNvEncGetEncodePresetConfigEx,
+            encoder: *mut c_void,
+            codec_guid: *const Guid,
+            preset_guid: *const Guid,
+            tuning_info: u32,
+            preset_cfg: *mut NvEncPresetConfig,
+            out_exc_code: *mut u32,
+        ) -> NvEncStatus;
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_open_session_ex(
+        f: FnNvEncOpenEncodeSessionEx,
+        params: *mut NvEncOpenEncodeSessionExParams,
+        out_encoder: *mut *mut c_void,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(params, out_encoder)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_init_encoder(
+        f: FnNvEncInitializeEncoder,
+        encoder: *mut c_void,
+        params: *mut NvEncInitializeParams,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_create_bitstream(
+        f: FnNvEncCreateBitstreamBuffer,
+        encoder: *mut c_void,
+        params: *mut NvEncCreateBitstreamBuffer,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_destroy_bitstream(
+        f: FnNvEncDestroyBitstreamBuffer,
+        encoder: *mut c_void,
+        bitstream_buf: *mut c_void,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, bitstream_buf)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_reconfigure(
+        f: FnNvEncReconfigureEncoder,
+        encoder: *mut c_void,
+        params: *mut NvEncReconfigureParams,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_register_resource(
+        f: FnNvEncRegisterResource,
+        encoder: *mut c_void,
+        params: *mut NvEncRegisterResource,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_unregister_resource(
+        f: FnNvEncUnregisterResource,
+        encoder: *mut c_void,
+        registered_resource: *mut c_void,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, registered_resource)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_map_input(
+        f: FnNvEncMapInputResource,
+        encoder: *mut c_void,
+        params: *mut NvEncMapInputResource,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_unmap_input(
+        f: FnNvEncUnmapInputResource,
+        encoder: *mut c_void,
+        mapped_resource: *mut c_void,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, mapped_resource)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_encode_picture(
+        f: FnNvEncEncodePicture,
+        encoder: *mut c_void,
+        pic_params: *mut NvEncPicParams,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, pic_params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_lock_bitstream(
+        f: FnNvEncLockBitstream,
+        encoder: *mut c_void,
+        lock_params: *mut NvEncLockBitstream,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, lock_params)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_unlock_bitstream(
+        f: FnNvEncUnlockBitstream,
+        encoder: *mut c_void,
+        bitstream_buf: *mut c_void,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, bitstream_buf)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_destroy_encoder(
+        f: FnNvEncDestroyEncoder,
+        encoder: *mut c_void,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_max_supported_version(
+        f: FnNvEncodeApiGetMaxSupportedVersion,
+        out_version: *mut u32,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(out_version)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_create_instance(
+        f: FnNvEncodeApiCreateInstance,
+        fn_list: *mut NvEncodeApiFunctionList,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(fn_list)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_last_error_string(
+        f: FnNvEncGetLastErrorString,
+        encoder: *mut c_void,
+        out_buf: *mut c_char,
+        out_buf_cap: usize,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        if !out_buf.is_null() && out_buf_cap > 0 {
+            *out_buf = 0;
+        }
+        let s = f(encoder);
+        if !s.is_null() && !out_buf.is_null() && out_buf_cap > 1 {
+            let bytes = CStr::from_ptr(s).to_bytes();
+            let n = bytes.len().min(out_buf_cap - 1);
+            ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), out_buf, n);
+            *out_buf.add(n) = 0;
+        }
+        NV_ENC_SUCCESS
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_encode_guid_count(
+        f: FnNvEncGetEncodeGuidCount,
+        encoder: *mut c_void,
+        out_count: *mut u32,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, out_count)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_encode_guids(
+        f: FnNvEncGetEncodeGuids,
+        encoder: *mut c_void,
+        guids: *mut Guid,
+        guid_array_size: u32,
+        out_guid_count: *mut u32,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, guids, guid_array_size, out_guid_count)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_encode_caps(
+        f: FnNvEncGetEncodeCaps,
+        encoder: *mut c_void,
+        codec_guid: *const Guid,
+        caps_param: *mut NvEncCapsParam,
+        out_caps_val: *mut c_int,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, *codec_guid, caps_param, out_caps_val)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_encode_preset_config(
+        f: FnNvEncGetEncodePresetConfig,
+        encoder: *mut c_void,
+        codec_guid: *const Guid,
+        preset_guid: *const Guid,
+        preset_cfg: *mut NvEncPresetConfig,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, *codec_guid, *preset_guid, preset_cfg)
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(super) unsafe fn kuku_nvenc_seh_get_encode_preset_config_ex(
+        f: FnNvEncGetEncodePresetConfigEx,
+        encoder: *mut c_void,
+        codec_guid: *const Guid,
+        preset_guid: *const Guid,
+        tuning_info: u32,
+        preset_cfg: *mut NvEncPresetConfig,
+        out_exc_code: *mut u32,
+    ) -> NvEncStatus {
+        if !out_exc_code.is_null() {
+            *out_exc_code = 0;
+        }
+        f(encoder, *codec_guid, *preset_guid, tuning_info, preset_cfg)
+    }
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_open_session_ex(
+    f: FnNvEncOpenEncodeSessionEx,
+    params: *mut NvEncOpenEncodeSessionExParams,
+    out_encoder: *mut *mut c_void,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_open_session_ex(f, params, out_encoder, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_init_encoder(
+    f: FnNvEncInitializeEncoder,
+    encoder: *mut c_void,
+    params: *mut NvEncInitializeParams,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_init_encoder(f, encoder, params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_create_bitstream(
+    f: FnNvEncCreateBitstreamBuffer,
+    encoder: *mut c_void,
+    params: *mut NvEncCreateBitstreamBuffer,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_create_bitstream(f, encoder, params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_destroy_bitstream(
+    f: FnNvEncDestroyBitstreamBuffer,
+    encoder: *mut c_void,
+    bitstream_buf: *mut c_void,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_destroy_bitstream(f, encoder, bitstream_buf, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_reconfigure(
+    f: FnNvEncReconfigureEncoder,
+    encoder: *mut c_void,
+    params: *mut NvEncReconfigureParams,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_reconfigure(f, encoder, params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_register_resource(
+    f: FnNvEncRegisterResource,
+    encoder: *mut c_void,
+    params: *mut NvEncRegisterResource,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_register_resource(f, encoder, params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_unregister_resource(
+    f: FnNvEncUnregisterResource,
+    encoder: *mut c_void,
+    registered_resource: *mut c_void,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_unregister_resource(f, encoder, registered_resource, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_map_input(
+    f: FnNvEncMapInputResource,
+    encoder: *mut c_void,
+    params: *mut NvEncMapInputResource,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_map_input(f, encoder, params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_unmap_input(
+    f: FnNvEncUnmapInputResource,
+    encoder: *mut c_void,
+    mapped_resource: *mut c_void,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_unmap_input(f, encoder, mapped_resource, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_encode_picture(
+    f: FnNvEncEncodePicture,
+    encoder: *mut c_void,
+    pic_params: *mut NvEncPicParams,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_encode_picture(f, encoder, pic_params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_lock_bitstream(
+    f: FnNvEncLockBitstream,
+    encoder: *mut c_void,
+    lock_params: *mut NvEncLockBitstream,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_lock_bitstream(f, encoder, lock_params, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_unlock_bitstream(
+    f: FnNvEncUnlockBitstream,
+    encoder: *mut c_void,
+    bitstream_buf: *mut c_void,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_unlock_bitstream(f, encoder, bitstream_buf, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_destroy_encoder(
+    f: FnNvEncDestroyEncoder,
+    encoder: *mut c_void,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_destroy_encoder(f, encoder, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_max_supported_version(
+    f: FnNvEncodeApiGetMaxSupportedVersion,
+    out_version: *mut u32,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_max_supported_version(f, out_version, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_create_instance(
+    f: FnNvEncodeApiCreateInstance,
+    fn_list: *mut NvEncodeApiFunctionList,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_create_instance(f, fn_list, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_last_error_string(
+    f: FnNvEncGetLastErrorString,
+    encoder: *mut c_void,
+    out_buf: *mut c_char,
+    out_buf_cap: usize,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_last_error_string(f, encoder, out_buf, out_buf_cap, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_encode_guid_count(
+    f: FnNvEncGetEncodeGuidCount,
+    encoder: *mut c_void,
+    out_count: *mut u32,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_encode_guid_count(f, encoder, out_count, out_exc_code)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_encode_guids(
+    f: FnNvEncGetEncodeGuids,
+    encoder: *mut c_void,
+    guids: *mut Guid,
+    guid_array_size: u32,
+    out_guid_count: *mut u32,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_encode_guids(
+        f,
+        encoder,
+        guids,
+        guid_array_size,
+        out_guid_count,
+        out_exc_code,
+    )
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_encode_caps(
+    f: FnNvEncGetEncodeCaps,
+    encoder: *mut c_void,
+    codec_guid: *const Guid,
+    caps_param: *mut NvEncCapsParam,
+    out_caps_val: *mut c_int,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_encode_caps(
+        f,
+        encoder,
+        codec_guid,
+        caps_param,
+        out_caps_val,
+        out_exc_code,
+    )
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_encode_preset_config(
+    f: FnNvEncGetEncodePresetConfig,
+    encoder: *mut c_void,
+    codec_guid: *const Guid,
+    preset_guid: *const Guid,
+    preset_cfg: *mut NvEncPresetConfig,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_encode_preset_config(
+        f,
+        encoder,
+        codec_guid,
+        preset_guid,
+        preset_cfg,
+        out_exc_code,
+    )
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn kuku_nvenc_seh_get_encode_preset_config_ex(
+    f: FnNvEncGetEncodePresetConfigEx,
+    encoder: *mut c_void,
+    codec_guid: *const Guid,
+    preset_guid: *const Guid,
+    tuning_info: u32,
+    preset_cfg: *mut NvEncPresetConfig,
+    out_exc_code: *mut u32,
+) -> NvEncStatus {
+    let _veh = kuku_proto::enter_win_seh_suppression();
+    raw_seh::kuku_nvenc_seh_get_encode_preset_config_ex(
+        f,
+        encoder,
+        codec_guid,
+        preset_guid,
+        tuning_info,
+        preset_cfg,
+        out_exc_code,
+    )
+}
+
+fn record_nvenc_seh_crash_and_trip_breaker(
+    op: &str,
+    exc_code: u32,
+    adapter_luid: u64,
+    adapter_key: Option<&str>,
+    adapter_name: &str,
+) -> String {
+    evict_shared_d3d11_device_for_luid(adapter_luid);
+    let msg = format!(
+        "nvEncodeAPI64.dll SEH exception 0x{exc_code:08X} intercepted during {op} on adapter \"{adapter_name}\" (luid=0x{adapter_luid:x} key={}); evicting shared D3D11 device and tripping NVENC crash breaker",
+        adapter_key.unwrap_or("*")
+    );
+    kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "video.encoder", &msg);
+    super::trip_nvenc_crash_breaker(adapter_key, Some(exc_code), &msg);
+    msg
+}
 
 use super::dxgi_adapters::{enumerate_hardware_adapters, find_dxgi_adapter_by_luid};
 use super::{
@@ -231,7 +977,20 @@ fn load_nvenc_module() -> Result<&'static WinNvencModule, String> {
         };
 
         let mut max_ver_raw: u32 = 0;
-        let st_ver = unsafe { get_max_ver(&mut max_ver_raw) };
+        let mut exc_code: u32 = 0;
+        let st_ver = unsafe {
+            kuku_nvenc_seh_get_max_supported_version(get_max_ver, &mut max_ver_raw, &mut exc_code)
+        };
+        if st_ver == NV_ENC_ERR_SEH_CRASH {
+            let msg = record_nvenc_seh_crash_and_trip_breaker(
+                "NvEncodeAPIGetMaxSupportedVersion",
+                exc_code,
+                0,
+                None,
+                "nvEncodeAPI64",
+            );
+            return Err(msg);
+        }
         if st_ver != NV_ENC_SUCCESS {
             return Err(format!(
                 "NvEncodeAPIGetMaxSupportedVersion failed: {} ({st_ver})",
@@ -265,7 +1024,20 @@ fn create_nvenc_fn_list(
         version: profile.function_list_ver(),
         ..Default::default()
     };
-    let inst_st = unsafe { (module.create_instance)(&mut fn_list) };
+    let mut exc_code: u32 = 0;
+    let inst_st = unsafe {
+        kuku_nvenc_seh_create_instance(module.create_instance, &mut fn_list, &mut exc_code)
+    };
+    if inst_st == NV_ENC_ERR_SEH_CRASH {
+        let msg = record_nvenc_seh_crash_and_trip_breaker(
+            "NvEncodeAPICreateInstance",
+            exc_code,
+            0,
+            None,
+            "nvEncodeAPI64",
+        );
+        return Err(msg);
+    }
     if inst_st != NV_ENC_SUCCESS {
         return Err(format!(
             "NvEncodeAPICreateInstance(v{}, max_ver=v{}.{} [0x{:x}]) failed: {} ({inst_st})",
@@ -423,11 +1195,13 @@ pub fn acquire_shared_d3d11_device_for_luid(
     Ok((dev, ctx))
 }
 
-/// Evicts the cached shared `ID3D11Device` for `luid` after a device-removed/TDR failure.
+/// Evicts the cached shared `ID3D11Device` for `luid` after a device-removed/TDR failure
+/// and clears any pooled GPU BGRA textures that may belong to the invalidated device.
 pub fn evict_shared_d3d11_device_for_luid(luid: u64) {
     if let Ok(mut pool) = shared_d3d11_device_pool().lock() {
         pool.remove(&luid);
     }
+    clear_gpu_bgra_tex_pool();
 }
 
 /// Returns the top-ranked NVIDIA hardware adapter `LUID` according to the active Windows
@@ -476,17 +1250,26 @@ unsafe impl Sync for SharedD3d11BgraInner {}
 
 impl Drop for SharedD3d11BgraInner {
     fn drop(&mut self) {
-        if let Some(tex) = self.texture.take()
-            && let Ok(mut pool) = gpu_bgra_tex_pool().lock()
-            && pool.len() < 3
-        {
-            pool.retain(|e| e.device_ptr == self.device_ptr && e.width == self.width && e.height == self.height);
-            pool.push(RecycledGpuTexEntry {
-                texture: tex,
-                device_ptr: self.device_ptr,
-                width: self.width,
-                height: self.height,
-            });
+        if let Some(tex) = self.texture.take() {
+            let device_healthy = unsafe { tex.GetDevice() }
+                .ok()
+                .is_some_and(|dev| unsafe { dev.GetDeviceRemovedReason() }.is_ok());
+            if device_healthy
+                && let Ok(mut pool) = gpu_bgra_tex_pool().lock()
+                && pool.len() < 3
+            {
+                pool.retain(|e| {
+                    e.device_ptr == self.device_ptr
+                        && e.width == self.width
+                        && e.height == self.height
+                });
+                pool.push(RecycledGpuTexEntry {
+                    texture: tex,
+                    device_ptr: self.device_ptr,
+                    width: self.width,
+                    height: self.height,
+                });
+            }
         }
     }
 }
@@ -604,6 +1387,9 @@ fn open_nvenc_dx11_session_with_fallback(
     module: &WinNvencModule,
     device: &ID3D11Device,
     required_codec: Option<VideoFrameCodec>,
+    adapter_luid: u64,
+    adapter_key: Option<&str>,
+    adapter_name: &str,
 ) -> Result<(WinNvencLibrary, *mut c_void), NvencInitError> {
     let _guard = nvenc_loader_lock()
         .lock()
@@ -653,7 +1439,20 @@ fn open_nvenc_dx11_session_with_fallback(
             ..Default::default()
         };
         let mut encoder: *mut c_void = ptr::null_mut();
-        let st = unsafe { open_ex(&mut params, &mut encoder) };
+        let mut exc_code: u32 = 0;
+        let st = unsafe {
+            kuku_nvenc_seh_open_session_ex(open_ex, &mut params, &mut encoder, &mut exc_code)
+        };
+        if st == NV_ENC_ERR_SEH_CRASH {
+            let msg = record_nvenc_seh_crash_and_trip_breaker(
+                "nvEncOpenEncodeSessionEx",
+                exc_code,
+                adapter_luid,
+                adapter_key,
+                adapter_name,
+            );
+            return Err(NvencInitError::Permanent(msg));
+        }
         if st == NV_ENC_SUCCESS && !encoder.is_null() {
             if attempt_idx > 0 {
                 kuku_proto::record_diag(
@@ -692,18 +1491,48 @@ fn open_nvenc_dx11_session_with_fallback(
     Err(last_err)
 }
 
-fn nvenc_last_error(lib: &WinNvencLibrary, encoder: *mut c_void) -> String {
+fn nvenc_last_error(
+    device: &ID3D11Device,
+    adapter_luid: u64,
+    lib: &WinNvencLibrary,
+    encoder: *mut c_void,
+) -> String {
+    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+        evict_shared_d3d11_device_for_luid(adapter_luid);
+        return "driver=<device_removed>".to_owned();
+    }
     if encoder.is_null() {
         return String::new();
     }
     let Some(get_err) = lib.fn_list.nv_enc_get_last_error_string else {
         return String::new();
     };
-    let ptr = unsafe { get_err(encoder) };
-    if ptr.is_null() {
+    let mut err_buf = [0u8; 256];
+    let mut exc_code: u32 = 0;
+    let st = unsafe {
+        kuku_nvenc_seh_get_last_error_string(
+            get_err,
+            encoder,
+            err_buf.as_mut_ptr().cast::<c_char>(),
+            err_buf.len(),
+            &mut exc_code,
+        )
+    };
+    if st == NV_ENC_ERR_SEH_CRASH {
+        let _ = record_nvenc_seh_crash_and_trip_breaker(
+            "nvEncGetLastErrorString",
+            exc_code,
+            adapter_luid,
+            None,
+            "nvEncodeAPI64",
+        );
+        return "driver=<seh_crash>".to_owned();
+    }
+    if err_buf[0] == 0 {
         return String::new();
     }
-    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    err_buf[err_buf.len() - 1] = 0;
+    let s = unsafe { CStr::from_ptr(err_buf.as_ptr().cast::<c_char>()) }.to_string_lossy();
     let trimmed = s.trim();
     if trimmed.is_empty() {
         String::new()
@@ -712,26 +1541,59 @@ fn nvenc_last_error(lib: &WinNvencLibrary, encoder: *mut c_void) -> String {
     }
 }
 
-fn destroy_nvenc_session(lib: &WinNvencLibrary, encoder: *mut c_void) {
+fn destroy_nvenc_session(
+    lib: &WinNvencLibrary,
+    encoder: *mut c_void,
+    adapter_luid: u64,
+    adapter_key: Option<&str>,
+    adapter_name: &str,
+) {
     if !encoder.is_null()
         && let Some(destroy_fn) = lib.fn_list.nv_enc_destroy_encoder
     {
-        unsafe {
-            let _ = destroy_fn(encoder);
+        let mut exc_code: u32 = 0;
+        let st = unsafe { kuku_nvenc_seh_destroy_encoder(destroy_fn, encoder, &mut exc_code) };
+        if st == NV_ENC_ERR_SEH_CRASH {
+            let _ = record_nvenc_seh_crash_and_trip_breaker(
+                "nvEncDestroyEncoder",
+                exc_code,
+                adapter_luid,
+                adapter_key,
+                adapter_name,
+            );
         }
     }
 }
 
-fn query_supported_encode_guids(lib: &WinNvencLibrary, encoder: *mut c_void) -> Vec<Guid> {
+fn query_supported_encode_guids(
+    lib: &WinNvencLibrary,
+    encoder: *mut c_void,
+    adapter_luid: u64,
+    adapter_key: Option<&str>,
+    adapter_name: &str,
+) -> Result<Vec<Guid>, String> {
     let (Some(get_cnt), Some(get_guids)) = (
         lib.fn_list.nv_enc_get_encode_guid_count,
         lib.fn_list.nv_enc_get_encode_guids,
     ) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut count: u32 = 0;
-    if unsafe { get_cnt(encoder, &mut count) } != NV_ENC_SUCCESS || count == 0 {
-        return Vec::new();
+    let mut exc_code: u32 = 0;
+    let cnt_st = unsafe {
+        kuku_nvenc_seh_get_encode_guid_count(get_cnt, encoder, &mut count, &mut exc_code)
+    };
+    if cnt_st == NV_ENC_ERR_SEH_CRASH {
+        return Err(record_nvenc_seh_crash_and_trip_breaker(
+            "nvEncGetEncodeGUIDCount",
+            exc_code,
+            adapter_luid,
+            adapter_key,
+            adapter_name,
+        ));
+    }
+    if cnt_st != NV_ENC_SUCCESS || count == 0 {
+        return Ok(Vec::new());
     }
     let cap = (count as usize).min(32);
     let mut guids = vec![
@@ -744,29 +1606,73 @@ fn query_supported_encode_guids(lib: &WinNvencLibrary, encoder: *mut c_void) -> 
         cap
     ];
     let mut actual: u32 = 0;
-    if unsafe { get_guids(encoder, guids.as_mut_ptr(), cap as u32, &mut actual) } != NV_ENC_SUCCESS
-    {
-        return Vec::new();
+    exc_code = 0;
+    let guids_st = unsafe {
+        kuku_nvenc_seh_get_encode_guids(
+            get_guids,
+            encoder,
+            guids.as_mut_ptr(),
+            cap as u32,
+            &mut actual,
+            &mut exc_code,
+        )
+    };
+    if guids_st == NV_ENC_ERR_SEH_CRASH {
+        return Err(record_nvenc_seh_crash_and_trip_breaker(
+            "nvEncGetEncodeGUIDs",
+            exc_code,
+            adapter_luid,
+            adapter_key,
+            adapter_name,
+        ));
+    }
+    if guids_st != NV_ENC_SUCCESS {
+        return Ok(Vec::new());
     }
     guids.truncate((actual as usize).min(cap));
-    guids
+    Ok(guids)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_cap(
     lib: &WinNvencLibrary,
     encoder: *mut c_void,
     codec_guid: Guid,
     cap_id: u32,
-) -> Option<c_int> {
-    let get_caps = lib.fn_list.nv_enc_get_encode_caps?;
+    adapter_luid: u64,
+    adapter_key: Option<&str>,
+    adapter_name: &str,
+) -> Result<Option<c_int>, String> {
+    let Some(get_caps) = lib.fn_list.nv_enc_get_encode_caps else {
+        return Ok(None);
+    };
     let mut param = NvEncCapsParam {
         version: lib.profile.caps_param_ver(),
         caps_to_query: cap_id,
         ..Default::default()
     };
     let mut val: c_int = 0;
-    let st = unsafe { get_caps(encoder, codec_guid, &mut param, &mut val) };
-    (st == NV_ENC_SUCCESS).then_some(val)
+    let mut exc_code: u32 = 0;
+    let st = unsafe {
+        kuku_nvenc_seh_get_encode_caps(
+            get_caps,
+            encoder,
+            &codec_guid,
+            &mut param,
+            &mut val,
+            &mut exc_code,
+        )
+    };
+    if st == NV_ENC_ERR_SEH_CRASH {
+        return Err(record_nvenc_seh_crash_and_trip_breaker(
+            "nvEncGetEncodeCaps",
+            exc_code,
+            adapter_luid,
+            adapter_key,
+            adapter_name,
+        ));
+    }
+    Ok((st == NV_ENC_SUCCESS).then_some(val))
 }
 
 fn codec_to_nvenc_guid(codec: VideoFrameCodec, profile: NvencApiProfile) -> Option<Guid> {
@@ -846,11 +1752,19 @@ pub fn run_isolated_nvenc_probe_cli(luid: u64) -> i32 {
     };
 
     let (has_h264, has_hevc, has_av1) = {
+        let adapter_key = adapter.fingerprint.adapter_key();
         let (dev, _ctx) = match create_d3d11_device_for_luid(adapter.luid) {
             Ok(pair) => pair,
             Err(err) => return emit_fail(err),
         };
-        let (lib, enc) = match open_nvenc_dx11_session_with_fallback(module, &dev, None) {
+        let (lib, enc) = match open_nvenc_dx11_session_with_fallback(
+            module,
+            &dev,
+            None,
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
             Ok(pair) => pair,
             Err(NvencInitError::SessionLimit(msg)) => {
                 // Another application holds all consumer NVENC sessions; do not falsely report
@@ -866,8 +1780,25 @@ pub fn run_isolated_nvenc_probe_cli(luid: u64) -> i32 {
             }
             Err(NvencInitError::Permanent(msg)) => return emit_fail(msg),
         };
-        let guids = query_supported_encode_guids(&lib, enc);
-        destroy_nvenc_session(&lib, enc);
+        let guids = match query_supported_encode_guids(
+            &lib,
+            enc,
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
+            Ok(g) => g,
+            Err(msg) => return emit_fail(msg),
+        };
+        if unsafe { dev.GetDeviceRemovedReason() }.is_ok() {
+            destroy_nvenc_session(
+                &lib,
+                enc,
+                adapter.luid,
+                Some(&adapter_key),
+                &adapter.fingerprint.adapter_name,
+            );
+        }
         (
             guids.contains(&NV_ENC_CODEC_H264_GUID),
             guids.contains(&NV_ENC_CODEC_HEVC_GUID),
@@ -1098,19 +2029,33 @@ pub(crate) fn probe_nvenc_supported_wire_codecs() -> Vec<VideoFrameCodec> {
     out
 }
 
-struct InitSessionGuard {
+struct InitSessionGuard<'a> {
+    device: &'a ID3D11Device,
+    adapter_luid: u64,
+    adapter_key: &'a str,
+    adapter_name: &'a str,
     lib: Option<WinNvencLibrary>,
     encoder: *mut c_void,
     armed: bool,
 }
 
-impl Drop for InitSessionGuard {
+impl Drop for InitSessionGuard<'_> {
     fn drop(&mut self) {
         if self.armed
             && !self.encoder.is_null()
             && let Some(ref lib) = self.lib
         {
-            destroy_nvenc_session(lib, self.encoder);
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                evict_shared_d3d11_device_for_luid(self.adapter_luid);
+                return;
+            }
+            destroy_nvenc_session(
+                lib,
+                self.encoder,
+                self.adapter_luid,
+                Some(self.adapter_key),
+                self.adapter_name,
+            );
         }
     }
 }
@@ -1132,6 +2077,10 @@ impl Drop for StagingMapGuard<'_> {
 }
 
 struct MappedInputGuard<'a> {
+    device: &'a ID3D11Device,
+    adapter_luid: u64,
+    adapter_key: &'a str,
+    adapter_name: &'a str,
     lib: &'a WinNvencLibrary,
     encoder: *mut c_void,
     mapped: *mut c_void,
@@ -1140,16 +2089,31 @@ struct MappedInputGuard<'a> {
 impl Drop for MappedInputGuard<'_> {
     fn drop(&mut self) {
         if !self.mapped.is_null()
+            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
             && let Some(unmap) = self.lib.fn_list.nv_enc_unmap_input_resource
         {
-            unsafe {
-                let _ = unmap(self.encoder, self.mapped);
+            let mut exc_code: u32 = 0;
+            let st = unsafe {
+                kuku_nvenc_seh_unmap_input(unmap, self.encoder, self.mapped, &mut exc_code)
+            };
+            if st == NV_ENC_ERR_SEH_CRASH {
+                let _ = record_nvenc_seh_crash_and_trip_breaker(
+                    "nvEncUnmapInputResource",
+                    exc_code,
+                    self.adapter_luid,
+                    Some(self.adapter_key),
+                    self.adapter_name,
+                );
             }
         }
     }
 }
 
 struct LockedBitstreamGuard<'a> {
+    device: &'a ID3D11Device,
+    adapter_luid: u64,
+    adapter_key: &'a str,
+    adapter_name: &'a str,
     lib: &'a WinNvencLibrary,
     encoder: *mut c_void,
     bitstream_buf: *mut c_void,
@@ -1159,10 +2123,26 @@ struct LockedBitstreamGuard<'a> {
 impl Drop for LockedBitstreamGuard<'_> {
     fn drop(&mut self) {
         if self.locked
+            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
             && let Some(unlock) = self.lib.fn_list.nv_enc_unlock_bitstream
         {
-            unsafe {
-                let _ = unlock(self.encoder, self.bitstream_buf);
+            let mut exc_code: u32 = 0;
+            let st = unsafe {
+                kuku_nvenc_seh_unlock_bitstream(
+                    unlock,
+                    self.encoder,
+                    self.bitstream_buf,
+                    &mut exc_code,
+                )
+            };
+            if st == NV_ENC_ERR_SEH_CRASH {
+                let _ = record_nvenc_seh_crash_and_trip_breaker(
+                    "nvEncUnlockBitstream",
+                    exc_code,
+                    self.adapter_luid,
+                    Some(self.adapter_key),
+                    self.adapter_name,
+                );
             }
         }
     }
@@ -1234,6 +2214,7 @@ pub(crate) struct WinD3d11NvencEncoder {
     pending_reconfig: bool,
     pending_fps_reconfig: bool,
     poisoned: bool,
+    seh_crashed: bool,
     last_rejected_reconfig: Option<ReconfigKey>,
     encode_config: Box<NvEncConfig>,
     init_params: Box<NvEncInitializeParams>,
@@ -1254,16 +2235,16 @@ impl Drop for WinD3d11NvencEncoder {
         let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dev_removed = self.is_device_removed();
         self.video_csc = None;
-        if dev_removed {
-            // Device suffered TDR / `DXGI_ERROR_DEVICE_REMOVED`: evict shared LUID device and
-            // skip unsafe NVENC unregister/destroy FFI calls that can SEH on torn-down UMD state.
+        if dev_removed || self.seh_crashed {
+            // Device suffered TDR / `DXGI_ERROR_DEVICE_REMOVED` or an intercepted SEH fault:
+            // evict shared LUID device and skip unsafe NVENC teardown FFI on corrupted UMD state.
             evict_shared_d3d11_device_for_luid(self.adapter_luid);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "video.encoder",
                 &format!(
-                    "windows NVENC Drop observed D3D11 device removed (adapter=\"{}\" luid=0x{:x}); skipping unsafe NVENC resource teardown",
-                    self.adapter_name, self.adapter_luid
+                    "windows NVENC Drop observed unsafe state (dev_removed={dev_removed} seh_crashed={} adapter=\"{}\" luid=0x{:x}); skipping NVENC resource teardown",
+                    self.seh_crashed, self.adapter_name, self.adapter_luid
                 ),
             );
             for slot in &mut self.slots {
@@ -1275,16 +2256,37 @@ impl Drop for WinD3d11NvencEncoder {
             return;
         }
         self.unregister_all_slots();
-        if !self.bitstream_buffer.is_null()
+        if !self.seh_crashed
+            && !self.is_device_removed()
+            && !self.bitstream_buffer.is_null()
             && !self.encoder.is_null()
             && let Some(destroy_bs) = self.lib.fn_list.nv_enc_destroy_bitstream_buffer
         {
-            unsafe {
-                let _ = destroy_bs(self.encoder, self.bitstream_buffer);
+            let mut exc_code: u32 = 0;
+            let st = unsafe {
+                kuku_nvenc_seh_destroy_bitstream(
+                    destroy_bs,
+                    self.encoder,
+                    self.bitstream_buffer,
+                    &mut exc_code,
+                )
+            };
+            if st == NV_ENC_ERR_SEH_CRASH {
+                let _ = self.handle_nvenc_seh_crash("nvEncDestroyBitstreamBuffer", exc_code);
             }
             self.bitstream_buffer = ptr::null_mut();
         }
-        destroy_nvenc_session(&self.lib, self.encoder);
+        if !self.seh_crashed && !self.is_device_removed() {
+            destroy_nvenc_session(
+                &self.lib,
+                self.encoder,
+                self.adapter_luid,
+                Some(&self.adapter_key),
+                &self.adapter_name,
+            );
+        } else if self.is_device_removed() {
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+        }
         self.encoder = ptr::null_mut();
         self.slots.clear();
     }
@@ -1397,11 +2399,21 @@ impl WinD3d11NvencEncoder {
                 adapter.fingerprint.adapter_name, adapter.luid
             )));
         }
-        let (lib_owned, encoder) =
-            open_nvenc_dx11_session_with_fallback(module, &d3d11_device, Some(target_codec))?;
+        let (lib_owned, encoder) = open_nvenc_dx11_session_with_fallback(
+            module,
+            &d3d11_device,
+            Some(target_codec),
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        )?;
         // Arm `init_guard` immediately after session open (before `codec_to_nvenc_guid`) so the
         // native NVENC handle can never leak on any early error path.
         let mut init_guard = InitSessionGuard {
+            device: &d3d11_device,
+            adapter_luid: adapter.luid,
+            adapter_key: &adapter_key,
+            adapter_name: &adapter.fingerprint.adapter_name,
             lib: Some(lib_owned),
             encoder,
             armed: true,
@@ -1414,7 +2426,19 @@ impl WinD3d11NvencEncoder {
             ))
         })?;
 
-        let guids = query_supported_encode_guids(lib, encoder);
+        let guids = match query_supported_encode_guids(
+            lib,
+            encoder,
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
+            Ok(g) => g,
+            Err(msg) => {
+                init_guard.armed = false;
+                return Err(NvencInitError::Permanent(msg));
+            }
+        };
         if !guids.contains(&codec_guid) {
             return Err(NvencInitError::Permanent(format!(
                 "adapter \"{}\" NVENC does not support {target_codec:?}",
@@ -1422,30 +2446,71 @@ impl WinD3d11NvencEncoder {
             )));
         }
 
-        let caps_max_w = query_cap(lib, encoder, codec_guid, NV_ENC_CAPS_WIDTH_MAX)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(4096);
-        let caps_max_h = query_cap(lib, encoder, codec_guid, NV_ENC_CAPS_HEIGHT_MAX)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(4096);
+        let caps_max_w = match query_cap(
+            lib,
+            encoder,
+            codec_guid,
+            NV_ENC_CAPS_WIDTH_MAX,
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
+            Ok(v) => v.filter(|&w| w > 0).map(|w| w as u32).unwrap_or(4096),
+            Err(msg) => {
+                init_guard.armed = false;
+                return Err(NvencInitError::Permanent(msg));
+            }
+        };
+        let caps_max_h = match query_cap(
+            lib,
+            encoder,
+            codec_guid,
+            NV_ENC_CAPS_HEIGHT_MAX,
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
+            Ok(v) => v.filter(|&h| h > 0).map(|h| h as u32).unwrap_or(4096),
+            Err(msg) => {
+                init_guard.armed = false;
+                return Err(NvencInitError::Permanent(msg));
+            }
+        };
         if even_w > caps_max_w || even_h > caps_max_h {
             return Err(NvencInitError::Permanent(format!(
                 "requested {even_w}x{even_h} exceeds NVENC max {caps_max_w}x{caps_max_h}"
             )));
         }
-        let supports_dyn_res_change =
-            query_cap(lib, encoder, codec_guid, NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE).unwrap_or(1)
-                != 0;
-        let supports_dyn_bitrate_change = query_cap(
+        let supports_dyn_res_change = match query_cap(
+            lib,
+            encoder,
+            codec_guid,
+            NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE,
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
+            Ok(v) => v.unwrap_or(1) != 0,
+            Err(msg) => {
+                init_guard.armed = false;
+                return Err(NvencInitError::Permanent(msg));
+            }
+        };
+        let supports_dyn_bitrate_change = match query_cap(
             lib,
             encoder,
             codec_guid,
             NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
-        )
-        .unwrap_or(1)
-            != 0;
+            adapter.luid,
+            Some(&adapter_key),
+            &adapter.fingerprint.adapter_name,
+        ) {
+            Ok(v) => v.unwrap_or(1) != 0,
+            Err(msg) => {
+                init_guard.armed = false;
+                return Err(NvencInitError::Permanent(msg));
+            }
+        };
 
         let max_encode_w = even_w.max(2560).min(caps_max_w);
         let max_encode_h = even_h.max(1440).min(caps_max_h);
@@ -1467,20 +2532,34 @@ impl WinD3d11NvencEncoder {
                 };
                 for &cand in preset_candidates {
                     preset_cfg = NvEncPresetConfig::new_for_profile(lib.profile);
+                    let mut preset_exc_code: u32 = 0;
                     let st = unsafe {
-                        get_ex(
+                        kuku_nvenc_seh_get_encode_preset_config_ex(
+                            get_ex,
                             encoder,
-                            codec_guid,
-                            cand,
+                            &codec_guid,
+                            &cand,
                             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                             &mut preset_cfg,
+                            &mut preset_exc_code,
                         )
                     };
+                    if st == NV_ENC_ERR_SEH_CRASH {
+                        init_guard.armed = false;
+                        let msg = record_nvenc_seh_crash_and_trip_breaker(
+                            "nvEncGetEncodePresetConfigEx",
+                            preset_exc_code,
+                            adapter.luid,
+                            Some(&adapter_key),
+                            &adapter.fingerprint.adapter_name,
+                        );
+                        return Err(NvencInitError::Permanent(msg));
+                    }
                     if st == NV_ENC_SUCCESS {
                         picked = Some((cand, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY));
                         break;
                     }
-                    let err_tail = nvenc_last_error(lib, encoder);
+                    let err_tail = nvenc_last_error(&d3d11_device, adapter.luid, lib, encoder);
                     ex_err = Some(format!(
                         "nvEncGetEncodePresetConfigEx(v{}, ULL) failed: {} ({st}) {err_tail}",
                         lib.profile.label(),
@@ -1505,11 +2584,30 @@ impl WinD3d11NvencEncoder {
                 }))
             })?;
             preset_cfg = NvEncPresetConfig::new_for_profile(lib.profile);
+            let mut preset_exc_code: u32 = 0;
             let st = unsafe {
-                get_legacy(encoder, codec_guid, chosen_preset_guid, &mut preset_cfg)
+                kuku_nvenc_seh_get_encode_preset_config(
+                    get_legacy,
+                    encoder,
+                    &codec_guid,
+                    &chosen_preset_guid,
+                    &mut preset_cfg,
+                    &mut preset_exc_code,
+                )
             };
+            if st == NV_ENC_ERR_SEH_CRASH {
+                init_guard.armed = false;
+                let msg = record_nvenc_seh_crash_and_trip_breaker(
+                    "nvEncGetEncodePresetConfig",
+                    preset_exc_code,
+                    adapter.luid,
+                    Some(&adapter_key),
+                    &adapter.fingerprint.adapter_name,
+                );
+                return Err(NvencInitError::Permanent(msg));
+            }
             if st != NV_ENC_SUCCESS {
-                let err_tail = nvenc_last_error(lib, encoder);
+                let err_tail = nvenc_last_error(&d3d11_device, adapter.luid, lib, encoder);
                 let legacy_msg = format!(
                     "nvEncGetEncodePresetConfig(LOW_LATENCY_HP) failed: {} ({st}) {err_tail}",
                     nvenc_status_name(st)
@@ -1559,7 +2657,21 @@ impl WinD3d11NvencEncoder {
         let init_fn = lib.fn_list.nv_enc_initialize_encoder.ok_or_else(|| {
             NvencInitError::Permanent("missing nvEncInitializeEncoder".to_owned())
         })?;
-        let mut init_st = unsafe { init_fn(encoder, &mut *init_params) };
+        let mut init_exc_code: u32 = 0;
+        let mut init_st = unsafe {
+            kuku_nvenc_seh_init_encoder(init_fn, encoder, &mut *init_params, &mut init_exc_code)
+        };
+        if init_st == NV_ENC_ERR_SEH_CRASH {
+            init_guard.armed = false;
+            let msg = record_nvenc_seh_crash_and_trip_breaker(
+                "nvEncInitializeEncoder",
+                init_exc_code,
+                adapter.luid,
+                Some(&adapter_key),
+                &adapter.fingerprint.adapter_name,
+            );
+            return Err(NvencInitError::Permanent(msg));
+        }
         if (init_st == NV_ENC_ERR_UNSUPPORTED_PARAM || init_st == NV_ENC_ERR_INVALID_PARAM)
             && enhanced_rc
         {
@@ -1569,16 +2681,30 @@ impl WinD3d11NvencEncoder {
                 && let Some(get_ex) = lib.fn_list.nv_enc_get_encode_preset_config_ex
             {
                 let mut fb_cfg = NvEncPresetConfig::new_for_profile(lib.profile);
-                if unsafe {
-                    get_ex(
+                let mut fb_exc_code: u32 = 0;
+                let fb_st = unsafe {
+                    kuku_nvenc_seh_get_encode_preset_config_ex(
+                        get_ex,
                         encoder,
-                        codec_guid,
-                        NV_ENC_PRESET_P1_GUID,
+                        &codec_guid,
+                        &NV_ENC_PRESET_P1_GUID,
                         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                         &mut fb_cfg,
+                        &mut fb_exc_code,
                     )
-                } == NV_ENC_SUCCESS
-                {
+                };
+                if fb_st == NV_ENC_ERR_SEH_CRASH {
+                    init_guard.armed = false;
+                    let msg = record_nvenc_seh_crash_and_trip_breaker(
+                        "nvEncGetEncodePresetConfigEx(fallback)",
+                        fb_exc_code,
+                        adapter.luid,
+                        Some(&adapter_key),
+                        &adapter.fingerprint.adapter_name,
+                    );
+                    return Err(NvencInitError::Permanent(msg));
+                }
+                if fb_st == NV_ENC_SUCCESS {
                     *encode_config = fb_cfg.preset_cfg;
                     init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
                 }
@@ -1594,10 +2720,24 @@ impl WinD3d11NvencEncoder {
                 &mut encode_config,
             );
             init_params.encode_config = &raw mut *encode_config;
-            init_st = unsafe { init_fn(encoder, &mut *init_params) };
+            init_exc_code = 0;
+            init_st = unsafe {
+                kuku_nvenc_seh_init_encoder(init_fn, encoder, &mut *init_params, &mut init_exc_code)
+            };
+            if init_st == NV_ENC_ERR_SEH_CRASH {
+                init_guard.armed = false;
+                let msg = record_nvenc_seh_crash_and_trip_breaker(
+                    "nvEncInitializeEncoder(fallback)",
+                    init_exc_code,
+                    adapter.luid,
+                    Some(&adapter_key),
+                    &adapter.fingerprint.adapter_name,
+                );
+                return Err(NvencInitError::Permanent(msg));
+            }
         }
         if init_st != NV_ENC_SUCCESS {
-            let err_tail = nvenc_last_error(lib, encoder);
+            let err_tail = nvenc_last_error(&d3d11_device, adapter.luid, lib, encoder);
             let msg = format!(
                 "nvEncInitializeEncoder(DIRECTX {even_w}x{even_h}, {target_codec:?}) failed: {} ({init_st}) {err_tail}",
                 nvenc_status_name(init_st)
@@ -1617,9 +2757,23 @@ impl WinD3d11NvencEncoder {
             version: lib.profile.create_bitstream_buffer_ver(),
             ..Default::default()
         };
-        let bs_st = unsafe { create_bs(encoder, &mut bs_param) };
+        let mut bs_exc_code: u32 = 0;
+        let bs_st = unsafe {
+            kuku_nvenc_seh_create_bitstream(create_bs, encoder, &mut bs_param, &mut bs_exc_code)
+        };
+        if bs_st == NV_ENC_ERR_SEH_CRASH {
+            init_guard.armed = false;
+            let msg = record_nvenc_seh_crash_and_trip_breaker(
+                "nvEncCreateBitstreamBuffer",
+                bs_exc_code,
+                adapter.luid,
+                Some(&adapter_key),
+                &adapter.fingerprint.adapter_name,
+            );
+            return Err(NvencInitError::Permanent(msg));
+        }
         if bs_st != NV_ENC_SUCCESS || bs_param.bitstream_buffer.is_null() {
-            let err_tail = nvenc_last_error(lib, encoder);
+            let err_tail = nvenc_last_error(&d3d11_device, adapter.luid, lib, encoder);
             let msg = format!(
                 "nvEncCreateBitstreamBuffer failed: {} ({bs_st}) {err_tail}",
                 nvenc_status_name(bs_st)
@@ -1635,6 +2789,7 @@ impl WinD3d11NvencEncoder {
 
         init_guard.armed = false;
         let lib = init_guard.lib.take().unwrap_or(lib_owned);
+        drop(init_guard);
         let mut inst = Self {
             lib,
             encoder,
@@ -1672,6 +2827,7 @@ impl WinD3d11NvencEncoder {
             pending_reconfig: false,
             pending_fps_reconfig: false,
             poisoned: false,
+            seh_crashed: false,
             last_rejected_reconfig: None,
             encode_config,
             init_params,
@@ -1721,18 +2877,65 @@ impl WinD3d11NvencEncoder {
         Some((raw_qmin.min(51) as u8, qmax.max(raw_qmin).min(51) as u8))
     }
 
+    fn nvenc_last_error_checked(&mut self) -> String {
+        if self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return "driver=<device_removed>".to_owned();
+        }
+        nvenc_last_error(&self.d3d11_device, self.adapter_luid, &self.lib, self.encoder)
+    }
+
+    fn handle_nvenc_seh_crash(&mut self, op: &str, exc_code: u32) -> String {
+        self.poisoned = true;
+        self.seh_crashed = true;
+        self.first_frame_inflight_guard = None;
+        record_nvenc_seh_crash_and_trip_breaker(
+            op,
+            exc_code,
+            self.adapter_luid,
+            Some(&self.adapter_key),
+            &self.adapter_name,
+        )
+    }
+
     fn unregister_all_slots(&mut self) {
         self.video_csc = None;
-        if let Some(unreg) = self.lib.fn_list.nv_enc_unregister_resource
+        let can_call_nvenc = !self.seh_crashed && !self.is_device_removed();
+        if !can_call_nvenc && self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+        }
+        if can_call_nvenc
+            && let Some(unreg) = self.lib.fn_list.nv_enc_unregister_resource
             && !self.encoder.is_null()
         {
+            let mut seh_fault: Option<u32> = None;
             for slot in &mut self.slots {
                 if !slot.registered_resource.is_null() {
-                    unsafe {
-                        let _ = unreg(self.encoder, slot.registered_resource);
+                    if seh_fault.is_none() && unsafe { self.d3d11_device.GetDeviceRemovedReason() }.is_ok() {
+                        let mut exc_code: u32 = 0;
+                        let st = unsafe {
+                            kuku_nvenc_seh_unregister_resource(
+                                unreg,
+                                self.encoder,
+                                slot.registered_resource,
+                                &mut exc_code,
+                            )
+                        };
+                        if st == NV_ENC_ERR_SEH_CRASH {
+                            seh_fault = Some(exc_code);
+                        }
                     }
                     slot.registered_resource = ptr::null_mut();
                 }
+            }
+            if let Some(exc_code) = seh_fault {
+                let _ = self.handle_nvenc_seh_crash("nvEncUnregisterResource", exc_code);
+            }
+        } else {
+            for slot in &mut self.slots {
+                slot.registered_resource = ptr::null_mut();
             }
         }
         self.slots.clear();
@@ -1818,9 +3021,20 @@ impl WinD3d11NvencEncoder {
                 buffer_usage: NV_ENC_INPUT_IMAGE,
                 ..Default::default()
             };
-            let st = unsafe { reg_fn(self.encoder, &mut reg_params) };
+            let mut reg_exc_code: u32 = 0;
+            let st = unsafe {
+                kuku_nvenc_seh_register_resource(
+                    reg_fn,
+                    self.encoder,
+                    &mut reg_params,
+                    &mut reg_exc_code,
+                )
+            };
+            if st == NV_ENC_ERR_SEH_CRASH {
+                return Err(self.handle_nvenc_seh_crash("nvEncRegisterResource", reg_exc_code));
+            }
             if st != NV_ENC_SUCCESS || reg_params.registered_resource.is_null() {
-                let err_tail = nvenc_last_error(&self.lib, self.encoder);
+                let err_tail = self.nvenc_last_error_checked();
                 return Err(format!(
                     "nvEncRegisterResource(DIRECTX slot={idx} {even_w}x{even_h}) failed: {} ({st}) {err_tail}",
                     nvenc_status_name(st)
@@ -2040,7 +3254,17 @@ impl WinD3d11NvencEncoder {
             flags: nvenc_reconfig_flags(force_reset_with_idr, fps_changed),
             ..Default::default()
         };
-        let st = unsafe { reconfig_fn(self.encoder, &mut reconf) };
+        let mut reconf_exc_code: u32 = 0;
+        let st = unsafe {
+            kuku_nvenc_seh_reconfigure(reconfig_fn, self.encoder, &mut reconf, &mut reconf_exc_code)
+        };
+        if st == NV_ENC_ERR_SEH_CRASH {
+            *self.encode_config = prev_cfg;
+            *self.init_params = prev_init;
+            self.init_params.encode_config = &raw mut *self.encode_config;
+            self.pending_fps_reconfig = false;
+            return Err(self.handle_nvenc_seh_crash("nvEncReconfigureEncoder", reconf_exc_code));
+        }
         if st != NV_ENC_SUCCESS {
             *self.encode_config = prev_cfg;
             *self.init_params = prev_init;
@@ -2049,7 +3273,7 @@ impl WinD3d11NvencEncoder {
             if !force_reset_with_idr {
                 self.last_rejected_reconfig = Some(key);
             }
-            let err_tail = nvenc_last_error(&self.lib, self.encoder);
+            let err_tail = self.nvenc_last_error_checked();
             return Err(format!(
                 "nvEncReconfigureEncoder(DIRECTX {}x{} bps={} fps={}) failed: {} ({st}) {err_tail}",
                 self.width,
@@ -2093,9 +3317,21 @@ impl WinD3d11NvencEncoder {
             ));
         }
 
-        // Unregister existing D3D11 input resources BEFORE `nvEncReconfigureEncoder(RESET_ENCODER)`
-        // so NVENC never dereferences stale-dimension surfaces across encoder reset (`BUG-CR-04`).
+        // Flush any queued D3D11 commands and unregister existing D3D11 input resources BEFORE
+        // `nvEncReconfigureEncoder(RESET_ENCODER)` so NVENC never dereferences stale-dimension
+        // surfaces across encoder reset (`BUG-CR-04`).
+        unsafe {
+            self.d3d11_context.Flush();
+        }
         self.unregister_all_slots();
+        if self.seh_crashed || self.is_device_removed() {
+            self.poisoned = true;
+            evict_shared_d3d11_device_for_luid(self.adapter_luid);
+            return Err(format!(
+                "D3D11 device removed or NVENC SEH faulted after unregister_all_slots in reconfigure_dimensions on adapter \"{}\" (luid=0x{:x})",
+                self.adapter_name, self.adapter_luid
+            ));
+        }
         self.width = even_w;
         self.height = even_h;
         self.cached_h264_sps.clear();
@@ -2160,7 +3396,7 @@ impl WinD3d11NvencEncoder {
                     reconfig_forced_idr = need_idr;
                 }
                 Err(err) => {
-                    if self.is_device_removed() {
+                    if self.seh_crashed || self.poisoned || self.is_device_removed() {
                         self.poisoned = true;
                         evict_shared_d3d11_device_for_luid(self.adapter_luid);
                         return Err(err);
@@ -2169,7 +3405,7 @@ impl WinD3d11NvencEncoder {
             }
         }
         self.check_device_healthy()?;
-        let slot = &self.slots[slot_idx];
+        let slot_registered = self.slots[slot_idx].registered_resource;
         let map_fn = self
             .lib
             .fn_list
@@ -2188,24 +3424,35 @@ impl WinD3d11NvencEncoder {
 
         let mut map_params = NvEncMapInputResource {
             version: self.lib.profile.map_input_resource_ver(),
-            registered_resource: slot.registered_resource,
+            registered_resource: slot_registered,
             ..Default::default()
         };
-        let map_st = unsafe { map_fn(self.encoder, &mut map_params) };
+        let mut map_exc_code: u32 = 0;
+        let map_st = unsafe {
+            kuku_nvenc_seh_map_input(map_fn, self.encoder, &mut map_params, &mut map_exc_code)
+        };
+        if map_st == NV_ENC_ERR_SEH_CRASH {
+            return Err(self.handle_nvenc_seh_crash("nvEncMapInputResource", map_exc_code));
+        }
         if map_st != NV_ENC_SUCCESS || map_params.mapped_resource.is_null() {
-            let err_tail = nvenc_last_error(&self.lib, self.encoder);
+            let err_tail = self.nvenc_last_error_checked();
             return Err(format!(
                 "nvEncMapInputResource(DIRECTX) failed: {} ({map_st}) {err_tail}",
                 nvenc_status_name(map_st)
             ));
         }
-        let _map_guard = MappedInputGuard {
+        let mut map_guard = MappedInputGuard {
+            device: &self.d3d11_device,
+            adapter_luid: self.adapter_luid,
+            adapter_key: &self.adapter_key,
+            adapter_name: &self.adapter_name,
             lib: &self.lib,
             encoder: self.encoder,
             mapped: map_params.mapped_resource,
         };
 
-        if self.is_device_removed() {
+        if unsafe { self.d3d11_device.GetDeviceRemovedReason() }.is_err() {
+            drop(map_guard);
             self.poisoned = true;
             evict_shared_d3d11_device_for_luid(self.adapter_luid);
             return Err(format!(
@@ -2240,13 +3487,23 @@ impl WinD3d11NvencEncoder {
             ..Default::default()
         };
 
-        let enc_st = unsafe { encode_fn(self.encoder, &mut pic) };
+        let mut enc_exc_code: u32 = 0;
+        let enc_st = unsafe {
+            kuku_nvenc_seh_encode_picture(encode_fn, self.encoder, &mut pic, &mut enc_exc_code)
+        };
+        if enc_st == NV_ENC_ERR_SEH_CRASH {
+            map_guard.mapped = ptr::null_mut();
+            drop(map_guard);
+            return Err(self.handle_nvenc_seh_crash("nvEncEncodePicture", enc_exc_code));
+        }
         if enc_st == NV_ENC_ERR_NEED_MORE_INPUT {
+            drop(map_guard);
             self.frame_idx = self.frame_idx.wrapping_add(1);
             return Ok((Vec::new(), false, self.width, self.height));
         }
         if enc_st != NV_ENC_SUCCESS {
-            let err_tail = nvenc_last_error(&self.lib, self.encoder);
+            drop(map_guard);
+            let err_tail = self.nvenc_last_error_checked();
             return Err(format!(
                 "nvEncEncodePicture(DIRECTX {codec:?}) failed: {} ({enc_st}) {err_tail}",
                 nvenc_status_name(enc_st),
@@ -2254,7 +3511,8 @@ impl WinD3d11NvencEncoder {
             ));
         }
 
-        if self.is_device_removed() {
+        if unsafe { self.d3d11_device.GetDeviceRemovedReason() }.is_err() {
+            drop(map_guard);
             self.poisoned = true;
             evict_shared_d3d11_device_for_luid(self.adapter_luid);
             return Err(format!(
@@ -2268,15 +3526,28 @@ impl WinD3d11NvencEncoder {
             output_bitstream: self.bitstream_buffer,
             ..Default::default()
         };
-        let lock_st = unsafe { lock_fn(self.encoder, &mut lock) };
+        let mut lock_exc_code: u32 = 0;
+        let lock_st = unsafe {
+            kuku_nvenc_seh_lock_bitstream(lock_fn, self.encoder, &mut lock, &mut lock_exc_code)
+        };
+        if lock_st == NV_ENC_ERR_SEH_CRASH {
+            map_guard.mapped = ptr::null_mut();
+            drop(map_guard);
+            return Err(self.handle_nvenc_seh_crash("nvEncLockBitstream", lock_exc_code));
+        }
         if lock_st != NV_ENC_SUCCESS {
-            let err_tail = nvenc_last_error(&self.lib, self.encoder);
+            drop(map_guard);
+            let err_tail = self.nvenc_last_error_checked();
             return Err(format!(
                 "nvEncLockBitstream(DIRECTX) failed: {} ({lock_st}) {err_tail}",
                 nvenc_status_name(lock_st)
             ));
         }
-        let _lock_guard = LockedBitstreamGuard {
+        let lock_guard = LockedBitstreamGuard {
+            device: &self.d3d11_device,
+            adapter_luid: self.adapter_luid,
+            adapter_key: &self.adapter_key,
+            adapter_name: &self.adapter_name,
             lib: &self.lib,
             encoder: self.encoder,
             bitstream_buf: self.bitstream_buffer,
@@ -2292,9 +3563,12 @@ impl WinD3d11NvencEncoder {
         } else {
             Vec::new()
         };
+        let locked_picture_type = lock.picture_type;
+        drop(lock_guard);
+        drop(map_guard);
         let mut is_keyframe = force_idr
-            || lock.picture_type == NV_ENC_PIC_TYPE_IDR
-            || lock.picture_type == NV_ENC_PIC_TYPE_I;
+            || locked_picture_type == NV_ENC_PIC_TYPE_IDR
+            || locked_picture_type == NV_ENC_PIC_TYPE_I;
         let out = if self.codec == VideoFrameCodec::H264AnnexB {
             if raw_out.is_empty() {
                 is_keyframe = false;

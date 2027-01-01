@@ -1115,6 +1115,110 @@ pub async fn poll_oauth_bind_status(
 }
 
 #[cfg(feature = "cloud")]
+fn is_cloud_auth_expired_err(err: &str) -> bool {
+    err.contains("401")
+        || err.contains("Unauthorized")
+        || err.contains("invalid or expired user token")
+        || err.contains("token expired")
+}
+
+#[cfg(feature = "cloud")]
+pub async fn send_account_email_change_code(
+    state: &RemoteAppState,
+    new_email: String,
+) -> Result<kuku_remote::cloud::AccountEmailChangeCodeResponse, String> {
+    let clean_email = new_email.trim().to_owned();
+    if clean_email.is_empty() || !clean_email.contains('@') {
+        return Err("please enter a valid email address".into());
+    }
+    let (url_opt, token_opt) = snapshot_oauth_cloud_credentials(state);
+    let (Some(url), Some(tok)) = (url_opt, token_opt) else {
+        return Err("not signed in to a KuKu Cloud server".into());
+    };
+    let mut res = CloudClient::new(&url)
+        .send_account_email_change_code(&tok, &clean_email)
+        .await;
+    if let Err(ref err) = res
+        && is_cloud_auth_expired_err(err)
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        res = CloudClient::new(&url)
+            .send_account_email_change_code(new_tok, &clean_email)
+            .await;
+    }
+    res
+}
+
+#[cfg(feature = "cloud")]
+pub async fn change_account_email(
+    state: &RemoteAppState,
+    new_email: String,
+    code: Option<String>,
+    current_password: Option<String>,
+    set_password: Option<String>,
+    totp_code: Option<String>,
+) -> Result<kuku_remote::cloud::AccountEmailChangeResponse, String> {
+    let clean_email = new_email.trim().to_owned();
+    if clean_email.is_empty() || !clean_email.contains('@') {
+        return Err("please enter a valid email address".into());
+    }
+    let (url_opt, token_opt) = snapshot_oauth_cloud_credentials(state);
+    let (Some(url), Some(mut active_tok)) = (url_opt, token_opt) else {
+        return Err("not signed in to a KuKu Cloud server".into());
+    };
+    let mut res = CloudClient::new(&url)
+        .change_account_email(
+            &active_tok,
+            &clean_email,
+            code.as_deref(),
+            current_password.as_deref(),
+            set_password.as_deref(),
+            totp_code.as_deref(),
+        )
+        .await;
+    if let Err(ref err) = res
+        && is_cloud_auth_expired_err(err)
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        active_tok = new_tok.to_owned();
+        res = CloudClient::new(&url)
+            .change_account_email(
+                &active_tok,
+                &clean_email,
+                code.as_deref(),
+                current_password.as_deref(),
+                set_password.as_deref(),
+                totp_code.as_deref(),
+            )
+            .await;
+    }
+    let out = res?;
+    let next_email = if !out.email.trim().is_empty() {
+        out.email.trim().to_owned()
+    } else {
+        clean_email
+    };
+    let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    updated.email = Some(next_email);
+    if let Ok(mut g) = state.account.write() {
+        *g = updated.clone();
+    }
+    persist_account_respecting_trust_mode(&state.data_dir, &updated);
+    // Best-effort policy refresh so the server re-issues a validly signed `DeviceMeshLease`
+    // containing the new email without ever tampering with `lease.email` locally.
+    let _ = refresh_cloud_policy_inner(state).await;
+    Ok(out)
+}
+
+#[cfg(feature = "cloud")]
 pub async fn unbind_oauth_provider(
     provider_code: String,
     state: &RemoteAppState,
@@ -1520,6 +1624,9 @@ async fn refresh_cloud_policy_inner(
     let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
     updated.policy = refreshed.policy.clone();
     updated.lease = Some(refreshed.lease.clone());
+    if !refreshed.lease.email.trim().is_empty() {
+        updated.email = Some(refreshed.lease.email.trim().to_owned());
+    }
     if !refreshed.display_name.trim().is_empty() {
         updated.display_name = Some(refreshed.display_name.clone());
     }

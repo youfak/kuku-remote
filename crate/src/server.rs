@@ -1683,6 +1683,21 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Option<tokio::sync::oneshot::Receiver<Result<KrpRpcMessage, (String, String)>>> {
         self.enqueue_trigger_remote_self_update(session_id, target_version, allow_restart)
     }
+    /// Prompts the controlled host UI to display an explicit virtual gamepad driver installation
+    /// reminder (`docs/31`), returning whether the driver is already ready, prompted, or unsupported.
+    fn prompt_gamepad_driver_install(
+        &self,
+        _session_id: &str,
+        _controller_name: Option<&str>,
+    ) -> KrpRpcMessage {
+        KrpRpcMessage::GamepadDriverInstallPromptResult {
+            status: "unsupported".to_owned(),
+            driver_ready: false,
+            backend: "unsupported".to_owned(),
+            detail: "controlled host does not require virtual gamepad driver installation"
+                .to_owned(),
+        }
+    }
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
 }
 
@@ -15824,7 +15839,8 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::CreateVirtualDisplay { .. }
         | KrpRpcRequest::RemoveVirtualDisplay { .. }
         | KrpRpcRequest::TriggerRemoteSelfUpdate { .. }
-        | KrpRpcRequest::ExportDiagnosticLogs { .. } => Some("desktop_control"),
+        | KrpRpcRequest::ExportDiagnosticLogs { .. }
+        | KrpRpcRequest::PromptGamepadDriverInstall { .. } => Some("desktop_control"),
         KrpRpcRequest::UploadPackageInit { .. }
         | KrpRpcRequest::UploadPackageChunk { .. }
         | KrpRpcRequest::UploadPackageCommit { .. }
@@ -21190,6 +21206,9 @@ async fn handle_rpc_text(
                     message: e.to_string(),
                 }],
             }
+        }
+        KrpRpcRequest::PromptGamepadDriverInstall { controller_name } => {
+            vec![backend.prompt_gamepad_driver_install(session_id, controller_name.as_deref())]
         }
         KrpRpcRequest::ExportDiagnosticLogs {
             include_crash_reports,

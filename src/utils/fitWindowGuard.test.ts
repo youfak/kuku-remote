@@ -18,7 +18,9 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  classifyFitWindowApplyOutcome,
   computeFullscreenTargetDimensions,
+  FIT_WINDOW_RETRY_DELAYS_MS,
   FitOscillationGuard,
   hasActiveFitWindowForSession,
   resolveScaleModeWithActiveFitWindow,
@@ -293,6 +295,196 @@ await describe("FitOscillationGuard", async () => {
     assert.equal(
       resolveScaleModeWithActiveFitWindow("actual_1_1", fitWindowMap, "host-b", "display-0"),
       "actual_1_1"
+    );
+  });
+
+  await it("returns adaptive when fitWindowMap is empty but hasPendingFitWindowOnConnect is true (#137)", () => {
+    const emptyMap: Record<string, boolean> = {};
+    assert.equal(
+      resolveScaleModeWithActiveFitWindow("actual_1_1", emptyMap, "host-a", "display-0", true),
+      "adaptive"
+    );
+    assert.equal(
+      resolveScaleModeWithActiveFitWindow("custom", emptyMap, "host-a", "display-0", true),
+      "adaptive"
+    );
+    assert.equal(
+      resolveScaleModeWithActiveFitWindow("actual_1_1", emptyMap, "host-a", "display-0", false),
+      "actual_1_1"
+    );
+    assert.equal(
+      resolveScaleModeWithActiveFitWindow("custom", emptyMap, "host-a", "display-0"),
+      "custom"
+    );
+  });
+
+  await it("does not trip during slow in-flight virtual display switches and trips cleanly after markAppliedSettled (#137)", () => {
+    const guard = new FitOscillationGuard();
+    const key = "mac-vdd::display-1";
+
+    guard.markApplied(key, 1200, 674, 0, { allowHiDpi2x: true, inFlight: true });
+
+    // Two distinct pre-switch frames arrive past 900ms while RPC is still in-flight
+    // (e.g. stale 1920x1080 + Frame-0 QoS downscale 1280x720) -> must NOT trip or count
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 950), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1280, 720, 1_300), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.equal(guard.isTripped(key), false);
+
+    // RPC settles at t=1500ms -> normal 900ms grace resumes
+    guard.markAppliedSettled(key, 1_500);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 2_000), {
+      tripped: false,
+      justTripped: false,
+    });
+
+    // Host delivers requested 2x HiDPI resolution, then external app reverts twice -> trips cleanly
+    assert.deepEqual(guard.observeHostResolution(key, 2400, 1348, 2_100), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 2_400), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 2400, 1348, 2_700), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 3_000), {
+      tripped: true,
+      justTripped: true,
+    });
+    assert.equal(guard.isTripped(key), true);
+
+    // Dropped promise safety ceiling: in-flight expires after 3000ms so guard cannot stay disabled forever
+    guard.reset(key);
+    guard.markApplied(key, 1200, 674, 10_000, { allowHiDpi2x: true, inFlight: true });
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 13_100), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1280, 720, 13_500), {
+      tripped: true,
+      justTripped: true,
+    });
+  });
+});
+
+await describe("classifyFitWindowApplyOutcome", async () => {
+  await it("exports bounded retry delays [450, 900, 1600]", () => {
+    assert.deepEqual([...FIT_WINDOW_RETRY_DELAYS_MS], [450, 900, 1600]);
+  });
+
+  await it("returns retry on RPC error or superseded detail", () => {
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        isVirtualDisplay: true,
+        error: new Error("timeout"),
+      }),
+      "retry"
+    );
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        appliedWidth: 1200,
+        appliedHeight: 674,
+        appliedHiDpi: true,
+        isVirtualDisplay: true,
+        detail: "superseded",
+      }),
+      "retry"
+    );
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1920,
+        requestedHeight: 1080,
+        requestedHiDpi: false,
+        isVirtualDisplay: false,
+        detail: "superseded",
+      }),
+      "retry"
+    );
+  });
+
+  await it("returns retry when a virtual display stays on stale 1920x1080 1x after requesting 1200x674 2x", () => {
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        appliedWidth: 1920,
+        appliedHeight: 1080,
+        appliedHiDpi: false,
+        isVirtualDisplay: true,
+        detail: "1920x1080",
+      }),
+      "retry"
+    );
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        appliedWidth: 1200,
+        appliedHeight: 674,
+        appliedHiDpi: false,
+        isVirtualDisplay: true,
+        detail: "1200x674",
+      }),
+      "retry"
+    );
+  });
+
+  await it("returns accepted when virtual display matches logical/HiDPI mode or non-virtual snaps via EDID", () => {
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        appliedWidth: 1200,
+        appliedHeight: 674,
+        appliedHiDpi: true,
+        isVirtualDisplay: true,
+        detail: "1200x674 (HiDPI)",
+      }),
+      "accepted"
+    );
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        appliedWidth: 2400,
+        appliedHeight: 1348,
+        appliedHiDpi: true,
+        isVirtualDisplay: true,
+        detail: "2400x1348 (HiDPI)",
+      }),
+      "accepted"
+    );
+    assert.equal(
+      classifyFitWindowApplyOutcome({
+        requestedWidth: 1200,
+        requestedHeight: 674,
+        requestedHiDpi: true,
+        appliedWidth: 1920,
+        appliedHeight: 1080,
+        appliedHiDpi: false,
+        isVirtualDisplay: false,
+        detail: "1920x1080",
+      }),
+      "accepted"
     );
   });
 });

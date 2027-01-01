@@ -100,6 +100,69 @@ export function selectCollapsedRailQuickDevices<T>(
   };
 }
 
+/**
+ * Picks the active VM target for a single-slot `KuKuVM` host entry:
+ * honors an explicit user-selected `preferredTargetId`, then prefers the first
+ * running/online VM instance, and finally falls back to `targets[0]`.
+ */
+export function pickPreferredVmTarget<T extends { id: string; status?: string | null }>(
+  targets: readonly T[],
+  preferredTargetId?: string | null
+): T | null {
+  if (targets.length === 0) return null;
+  if (preferredTargetId) {
+    const exact = targets.find((tg) => tg.id === preferredTargetId);
+    if (exact) return exact;
+  }
+  return (
+    targets.find((tg) => tg.status === "running" || tg.status === "online") ??
+    targets[0] ??
+    null
+  );
+}
+
+/**
+ * Computes dashboard device counts where each `KuKuVM` host occupies strictly ONE
+ * device slot (`visibleVmHostCount` / `onlineVmHostCount`), regardless of how many
+ * virtual machines (`0..N`) are mounted inside that `KuKuVM` host.
+ */
+export function summarizeDashboardDeviceCounts(input: {
+  vmHostsOnlineFlags: readonly boolean[];
+  desktopHostsOnlineFlags: readonly boolean[];
+  phoneHostsOnlineFlags: readonly boolean[];
+  unconnectedDiscoveredCount: number;
+  unconnectedBookmarksCount: number;
+  onlineBookmarkCount: number;
+  emulatorSupportEnabled: boolean;
+}): {
+  totalDevices: number;
+  onlineDevices: number;
+  visibleVmHostCount: number;
+  onlineVmHostCount: number;
+} {
+  const visibleVmHosts = input.emulatorSupportEnabled ? input.vmHostsOnlineFlags : [];
+  const visibleVmHostCount = visibleVmHosts.length;
+  const onlineVmHostCount = visibleVmHosts.filter(Boolean).length;
+  const totalDevices =
+    visibleVmHostCount +
+    input.desktopHostsOnlineFlags.length +
+    input.phoneHostsOnlineFlags.length +
+    input.unconnectedDiscoveredCount +
+    input.unconnectedBookmarksCount;
+  const onlineDevices =
+    onlineVmHostCount +
+    input.desktopHostsOnlineFlags.filter(Boolean).length +
+    input.phoneHostsOnlineFlags.filter(Boolean).length +
+    input.unconnectedDiscoveredCount +
+    input.onlineBookmarkCount;
+  return {
+    totalDevices,
+    onlineDevices,
+    visibleVmHostCount,
+    onlineVmHostCount,
+  };
+}
+
 export function isAppleShortcutPlatform(platformHint?: string): boolean {
   const hint =
     platformHint ??

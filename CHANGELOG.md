@@ -2,6 +2,46 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.064] - 2026-12-31
+
+> **Complete 21/21 Windows NVENC SEH trampolines and thread-scoped VEH suppression, Auto-detect root vs rootless privileges in Linux headless installer and fix silent user-mode offline & Deduplicate custom-grouped devices in desktop sidebar and nest them under My Devices** · 补齐 Windows NVENC 全量 21 处 SEH 异常兜底与 VEH 线程抑制、Linux 无头服务器安装脚本自动识别 root / 非 root 权限并修复非管理员秒离线与修复桌面端左侧自定义分组设备重复显示并统一收纳至「我的设备」折叠区
+
+### 🐛 Bug Fixes
+- **`windows-nvenc`**: Fixed the v0.1.9.062 nvEncodeAPI64.dll+0x24230 initialization SEH crash (crash_03befead) by wrapping all 8 remaining init/query/error NVENC FFI calls in MSVC __try/__except trampolines (21/21 full coverage) and adding a lock-free thread-scoped first-chance VEH suppression guard in kuku-proto so caught driver faults never leave phantom crash signal files while preserving unhandled crash reporting.
+- **`linux-install`**: Unified Headless Server and Rootless UI modes across KuKu Remote and the web portal into a single auto-detecting command (removing hardcoded sudo); updated install-linux.sh / install.sh to auto-detect root or passwordless sudo and fall back seamlessly to rootless user-mode for non-root users, with loginctl linger checks, detached background daemon fallback when linger or systemd is unavailable, explicit --data-dir consistency, and post-start liveness verification with journal/log diagnostics.
+- **`ui-sidebar`**: Fixed custom-grouped devices appearing duplicated across My Devices, Virtual Devices, and Recent/Saved in the desktop sidebar: added partitionSidebarCustomGroups deduplication with unique device totals, nested custom groups and Ungrouped under My Devices with collapse clipping CSS, added proHome.subgroupUngrouped across 10 locales, and added 5 unit tests.
+
+### 📋 中文更新说明
+- **[修复 · `windows-nvenc`]** 修复 v0.1.9.062 上报的 nvEncodeAPI64.dll+0x24230 初始化阶段 SEH 崩溃（crash_03befead）：补齐 nvenc_seh.c 对全部 8 个遗漏初始化/查询/报错 FFI 的 MSVC __try/__except 跳板包裹（全量 21/21 覆盖），并在 kuku-proto 崩溃守护中新增无锁线程级 First-Chance VEH 抑制守卫，杜绝已拦截驱动异常残留假崩溃信号文件且保持真实未处理崩溃完整上报。
+- **[修复 · `linux-install`]** 统一客户端与官网的「无头服务器」与「免 sudo 用户态」入口为单一自动适配命令（移除无头命令硬编码 sudo）；install.sh 自动检测 root / 免密 sudo 并在普通非 root 环境下自动切换用户态部署；新增 loginctl linger 检测、无 linger/无 systemd 时自动切换后台脱离守护进程、显式 --data-dir 对齐及启动后存活校验与失败日志输出，根治非管理员运行后上线秒离线且无报错问题。
+- **[修复 · `ui-sidebar`]** 修复桌面端左侧设备栏中已加入自定义分组的设备在外层「我的设备」「虚拟设备」「最近/已保存」中重复显示的问题：新增 partitionSidebarCustomGroups 纯函数去重并按唯一设备计数，将自定义分组与「未分组」统一收纳进「我的设备」折叠层级，补齐折叠防穿透样式、10 语种 proHome.subgroupUngrouped 文案及 5 组边界单测。
+
+## [v0.1.9.063] - 2026-12-31
+
+> **Cross-OS Xbox gamepad passthrough, one-click ViGEmBus install & remote host prompt** · 跨端实体 Xbox 手柄透传、虚拟驱动一键安装与远程激活提醒
+
+### ✨ Improvements & Architecture
+- **`gamepad`**: Implemented native Android gamepad capture, macOS IOHIDManager Xbox capture and desktop fallback mapper, zero-SDK Windows ViGEmBus Xbox 360 injection with one-click SHA-256-verified installer in Settings, remote controller-to-host install prompt RPC (PromptGamepadDriverInstall) with host popup dialog, Linux /dev/uinput support, and a live gamepad tester in Settings.
+
+### 📋 中文更新说明
+- **[优化 · `gamepad`]** 落地 Android 原生手柄采集（拦截 BUTTON_B 返回键/D-Pad/双摇杆/双扳机）、macOS 原生 IOHIDManager 蓝牙 Xbox 手柄采集与桌面键鼠映射兜底、Windows 零依赖 ViGEmBus 虚拟 Xbox 360 驱动注入及设置页一键下载校验安装（SHA-256 校验 + UAC 显式授权）、主控端激活被控端弹出驱动安装提醒（KrpRpcRequest::PromptGamepadDriverInstall）与 Linux /dev/uinput 虚拟手柄支持，并在「设置 → 显示与外设」提供实时手柄测试器。
+
+## [v0.1.9.062] - 2026-12-31
+
+> **Count KuKuVM Host as a Single Device Slot, Fix Windows NVENC D3D11 race crash with SEH guard, stabilize iOS 16.4 decoding & crash breaker, and add native in-app email binding, Fix intermittent macOS headless virtual display on-connect fit-window resolution stall (#137) & 1 More Updates** · KuKuVM 按单设备槽位统计与展示、修复 Windows NVENC 并发崩溃与 SEH 兜底、iOS 16.4 白屏冻结熔断，并新增客户端原生邮箱绑定、修复 macOS 无头虚拟屏重连时自适应窗口分辨率间歇未生效（#137）等 4 项更新
+
+### 🐛 Bug Fixes
+- **`ui`**: Fixed Device Dashboard, desktop workbench sidebar/collapsed rail, Device Manager, and custom groups counting multiple VMs inside one KuKuVM host as separate devices; each KuKuVM host now occupies a single device slot with in-workbench VM instance switching and per-VM power controls.
+- **`video-ios-account`**: 1) Windows NVENC crash fix: isolate WGC/DXGI capture onto dedicated ID3D11Device instances instead of sharing NVENC's live device, enforce mutually exclusive WGC/DXGI recovery, guard device-removed Drop/last-error/pool eviction paths, and wrap MSVC NVENC FFI calls with a __try/__except SEH trampoline for crash-free MFT fallback; 2) iOS < 17 stability & crash breaker: lock prefer-hardware + avcC (never toggle no-preference), set optimizeForLatency=false with maxInFlight=2 and auto 720p step-down, defer 2D VideoFrame.close() by 1 frame, remove per-frame transform churn, latch 16ms timer on wedged rAF, cap auto-FPS at 30, add WebContent termination crash breaker, and sync UDP demotion cooldown epoch; 3) Native in-app email binding for OAuth accounts: add OAuth relay email badge, in-app bind/change email dialog (6-digit OTP, passwordless initial password setup, TOTP support, L1 fallback), and fix cached email sync on policy refresh.
+- **`macos-display`**: Fix intermittent macOS headless virtual display (KuKu Headless Display) reconnect race where on-connect fit-window stayed stuck at 1920x1080 1x (#137): controller suppresses concurrent ListDisplayModes probes during fit-window on-connect, decouples effect deps to prevent mid-flight cancellation, clears lastFitReqRef with bounded backoff retries (450/900/1600ms) and layout-settle polling on errors/superseded/stale virtual modes, prevents parent-child scaleMode clobbering, and extends in-flight oscillation grace (self-healing even against 0.1.9.051 hosts); macOS host strictly verifies applied virtual display modes instead of returning false Ok(1920x1080 1x) and serializes headless spawn locking.
+- **`remote`**: Fix off-by-1 revision AAD mismatch when sealing Plane B E2EE sync vault (which caused deterministic sync vault AEAD decryption failed on the 2nd sync) and add lossless compat self-healing for existing server vaults; fix pending_dek_rotation order and keyring_version validation; guard test_device_ssh_fallback against locked-vault false validation errors and add non-portable local-to-cloud continuity; fix SSH fallback modal horizontal overflow clipping, localize sync vault crypto errors across all 10 locales, and auto-return to the vault unlock panel on lock/decrypt failures.
+
+### 📋 中文更新说明
+- **[修复 · `ui`]** 修复设备看板、桌面工作台侧栏/折叠导航栏、设备管理页与自定义分组将单个 KuKuVM 宿主下的多个虚拟机拆算为多台设备的问题；统一将每个 KuKuVM 宿主计为 1 个设备位置，并在设备详情内提供多虚拟机实例切换与独立启停控制。
+- **[修复 · `video-ios-account`]** 1) Windows NVENC 崩溃根治：捕获端（WGC/DXGI）改用独立 ID3D11Device 与 NVENC 彻底隔离，DXGI/WGC 恢复严格互斥销毁防三路并发踩踏；补齐设备移除后 Drop/错误查询/纹理池清理守卫，并新增 MSVC SEH 异常兜底，遇驱动故障安全降级 MFT 不再闪退宿主进程；2) iOS < 17 画面卡死/白屏与低帧率专项修复：禁止切 no-preference、采用 optimizeForLatency=false 与 maxInFlight=2、出错自动降 720p；2D Canvas 延迟 1 帧释放 VideoFrame 并取消每帧 transform 抖动、rAF 异常切 16ms 定时绘制、默认 30fps 并新增 WebContent 崩溃熔断器（避免白屏跳首页死循环），同时补齐 UDP 降级冷却 epoch 同步；3) 第三方 OAuth 账号原生绑定邮箱：客户端与 Web 远控账号设置新增 OAuth 临时邮箱提示、原生绑定/修改邮箱弹窗（6 位验证码 + 首次设密免填原密码 + 2FA 校验）并修复刷新策略时客户端邮箱缓存未同步的问题。
+- **[修复 · `macos-display`]** 修复 macOS 无头虚拟屏（KuKu Headless Display）断开重连时「每次连接自动调整 → 适应窗口」间歇停留在 1920x1080 1x 的竞态缺陷（#137）：主控端抑制 fit_window 连接期并发 ListDisplayModes 探测、移除 activeTargetSupportsHiDpi 误取消依赖、在 RPC 报错/被覆盖/虚拟屏返回陈旧 1080p 时清理 lastFitReqRef 并做有界退避重试（450/900/1600ms，最多 3 次）与布局就绪等待、修复父子 scaleMode 覆写并扩大虚拟屏在途切模防抖宽限（对 0.1.9.051 旧被控端同样自愈）；macOS 被控端取消未命中伪成功返回值并在虚拟屏创建期间序列化并发锁避免返回伪非虚拟屏。
+- **[修复 · `remote`]** 修复云端加密同步库写入时 AAD 版本号与服务端递增后差 1 导致二次同步必报 sync vault AEAD decryption failed 的缺陷，新增兼容读取自动无损自愈已有错位密文；修正密钥轮换顺序与 keyring_version 校验；修复登录态 SSH 兜底留空凭据测试连接误报必填、非便携本地配置未平滑衔接云端的问题；修复 SSH 兜底配置弹窗横向裁切溢出，并补齐全语言加密同步错误提示与自动切回解锁面板。
+
 ## [v0.1.9.061] - 2026-12-31
 
 > **Fix iOS 16.4 rAF freeze, Haswell QSV/LAN signal & speedtest, Ubuntu deb hang (#135), Android zombie VD (#136) & merge PR #134** · 修复 iOS 16.4 渲染挂起、Haswell QSV/局域网信号测速、Ubuntu deb 升级卡死（#135）、Android 僵尸屏（#136）并合入 PR #134

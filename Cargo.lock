@@ -3223,7 +3223,7 @@ dependencies = [
 [[package]]
 name = "kuku-proto"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#656fc092773f574de10503e41a468a5c690a1a49"
+source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#b1803380a3c2a2c445f9c3f1a16ffcfb4f4d4711"
 dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",
@@ -3241,6 +3241,7 @@ name = "kuku-remote"
 version = "0.1.9"
 dependencies = [
  "argon2 0.5.3",
+ "cc",
  "ed25519-dalek 2.2.0",
  "flate2",
  "kuku-apk",

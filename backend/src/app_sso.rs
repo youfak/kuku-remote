@@ -451,6 +451,14 @@ pub struct OAuthIdentitiesSnapshot {
     pub bindings: Vec<OAuthIdentityBinding>,
     #[serde(alias = "hasPassword")]
     pub has_password: bool,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default, alias = "isOauthRelayEmail")]
+    pub is_oauth_relay_email: bool,
+    #[serde(default, alias = "emailOtpRequired")]
+    pub email_otp_required: bool,
+    #[serde(default, alias = "totpEnabled")]
+    pub totp_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

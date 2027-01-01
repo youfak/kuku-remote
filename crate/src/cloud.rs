@@ -5048,6 +5048,36 @@ where
     build_req(&cli).send().await.ok()
 }
 
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountEmailChangeCodeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, alias = "targetEmail")]
+    pub target_email: String,
+    #[serde(default, alias = "expiresInSecs")]
+    pub expires_in_secs: u64,
+    #[serde(default, alias = "resendAfterSecs")]
+    pub resend_after_secs: u64,
+    #[serde(default, alias = "smtpOtpRequired")]
+    pub smtp_otp_required: bool,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountEmailChangeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default, alias = "hasPassword")]
+    pub has_password: bool,
+    #[serde(default, alias = "isOauthRelayEmail")]
+    pub is_oauth_relay_email: bool,
+}
+
 /// Async REST client talking to `services/KuKu Cloud`.
 #[cfg(feature = "cloud")]
 #[derive(Clone)]
@@ -5541,6 +5571,86 @@ impl CloudClient {
             return Err(Self::extract_err_message(status, &text));
         }
         Ok(())
+    }
+
+    pub async fn send_account_email_change_code(
+        &self,
+        access_token: &str,
+        new_email: &str,
+    ) -> Result<AccountEmailChangeCodeResponse, String> {
+        let payload = serde_json::json!({
+            "new_email": new_email.trim(),
+        });
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email/send-code"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
+            .await
+            .map_err(|e| format!("send account email change code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<AccountEmailChangeCodeResponse>()
+            .await
+            .map_err(|e| format!("decode email change code response failed: {e}"))
+    }
+
+    pub async fn change_account_email(
+        &self,
+        access_token: &str,
+        new_email: &str,
+        code: Option<&str>,
+        current_password: Option<&str>,
+        set_password: Option<&str>,
+        totp_code: Option<&str>,
+    ) -> Result<AccountEmailChangeResponse, String> {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "new_email".to_owned(),
+            serde_json::Value::String(new_email.trim().to_owned()),
+        );
+        if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("code".to_owned(), serde_json::Value::String(c.to_owned()));
+        }
+        if let Some(p) = current_password.filter(|s| !s.is_empty()) {
+            body.insert(
+                "current_password".to_owned(),
+                serde_json::Value::String(p.to_owned()),
+            );
+        }
+        if let Some(p) = set_password.filter(|s| !s.is_empty()) {
+            body.insert(
+                "set_password".to_owned(),
+                serde_json::Value::String(p.to_owned()),
+            );
+        }
+        if let Some(t) = totp_code.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(
+                "totp_code".to_owned(),
+                serde_json::Value::String(t.to_owned()),
+            );
+        }
+        let payload = serde_json::Value::Object(body);
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email/change"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
+            .await
+            .map_err(|e| format!("change account email failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<AccountEmailChangeResponse>()
+            .await
+            .map_err(|e| format!("decode change account email response failed: {e}"))
     }
 
     pub async fn get_profile(

@@ -31,8 +31,12 @@ import type {
   DesktopPermissionStatus,
   DiscoveredPeer,
   EphemeralTunnelInfo,
+  GamepadDriverInstallStatus,
+  GamepadHostCapabilities,
   HostTotpConfirmView,
   HostTotpMode,
+  LocalGamepadSnapshot,
+  RemoteGamepadDriverPromptResult,
   HostTotpRecoveryCodesView,
   HostTotpSetupView,
   HostTotpStatusView,
@@ -53,6 +57,8 @@ import type {
   OAuthBindStartResult,
   OAuthBindStatusResult,
   OAuthIdentitiesSnapshot,
+  SendAccountEmailChangeCodeResult,
+  ChangeAccountEmailResult,
   OfficialRelayNodeCert,
   PortMappingProbeResult,
   PortMappingRuleRuntimeView,
@@ -707,6 +713,38 @@ export const remoteApi = {
       return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
     }
     return invoke<void>("change_cloud_password", { currentPassword, newPassword });
+  },
+
+  sendAccountEmailChangeCode(newEmail: string): Promise<SendAccountEmailChangeCodeResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<SendAccountEmailChangeCodeResult>("send_account_email_change_code", {
+      newEmail: newEmail.trim(),
+    });
+  },
+
+  changeAccountEmail(params: {
+    newEmail: string;
+    code?: string;
+    currentPassword?: string;
+    setPassword?: string;
+    totpCode?: string;
+  }): Promise<ChangeAccountEmailResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<ChangeAccountEmailResult>("change_account_email", {
+      newEmail: params.newEmail.trim(),
+      code: params.code && params.code.trim() ? params.code.trim() : null,
+      currentPassword: params.currentPassword ? params.currentPassword : null,
+      setPassword: params.setPassword ? params.setPassword : null,
+      totpCode: params.totpCode && params.totpCode.trim() ? params.totpCode.trim() : null,
+    });
+  },
+
+  getIosWebcontentCrashCount(): Promise<number> {
+    return invoke<number>("get_ios_webcontent_crash_count").catch(() => 0);
   },
 
   requestCloudPasswordReset(
@@ -2993,6 +3031,32 @@ export const remoteApi = {
       ry,
       lt,
       rt,
+    });
+  },
+
+  getGamepadHostCapabilities(refresh = false): Promise<GamepadHostCapabilities> {
+    return invoke<GamepadHostCapabilities>("get_gamepad_host_capabilities", { refresh });
+  },
+
+  pollLocalNativeGamepad(): Promise<LocalGamepadSnapshot> {
+    return invoke<LocalGamepadSnapshot>("poll_local_native_gamepad");
+  },
+
+  getGamepadDriverInstallStatus(): Promise<GamepadDriverInstallStatus> {
+    return invoke<GamepadDriverInstallStatus>("get_gamepad_driver_install_status");
+  },
+
+  installLocalGamepadDriver(): Promise<GamepadDriverInstallStatus> {
+    return invoke<GamepadDriverInstallStatus>("install_local_gamepad_driver");
+  },
+
+  promptRemoteGamepadDriverInstall(
+    hostId: string,
+    controllerName?: string
+  ): Promise<RemoteGamepadDriverPromptResult> {
+    return invoke<RemoteGamepadDriverPromptResult>("prompt_remote_gamepad_driver_install", {
+      hostId,
+      controllerName: controllerName ?? null,
     });
   },
 
