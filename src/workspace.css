@@ -934,7 +934,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   box-shadow: var(--shadow-lg), var(--ku-specular);
   font-size: 13px;
   line-height: 1.5;
-  z-index: 96;
+  /* Keep OTP and browser sign-in feedback above the modal backdrop (130). */
+  z-index: 140;
   overflow-wrap: anywhere;
   text-align: center;
   pointer-events: none;

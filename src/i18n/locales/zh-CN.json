@@ -2855,7 +2855,7 @@
     "mobileVersionTooOld": "当前版本过低，请更新至最新版本",
     "mobileVersionTooOldGeneric": "当前版本过低，请更新至最新版本",
     "legacyMobileDisabled": "当前版本过低，请更新至最新版本",
-    "unofficialMobileBlocked": "当前版本过低，请更新至最新版本",
+    "unofficialMobileBlocked": "云端未接受此移动端构建，请使用官方移动客户端登录",
     "targetHostOfficialUpdateRequired": "目标被控端版本过低或未通过官方构建校验，请在被控端更新至官方最新版后重试",
     "controllerOfficialUpdateRequiredForCnRelay": "使用官方中国大陆中继需要官方最新版客户端，请升级本机客户端后重试",
     "nativeCoreUpgradeRequired": "当前界面热更新版本需要升级原生安装包内核，请点击安装最新版完整安装包（覆盖安装不会丢失配置）"

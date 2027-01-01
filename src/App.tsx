@@ -69,7 +69,7 @@ import {
 } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
-import { localizeRemoteError, parseHostKeyChangedError } from "./utils/errorLocalizer";
+import { localizeAccountSubmitError, localizeRemoteError, parseHostKeyChangedError } from "./utils/errorLocalizer";
 import { hasSmartConnectRelayOrCloud } from "./utils/bookmarkConnectRouting";
 import {
   activeFileTransferHostIds,
@@ -1326,6 +1326,9 @@ export default function App() {
   const [addDeviceInitialTab, setAddDeviceInitialTab] = useState<AddDeviceTab>("peer_id");
   const [agentPinDraft, setAgentPinDraft] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
+  const [accountSubmitError, setAccountSubmitError] = useState("");
+  const accountErrorRef = useRef<HTMLDivElement>(null);
+  const accountRequestRef = useRef(0);
   const [activeSection, setActiveSection] = useState<
     "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "plugins" | "terminal" | "assist"
   >("devices");
@@ -20092,20 +20095,33 @@ export default function App() {
     turnstileWidgetRef.current?.reset();
   };
 
+  useEffect(() => {
+    setAccountSubmitError("");
+    // 已切换表单或已关闭弹窗时，不把旧请求的错误写到下一次登录。
+    accountRequestRef.current++;
+  }, [accountModalOpen, authMode, loginMethod, forgotPasswordOpen]);
+
+  useEffect(() => {
+    if (accountSubmitError) {
+      accountErrorRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [accountSubmitError]);
+
   const handleSubmitAccount = async () => {
-    if (authMode === "qr") return;
+    if (authMode === "qr" || authBusy || !selfAccountAck) return;
+    setAccountSubmitError("");
     const cleanEmail = emailInput.trim();
     if (!cleanEmail || !cleanEmail.includes("@")) {
-      showToast(t("app.invalidMemberEmail"));
+      setAccountSubmitError(t("app.invalidMemberEmail"));
       return;
     }
     if (authMode === "register") {
       if (!registrationOpen) {
-        showToast(t("app.registrationPaused"));
+        setAccountSubmitError(t("app.registrationPaused"));
         return;
       }
       if (!isAllowedRegistrationEmail(cleanEmail, allowedRegisterDomains)) {
-        showToast(
+        setAccountSubmitError(
           registerDomainsLabel
             ? t("app.invalidRegisterEmailDomains", { domains: registerDomainsLabel })
             : t("app.invalidMemberEmail")
@@ -20113,21 +20129,22 @@ export default function App() {
         return;
       }
       if (passwordInput.length < 6) {
-        showToast(t("errors.weakPassword"));
+        setAccountSubmitError(t("errors.weakPassword"));
         return;
       }
     } else if (!isEmailCodeLoginActive && !passwordInput) {
-      showToast(t("errors.invalidCredentials"));
+      setAccountSubmitError(t("errors.invalidCredentials"));
       return;
     }
     if (showEmailOtpBlock && authEmailCodeInput.trim().length !== 6) {
-      showToast(t("app.emailCodeRequired"));
+      setAccountSubmitError(t("app.emailCodeRequired"));
       return;
     }
     if (turnstileActiveForSubmit && !turnstileToken.trim()) {
-      showToast(t("app.turnstileRequired"));
+      setAccountSubmitError(t("app.turnstileRequired"));
       return;
     }
+    const request = ++accountRequestRef.current;
     setAuthBusy(true);
     try {
       const sess = await remoteApi.signInPioneerAccount(
@@ -20144,7 +20161,9 @@ export default function App() {
       );
       applySignedInSession(sess);
     } catch (e) {
-      resetAuthTurnstile();
+      if (accountRequestRef.current !== request) return;
+      // 提交过的一次性令牌不能重复使用；仅发送邮件时需要的令牌不在此处刷新。
+      if (turnstileActiveForSubmit) resetAuthTurnstile();
       const rawMsg = e instanceof Error ? e.message : String(e);
       const markerIdx = rawMsg.indexOf("MFA_REQUIRED:");
       if (markerIdx >= 0) {
@@ -20165,10 +20184,10 @@ export default function App() {
             return;
           }
         } catch {
-          // fall through to generic toast
+          // 不展示格式异常的 MFA 挑战正文。
         }
       }
-      showToast(localizeRemoteError(e, t));
+      setAccountSubmitError(localizeAccountSubmitError(e, t));
     } finally {
       setAuthBusy(false);
     }
@@ -26896,6 +26915,12 @@ export default function App() {
                         onCheckedChange={(checked) => setSelfAccountAck(checked === true)} />
                       <span>{t("app.securityWarnAck")}</span>
                     </Label>
+                    {accountSubmitError && (
+                      <div ref={accountErrorRef} id="ku-account-submit-error" role="alert"
+                        className="rounded-md border border-destructive/30 p-3 text-sm text-destructive [overflow-wrap:anywhere]">
+                        {accountSubmitError}
+                      </div>
+                    )}
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                       <Button
                         type="button"
@@ -26908,6 +26933,8 @@ export default function App() {
                         {t("app.cancel")}
                       </Button>
                       <Button
+                        aria-busy={authBusy}
+                        aria-describedby={accountSubmitError ? "ku-account-submit-error" : undefined}
                         type="submit"
                         disabled={
                           !selfAccountAck ||

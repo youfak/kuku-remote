@@ -18,6 +18,7 @@ const assert: NodeAssertStrict = (
 import {
   FORCE_OFFICIAL_UPDATE_EVENT,
   isForceOfficialUpdateError,
+  localizeAccountSubmitError,
   localizeRemoteError,
   localizeSelfHostedFallbackDetail,
 } from "./errorLocalizer.ts";
@@ -482,6 +483,33 @@ describe("errorLocalizer OTA storage errors", () => {
     assert.equal(
       localizeRemoteError("write error: os error 112", mockT),
       "errors.insufficientStorageOta"
+    );
+  });
+});
+
+describe("account form feedback", () => {
+  it("distinguishes credentials, mailbox codes and Turnstile", () => {
+    assert.equal(localizeAccountSubmitError(new Error("invalid_credentials"), mockT), "errors.invalidCredentials");
+    assert.equal(localizeAccountSubmitError("invalid_email_code", mockT), "errors.invalidOrExpiredCode");
+    assert.equal(localizeAccountSubmitError("TURNSTILE_REQUIRED", mockT), "app.turnstileRequired");
+    assert.equal(
+      localizeAccountSubmitError("turnstile_failed: private details", mockT),
+      'app.turnstileWidgetError:{"code":"Turnstile"}'
+    );
+  });
+  it("keeps actionable status without exposing response bodies or challenge data", () => {
+    assert.equal(localizeAccountSubmitError("HTTP 403: private details", mockT), "errors.forbidden (HTTP 403)");
+    assert.equal(localizeAccountSubmitError("HTTP 502: <html>...</html>", mockT), "errors.genericOperationFailed (HTTP 502)");
+    assert.equal(localizeAccountSubmitError("MFA_REQUIRED:{broken", mockT), "errors.genericOperationFailed");
+    assert.equal(localizeAccountSubmitError("unknown: private details", mockT), "errors.genericOperationFailed");
+  });
+  it("distinguishes network errors, cooldown and mobile policy", () => {
+    assert.equal(localizeAccountSubmitError("request timed out", mockT), "errors.operationTimedOut");
+    assert.equal(localizeAccountSubmitError("TLS certificate error", mockT), "errors.networkError");
+    assert.equal(localizeAccountSubmitError("AUTH_COOLDOWN retry_after_s=45", mockT), 'errors.authCooldown:{"sec":45}');
+    assert.equal(
+      localizeAccountSubmitError("UNOFFICIAL_MOBILE_BLOCKED: private details", mockT),
+      "errors.unofficialMobileBlocked (UNOFFICIAL_MOBILE_BLOCKED)"
     );
   });
 });

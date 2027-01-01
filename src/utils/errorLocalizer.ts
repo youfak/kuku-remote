@@ -15,14 +15,15 @@ function isTargetHostOfficialRelayUpdateError(err: unknown): boolean {
   );
 }
 
+const OFFICIAL_UPDATE_CODE =
+  /OFFICIAL_CLIENT_REQUIRED|UNOFFICIAL_MOBILE_BLOCKED|LEGACY_MOBILE_DISABLED|MOBILE_VERSION_TOO_OLD|unofficial_client_disconnected|CLIENT_UPDATE_REQUIRED/i;
+
 export function isForceOfficialUpdateError(err: unknown): boolean {
   const raw = String(err ?? "");
   if (isTargetHostOfficialRelayUpdateError(raw)) {
     return false;
   }
-  return /OFFICIAL_CLIENT_REQUIRED|UNOFFICIAL_MOBILE_BLOCKED|LEGACY_MOBILE_DISABLED|MOBILE_VERSION_TOO_OLD|unofficial_client_disconnected|CLIENT_UPDATE_REQUIRED/i.test(
-    raw
-  );
+  return OFFICIAL_UPDATE_CODE.test(raw);
 }
 
 export function triggerForceOfficialUpdateModal(): void {
@@ -90,6 +91,85 @@ export function localizeSelfHostedFallbackDetail(
   return trimmed;
 }
 
+function localizeCooldown(raw: string, t: TranslateFn): string | null {
+  if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|rate_limit_exceeded|too many requests|\bhttp 429\b/i.test(raw)) {
+    const secs = extractCooldownSeconds(raw);
+    return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");
+  }
+  return null;
+}
+
+function localizeCredentials(raw: string, t: TranslateFn): string | null {
+  if (/invalid credentials|invalid_credentials|invalid email or password|wrong password|incorrect password/i.test(raw)) {
+    return t("errors.invalidCredentials");
+  }
+  if (/account_banned|account banned|user banned|account suspended|\bbanned\b/i.test(raw)) {
+    return t("errors.accountBanned");
+  }
+  if (/email_already_exists|email already exists|account already exists|already registered/i.test(raw)) {
+    return t("errors.emailAlreadyExists");
+  }
+  if (/invalid reset code|reset code expired|invalid or expired verification code|invalid verification code|invalid_reset_code/i.test(raw)) {
+    return t("errors.invalidOrExpiredCode");
+  }
+  if (/password too short|password_too_short|weak password/i.test(raw)) {
+    return t("errors.weakPassword");
+  }
+  return null;
+}
+
+function localizeNetworkFailure(raw: string, t: TranslateFn): string | null {
+  if (
+    /network error|failed to fetch|error sending request for url|dns error|name or service not known|connection refused|connection reset|broken pipe|connection aborted|unreachable|eof while parsing|\btls\b|\bssl\b|certificate/i.test(
+      raw
+    )
+  ) {
+    return t("errors.networkError");
+  }
+  if (/timed out|\btimeout\b/i.test(raw)) {
+    return t("errors.operationTimedOut");
+  }
+  return null;
+}
+
+// 登录框会持续展示错误；只显示已知提示、状态码，不回显服务端正文或 MFA 挑战。
+export function localizeAccountSubmitError(err: unknown, t: TranslateFn): string {
+  const raw = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  if (/MFA_REQUIRED:/i.test(raw)) return t("errors.genericOperationFailed");
+  const policy = OFFICIAL_UPDATE_CODE.exec(raw);
+  if (policy && isForceOfficialUpdateError(raw)) {
+    const code = policy[0].toUpperCase();
+    triggerForceOfficialUpdateModal();
+    const message = code === "UNOFFICIAL_MOBILE_BLOCKED"
+      ? t("errors.unofficialMobileBlocked")
+      : t("errors.mobileVersionTooOldGeneric");
+    return message + " (" + code + ")";
+  }
+
+  const auth = localizeCooldown(raw, t) ?? localizeCredentials(raw, t);
+  if (auth) return auth;
+  if (/turnstile_required|\u8bf7\u5148\u5b8c\u6210.*\u4eba\u673a/i.test(raw)) return t("app.turnstileRequired");
+  if (/turnstile|\u4eba\u673a(?:\u5b89\u5168)?\u9a8c\u8bc1/i.test(raw)) {
+    return t("app.turnstileWidgetError", { code: "Turnstile" });
+  }
+  if (/\u56fe\u5f62\u9a8c\u8bc1\u7801|captcha/i.test(raw)) return t("app.captchaRequired");
+  if (/\u90ae\u7bb1\u9a8c\u8bc1\u7801|invalid_email_code|email_code_expired/i.test(raw)) {
+    return t("errors.invalidOrExpiredCode");
+  }
+
+  const status = /\bHTTP\s+([45]\d{2})\b/i.exec(raw)?.[1];
+  if (status) {
+    const label = "HTTP " + status;
+    const message = status === "401" || status === "403"
+      ? localizeRemoteError(label, t)
+      : t("errors.genericOperationFailed");
+    return message + " (" + label + ")";
+  }
+  if (/\bunauthorized\b/i.test(raw)) return t("errors.unauthorized");
+  if (/\bforbidden\b/i.test(raw)) return t("errors.forbidden");
+  return localizeNetworkFailure(raw, t) ?? t("errors.genericOperationFailed");
+}
+
 export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   const raw = (err instanceof Error ? err.message : String(err ?? ""))
     .replace(/^Error:\s*/i, "")
@@ -128,10 +208,8 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/diag_export_rate_limited/i.test(raw)) {
     return t("stage.errHostDiagExportRateLimited");
   }
-  if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|rate_limit_exceeded|too many requests|\bhttp 429\b/i.test(raw)) {
-    const secs = extractCooldownSeconds(raw);
-    return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");
-  }
+  const cooldown = localizeCooldown(raw, t);
+  if (cooldown) return cooldown;
   if (
     /HOST_UNCONFIGURED_SECURITY|remote_control_disabled|auth_remote_control_disabled/i.test(raw)
   ) {
@@ -159,18 +237,8 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/INVALID_PIN_OR_TOKEN|invalid_pin_or_token|unauthorized or invalid security pin/i.test(raw)) {
     return t("errors.invalidPinOrToken");
   }
-  if (/invalid credentials|invalid_credentials|invalid email or password|wrong password|incorrect password/i.test(raw)) {
-    return t("errors.invalidCredentials");
-  }
-  if (/account_banned|account banned|user banned|account suspended|\bbanned\b/i.test(raw)) {
-    return t("errors.accountBanned");
-  }
-  if (/email_already_exists|email already exists|account already exists|already registered/i.test(raw)) {
-    return t("errors.emailAlreadyExists");
-  }
-  if (/invalid reset code|reset code expired|invalid or expired verification code|invalid verification code|invalid_reset_code/i.test(raw)) {
-    return t("errors.invalidOrExpiredCode");
-  }
+  const credentials = localizeCredentials(raw, t);
+  if (credentials) return credentials;
   if (/\u8bf7\u5148\u5b8c\u6210.*(?:\u4eba\u673a\u5b89\u5168\u9a8c\u8bc1|Cloudflare Turnstile)/i.test(raw)) {
     return t("app.turnstileRequired");
   }
@@ -182,9 +250,6 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/\u90ae\u7bb1\u9a8c\u8bc1\u7801/i.test(raw)) {
     return raw;
-  }
-  if (/password too short|password_too_short|weak password/i.test(raw)) {
-    return t("errors.weakPassword");
   }
   if (/qr expired|qr_expired|qrcode expired/i.test(raw)) {
     return t("errors.qrExpired");
@@ -554,16 +619,8 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   ) {
     return t("errors.updateCheckFailed");
   }
-  if (
-    /network error|failed to fetch|error sending request for url|dns error|name or service not known|connection refused|connection reset|broken pipe|connection aborted|unreachable|eof while parsing|\btls\b|\bssl\b|certificate/i.test(
-      raw
-    )
-  ) {
-    return t("errors.networkError");
-  }
-  if (/timed out|\btimeout\b/i.test(raw)) {
-    return t("errors.operationTimedOut");
-  }
+  const network = localizeNetworkFailure(raw, t);
+  if (network) return network;
   if (/\bexpired\b/i.test(raw)) {
     return t("errors.expired");
   }
