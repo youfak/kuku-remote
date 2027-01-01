@@ -96,6 +96,139 @@ export function resolveEffectiveMaxInFlightForPlatform(
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 export const LIVE_H264_FLAG_HYBRID_MASK = 1 << 5; // 32: atomic HybridVideoPrefix precedes bitstream
+export const LIVE_H264_FLAG_NATIVE_RENDERED = 1 << 15; // 0x8000: frame consumed natively (iOS < 17 underlay)
+
+export interface NativeRenderedMetaPacket {
+  width: number;
+  height: number;
+  seq: number;
+  flags: number;
+  isKeyframe: boolean;
+  isHevc: boolean;
+  origPayloadLen: number;
+}
+
+/**
+ * Parses a 24-byte `LIVE_H264_FLAG_NATIVE_RENDERED` metadata packet emitted by `frame_ws` when
+ * the native in-process video sink (iOS `< 17` `AVSampleBufferDisplayLayer`) consumed the frame.
+ * Returns `null` for regular Annex-B packets, RGBA packets, audio/cursor packets, or short buffers.
+ */
+export function parseNativeRenderedMetaPacket(
+  buf: ArrayBuffer
+): NativeRenderedMetaPacket | null {
+  if (buf.byteLength < 24) return null;
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== LIVE_H264_PACKET_MAGIC) return null;
+  const flags = dv.getUint32(16, true);
+  if ((flags & LIVE_H264_FLAG_NATIVE_RENDERED) === 0) return null;
+  return {
+    width: dv.getUint32(4, true),
+    height: dv.getUint32(8, true),
+    seq: dv.getUint32(12, true),
+    flags,
+    isKeyframe: (flags & 1) !== 0,
+    isHevc: (flags & 2) !== 0,
+    origPayloadLen: dv.getUint32(20, true),
+  };
+}
+
+export interface RectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface IosNativeUnderlayRectPayload {
+  clipX: number;
+  clipY: number;
+  clipW: number;
+  clipH: number;
+  vidX: number;
+  vidY: number;
+  vidW: number;
+  vidH: number;
+  rotDeg: number;
+  stretch: boolean;
+  visible: boolean;
+}
+
+function normalizeUnderlayRotDeg(rotDeg: number): number {
+  if (!Number.isFinite(rotDeg)) return 0;
+  let norm = Math.round(rotDeg) % 360;
+  if (norm > 180) norm -= 360;
+  if (norm <= -180) norm += 360;
+  if (norm === 90 || norm === -90 || norm === 180) return norm;
+  return 0;
+}
+
+function finiteOrZero(n: number): number {
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Projects `stageWrapRef` (`clipRect`) and `canvasRef` (`vidRect`) bounding boxes, stage CSS
+ * rotation, stretch gravity, and visibility into the sanitized native iOS underlay geometry payload.
+ */
+export function computeIosNativeUnderlayRect(params: {
+  clipRect: RectLike | null;
+  vidRect: RectLike | null;
+  rotDeg: number;
+  stretch: boolean;
+  visible: boolean;
+}): IosNativeUnderlayRectPayload {
+  const clip = params.clipRect;
+  const vid = params.vidRect;
+  const clipX = clip ? finiteOrZero(clip.left) : 0;
+  const clipY = clip ? finiteOrZero(clip.top) : 0;
+  const clipW = clip ? Math.max(0, finiteOrZero(clip.width)) : 0;
+  const clipH = clip ? Math.max(0, finiteOrZero(clip.height)) : 0;
+  const vidX = vid ? finiteOrZero(vid.left) : 0;
+  const vidY = vid ? finiteOrZero(vid.top) : 0;
+  const vidW = vid ? Math.max(0, finiteOrZero(vid.width)) : 0;
+  const vidH = vid ? Math.max(0, finiteOrZero(vid.height)) : 0;
+  const rotDeg = normalizeUnderlayRotDeg(params.rotDeg);
+  const visible = Boolean(
+    params.visible && clipW >= 2 && clipH >= 2 && vidW >= 2 && vidH >= 2
+  );
+  return {
+    clipX,
+    clipY,
+    clipW,
+    clipH,
+    vidX,
+    vidY,
+    vidW,
+    vidH,
+    rotDeg,
+    stretch: Boolean(params.stretch),
+    visible,
+  };
+}
+
+/**
+ * Deduplicates native underlay rect IPC calls within `epsPt` (default `0.5pt`).
+ */
+export function isIosNativeUnderlayRectEqual(
+  a: IosNativeUnderlayRectPayload | null,
+  b: IosNativeUnderlayRectPayload,
+  epsPt = 0.5
+): boolean {
+  if (!a) return false;
+  if (a.visible !== b.visible || a.stretch !== b.stretch || a.rotDeg !== b.rotDeg) {
+    return false;
+  }
+  return (
+    Math.abs(a.clipX - b.clipX) < epsPt &&
+    Math.abs(a.clipY - b.clipY) < epsPt &&
+    Math.abs(a.clipW - b.clipW) < epsPt &&
+    Math.abs(a.clipH - b.clipH) < epsPt &&
+    Math.abs(a.vidX - b.vidX) < epsPt &&
+    Math.abs(a.vidY - b.vidY) < epsPt &&
+    Math.abs(a.vidW - b.vidW) < epsPt &&
+    Math.abs(a.vidH - b.vidH) < epsPt
+  );
+}
 
 import { mergeHybridVideoMasks } from "./kukuTileDecoder.ts";
 

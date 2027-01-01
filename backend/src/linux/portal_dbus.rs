@@ -870,7 +870,13 @@ async fn negotiate_combined_session_once(
                 {
                     Ok(msg) => match msg.body().deserialize::<zbus::zvariant::OwnedFd>() {
                         Ok(fd) => (Some(OwnedFd::from(fd)), true),
-                        Err(_) => (None, true),
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "RemoteDesktop.ConnectToEIS succeeded on portal but fd decode failed; portal Notify* is disabled for this session"
+                            );
+                            (None, true)
+                        }
                     },
                     Err(e) => {
                         tracing::debug!(error = %e, "ConnectToEIS unavailable on this compositor/portal; using Notify* fallback");

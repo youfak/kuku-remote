@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
-use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
     APK_UPLOAD_CHUNK_BYTES, AudioUplinkHeader, ClipboardFileItem, CursorShapeSync,
@@ -37,6 +36,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::file_transfer::{
+    CONTROL_SCHEMA, DownloadDestination, TransferControl, TransferRequest, hash_file,
+};
 use crate::ws::{
     WsFrame, base64_decode, base64_encode, client_ws_connect_with_caps,
     try_pop_ws_frame_stateful, write_ws_frame,
@@ -3025,6 +3027,7 @@ pub struct KrpRemoteClient {
     last_dispatched_mouse_buttons: AtomicU8,
     has_active_modifiers: AtomicBool,
     active_file_transfers: std::sync::atomic::AtomicUsize,
+    upload_abort_supported: tokio::sync::OnceCell<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5874,6 +5877,7 @@ impl KrpRemoteClient {
             last_dispatched_mouse_buttons: AtomicU8::new(0),
             has_active_modifiers: AtomicBool::new(false),
             active_file_transfers: std::sync::atomic::AtomicUsize::new(0),
+            upload_abort_supported: tokio::sync::OnceCell::new(),
         });
         let _ = client.weak_self.set(Arc::downgrade(&client));
 
@@ -10086,6 +10090,7 @@ impl KrpRemoteClient {
             None,
             false,
             on_progress,
+            None,
         )
         .await
     }
@@ -10384,9 +10389,72 @@ impl KrpRemoteClient {
                 remote_file_name,
                 mcp_origin,
                 on_progress,
+                None,
             )
             .await?;
         Ok((detail, dedup))
+    }
+
+    pub async fn upload_file_controlled(
+        &self,
+        file_path: &Path,
+        target_id: &str,
+        dest_dir: Option<&str>,
+        control: &TransferControl,
+        on_progress: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> Result<(String, bool), String> {
+        let (_, detail, dedup) = self
+            .upload_chunked_internal(
+                file_path,
+                target_id,
+                false,
+                Some("file"),
+                dest_dir,
+                None,
+                false,
+                Some(on_progress),
+                Some(control),
+            )
+            .await?;
+        Ok((detail, dedup))
+    }
+
+    async fn file_transfer_rpc(&self, request: TransferRequest) -> Result<KrpRpcMessage, String> {
+        let value = serde_json::to_value(request).map_err(|e| e.to_string())?;
+        let payload = kuku_proto::KrpExtPayload::try_new(value).map_err(|e| e.to_string())?;
+        self.call_rpc(
+            KrpRpcRequest::KrpExtension {
+                schema: CONTROL_SCHEMA.into(),
+                must_understand: true,
+                target_id: None,
+                payload,
+            },
+            5,
+        )
+        .await
+    }
+
+    /// The capability belongs to this authenticated connection, never to a host ID
+    /// re-used after reconnect. Unknown extensions fall back to legacy behavior;
+    /// transient RPC timeouts are left uncached so subsequent uploads can re-probe.
+    pub async fn supports_upload_abort(&self) -> bool {
+        self.upload_abort_supported
+            .get_or_try_init(|| async {
+                let res = self.file_transfer_rpc(TransferRequest::Capabilities).await;
+                classify_upload_abort_probe_result(&res)
+            })
+            .await
+            .copied()
+            .unwrap_or(false)
+    }
+
+    async fn abort_upload(&self, upload_id: String) -> Result<(), String> {
+        let request = TransferRequest::AbortUpload { upload_id: upload_id.clone() };
+        match self.file_transfer_rpc(request).await? {
+            KrpRpcMessage::ActionOk { action, detail }
+                if action == "upload_aborted" && detail == upload_id => Ok(()),
+            _ => Err("unexpected upload abort reply".into()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10400,6 +10468,7 @@ impl KrpRemoteClient {
         override_file_name: Option<&str>,
         mcp_origin: bool,
         on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+        control: Option<&TransferControl>,
     ) -> Result<(Option<String>, String, bool), String> {
         Box::pin(self.upload_chunked_internal_unboxed(
             package_path,
@@ -10410,6 +10479,7 @@ impl KrpRemoteClient {
             override_file_name,
             mcp_origin,
             on_progress,
+            control,
         ))
         .await
     }
@@ -10425,6 +10495,7 @@ impl KrpRemoteClient {
         override_file_name: Option<&str>,
         mcp_origin: bool,
         mut on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+        control: Option<&TransferControl>,
     ) -> Result<(Option<String>, String, bool), String> {
         self.active_file_transfers.fetch_add(1, Ordering::Relaxed);
         let _xfer_guard = ActiveFileTransferGuard(&self.active_file_transfers);
@@ -10444,15 +10515,21 @@ impl KrpRemoteClient {
                     .map(|s| s.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "upload.bin".to_owned());
-        let path_owned = package_path.to_path_buf();
-        let sha256 = tokio::task::spawn_blocking(move || sha256_file_hex(&path_owned))
-            .await
-            .map_err(|e| format!("hashing task failed: {e}"))?
-            .map_err(|e| format!("unable to read {}: {e}", package_path.display()))?;
+        let sha256 = hash_file(package_path, control).await?;
+        let can_abort = if let Some(control) = control {
+            let supported = self.supports_upload_abort().await;
+            control.set_upload_abort_supported(supported);
+            control.checkpoint().await?;
+            supported
+        } else {
+            false
+        };
         let upload_id = uuid::Uuid::new_v4().to_string();
 
-        let init_resp = self
-            .call_rpc(
+        // From Init until Commit the peer owns a slot, even when Init timed out
+        // after the host had already opened its staging file.
+        let staged = async {
+            let init_resp = self.call_rpc(
                 KrpRpcRequest::UploadPackageInit {
                     upload_id: upload_id.clone(),
                     target_id: target_id.to_owned(),
@@ -10467,48 +10544,69 @@ impl KrpRemoteClient {
                 15,
             )
             .await?;
+            let dedup_hit = match init_resp {
+                KrpRpcMessage::UploadReady { instant_dedup_hit, .. } => instant_dedup_hit,
+                other => return Err(format!("unexpected UploadPackageInit reply: {other:?}")),
+            };
 
-        let dedup_hit = match init_resp {
-            KrpRpcMessage::UploadReady {
-                instant_dedup_hit, ..
-            } => instant_dedup_hit,
-            other => return Err(format!("unexpected UploadPackageInit reply: {other:?}")),
-        };
-
-        if !dedup_hit {
-            let mut file = fs::File::open(package_path)
-                .map_err(|e| format!("unable to open {}: {e}", package_path.display()))?;
-            let mut buf = vec![0u8; APK_UPLOAD_CHUNK_BYTES];
-            let mut offset = 0u64;
-            loop {
-                let limit = self.interactive_file_chunk_limit(buf.len()).await;
-                let n = file
-                    .read(&mut buf[..limit])
-                    .map_err(|e| format!("chunk read failed: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                let b64 = base64_encode(&buf[..n]);
-                let _ = self
-                    .call_rpc(
+            if !dedup_hit {
+                let mut file = fs::File::open(package_path)
+                    .map_err(|e| format!("unable to open {}: {e}", package_path.display()))?;
+                let mut buf = vec![0u8; APK_UPLOAD_CHUNK_BYTES];
+                let mut offset = 0u64;
+                loop {
+                    if let Some(control) = control {
+                        control.checkpoint().await?;
+                    }
+                    let limit = self.interactive_file_chunk_limit(buf.len()).await;
+                    let n = file
+                        .read(&mut buf[..limit])
+                        .map_err(|e| format!("chunk read failed: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.call_rpc(
                         KrpRpcRequest::UploadPackageChunk {
                             upload_id: upload_id.clone(),
                             offset,
-                            data_base64: b64,
+                            data_base64: base64_encode(&buf[..n]),
                         },
                         30,
-                    )
-                    .await?;
-                offset = offset.saturating_add(n as u64);
-                if let Some(cb) = on_progress.as_deref_mut() {
-                    cb(offset, total_bytes);
+                    ).await?;
+                    offset = offset.saturating_add(n as u64);
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(offset, total_bytes);
+                    }
                 }
             }
-        }
+            if let Some(control) = control {
+                control.begin_commit().await?;
+            }
+            Ok(dedup_hit)
+        }.await;
+        let dedup_hit = match staged {
+            Ok(hit) => hit,
+            Err(error) => {
+                if can_abort && self.is_connected() {
+                    self.abort_upload(upload_id).await
+                        .map_err(|e| format!("upload_cleanup_failed: {e} ({error})"))?;
+                }
+                return Err(error);
+            }
+        };
 
+        // The peer may already have placed the file. A lost commit reply must not
+        // be interpreted as a cancelled upload or retried on the next connection.
         match self
             .call_rpc(KrpRpcRequest::UploadPackageCommit { upload_id }, 120)
-            .await?
+            .await
+            .map_err(|error| {
+                if control.is_some() {
+                    format!("upload_commit: {error}")
+                } else {
+                    error
+                }
+            })?
         {
             KrpRpcMessage::InstallStatus {
                 package_name,
@@ -13465,9 +13563,9 @@ impl KrpRemoteClient {
         Box::pin(self.download_remote_file_unboxed(
             target_id,
             remote_path,
-            local_dir,
-            None,
+            DownloadDestination::Directory(local_dir),
             mcp_origin,
+            None,
             None,
         ))
         .await
@@ -13488,9 +13586,9 @@ impl KrpRemoteClient {
         Box::pin(self.download_remote_file_unboxed(
             target_id,
             remote_path,
-            local_dir,
-            None,
+            DownloadDestination::Directory(local_dir),
             false,
+            None,
             Some(&mut on_progress),
         ))
         .await
@@ -13519,17 +13617,12 @@ impl KrpRemoteClient {
         local_file_path: &Path,
         mcp_origin: bool,
     ) -> Result<(String, u64), String> {
-        let parent = local_file_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let override_name = local_file_path.file_name().and_then(|s| s.to_str());
         Box::pin(self.download_remote_file_unboxed(
             target_id,
             remote_path,
-            parent,
-            override_name,
+            DownloadDestination::TreeEntry { path: local_file_path, last: true },
             mcp_origin,
+            None,
             None,
         ))
         .await
@@ -13547,18 +13640,31 @@ impl KrpRemoteClient {
     where
         F: FnMut(u64, u64) + Send,
     {
-        let parent = local_file_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let override_name = local_file_path.file_name().and_then(|s| s.to_str());
+        self.download_file_controlled(
+            target_id,
+            remote_path,
+            DownloadDestination::TreeEntry { path: local_file_path, last: true },
+            None,
+            &mut on_progress,
+        )
+        .await
+    }
+
+    pub async fn download_file_controlled(
+        &self,
+        target_id: &str,
+        remote_path: &str,
+        destination: DownloadDestination<'_>,
+        control: Option<&TransferControl>,
+        on_progress: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> Result<(String, u64), String> {
         Box::pin(self.download_remote_file_unboxed(
             target_id,
             remote_path,
-            parent,
-            override_name,
+            destination,
             false,
-            Some(&mut on_progress),
+            control,
+            Some(on_progress),
         ))
         .await
     }
@@ -13567,13 +13673,24 @@ impl KrpRemoteClient {
         &self,
         target_id: &str,
         remote_path: &str,
-        local_dir: &Path,
-        override_local_name: Option<&str>,
+        destination: DownloadDestination<'_>,
         mcp_origin: bool,
+        control: Option<&TransferControl>,
         mut on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
     ) -> Result<(String, u64), String> {
         self.active_file_transfers.fetch_add(1, Ordering::Relaxed);
         let _xfer_guard = ActiveFileTransferGuard(&self.active_file_transfers);
+        if let Some(control) = control {
+            control.checkpoint().await?;
+        }
+        let (local_dir, override_local_name, last) = match destination {
+            DownloadDestination::Directory(dir) => (dir, None, true),
+            DownloadDestination::TreeEntry { path, last } => {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                (parent, path.file_name().and_then(|s| s.to_str()), last)
+            }
+        };
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let init_resp = self
             .call_rpc(
@@ -13585,16 +13702,19 @@ impl KrpRemoteClient {
                 },
                 60,
             )
-            .await?;
+            .await;
 
         let (file_name, total_bytes, expected_sha) = match init_resp {
-            KrpRpcMessage::DownloadReady {
+            Ok(KrpRpcMessage::DownloadReady {
                 file_name,
                 total_bytes,
                 sha256,
                 ..
-            } => (file_name, total_bytes, sha256),
-            other => return Err(format!("unexpected DownloadFileInit reply: {other:?}")),
+            }) => (file_name, total_bytes, sha256),
+            other => {
+                let _ = self.call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5).await;
+                return Err(format!("unexpected DownloadFileInit reply: {:?}", other?));
+            }
         };
 
         const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -13634,10 +13754,16 @@ impl KrpRemoteClient {
         }
 
         let res = async {
+            if let Some(control) = control {
+                control.checkpoint().await?;
+            }
             let mut out = fs::File::create(&temp_dest)
                 .map_err(|e| format!("unable to create local file {}: {e}", temp_dest.display()))?;
             let mut offset = 0u64;
             while offset < total_bytes {
+                if let Some(control) = control {
+                    control.checkpoint().await?;
+                }
                 let limit = self.interactive_file_chunk_limit(APK_UPLOAD_CHUNK_BYTES).await;
                 let len = ((total_bytes - offset).min(limit as u64)) as u32;
                 let msg = self
@@ -13674,15 +13800,18 @@ impl KrpRemoteClient {
                 }
             }
             drop(out);
-            let temp_check = temp_dest.clone();
-            let actual_sha = tokio::task::spawn_blocking(move || sha256_file_hex(&temp_check))
-                .await
-                .map_err(|e| format!("hashing failed: {e}"))?
-                .map_err(|e| format!("unable to read downloaded file: {e}"))?;
+            let actual_sha = hash_file(&temp_dest, control).await?;
             if actual_sha != expected_sha {
                 return Err(format!(
                     "SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
                 ));
+            }
+            if let Some(control) = control {
+                if last {
+                    control.begin_commit().await?;
+                } else {
+                    control.checkpoint().await?;
+                }
             }
             fs::rename(&temp_dest, &final_dest)
                 .map_err(|e| format!("unable to save {}: {e}", final_dest.display()))?;
@@ -13693,12 +13822,22 @@ impl KrpRemoteClient {
         }
         .await;
 
-        if res.is_err() {
-            let _ = fs::remove_file(&temp_dest);
-        }
-        let _ = self
+        let local_cleanup = if res.is_err() {
+            fs::remove_file(&temp_dest)
+        } else {
+            Ok(())
+        };
+        let close = self
             .call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5)
             .await;
+        if matches!(&res, Err(error) if error == crate::file_transfer::CANCELLED) {
+            if let Err(e) = local_cleanup && e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("download_cleanup_failed: {e}"));
+            }
+            if self.is_connected() {
+                close.map_err(|e| format!("download_cleanup_failed: {e}"))?;
+            }
+        }
         res
     }
 
@@ -16083,6 +16222,29 @@ pub(crate) fn decode_video_packet_with_state(
         rotation_deg: hdr.rotation_deg,
         rgba: Arc::new(rgba),
     })
+}
+
+/// Classifies a `TransferRequest::Capabilities` RPC outcome into a cacheable capability
+/// decision (`Ok(true)` / `Ok(false)`) or a transient failure (`Err(())`) that must NOT
+/// be cached by `OnceCell::get_or_try_init`.
+fn classify_upload_abort_probe_result(res: &Result<KrpRpcMessage, String>) -> Result<bool, ()> {
+    match res {
+        Ok(KrpRpcMessage::ActionOk { action, .. }) if action == "upload_abort_supported" => {
+            Ok(true)
+        }
+        Ok(KrpRpcMessage::Error { code, .. })
+            if matches!(
+                code.as_str(),
+                "unsupported_extension" | "scope_denied" | "bad_request" | "unknown_action"
+            ) =>
+        {
+            Ok(false)
+        }
+        // Any other definitive RPC reply from the peer indicates the extension is not supported.
+        Ok(_) => Ok(false),
+        // Transient RPC timeout / transport hiccup: leave uncached so later transfers re-probe.
+        Err(_) => Err(()),
+    }
 }
 
 fn record_pushed_clipboard_slot(slot: &mut (u64, u64, String), text: &str, seq: u64) -> bool {
@@ -19440,5 +19602,68 @@ mod tests {
         client.disconnect();
         let _ = shut_tx.send(true);
         let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[tokio::test]
+    async fn classify_upload_abort_probe_result_only_caches_definitive_peer_replies() {
+        let supported = Ok(KrpRpcMessage::ActionOk {
+            action: "upload_abort_supported".into(),
+            detail: String::new(),
+        });
+        assert_eq!(classify_upload_abort_probe_result(&supported), Ok(true));
+
+        for code in [
+            "unsupported_extension",
+            "scope_denied",
+            "bad_request",
+            "unknown_action",
+        ] {
+            let rejected = Ok(KrpRpcMessage::Error {
+                code: code.into(),
+                message: "not supported".into(),
+            });
+            assert_eq!(classify_upload_abort_probe_result(&rejected), Ok(false));
+        }
+
+        let other_action = Ok(KrpRpcMessage::ActionOk {
+            action: "other".into(),
+            detail: String::new(),
+        });
+        assert_eq!(classify_upload_abort_probe_result(&other_action), Ok(false));
+
+        let timeout = Err("remote RPC timed out".to_owned());
+        assert_eq!(classify_upload_abort_probe_result(&timeout), Err(()));
+
+        // Verify OnceCell::get_or_try_init leaves transient timeouts uncached so a later probe
+        // can still cache `true`, while a definitive rejection caches `false`.
+        let cell: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::new();
+        let first = cell
+            .get_or_try_init(|| async { classify_upload_abort_probe_result(&timeout) })
+            .await
+            .copied()
+            .unwrap_or(false);
+        assert!(!first);
+        assert!(!cell.initialized(), "transient timeout must not be cached");
+
+        let second = cell
+            .get_or_try_init(|| async { classify_upload_abort_probe_result(&supported) })
+            .await
+            .copied()
+            .unwrap_or(false);
+        assert!(second);
+        assert_eq!(cell.get(), Some(&true));
+
+        let rejected_cell: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::new();
+        let unsupported = Ok(KrpRpcMessage::Error {
+            code: "unsupported_extension".into(),
+            message: "unknown schema".into(),
+        });
+        let probe = rejected_cell
+            .get_or_try_init(|| async { classify_upload_abort_probe_result(&unsupported) })
+            .await
+            .copied()
+            .unwrap_or(false);
+        assert!(!probe);
+        assert_eq!(rejected_cell.get(), Some(&false));
     }
 }

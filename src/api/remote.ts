@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
+import { isUnknownTauriCommandError } from "../utils/errorLocalizer";
 import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import type {
   AccountSessionView,
@@ -3346,6 +3347,56 @@ export const remoteApi = {
     });
   },
 
+  async controlFileTransfer(
+    transferId: string,
+    action: "pause" | "resume" | "cancel"
+  ): Promise<"paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported"> {
+    if (!hasNativeRuntime() || (typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__))) {
+      return "unsupported";
+    }
+    try {
+      return await invoke<
+        "paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported"
+      >("control_file_transfer", { transferId, action });
+    } catch (error) {
+      // An L1 hot-UI bundle can run on an older native Tauri shell predating transfer controls.
+      if (isUnknownTauriCommandError(error, "control_file_transfer")) {
+        return "unsupported";
+      }
+      throw error;
+    }
+  },
+
+  async fileTransferCapabilities(hostId: string): Promise<{ cancelUpload: boolean }> {
+    if (!hasNativeRuntime() || (typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__))) {
+      return { cancelUpload: false };
+    }
+    try {
+      return await invoke<{ cancelUpload: boolean }>("file_transfer_capabilities", { hostId });
+    } catch (error) {
+      // An updated UI can still run on a native shell predating transfer controls.
+      if (isUnknownTauriCommandError(error, "file_transfer_capabilities")) {
+        return { cancelUpload: false };
+      }
+      throw error;
+    }
+  },
+
+  async discardStagedFile(path: string): Promise<void> {
+    if (!hasNativeRuntime() || (typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__))) {
+      return undefined;
+    }
+    try {
+      await invoke<void>("discard_staged_file", { path });
+    } catch (error) {
+      // Older native shells running an L1 UI hot-update may not expose `discard_staged_file`.
+      if (isUnknownTauriCommandError(error, "discard_staged_file")) {
+        return undefined;
+      }
+      throw error;
+    }
+  },
+
   pushLocalFileToRemote(
     hostId: string,
     targetId: string,
@@ -3852,6 +3903,19 @@ export const remoteApi = {
     return invoke<AgentHostStatusView>("set_local_device_name", {
       deviceName: deviceName && deviceName.trim() ? deviceName.trim() : null,
     });
+  },
+
+  renameMeshDevice(
+    deviceId: string,
+    displayName: string
+  ): Promise<{ device_id: string; display_name: string; updated_at_ms: number }> {
+    return invoke<{ device_id: string; display_name: string; updated_at_ms: number }>(
+      "rename_mesh_device",
+      {
+        deviceId: deviceId.trim(),
+        displayName: displayName.trim(),
+      }
+    );
   },
 
   stopAllAgentSessions(reason?: string): Promise<AgentHostStatusView> {
@@ -4500,6 +4564,63 @@ export const remoteApi = {
     });
   },
 
+  isIosNativeVideoUnderlaySupported(): Promise<boolean> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("is_ios_native_video_underlay_supported")
+      .then((v) => Boolean(v))
+      .catch(() => false);
+  },
+
+  setIosNativeVideoState(
+    active: boolean,
+    hostId?: string | null,
+    flushClear = false
+  ): Promise<boolean> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("set_ios_native_video_state", {
+      active: Boolean(active),
+      hostId: hostId ?? null,
+      flushClear: Boolean(flushClear),
+    })
+      .then((v) => Boolean(v))
+      .catch(() => false);
+  },
+
+  setIosNativeVideoRect(rect: {
+    clipX: number;
+    clipY: number;
+    clipW: number;
+    clipH: number;
+    vidX: number;
+    vidY: number;
+    vidW: number;
+    vidH: number;
+    rotDeg: number;
+    stretch: boolean;
+    visible: boolean;
+  }): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("set_ios_native_video_rect", {
+      clipX: rect.clipX,
+      clipY: rect.clipY,
+      clipW: rect.clipW,
+      clipH: rect.clipH,
+      vidX: rect.vidX,
+      vidY: rect.vidY,
+      vidW: rect.vidW,
+      vidH: rect.vidH,
+      rotDeg: rect.rotDeg,
+      stretch: Boolean(rect.stretch),
+      visible: Boolean(rect.visible),
+    }).catch(() => {});
+  },
+
   enterAndroidPipMode(
     width: number,
     height: number
@@ -4650,26 +4771,36 @@ export const remoteApi = {
     return getCurrentWindow().close();
   },
 
-  async stageLocalPackageFile(file: File): Promise<string> {
+  async stageLocalPackageFile(
+    file: File,
+    options?: { disposable: boolean; checkpoint?: () => Promise<void> }
+  ): Promise<string> {
     if (!hasNativeRuntime()) {
       const rt = await loadWebRuntime();
       return rt.stageWebBrowserFile(file);
     }
     const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const buf = new Uint8Array(await file.arrayBuffer());
     const chunkSize = 1024 * 1024;
     let stagedPath = "";
-    for (let offset = 0; offset < buf.length || offset === 0; offset += chunkSize) {
-      const slice = Array.from(buf.subarray(offset, Math.min(buf.length, offset + chunkSize)));
-      stagedPath = await invoke<string>("stage_local_package_chunk", {
-        uploadId,
-        fileName: file.name,
-        chunk: slice,
-        reset: offset === 0,
-      });
-      if (buf.length === 0) break;
+    try {
+      for (let offset = 0; offset < file.size || offset === 0; offset += chunkSize) {
+        await options?.checkpoint?.();
+        const chunk = await file.slice(offset, offset + chunkSize).arrayBuffer();
+        stagedPath = await invoke<string>("stage_local_package_chunk", {
+          uploadId,
+          fileName: file.name,
+          chunk: Array.from(new Uint8Array(chunk)),
+          reset: offset === 0,
+          disposable: options?.disposable ?? false,
+        });
+      }
+      return stagedPath;
+    } catch (error) {
+      if (options?.disposable && stagedPath) {
+        await remoteApi.discardStagedFile(stagedPath).catch(() => {});
+      }
+      throw error;
     }
-    return stagedPath;
   },
 
   readLocalClipboardText(): Promise<string> {
@@ -5148,7 +5279,7 @@ export const remoteApi = {
       };
     } catch (err) {
       const msg = String(err ?? "");
-      if (msg.includes("not found") || msg.includes("unknown")) {
+      if (/pull_remote_drag_files_to_local.*not found|unknown command.*pull_remote_drag_files_to_local/i.test(msg)) {
         return remoteApi.syncRemoteClipboardFilesToLocal(targetId, remotePaths, hostId);
       }
       throw err;
@@ -5166,15 +5297,11 @@ export const remoteApi = {
     }
   },
 
-  async revealLocalPathInFolder(localPath: string): Promise<void> {
+  async revealLocalPathInFolder(localPath: string, openDirectory = false): Promise<void> {
     if (!hasNativeRuntime() || !localPath.trim()) {
       return;
     }
-    try {
-      await invoke("reveal_local_path_in_folder", { localPath: localPath.trim() });
-    } catch {
-      // ignore on unsupported shells
-    }
+    await invoke("reveal_local_path_in_folder", { localPath, openDirectory });
   },
 
   listPortMappingRules(deviceId?: string | null): Promise<PortMappingRuleRuntimeView[]> {
@@ -5331,6 +5458,13 @@ export function isIosClient(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent || "";
   return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+export function isNativeMobilePlatform(): boolean {
+  if (typeof window === "undefined") return false;
+  if (isAndroidClient() || isIosClient()) return true;
+  if (typeof navigator === "undefined") return false;
+  return /openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent || "");
 }
 
 /**

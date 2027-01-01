@@ -6,6 +6,7 @@
 //! on CachyOS KDE Plasma 6 / GNOME clicks accurately even when PipeWire buffer dimensions
 //! represent physical pixels while Portal stream/EIS regions use logical coordinates.
 
+use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -13,14 +14,14 @@ use std::ffi::{CStr, c_char, c_double, c_int, c_void};
 #[cfg(target_os = "linux")]
 use std::os::fd::{IntoRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use kuku_proto::KrpInputPacket;
 #[cfg(target_os = "linux")]
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 #[cfg(target_os = "linux")]
 use zbus::zvariant::Value;
 
@@ -181,6 +182,271 @@ pub(super) fn route_point_to_current_portal_stream<'a>(
     let stream = streams.iter().find(|s| s.node_id == selected.node_id)?;
     let (lx, ly) = map_monitor_point_to_portal_logical(stream, x, y);
     Some((stream, lx, ly))
+}
+
+// ============================================================================
+// Pure Cross-OS EIS Device Selection, Frame Planning & D-Bus Notify Coalescing
+// ============================================================================
+
+/// Capability snapshot of a virtual EIS input device (platform-independent for cross-OS tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EisDeviceCaps {
+    pub id: usize,
+    pub resumed: bool,
+    pub emulating: bool,
+    pub has_rel_ptr: bool,
+    pub has_abs_ptr: bool,
+    pub has_kbd: bool,
+    pub has_btn: bool,
+    pub has_scroll: bool,
+}
+
+impl EisDeviceCaps {
+    #[inline]
+    pub fn is_active(self) -> bool {
+        self.resumed && self.emulating
+    }
+}
+
+/// Selects the EIS device ID for mouse button events.
+///
+/// On GNOME 46 Mutter, `pointer` (relative + `BUTTON` + `SCROLL`) is registered before
+/// `pointer-abs` (absolute + `BUTTON` + `SCROLL`). Always prefer `preferred_ptr_dev` when it
+/// is active and advertises `BUTTON`, keeping motion and button events on the same virtual
+/// pointer (`ClutterVirtualInputDevice`) so CSD window drags and GTK3 clicks work reliably.
+pub fn select_eis_button_device_from<I>(
+    devices: I,
+    preferred_ptr_dev: Option<usize>,
+) -> Option<usize>
+where
+    I: IntoIterator<Item = EisDeviceCaps> + Clone,
+{
+    if let Some(pref) = preferred_ptr_dev
+        && devices
+            .clone()
+            .into_iter()
+            .any(|d| d.id == pref && d.is_active() && d.has_btn)
+    {
+        return Some(pref);
+    }
+    devices
+        .into_iter()
+        .find(|d| d.is_active() && d.has_btn)
+        .map(|d| d.id)
+}
+
+/// Selects the EIS device ID for scroll events, preferring the most recently used active
+/// pointer device when it advertises `SCROLL`.
+pub fn select_eis_scroll_device_from<I>(
+    devices: I,
+    preferred_ptr_dev: Option<usize>,
+) -> Option<usize>
+where
+    I: IntoIterator<Item = EisDeviceCaps> + Clone,
+{
+    if let Some(pref) = preferred_ptr_dev
+        && devices
+            .clone()
+            .into_iter()
+            .any(|d| d.id == pref && d.is_active() && d.has_scroll)
+    {
+        return Some(pref);
+    }
+    devices
+        .into_iter()
+        .find(|d| d.is_active() && d.has_scroll)
+        .map(|d| d.id)
+}
+
+/// Returns true once EIS has active pointer, button, and keyboard devices so `EisClientInner::open`
+/// does not exit early after `keyboard` resumes before pointer/button devices arrive.
+pub fn is_eis_handshake_ready_from<I>(devices: I) -> bool
+where
+    I: IntoIterator<Item = EisDeviceCaps>,
+{
+    let mut has_ptr = false;
+    let mut has_btn = false;
+    let mut has_kbd = false;
+    for d in devices {
+        if !d.is_active() {
+            continue;
+        }
+        has_ptr |= d.has_abs_ptr || d.has_rel_ptr;
+        has_btn |= d.has_btn;
+        has_kbd |= d.has_kbd;
+        if has_ptr && has_btn && has_kbd {
+            return true;
+        }
+    }
+    false
+}
+
+/// Frame emission plan for absolute pointer + button transitions on EIS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EisAbsEmitPlan {
+    /// Emit `motion_absolute` + one `frame(dev_ptr, ts)`.
+    MotionOnly,
+    /// Emit `motion_absolute` only if `emit_motion`, then changed buttons, then one `frame(dev_ptr, ts)`.
+    CombinedSingleFrame { emit_motion: bool },
+    /// Separate pointer and button devices: emit `motion_absolute` + `frame(dev_ptr, ts)` only if
+    /// `emit_motion`, then changed buttons + `frame(btn_dev, max(now, ts + 1))`.
+    SplitDevices { emit_motion: bool },
+}
+
+pub fn plan_eis_abs_and_buttons(
+    ptr_dev_id: usize,
+    btn_dev_id: usize,
+    moved: bool,
+    buttons_changed: bool,
+) -> EisAbsEmitPlan {
+    if !buttons_changed {
+        EisAbsEmitPlan::MotionOnly
+    } else if btn_dev_id == ptr_dev_id {
+        EisAbsEmitPlan::CombinedSingleFrame { emit_motion: moved }
+    } else {
+        EisAbsEmitPlan::SplitDevices { emit_motion: moved }
+    }
+}
+
+/// Frame emission plan for relative pointer + button transitions on EIS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EisRelEmitPlan {
+    NoOp,
+    ButtonsOnly,
+    MotionOnly,
+    CombinedSingleFrame,
+    SplitDevices,
+}
+
+pub fn plan_eis_rel_and_buttons(
+    rel_dev_id: Option<usize>,
+    btn_dev_id: Option<usize>,
+    dx: i32,
+    dy: i32,
+    buttons_changed: bool,
+) -> EisRelEmitPlan {
+    let moved = dx != 0 || dy != 0;
+    match (moved, buttons_changed) {
+        (false, false) => EisRelEmitPlan::NoOp,
+        (false, true) => EisRelEmitPlan::ButtonsOnly,
+        (true, false) => EisRelEmitPlan::MotionOnly,
+        (true, true) => match (rel_dev_id, btn_dev_id) {
+            (Some(r), Some(b)) if r == b => EisRelEmitPlan::CombinedSingleFrame,
+            (Some(_), None) => EisRelEmitPlan::CombinedSingleFrame,
+            _ => EisRelEmitPlan::SplitDevices,
+        },
+    }
+}
+
+/// Commands dispatched over `org.freedesktop.portal.RemoteDesktop.Notify*` when EIS is unavailable.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PortalNotifyCmd {
+    PointerAbs { node_id: u32, x: f64, y: f64 },
+    PointerRel { dx: f64, dy: f64 },
+    PointerButton { btn_code: i32, state: u32 },
+    AxisDiscrete { axis: u32, steps: i32 },
+    Keycode { kc: i32, state: u32 },
+}
+
+impl PortalNotifyCmd {
+    #[inline]
+    pub fn is_motion(&self) -> bool {
+        matches!(self, Self::PointerAbs { .. } | Self::PointerRel { .. })
+    }
+}
+
+pub const PORTAL_NOTIFY_QUEUE_MAX_LEN: usize = 1024;
+
+/// Order-preserving, tail-coalescing queue for D-Bus `RemoteDesktop.Notify*` commands.
+///
+/// Consecutive `PointerAbs` events overwrite the tail in-place and consecutive `PointerRel`
+/// events accumulate `(dx, dy)` in-place, so high-frequency mouse moves never saturate the
+/// queue or drop `PointerButton` / `Keycode` / `AxisDiscrete` events while preserving exact
+/// `Move -> ButtonDown -> Move -> ButtonUp` causal order.
+#[derive(Debug)]
+pub struct PortalNotifyQueue {
+    cmds: VecDeque<PortalNotifyCmd>,
+    max_len: usize,
+    closed: bool,
+}
+
+impl Default for PortalNotifyQueue {
+    fn default() -> Self {
+        Self::new(PORTAL_NOTIFY_QUEUE_MAX_LEN)
+    }
+}
+
+impl PortalNotifyQueue {
+    pub fn new(max_len: usize) -> Self {
+        Self {
+            cmds: VecDeque::new(),
+            max_len: max_len.max(1),
+            closed: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn push(&mut self, cmd: PortalNotifyCmd) -> bool {
+        if self.closed {
+            return false;
+        }
+        match (&cmd, self.cmds.back_mut()) {
+            (
+                PortalNotifyCmd::PointerAbs { node_id, x, y },
+                Some(PortalNotifyCmd::PointerAbs {
+                    node_id: pnode,
+                    x: px,
+                    y: py,
+                }),
+            ) => {
+                *pnode = *node_id;
+                *px = *x;
+                *py = *y;
+                return true;
+            }
+            (
+                PortalNotifyCmd::PointerRel { dx, dy },
+                Some(PortalNotifyCmd::PointerRel { dx: pdx, dy: pdy }),
+            ) => {
+                *pdx += *dx;
+                *pdy += *dy;
+                return true;
+            }
+            _ => {}
+        }
+
+        if self.cmds.len() >= self.max_len {
+            if let Some(pos) = self.cmds.iter().position(PortalNotifyCmd::is_motion) {
+                self.cmds.remove(pos);
+            } else {
+                return false;
+            }
+        }
+
+        self.cmds.push_back(cmd);
+        true
+    }
+
+    pub fn pop_front(&mut self) -> Option<PortalNotifyCmd> {
+        self.cmds.pop_front()
+    }
 }
 
 // ============================================================================
@@ -363,6 +629,55 @@ struct EiDeviceEntry {
 #[cfg(target_os = "linux")]
 unsafe impl Send for EiDeviceEntry {}
 
+#[cfg(target_os = "linux")]
+impl EiDeviceEntry {
+    fn to_caps(&self) -> EisDeviceCaps {
+        EisDeviceCaps {
+            id: self.ptr as usize,
+            resumed: self.resumed,
+            emulating: self.emulating,
+            has_rel_ptr: self.has_rel_ptr,
+            has_abs_ptr: self.has_abs_ptr,
+            has_kbd: self.has_kbd,
+            has_btn: self.has_btn,
+            has_scroll: self.has_scroll,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_eis_button_device(
+    devices: &[EiDeviceEntry],
+    preferred_ptr_dev: Option<*mut c_void>,
+) -> Option<*mut c_void> {
+    let preferred_id = preferred_ptr_dev.map(|p| p as usize);
+    let chosen_id =
+        select_eis_button_device_from(devices.iter().map(EiDeviceEntry::to_caps), preferred_id)?;
+    devices
+        .iter()
+        .find(|d| d.ptr as usize == chosen_id)
+        .map(|d| d.ptr)
+}
+
+#[cfg(target_os = "linux")]
+fn select_eis_scroll_device(
+    devices: &[EiDeviceEntry],
+    preferred_ptr_dev: Option<*mut c_void>,
+) -> Option<*mut c_void> {
+    let preferred_id = preferred_ptr_dev.map(|p| p as usize);
+    let chosen_id =
+        select_eis_scroll_device_from(devices.iter().map(EiDeviceEntry::to_caps), preferred_id)?;
+    devices
+        .iter()
+        .find(|d| d.ptr as usize == chosen_id)
+        .map(|d| d.ptr)
+}
+
+#[cfg(target_os = "linux")]
+fn is_eis_handshake_ready(devices: &[EiDeviceEntry]) -> bool {
+    is_eis_handshake_ready_from(devices.iter().map(EiDeviceEntry::to_caps))
+}
+
 // A stale EIS region must never redirect a click to the first unrelated
 // display after resize. Require a unique mapping ID or exact live geometry.
 #[cfg(target_os = "linux")]
@@ -439,6 +754,8 @@ struct EisClientInner {
     devices: Vec<EiDeviceEntry>,
     emulate_seq: u32,
     proven_abs_regions: std::collections::HashMap<u32, (*mut c_void, EiRegionBox)>,
+    last_pointer_dev: Option<*mut c_void>,
+    last_abs_sent: Option<(*mut c_void, f64, f64)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -492,16 +809,15 @@ impl EisClientInner {
             devices: Vec::new(),
             emulate_seq: 1,
             proven_abs_regions: std::collections::HashMap::new(),
+            last_pointer_dev: None,
+            last_abs_sent: None,
         };
-        // Pump initial handshake events briefly (up to 250ms) so devices are ready immediately.
+        // Pump initial handshake events briefly (up to 250ms) until pointer, button,
+        // and keyboard devices have all resumed (avoids exiting early when keyboard resumes first).
         let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline && !client.disconnected {
             client.pump_events(15);
-            if client
-                .devices
-                .iter()
-                .any(|d| d.resumed && (d.has_abs_ptr || d.has_kbd))
-            {
+            if is_eis_handshake_ready(&client.devices) {
                 break;
             }
         }
@@ -591,6 +907,8 @@ impl EisClientInner {
                     }
                     EI_EVENT_DISCONNECT => {
                         self.proven_abs_regions.clear();
+                        self.last_pointer_dev = None;
+                        self.last_abs_sent = None;
                         self.disconnected = true;
                     }
                     EI_EVENT_SEAT_ADDED => {
@@ -655,6 +973,12 @@ impl EisClientInner {
                     EI_EVENT_DEVICE_REMOVED => {
                         self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
+                        if self.last_pointer_dev == Some(dev) {
+                            self.last_pointer_dev = None;
+                        }
+                        if self.last_abs_sent.is_some_and(|(d, _, _)| d == dev) {
+                            self.last_abs_sent = None;
+                        }
                         if let Some(pos) = self.devices.iter().position(|d| d.ptr == dev) {
                             let d = self.devices.remove(pos);
                             (self.lib.ei_device_unref)(d.ptr);
@@ -663,6 +987,12 @@ impl EisClientInner {
                     EI_EVENT_DEVICE_PAUSED => {
                         self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
+                        if self.last_pointer_dev == Some(dev) {
+                            self.last_pointer_dev = None;
+                        }
+                        if self.last_abs_sent.is_some_and(|(d, _, _)| d == dev) {
+                            self.last_abs_sent = None;
+                        }
                         if let Some(d) = self.devices.iter_mut().find(|d| d.ptr == dev) {
                             d.resumed = false;
                             d.emulating = false;
@@ -692,11 +1022,15 @@ impl EisClientInner {
             && self
                 .devices
                 .iter()
-                .any(|d| d.resumed && (d.has_abs_ptr || d.has_rel_ptr))
+                .any(|d| d.resumed && d.emulating && (d.has_abs_ptr || d.has_rel_ptr))
     }
 
     fn is_ready_for_keyboard(&self) -> bool {
-        !self.disconnected && self.devices.iter().any(|d| d.resumed && d.has_kbd)
+        !self.disconnected
+            && self
+                .devices
+                .iter()
+                .any(|d| d.resumed && d.emulating && d.has_kbd)
     }
 
     fn find_abs_target(
@@ -788,28 +1122,49 @@ impl EisClientInner {
         let Some((dev_ptr, ax, ay)) = self.find_abs_target(stream, original, (lx, ly)) else {
             return false;
         };
+        self.last_pointer_dev = Some(dev_ptr);
+        let buttons_changed = prev_btns != cur_btns;
+        let moved = self.last_abs_sent != Some((dev_ptr, ax, ay));
+        let btn_dev = select_eis_button_device(&self.devices, Some(dev_ptr)).unwrap_or(dev_ptr);
+        let plan =
+            plan_eis_abs_and_buttons(dev_ptr as usize, btn_dev as usize, moved, buttons_changed);
         let ts = self.now_us();
         unsafe {
-            (self.lib.ei_device_pointer_motion_absolute)(dev_ptr, ax, ay);
-            (self.lib.ei_device_frame)(dev_ptr, ts);
-            if prev_btns != cur_btns {
-                let btn_dev = self
-                    .devices
-                    .iter()
-                    .find(|d| d.resumed && d.has_btn)
-                    .map(|d| d.ptr)
-                    .unwrap_or(dev_ptr);
-                for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
-                    let was = (prev_btns & mask) != 0;
-                    let now = (cur_btns & mask) != 0;
-                    if was != now {
-                        (self.lib.ei_device_button_button)(btn_dev, code, now);
-                    }
-                }
-                if btn_dev != dev_ptr {
-                    (self.lib.ei_device_frame)(btn_dev, ts);
-                } else {
+            match plan {
+                EisAbsEmitPlan::MotionOnly => {
+                    (self.lib.ei_device_pointer_motion_absolute)(dev_ptr, ax, ay);
                     (self.lib.ei_device_frame)(dev_ptr, ts);
+                    self.last_abs_sent = Some((dev_ptr, ax, ay));
+                }
+                EisAbsEmitPlan::CombinedSingleFrame { emit_motion } => {
+                    if emit_motion {
+                        (self.lib.ei_device_pointer_motion_absolute)(dev_ptr, ax, ay);
+                    }
+                    for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
+                        let was = (prev_btns & mask) != 0;
+                        let now = (cur_btns & mask) != 0;
+                        if was != now {
+                            (self.lib.ei_device_button_button)(dev_ptr, code, now);
+                        }
+                    }
+                    (self.lib.ei_device_frame)(dev_ptr, ts);
+                    self.last_abs_sent = Some((dev_ptr, ax, ay));
+                }
+                EisAbsEmitPlan::SplitDevices { emit_motion } => {
+                    if emit_motion {
+                        (self.lib.ei_device_pointer_motion_absolute)(dev_ptr, ax, ay);
+                        (self.lib.ei_device_frame)(dev_ptr, ts);
+                        self.last_abs_sent = Some((dev_ptr, ax, ay));
+                    }
+                    for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
+                        let was = (prev_btns & mask) != 0;
+                        let now = (cur_btns & mask) != 0;
+                        if was != now {
+                            (self.lib.ei_device_button_button)(btn_dev, code, now);
+                        }
+                    }
+                    let btn_ts = self.now_us().max(ts.saturating_add(1));
+                    (self.lib.ei_device_frame)(btn_dev, btn_ts);
                 }
             }
         }
@@ -827,65 +1182,104 @@ impl EisClientInner {
         let rel_dev = self
             .devices
             .iter()
-            .find(|d| d.resumed && d.has_rel_ptr)
+            .find(|d| d.resumed && d.emulating && d.has_rel_ptr)
             .map(|d| d.ptr);
-        let btn_dev = self
-            .devices
-            .iter()
-            .find(|d| d.resumed && d.has_btn)
-            .map(|d| d.ptr);
-
-        if dx == 0 && dy == 0 {
-            if prev_btns == cur_btns {
-                return rel_dev.is_some() || btn_dev.is_some();
-            }
-            let Some(bdev) = btn_dev.or(rel_dev) else {
-                return false;
-            };
-            let ts = self.now_us();
-            unsafe {
-                for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
-                    let was = (prev_btns & mask) != 0;
-                    let now = (cur_btns & mask) != 0;
-                    if was != now {
-                        (self.lib.ei_device_button_button)(bdev, code, now);
-                    }
-                }
-                (self.lib.ei_device_frame)(bdev, ts);
-            }
-            return true;
-        }
-
-        let Some(dev_ptr) = rel_dev else {
-            return false;
+        let buttons_changed = prev_btns != cur_btns;
+        let preferred_btn = if dx != 0 || dy != 0 {
+            rel_dev
+        } else {
+            self.last_pointer_dev.or(rel_dev)
         };
-        let ts = self.now_us();
-        unsafe {
-            (self.lib.ei_device_pointer_motion)(dev_ptr, f64::from(dx), f64::from(dy));
-            (self.lib.ei_device_frame)(dev_ptr, ts);
-            if prev_btns != cur_btns {
-                let bdev = btn_dev.unwrap_or(dev_ptr);
-                for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
-                    let was = (prev_btns & mask) != 0;
-                    let now = (cur_btns & mask) != 0;
-                    if was != now {
-                        (self.lib.ei_device_button_button)(bdev, code, now);
+        let btn_dev = select_eis_button_device(&self.devices, preferred_btn);
+        let plan = plan_eis_rel_and_buttons(
+            rel_dev.map(|p| p as usize),
+            btn_dev.map(|p| p as usize),
+            dx,
+            dy,
+            buttons_changed,
+        );
+
+        match plan {
+            EisRelEmitPlan::NoOp => rel_dev.is_some() || btn_dev.is_some(),
+            EisRelEmitPlan::ButtonsOnly => {
+                let Some(bdev) = btn_dev.or(rel_dev) else {
+                    return false;
+                };
+                let ts = self.now_us();
+                unsafe {
+                    for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
+                        let was = (prev_btns & mask) != 0;
+                        let now = (cur_btns & mask) != 0;
+                        if was != now {
+                            (self.lib.ei_device_button_button)(bdev, code, now);
+                        }
                     }
+                    (self.lib.ei_device_frame)(bdev, ts);
                 }
-                (self.lib.ei_device_frame)(bdev, ts);
+                true
+            }
+            EisRelEmitPlan::MotionOnly => {
+                let Some(dev_ptr) = rel_dev else {
+                    return false;
+                };
+                self.last_pointer_dev = Some(dev_ptr);
+                self.last_abs_sent = None;
+                let ts = self.now_us();
+                unsafe {
+                    (self.lib.ei_device_pointer_motion)(dev_ptr, f64::from(dx), f64::from(dy));
+                    (self.lib.ei_device_frame)(dev_ptr, ts);
+                }
+                true
+            }
+            EisRelEmitPlan::CombinedSingleFrame => {
+                let Some(dev_ptr) = rel_dev else {
+                    return false;
+                };
+                self.last_pointer_dev = Some(dev_ptr);
+                self.last_abs_sent = None;
+                let ts = self.now_us();
+                unsafe {
+                    (self.lib.ei_device_pointer_motion)(dev_ptr, f64::from(dx), f64::from(dy));
+                    for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
+                        let was = (prev_btns & mask) != 0;
+                        let now = (cur_btns & mask) != 0;
+                        if was != now {
+                            (self.lib.ei_device_button_button)(dev_ptr, code, now);
+                        }
+                    }
+                    (self.lib.ei_device_frame)(dev_ptr, ts);
+                }
+                true
+            }
+            EisRelEmitPlan::SplitDevices => {
+                let Some(dev_ptr) = rel_dev else {
+                    return false;
+                };
+                let bdev = btn_dev.unwrap_or(dev_ptr);
+                self.last_pointer_dev = Some(dev_ptr);
+                self.last_abs_sent = None;
+                let ts = self.now_us();
+                unsafe {
+                    (self.lib.ei_device_pointer_motion)(dev_ptr, f64::from(dx), f64::from(dy));
+                    (self.lib.ei_device_frame)(dev_ptr, ts);
+                    for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
+                        let was = (prev_btns & mask) != 0;
+                        let now = (cur_btns & mask) != 0;
+                        if was != now {
+                            (self.lib.ei_device_button_button)(bdev, code, now);
+                        }
+                    }
+                    let btn_ts = self.now_us().max(ts.saturating_add(1));
+                    (self.lib.ei_device_frame)(bdev, btn_ts);
+                }
+                true
             }
         }
-        true
     }
 
     fn inject_wheel(&mut self, sx: i32, sy: i32) -> bool {
         self.pump_events(0);
-        let Some(dev_ptr) = self
-            .devices
-            .iter()
-            .find(|d| d.resumed && d.has_scroll)
-            .map(|d| d.ptr)
-        else {
+        let Some(dev_ptr) = select_eis_scroll_device(&self.devices, self.last_pointer_dev) else {
             return false;
         };
         let ts = self.now_us();
@@ -915,7 +1309,7 @@ impl EisClientInner {
         let Some(dev_ptr) = self
             .devices
             .iter()
-            .find(|d| d.resumed && d.has_kbd)
+            .find(|d| d.resumed && d.emulating && d.has_kbd)
             .map(|d| d.ptr)
         else {
             return false;
@@ -935,7 +1329,7 @@ impl EisClientInner {
         if let Some(kbd_dev) = self
             .devices
             .iter()
-            .find(|d| d.resumed && d.has_kbd)
+            .find(|d| d.resumed && d.emulating && d.has_kbd)
             .map(|d| d.ptr)
         {
             const MOD_EVDEV_CODES: [u32; 8] = [29, 97, 42, 54, 56, 100, 125, 126];
@@ -947,22 +1341,24 @@ impl EisClientInner {
             }
             did_any = true;
         }
-        if held_buttons != 0
-            && let Some(bdev) = self
+        if held_buttons != 0 {
+            let btn_devs: Vec<*mut c_void> = self
                 .devices
                 .iter()
-                .find(|d| d.resumed && d.has_btn)
+                .filter(|d| d.resumed && d.emulating && d.has_btn)
                 .map(|d| d.ptr)
-        {
-            unsafe {
-                for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
-                    if (held_buttons & mask) != 0 {
-                        (self.lib.ei_device_button_button)(bdev, code, false);
+                .collect();
+            for bdev in btn_devs {
+                unsafe {
+                    for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
+                        if (held_buttons & mask) != 0 {
+                            (self.lib.ei_device_button_button)(bdev, code, false);
+                        }
                     }
+                    (self.lib.ei_device_frame)(bdev, ts);
                 }
-                (self.lib.ei_device_frame)(bdev, ts);
+                did_any = true;
             }
-            did_any = true;
         }
         did_any
     }
@@ -973,12 +1369,39 @@ impl EisClientInner {
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-enum PortalNotifyCmd {
-    PointerAbs { node_id: u32, x: f64, y: f64 },
-    PointerRel { dx: f64, dy: f64 },
-    PointerButton { btn_code: i32, state: u32 },
-    AxisDiscrete { axis: u32, steps: i32 },
-    Keycode { kc: i32, state: u32 },
+struct PortalNotifyChannel {
+    queue: Mutex<PortalNotifyQueue>,
+    notify: Notify,
+}
+
+#[cfg(target_os = "linux")]
+struct PortalNotifySender {
+    channel: Arc<PortalNotifyChannel>,
+}
+
+#[cfg(target_os = "linux")]
+impl PortalNotifySender {
+    fn push(&self, cmd: PortalNotifyCmd) -> bool {
+        let pushed = self
+            .channel
+            .queue
+            .lock()
+            .is_ok_and(|mut q| q.push(cmd));
+        if pushed {
+            self.channel.notify.notify_one();
+        }
+        pushed
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PortalNotifySender {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.channel.queue.lock() {
+            q.close();
+        }
+        self.channel.notify.notify_one();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -986,7 +1409,8 @@ pub struct PortalInputDispatcher {
     streams: Vec<PortalStreamInfo>,
     eis_connected: bool,
     eis: Mutex<Option<EisClientInner>>,
-    notify_tx: Option<mpsc::Sender<PortalNotifyCmd>>,
+    notify_tx: Option<PortalNotifySender>,
+    last_dbus_abs: Mutex<Option<(u32, f64, f64)>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1003,19 +1427,45 @@ impl PortalInputDispatcher {
             tracing::info!("Wayland ConnectToEIS low-latency input backend active");
         }
         let notify_tx = if !eis_connected {
-            let (tx, mut rx) = mpsc::channel::<PortalNotifyCmd>(512);
+            let channel = Arc::new(PortalNotifyChannel {
+                queue: Mutex::new(PortalNotifyQueue::default()),
+                notify: Notify::new(),
+            });
+            let rx_channel = Arc::clone(&channel);
             drop(crate::spawn_bg(async move {
                 let Ok(proxy) =
                     build_uncached_portal_proxy(&conn, PORTAL_OBJECT_PATH, IFACE_REMOTE_DESKTOP)
                         .await
                 else {
+                    if let Ok(mut q) = rx_channel.queue.lock() {
+                        q.close();
+                    }
                     return;
                 };
                 let Ok(obj) = zbus::zvariant::OwnedObjectPath::try_from(session_handle.as_str())
                 else {
+                    if let Ok(mut q) = rx_channel.queue.lock() {
+                        q.close();
+                    }
                     return;
                 };
-                while let Some(cmd) = rx.recv().await {
+                loop {
+                    let next_cmd = {
+                        let Ok(mut q) = rx_channel.queue.lock() else {
+                            break;
+                        };
+                        if let Some(cmd) = q.pop_front() {
+                            Some(cmd)
+                        } else if q.is_closed() {
+                            break;
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(cmd) = next_cmd else {
+                        rx_channel.notify.notified().await;
+                        continue;
+                    };
                     let opts: HashMap<&str, Value<'_>> = HashMap::new();
                     let res = match cmd {
                         PortalNotifyCmd::PointerAbs { node_id, x, y } => {
@@ -1061,7 +1511,7 @@ impl PortalInputDispatcher {
                     }
                 }
             }));
-            Some(tx)
+            Some(PortalNotifySender { channel })
         } else {
             None
         };
@@ -1070,6 +1520,7 @@ impl PortalInputDispatcher {
             eis_connected,
             eis: Mutex::new(eis),
             notify_tx,
+            last_dbus_abs: Mutex::new(None),
         }
     }
 
@@ -1091,9 +1542,7 @@ impl PortalInputDispatcher {
         if self.eis_connected {
             return false;
         }
-        self.notify_tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(cmd).is_ok())
+        self.notify_tx.as_ref().is_some_and(|tx| tx.push(cmd))
     }
 
     pub fn inject_key_evdev(&self, evdev_keycode: u16, pressed: bool) -> bool {
@@ -1163,6 +1612,9 @@ impl PortalInputDispatcher {
                     } else {
                         let mut ok = true;
                         if *x_or_dx != 0 || *y_or_dy != 0 {
+                            if let Ok(mut g) = self.last_dbus_abs.lock() {
+                                *g = None;
+                            }
                             ok &= self.send_notify(PortalNotifyCmd::PointerRel {
                                 dx: f64::from(*x_or_dx),
                                 dy: f64::from(*y_or_dy),
@@ -1201,12 +1653,24 @@ impl PortalInputDispatcher {
                     } else if self.eis_connected {
                         false
                     } else {
-                        let mut ok = self.send_notify(PortalNotifyCmd::PointerAbs {
-                            node_id: stream.node_id,
-                            x: lx,
-                            y: ly,
-                        });
-                        if prev_btns != cur_btns {
+                        let buttons_changed = prev_btns != cur_btns;
+                        let same_abs = self
+                            .last_dbus_abs
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| *g == Some((stream.node_id, lx, ly)));
+                        let mut ok = true;
+                        if !buttons_changed || !same_abs {
+                            ok &= self.send_notify(PortalNotifyCmd::PointerAbs {
+                                node_id: stream.node_id,
+                                x: lx,
+                                y: ly,
+                            });
+                            if ok && let Ok(mut g) = self.last_dbus_abs.lock() {
+                                *g = Some((stream.node_id, lx, ly));
+                            }
+                        }
+                        if buttons_changed {
                             for &(mask, code) in &PORTAL_MOUSE_BUTTON_MAP {
                                 let was = (prev_btns & mask) != 0;
                                 let now = (cur_btns & mask) != 0;
@@ -1559,5 +2023,397 @@ mod tests {
         assert_eq!(chosen.node_id, 20);
         assert!((lx - 1280.0).abs() < 2.0);
         assert!((ly - 719.5).abs() < 2.0);
+    }
+
+    #[test]
+    fn gh_125_mutter46_button_and_scroll_device_selection_prefers_active_pointer_device() {
+        // GNOME 46 Mutter registers `pointer` (relative + BUTTON + SCROLL) BEFORE `pointer-abs`
+        // (absolute + BUTTON + SCROLL). Sending absolute motion to `pointer-abs` while sending
+        // clicks to `pointer` splits events across two ClutterVirtualInputDevices and breaks
+        // CSD window drags and GTK3 clicks (e.g. motty).
+        let mutter_devices = [
+            EisDeviceCaps {
+                id: 101, // pointer (relative)
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: true,
+                has_abs_ptr: false,
+                has_kbd: false,
+                has_btn: true,
+                has_scroll: true,
+            },
+            EisDeviceCaps {
+                id: 102, // pointer-abs (absolute)
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: true,
+                has_kbd: false,
+                has_btn: true,
+                has_scroll: true,
+            },
+            EisDeviceCaps {
+                id: 103, // keyboard
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: false,
+                has_kbd: true,
+                has_btn: false,
+                has_scroll: false,
+            },
+        ];
+
+        assert_eq!(
+            select_eis_button_device_from(mutter_devices, Some(102)),
+            Some(102),
+            "absolute clicks must stay on pointer-abs instead of falling back to earlier pointer-rel"
+        );
+        assert_eq!(
+            select_eis_button_device_from(mutter_devices, Some(101)),
+            Some(101),
+            "relative clicks must stay on pointer-rel"
+        );
+        assert_eq!(
+            select_eis_scroll_device_from(mutter_devices, Some(102)),
+            Some(102),
+            "scroll must prefer last_pointer_dev (pointer-abs)"
+        );
+
+        // Compositor with a button-less pointer-abs falls back to the separate button device.
+        let split_devices = [
+            EisDeviceCaps {
+                id: 201,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: false,
+                has_kbd: false,
+                has_btn: true,
+                has_scroll: true,
+            },
+            EisDeviceCaps {
+                id: 202,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: true,
+                has_kbd: false,
+                has_btn: false,
+                has_scroll: false,
+            },
+        ];
+        assert_eq!(
+            select_eis_button_device_from(split_devices, Some(202)),
+            Some(201)
+        );
+        assert_eq!(
+            select_eis_scroll_device_from(split_devices, Some(202)),
+            Some(201)
+        );
+
+        // Paused or non-emulating preferred device must not be selected.
+        let mut paused = mutter_devices;
+        paused[1].resumed = false;
+        assert_eq!(select_eis_button_device_from(paused, Some(102)), Some(101));
+        paused[1].resumed = true;
+        paused[1].emulating = false;
+        assert_eq!(select_eis_button_device_from(paused, Some(102)), Some(101));
+    }
+
+    #[test]
+    fn gh_125_eis_handshake_waits_for_pointer_button_and_keyboard() {
+        let kbd_only = [EisDeviceCaps {
+            id: 1,
+            resumed: true,
+            emulating: true,
+            has_rel_ptr: false,
+            has_abs_ptr: false,
+            has_kbd: true,
+            has_btn: false,
+            has_scroll: false,
+        }];
+        assert!(
+            !is_eis_handshake_ready_from(kbd_only),
+            "handshake must not exit early when only keyboard has resumed"
+        );
+
+        let kbd_and_ptr_no_btn = [
+            kbd_only[0],
+            EisDeviceCaps {
+                id: 2,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: true,
+                has_kbd: false,
+                has_btn: false,
+                has_scroll: false,
+            },
+        ];
+        assert!(!is_eis_handshake_ready_from(kbd_and_ptr_no_btn));
+
+        let full = [
+            kbd_only[0],
+            EisDeviceCaps {
+                id: 2,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: true,
+                has_kbd: false,
+                has_btn: true,
+                has_scroll: true,
+            },
+        ];
+        assert!(is_eis_handshake_ready_from(full));
+    }
+
+    #[test]
+    fn gh_125_single_frame_and_redundant_abs_motion_suppression_for_click_drag_release() {
+        // 1. Hover move at (100, 100): moved=true, buttons_changed=false -> MotionOnly
+        assert_eq!(
+            plan_eis_abs_and_buttons(102, 102, true, false),
+            EisAbsEmitPlan::MotionOnly
+        );
+        // 2. Click down at already-hovered (100, 100): moved=false, buttons_changed=true ->
+        //    CombinedSingleFrame with emit_motion=false (no spurious wl_pointer.motion!)
+        assert_eq!(
+            plan_eis_abs_and_buttons(102, 102, false, true),
+            EisAbsEmitPlan::CombinedSingleFrame { emit_motion: false }
+        );
+        // 3. Drag move while held: moved=true, buttons_changed=false -> MotionOnly
+        assert_eq!(
+            plan_eis_abs_and_buttons(102, 102, true, false),
+            EisAbsEmitPlan::MotionOnly
+        );
+        // 4. Release at new coordinate in same packet: moved=true, buttons_changed=true ->
+        //    CombinedSingleFrame with emit_motion=true (single ei_device_frame!)
+        assert_eq!(
+            plan_eis_abs_and_buttons(102, 102, true, true),
+            EisAbsEmitPlan::CombinedSingleFrame { emit_motion: true }
+        );
+        // 5. Release at same hovered coordinate -> skip redundant motion, single frame
+        assert_eq!(
+            plan_eis_abs_and_buttons(102, 102, false, true),
+            EisAbsEmitPlan::CombinedSingleFrame { emit_motion: false }
+        );
+        // 6. Split devices fallback preserves emit_motion flag and separates device frames
+        assert_eq!(
+            plan_eis_abs_and_buttons(202, 201, false, true),
+            EisAbsEmitPlan::SplitDevices { emit_motion: false }
+        );
+        assert_eq!(
+            plan_eis_abs_and_buttons(202, 201, true, true),
+            EisAbsEmitPlan::SplitDevices { emit_motion: true }
+        );
+
+        // Relative single-frame grouping
+        assert_eq!(
+            plan_eis_rel_and_buttons(Some(101), Some(101), 0, 0, false),
+            EisRelEmitPlan::NoOp
+        );
+        assert_eq!(
+            plan_eis_rel_and_buttons(Some(101), Some(101), 0, 0, true),
+            EisRelEmitPlan::ButtonsOnly
+        );
+        assert_eq!(
+            plan_eis_rel_and_buttons(Some(101), Some(101), 5, -3, false),
+            EisRelEmitPlan::MotionOnly
+        );
+        assert_eq!(
+            plan_eis_rel_and_buttons(Some(101), Some(101), 5, -3, true),
+            EisRelEmitPlan::CombinedSingleFrame
+        );
+        assert_eq!(
+            plan_eis_rel_and_buttons(Some(101), Some(201), 5, -3, true),
+            EisRelEmitPlan::SplitDevices
+        );
+    }
+
+    #[test]
+    fn gh_125_portal_notify_queue_tail_coalesces_motion_and_never_drops_buttons() {
+        let mut q = PortalNotifyQueue::new(4);
+
+        // Burst of 1000 absolute moves collapses into 1 tail entry.
+        for i in 1..=1000 {
+            assert!(q.push(PortalNotifyCmd::PointerAbs {
+                node_id: 42,
+                x: f64::from(i),
+                y: f64::from(i * 2),
+            }));
+        }
+        assert_eq!(q.len(), 1);
+
+        // ButtonDown -> drag burst -> ButtonUp preserves exact causal order.
+        assert!(q.push(PortalNotifyCmd::PointerButton {
+            btn_code: 0x110,
+            state: 1,
+        }));
+        for i in 1..=500 {
+            assert!(q.push(PortalNotifyCmd::PointerAbs {
+                node_id: 42,
+                x: 1000.0 + f64::from(i),
+                y: 2000.0 + f64::from(i),
+            }));
+        }
+        assert!(q.push(PortalNotifyCmd::PointerButton {
+            btn_code: 0x110,
+            state: 0,
+        }));
+        assert_eq!(q.len(), 4);
+
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::PointerAbs {
+                node_id: 42,
+                x: 1000.0,
+                y: 2000.0,
+            })
+        );
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::PointerButton {
+                btn_code: 0x110,
+                state: 1,
+            })
+        );
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::PointerAbs {
+                node_id: 42,
+                x: 1500.0,
+                y: 2500.0,
+            })
+        );
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::PointerButton {
+                btn_code: 0x110,
+                state: 0,
+            })
+        );
+        assert!(q.is_empty());
+
+        // Relative motion accumulates dx/dy in-place, while non-motion AxisDiscrete / Keycode
+        // stay ordered and are never coalesced with pointer moves.
+        assert!(q.push(PortalNotifyCmd::PointerRel { dx: 3.0, dy: -2.0 }));
+        assert!(q.push(PortalNotifyCmd::PointerRel { dx: 4.5, dy: 7.0 }));
+        assert!(q.push(PortalNotifyCmd::AxisDiscrete { axis: 0, steps: -1 }));
+        assert!(q.push(PortalNotifyCmd::Keycode { kc: 28, state: 1 }));
+        assert_eq!(q.len(), 3);
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::PointerRel { dx: 7.5, dy: 5.0 })
+        );
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::AxisDiscrete { axis: 0, steps: -1 })
+        );
+        assert_eq!(
+            q.pop_front(),
+            Some(PortalNotifyCmd::Keycode { kc: 28, state: 1 })
+        );
+
+        // At capacity with interleaved motion + buttons, pushing a new button evicts the
+        // oldest motion-only entry rather than dropping the button.
+        let mut tight = PortalNotifyQueue::new(3);
+        assert!(tight.push(PortalNotifyCmd::PointerAbs {
+            node_id: 1,
+            x: 10.0,
+            y: 10.0,
+        }));
+        assert!(tight.push(PortalNotifyCmd::PointerButton {
+            btn_code: 0x110,
+            state: 1,
+        }));
+        assert!(tight.push(PortalNotifyCmd::PointerAbs {
+            node_id: 1,
+            x: 20.0,
+            y: 20.0,
+        }));
+        assert_eq!(tight.len(), 3);
+        assert!(tight.push(PortalNotifyCmd::PointerButton {
+            btn_code: 0x110,
+            state: 0,
+        }));
+        assert_eq!(
+            tight.pop_front(),
+            Some(PortalNotifyCmd::PointerButton {
+                btn_code: 0x110,
+                state: 1,
+            })
+        );
+        assert_eq!(
+            tight.pop_front(),
+            Some(PortalNotifyCmd::PointerAbs {
+                node_id: 1,
+                x: 20.0,
+                y: 20.0,
+            })
+        );
+        assert_eq!(
+            tight.pop_front(),
+            Some(PortalNotifyCmd::PointerButton {
+                btn_code: 0x110,
+                state: 0,
+            })
+        );
+
+        tight.close();
+        assert!(tight.is_closed());
+        assert!(!tight.push(PortalNotifyCmd::PointerButton {
+            btn_code: 0x110,
+            state: 1,
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh_125_linux_ei_device_entry_wrappers_prefer_pointer_abs() {
+        let p_rel = std::ptr::without_provenance_mut::<c_void>(0x1000);
+        let p_abs = std::ptr::without_provenance_mut::<c_void>(0x2000);
+        let p_kbd = std::ptr::without_provenance_mut::<c_void>(0x3000);
+        let devices = [
+            EiDeviceEntry {
+                ptr: p_rel,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: true,
+                has_abs_ptr: false,
+                has_kbd: false,
+                has_btn: true,
+                has_scroll: true,
+                regions: Vec::new(),
+            },
+            EiDeviceEntry {
+                ptr: p_abs,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: true,
+                has_kbd: false,
+                has_btn: true,
+                has_scroll: true,
+                regions: Vec::new(),
+            },
+            EiDeviceEntry {
+                ptr: p_kbd,
+                resumed: true,
+                emulating: true,
+                has_rel_ptr: false,
+                has_abs_ptr: false,
+                has_kbd: true,
+                has_btn: false,
+                has_scroll: false,
+                regions: Vec::new(),
+            },
+        ];
+
+        assert_eq!(select_eis_button_device(&devices, Some(p_abs)), Some(p_abs));
+        assert_eq!(select_eis_button_device(&devices, Some(p_rel)), Some(p_rel));
+        assert_eq!(select_eis_scroll_device(&devices, Some(p_abs)), Some(p_abs));
+        assert!(is_eis_handshake_ready(&devices));
+        assert!(!is_eis_handshake_ready(&devices[2..]));
     }
 }

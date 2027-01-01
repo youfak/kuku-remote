@@ -18,6 +18,7 @@ const assert: NodeAssertStrict = (
 
 import {
   compareDevicePriority,
+  partitionDashboardCustomGroups,
   partitionOnlineOffline,
   partitionSidebarCustomGroups,
   sortDevicesByPriority,
@@ -241,5 +242,100 @@ describe("partitionSidebarCustomGroups deduplication & hierarchy", () => {
     );
     assert.equal(res.mySectionDeviceCount, 1);
     assert.equal(res.showUngroupedSubfolder, false);
+  });
+});
+
+describe("partitionDashboardCustomGroups mobile All-Devices inline hierarchy", () => {
+  const makeMembership = (map: Record<string, string[]>) => (devId: string, grpId: string) =>
+    Boolean(map[devId]?.includes(grpId));
+
+  it("keeps flat ungrouped entries when no custom groups exist", () => {
+    const res = partitionDashboardCustomGroups({
+      customGroups: [],
+      vmEntries: [{ id: "vm-1" }],
+      desktopEntries: [{ id: "pc-1" }],
+      phoneEntries: [{ id: "ph-1" }],
+      discoveredEntries: [{ id: "lan-1" }],
+      bookmarkEntries: [{ id: "bm-1" }],
+      getVmId: (i) => i.id,
+      getDesktopId: (i) => i.id,
+      getPhoneId: (i) => i.id,
+      getDiscoveredId: (i) => i.id,
+      getBookmarkId: (i) => i.id,
+      isDeviceInGroup: () => false,
+    });
+    assert.equal(res.customGroupBuckets.length, 0);
+    assert.equal(res.ungroupedTotalCount, 5);
+    assert.equal(res.showUngroupedSection, false);
+  });
+
+  it("places grouped devices inside inline group buckets and excludes them from ungrouped", () => {
+    const res = partitionDashboardCustomGroups({
+      customGroups: [
+        { id: "grp_srv", name: "Servers" },
+        { id: "grp_empty", name: "Empty" },
+      ],
+      vmEntries: [{ id: "vm-1" }],
+      desktopEntries: [{ id: "pc-1" }, { id: "pc-2" }],
+      phoneEntries: [{ id: "ph-1" }],
+      discoveredEntries: [{ id: "lan-1" }],
+      bookmarkEntries: [{ id: "bm-1" }],
+      getVmId: (i) => i.id,
+      getDesktopId: (i) => i.id,
+      getPhoneId: (i) => i.id,
+      getDiscoveredId: (i) => i.id,
+      getBookmarkId: (i) => i.id,
+      isDeviceInGroup: makeMembership({
+        "pc-1": ["grp_srv"],
+        "bm-1": ["grp_srv"],
+      }),
+    });
+
+    assert.equal(res.customGroupBuckets.length, 2);
+    assert.equal(res.customGroupBuckets[0].totalCount, 2);
+    assert.deepEqual(
+      res.customGroupBuckets[0].desktopEntries.map((d) => d.id),
+      ["pc-1"]
+    );
+    assert.deepEqual(
+      res.customGroupBuckets[0].bookmarkEntries.map((d) => d.id),
+      ["bm-1"]
+    );
+    assert.equal(res.customGroupBuckets[1].totalCount, 0);
+
+    // Grouped devices pc-1 and bm-1 must NOT appear in ungrouped lists.
+    assert.deepEqual(
+      res.ungroupedDesktopEntries.map((d) => d.id),
+      ["pc-2"]
+    );
+    assert.deepEqual(res.ungroupedBookmarkEntries, []);
+    assert.equal(res.ungroupedTotalCount, 4);
+    assert.equal(res.showUngroupedSection, true);
+  });
+
+  it("hides empty custom groups during search and hides ungrouped section when all devices are grouped", () => {
+    const empty: Array<{ id: string }> = [];
+    const resSearch = partitionDashboardCustomGroups({
+      customGroups: [
+        { id: "grp_srv", name: "Servers" },
+        { id: "grp_empty", name: "Empty" },
+      ],
+      vmEntries: empty,
+      desktopEntries: [{ id: "pc-1" }],
+      phoneEntries: empty,
+      discoveredEntries: empty,
+      bookmarkEntries: empty,
+      getVmId: (i) => i.id,
+      getDesktopId: (i) => i.id,
+      getPhoneId: (i) => i.id,
+      getDiscoveredId: (i) => i.id,
+      getBookmarkId: (i) => i.id,
+      isDeviceInGroup: makeMembership({ "pc-1": ["grp_srv"] }),
+      hasSearchQuery: true,
+    });
+    assert.equal(resSearch.customGroupBuckets.length, 1);
+    assert.equal(resSearch.customGroupBuckets[0].group.id, "grp_srv");
+    assert.equal(resSearch.ungroupedTotalCount, 0);
+    assert.equal(resSearch.showUngroupedSection, false);
   });
 });

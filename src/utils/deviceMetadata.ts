@@ -24,9 +24,18 @@ import {
   sanitizeSyncedPowerWebhooksEnvelope,
   type SyncedPowerWebhooksEnvelope,
 } from "./devicePowerWebhook";
+import {
+  isDeviceGroupsEnvelopeEmpty,
+  sanitizeSyncedDeviceGroupsEnvelope,
+  type SyncedDeviceGroupsEnvelope,
+} from "./deviceGroupsSync";
 
 export { mergeSelfHostedRelayLists };
-export type { SyncedSessionPrefsEnvelope, SyncedPowerWebhooksEnvelope };
+export type {
+  SyncedSessionPrefsEnvelope,
+  SyncedPowerWebhooksEnvelope,
+  SyncedDeviceGroupsEnvelope,
+};
 
 /**
  * Per-device user metadata (`remark` alias, `favorite` pin, `lastConnectedAtMs`) stored locally
@@ -74,6 +83,7 @@ export interface CloudClientPreferencesPayload {
   updatedAtMs: number;
   theme?: ThemePreferencesV2;
   devices?: DeviceUserMetaMap;
+  deviceGroups?: SyncedDeviceGroupsEnvelope;
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope;
   portMapping?: SyncedPortMappingEnvelope;
   sessionPrefs?: SyncedSessionPrefsEnvelope;
@@ -329,7 +339,8 @@ export function serializeCloudClientPreferences(
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope,
   portMapping?: SyncedPortMappingEnvelope,
   sessionPrefs?: SyncedSessionPrefsEnvelope,
-  powerWebhooks?: SyncedPowerWebhooksEnvelope
+  powerWebhooks?: SyncedPowerWebhooksEnvelope,
+  deviceGroups?: SyncedDeviceGroupsEnvelope
 ): string {
   // Prune empty tombstones older than active entries to keep payload compact (< 16 KiB)
   const compactDevices: DeviceUserMetaMap = {};
@@ -346,6 +357,12 @@ export function serializeCloudClientPreferences(
     theme,
     devices: compactDevices,
   };
+  const sanitizedGroups = deviceGroups
+    ? sanitizeSyncedDeviceGroupsEnvelope(deviceGroups)
+    : undefined;
+  if (sanitizedGroups && !isDeviceGroupsEnvelopeEmpty(sanitizedGroups)) {
+    payload.deviceGroups = sanitizedGroups;
+  }
   // Privacy invariant: NEVER attach `selfHostedRelays` unless opt-in sync is explicitly enabled.
   if (selfHostedRelays && selfHostedRelays.enabled) {
     payload.selfHostedRelays = selfHostedRelays;
@@ -407,6 +424,31 @@ export function serializeCloudClientPreferences(
       if (oldestDisabledIdx < 0) break;
       payload.portMapping.rules.splice(oldestDisabledIdx, 1);
       serialized = JSON.stringify(payload);
+    }
+  }
+
+  if (payload.deviceGroups && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
+    const delGroups = payload.deviceGroups.deletedGroupIds;
+    if (delGroups) {
+      const oldestDelGroups = Object.entries(delGroups).sort((a, b) => a[1] - b[1]);
+      while (oldestDelGroups.length > 0 && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
+        const next = oldestDelGroups.shift();
+        if (next) delete delGroups[next[0]];
+        if (oldestDelGroups.length === 0) payload.deviceGroups.deletedGroupIds = undefined;
+        serialized = JSON.stringify(payload);
+      }
+    }
+    const assignTs = payload.deviceGroups.assignmentUpdatedAtMs;
+    if (assignTs && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
+      const oldestOrphanTs = Object.entries(assignTs)
+        .filter(([devId]) => !payload.deviceGroups?.assignments[devId]?.length)
+        .sort((a, b) => a[1] - b[1]);
+      while (oldestOrphanTs.length > 0 && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
+        const next = oldestOrphanTs.shift();
+        if (next) delete assignTs[next[0]];
+        if (Object.keys(assignTs).length === 0) payload.deviceGroups.assignmentUpdatedAtMs = undefined;
+        serialized = JSON.stringify(payload);
+      }
     }
   }
 
@@ -593,6 +635,7 @@ export function parseCloudClientPreferences(
       theme: parsed.theme ? sanitizeThemePreferences(parsed.theme) : undefined,
       devices:
         parsed.devices && typeof parsed.devices === "object" ? parsed.devices : undefined,
+      deviceGroups: sanitizeSyncedDeviceGroupsEnvelope(parsed.deviceGroups),
       selfHostedRelays: sanitizeSyncedRelaysEnvelope(parsed.selfHostedRelays),
       portMapping: sanitizeSyncedPortMappingEnvelope(parsed.portMapping),
       sessionPrefs: sanitizeSyncedSessionPrefsEnvelope(parsed.sessionPrefs),

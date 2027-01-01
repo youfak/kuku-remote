@@ -19,6 +19,7 @@ const assert: NodeAssertStrict = (
 
 import type { RemoteTargetSummary } from "../types/remote.ts";
 import {
+  isHeadlessTarget,
   isTerminalOnlyConnected,
   isTransferOnlyConnected,
   clearHostSessionChannel,
@@ -26,6 +27,7 @@ import {
   pruneHostThumbnails,
   recordHostSessionChannel,
   removeHostSessionScope,
+  resolveConnectedHostResumeDest,
   resolveHostConnectChannel,
   shouldPollHomeThumbnail,
   shouldShowDesktopThumbnail,
@@ -185,5 +187,53 @@ describe("hostSessionScope", () => {
     const afterTerm = clearHostSessionChannel(mixed, "h-mix", "terminal");
     assert.equal(isTerminalOnlyConnected("h-mix", afterTerm), false);
     assert.equal(isTransferOnlyConnected("h-mix", afterTerm), true);
+  });
+
+  it("resumes terminal or transfer instead of remote desktop when re-entering a connected card (fb_b609fe37)", () => {
+    const baseCaps = makeTarget().capabilities;
+    const headlessWithDummyRes = makeTarget({
+      resolution: [1920, 1080],
+      capabilities: { ...baseCaps, node_kind: "linux_server" },
+    });
+    assert.equal(isHeadlessTarget(headlessWithDummyRes), true);
+    assert.equal(
+      resolveConnectedHostResumeDest("kcsrv-0e15b094220e", headlessWithDummyRes, {}),
+      "terminal"
+    );
+    assert.equal(
+      resolveConnectedHostResumeDest(
+        "kcsrv-0e15b094220e",
+        headlessWithDummyRes,
+        recordHostSessionChannel({}, "kcsrv-0e15b094220e", "desktop")
+      ),
+      "terminal"
+    );
+
+    const normalDesktop = makeTarget({
+      resolution: [1920, 1080],
+      capabilities: { ...baseCaps, node_kind: "linux_desktop" },
+    });
+    const termScopes = recordHostSessionChannel({}, "linux-desk-1", "terminal");
+    assert.equal(
+      resolveConnectedHostResumeDest("linux-desk-1", normalDesktop, termScopes),
+      "terminal"
+    );
+
+    const transferScopes = recordHostSessionChannel({}, "win-desk-1", "transfer");
+    assert.equal(
+      resolveConnectedHostResumeDest("win-desk-1", normalDesktop, transferScopes),
+      "transfer"
+    );
+
+    const bothScopes = recordHostSessionChannel(termScopes, "linux-desk-1", "desktop");
+    assert.equal(
+      resolveConnectedHostResumeDest("linux-desk-1", normalDesktop, bothScopes),
+      "stage"
+    );
+
+    assert.equal(
+      resolveConnectedHostResumeDest("linux-desk-1", normalDesktop, {}),
+      "stage"
+    );
   });
 });

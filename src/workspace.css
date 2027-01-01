@@ -1134,6 +1134,56 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 .ku-mobile-dashboard .ku-row-more { min-width:40px; height:40px; padding:0; color:var(--muted-foreground); }
 .ku-mobile-dashboard:has(.kr-swipe-row,.kr-host-group) .ku-device-no-results { display:none; }
+.ku-dashboard-group-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ku-dashboard-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  background: color-mix(in srgb, var(--card) 72%, var(--muted) 28%);
+  color: var(--foreground);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.ku-dashboard-group-header:hover {
+  background: color-mix(in srgb, var(--card) 55%, var(--muted) 45%);
+}
+.ku-dashboard-group-header:active {
+  transform: scale(0.992);
+}
+.ku-dashboard-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 2px;
+}
+.ku-dashboard-group-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
 @media(max-width:390px) {
   .ku-mobile-header .ku-mobile-action, .ku-mobile-header .kr-mobile-avatar-btn { width:36px; }
 }

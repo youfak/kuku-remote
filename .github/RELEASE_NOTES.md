@@ -1,24 +1,20 @@
-# KuKu Remote `v0.1.9.064` (2026-12-31)
+# KuKu Remote `v0.1.9.068` (2027-01-01)
 
-**Complete 21/21 Windows NVENC SEH trampolines and thread-scoped VEH suppression, Auto-detect root vs rootless privileges in Linux headless installer and fix silent user-mode offline & Deduplicate custom-grouped devices in desktop sidebar and nest them under My Devices**  
-*补齐 Windows NVENC 全量 21 处 SEH 异常兜底与 VEH 线程抑制、Linux 无头服务器安装脚本自动识别 root / 非 root 权限并修复非管理员秒离线与修复桌面端左侧自定义分组设备重复显示并统一收纳至「我的设备」折叠区*
+**Default mobile remote orientation to Smart Landscape with 4-mode selector including Lock Portrait (PR #141)**  
+*移动端远控屏幕方向默认改为「智能横屏」并升级为 4 档设置（PR #141）*
 
-### 🐛 Bug Fixes
-- **`windows-nvenc`**: Fixed the v0.1.9.062 nvEncodeAPI64.dll+0x24230 initialization SEH crash (crash_03befead) by wrapping all 8 remaining init/query/error NVENC FFI calls in MSVC __try/__except trampolines (21/21 full coverage) and adding a lock-free thread-scoped first-chance VEH suppression guard in kuku-proto so caught driver faults never leave phantom crash signal files while preserving unhandled crash reporting.
-- **`linux-install`**: Unified Headless Server and Rootless UI modes across KuKu Remote and the web portal into a single auto-detecting command (removing hardcoded sudo); updated install-linux.sh / install.sh to auto-detect root or passwordless sudo and fall back seamlessly to rootless user-mode for non-root users, with loginctl linger checks, detached background daemon fallback when linger or systemd is unavailable, explicit --data-dir consistency, and post-start liveness verification with journal/log diagnostics.
-- **`ui-sidebar`**: Fixed custom-grouped devices appearing duplicated across My Devices, Virtual Devices, and Recent/Saved in the desktop sidebar: added partitionSidebarCustomGroups deduplication with unique device totals, nested custom groups and Ungrouped under My Devices with collapse clipping CSS, added proHome.subgroupUngrouped across 10 locales, and added 5 unit tests.
+### ✨ Improvements & Architecture
+- **`mobile,settings`**: Merged community PR #141 (@star2000) and upgraded mobile remote orientation to a 4-option 2x2 selector: defaults to Smart Landscape (auto-landscape for desktop targets even when OS portrait lock is enabled, portrait for portrait targets), adds native Lock Portrait alongside Lock Landscape, and keeps Follow Device as an optional mode for backward compatibility.
 
 ### 📋 中文更新说明
-- **[修复 · `windows-nvenc`]** 修复 v0.1.9.062 上报的 nvEncodeAPI64.dll+0x24230 初始化阶段 SEH 崩溃（crash_03befead）：补齐 nvenc_seh.c 对全部 8 个遗漏初始化/查询/报错 FFI 的 MSVC __try/__except 跳板包裹（全量 21/21 覆盖），并在 kuku-proto 崩溃守护中新增无锁线程级 First-Chance VEH 抑制守卫，杜绝已拦截驱动异常残留假崩溃信号文件且保持真实未处理崩溃完整上报。
-- **[修复 · `linux-install`]** 统一客户端与官网的「无头服务器」与「免 sudo 用户态」入口为单一自动适配命令（移除无头命令硬编码 sudo）；install.sh 自动检测 root / 免密 sudo 并在普通非 root 环境下自动切换用户态部署；新增 loginctl linger 检测、无 linger/无 systemd 时自动切换后台脱离守护进程、显式 --data-dir 对齐及启动后存活校验与失败日志输出，根治非管理员运行后上线秒离线且无报错问题。
-- **[修复 · `ui-sidebar`]** 修复桌面端左侧设备栏中已加入自定义分组的设备在外层「我的设备」「虚拟设备」「最近/已保存」中重复显示的问题：新增 partitionSidebarCustomGroups 纯函数去重并按唯一设备计数，将自定义分组与「未分组」统一收纳进「我的设备」折叠层级，补齐折叠防穿透样式、10 语种 proHome.subgroupUngrouped 文案及 5 组边界单测。
+- **[优化 · `mobile,settings`]** 合入社区 PR #141（@star2000）并将移动端远控屏幕方向升级为 4 档 2×2 网格选项：默认改为「智能横屏」（连横屏电脑自动横屏、连竖屏手机保持竖屏，不受系统竖屏方向锁定困扰），新增原生「锁定竖屏」与「锁定横屏」，同时保留「跟随手机方向」供习惯旧模式的用户自由切换与兼容已有配置。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@star2000](https://github.com/star2000)** ([#141](https://github.com/kukuvm/kuku-remote/pull/141)): Default mobile remote orientation to Smart Landscape and add Lock Portrait option · 默认移动端远控屏幕方向为智能横屏并新增「锁定竖屏」档位
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.064-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.064-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
-- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
-- **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
+- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.068.tar.gz`
+- **Web Remote Controller (`web-remote.kukuvm.com`)**: `web-remote-dist-0.1.9.068.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

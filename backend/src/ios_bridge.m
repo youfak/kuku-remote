@@ -7,6 +7,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ReplayKit/ReplayKit.h>
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
@@ -1363,8 +1364,15 @@ static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void);
 static BOOL kuku_ios_configure_webview_full_bleed_on_main(void);
 static void kuku_ios_eval_js_on_main(NSString *js);
 static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs);
+static UIView *kuku_ios_find_active_wkwebview_on_main(void);
+static void kuku_ios_underlay_handle_foreground_on_main(void);
+static void kuku_ios_underlay_reset_on_webcontent_termination_on_main(UIView *webView);
+int kuku_ios_native_underlay_supported(void);
 
 static int gPipDesiredEligible = 0;
+static int gIosUnderlayActive = 0;
+static int gUnderlayNeedsKeyframe = 1;
+static int gUnderlayFeedPendingCount = 0;
 static AVAudioPlayer *sSilentKeepalivePlayer = nil;
 
 static NSData *kuku_ios_build_silent_wav_data(void) {
@@ -1789,6 +1797,15 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                             if (sHapticMedium) [sHapticMedium prepare];
                             if (sHapticRigid) [sHapticRigid prepare];
                             kuku_ios_reapply_display_state_on_main();
+                            kuku_ios_underlay_handle_foreground_on_main();
+                        });
+                    }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        kuku_run_on_main_async(^{
+                            kuku_ios_underlay_handle_foreground_on_main();
                         });
                     }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
@@ -2114,6 +2131,38 @@ static void kuku_ios_notify_pip_active(BOOL active) {
     }
 }
 
+static UIScrollView *kuku_ios_webview_scrollview_on_main(UIView *webView) {
+    if (!webView) return nil;
+    SEL svSel = NSSelectorFromString(@"scrollView");
+    if ([webView respondsToSelector:svSel]) {
+        IMP imp = [webView methodForSelector:svSel];
+        if (imp) {
+            typedef UIScrollView *(*kuku_wk_sv_imp_t)(id, SEL);
+            UIScrollView *candidate = ((kuku_wk_sv_imp_t)(void *)imp)(webView, svSel);
+            if (candidate && [candidate isKindOfClass:[UIScrollView class]]) {
+                return candidate;
+            }
+        }
+    }
+    return nil;
+}
+
+@interface KukuIosUnderlayClipView : UIView
+@end
+
+@implementation KukuIosUnderlayClipView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.clipsToBounds = YES;
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor blackColor];
+        self.hidden = YES;
+    }
+    return self;
+}
+@end
+
 @interface KukuIosPipHostView : UIView
 @end
 
@@ -2127,15 +2176,20 @@ static void kuku_ios_notify_pip_active(BOOL active) {
 @end
 
 @interface KukuIosPipManager : NSObject <AVPictureInPictureControllerDelegate>
+@property (nonatomic, strong) KukuIosUnderlayClipView *clipView;
 @property (nonatomic, strong) KukuIosPipHostView *hostView;
 @property (nonatomic, strong) AVPictureInPictureController *pipController;
 @property (nonatomic, assign) BOOL eligible;
 @property (nonatomic, assign) uint32_t targetW;
 @property (nonatomic, assign) uint32_t targetH;
+@property (nonatomic, readonly) dispatch_queue_t feedQueue;
 @end
 
 @implementation KukuIosPipManager {
+    dispatch_queue_t _feedQueue;
     os_unfair_lock _codecLock;
+    AVSampleBufferDisplayLayer *_sampleLayer;
+    id _failedToDecodeObserver;
     CMVideoFormatDescriptionRef _videoDesc;
     BOOL _descIsHevc;
     uint8_t *_vps;
@@ -2146,6 +2200,27 @@ static void kuku_ios_notify_pip_active(BOOL active) {
     size_t _ppsLen;
     uint64_t _ptsCounter;
     BOOL _hasEnqueuedAnyFrame;
+    BOOL _needsFlush;
+    BOOL _needsKeyframe;
+    uint64_t _backedUpSinceMs;
+    // Cached underlay rect & saved WKWebView chrome colors (main thread only)
+    BOOL _hasCachedUnderlayRect;
+    double _cachedClipX;
+    double _cachedClipY;
+    double _cachedClipW;
+    double _cachedClipH;
+    double _cachedVidX;
+    double _cachedVidY;
+    double _cachedVidW;
+    double _cachedVidH;
+    int _cachedRotDeg;
+    int _cachedStretch;
+    int _cachedVisible;
+    __weak UIView *_savedWebView;
+    BOOL _hasSavedWebViewColors;
+    UIColor *_savedWebViewBgColor;
+    UIColor *_savedScrollViewBgColor;
+    UIColor *_savedSuperviewBgColor;
 }
 
 + (instancetype)shared {
@@ -2160,14 +2235,30 @@ static void kuku_ios_notify_pip_active(BOOL active) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,
+            QOS_CLASS_USER_INTERACTIVE,
+            0
+        );
+        _feedQueue = dispatch_queue_create("com.kukuvm.ios.video.feed", attr);
         _codecLock = OS_UNFAIR_LOCK_INIT;
         _targetW = 16u;
         _targetH = 9u;
+        _needsKeyframe = YES;
+        __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
     }
     return self;
 }
 
+- (dispatch_queue_t)feedQueue {
+    return _feedQueue;
+}
+
 - (void)dealloc {
+    if (_failedToDecodeObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_failedToDecodeObserver];
+        _failedToDecodeObserver = nil;
+    }
     os_unfair_lock_lock(&_codecLock);
     if (_videoDesc) {
         CFRelease(_videoDesc);
@@ -2176,15 +2267,44 @@ static void kuku_ios_notify_pip_active(BOOL active) {
     if (_vps) { free(_vps); _vps = NULL; }
     if (_sps) { free(_sps); _sps = NULL; }
     if (_pps) { free(_pps); _pps = NULL; }
+    _sampleLayer = nil;
     os_unfair_lock_unlock(&_codecLock);
 }
 
+- (AVSampleBufferDisplayLayer *)currentSampleLayer {
+    os_unfair_lock_lock(&_codecLock);
+    AVSampleBufferDisplayLayer *layer = _sampleLayer;
+    os_unfair_lock_unlock(&_codecLock);
+    return layer;
+}
+
+- (void)markDecoderNeedsResetOnFeedQueueWithRemoveImage:(BOOL)removeImage {
+    dispatch_async(_feedQueue, ^{
+        @autoreleasepool {
+            self->_needsKeyframe = YES;
+            self->_backedUpSinceMs = 0ULL;
+            __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+            AVSampleBufferDisplayLayer *layer = [self currentSampleLayer];
+            if (removeImage) {
+                self->_needsFlush = NO;
+                if (layer) {
+                    [layer flushAndRemoveImage];
+                }
+            } else {
+                self->_needsFlush = YES;
+            }
+        }
+    });
+}
+
 - (void)attachHostViewOnMainIfNeeded {
-    UIWindow *win = kuku_ios_find_key_window_on_main();
-    UIView *parent = win.rootViewController.view ?: win;
-    if (!parent) {
-        return;
+    UIWindow *win = kuku_ios_find_primary_window_on_main();
+    if (!win) {
+        win = kuku_ios_find_key_window_on_main();
     }
+    UIView *webView = kuku_ios_find_active_wkwebview_on_main();
+    BOOL useUnderlayHierarchy = (kuku_ios_native_underlay_supported() != 0);
+
     if (!self.hostView) {
         KukuIosPipHostView *hv = [[KukuIosPipHostView alloc] initWithFrame:CGRectMake(0, 0, 2, 2)];
         hv.alpha = 0.01f;
@@ -2192,10 +2312,229 @@ static void kuku_ios_notify_pip_active(BOOL active) {
         hv.clipsToBounds = YES;
         hv.sampleLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         self.hostView = hv;
+
+        AVSampleBufferDisplayLayer *layer = hv.sampleLayer;
+        os_unfair_lock_lock(&_codecLock);
+        _sampleLayer = layer;
+        os_unfair_lock_unlock(&_codecLock);
+
+        __weak KukuIosPipManager *weakSelf = self;
+        _failedToDecodeObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVSampleBufferDisplayLayerFailedToDecodeNotification
+                        object:layer
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        [weakSelf markDecoderNeedsResetOnFeedQueueWithRemoveImage:NO];
+                    }];
     }
-    if (self.hostView.superview != parent) {
-        [self.hostView removeFromSuperview];
-        [parent insertSubview:self.hostView atIndex:0];
+
+    if (useUnderlayHierarchy) {
+        UIView *parent = (webView && webView.superview)
+            ? webView.superview
+            : (win.rootViewController.view ?: win);
+        if (!parent) {
+            return;
+        }
+        if (!self.clipView) {
+            self.clipView = [[KukuIosUnderlayClipView alloc] initWithFrame:CGRectMake(0, 0, 2, 2)];
+        }
+        if (self.hostView.superview != self.clipView) {
+            [self.hostView removeFromSuperview];
+            [self.clipView addSubview:self.hostView];
+        }
+        if (self.clipView.superview != parent) {
+            [self.clipView removeFromSuperview];
+            if (webView && webView.superview == parent) {
+                [parent insertSubview:self.clipView belowSubview:webView];
+            } else {
+                [parent insertSubview:self.clipView atIndex:0];
+            }
+        } else if (webView && webView.superview == parent) {
+            NSUInteger clipIdx = [parent.subviews indexOfObject:self.clipView];
+            NSUInteger wvIdx = [parent.subviews indexOfObject:webView];
+            if (clipIdx != NSNotFound && wvIdx != NSNotFound && clipIdx > wvIdx) {
+                [parent insertSubview:self.clipView belowSubview:webView];
+            }
+        }
+    } else {
+        // iOS 17+: preserve original PiP view hierarchy untouched.
+        UIView *parent = win.rootViewController.view ?: win;
+        if (!parent) {
+            return;
+        }
+        if (self.hostView.superview != parent) {
+            [self.hostView removeFromSuperview];
+            [parent insertSubview:self.hostView atIndex:0];
+        }
+    }
+}
+
+- (void)applyUnderlayRectOnMainWithClipX:(double)clipX
+                                   clipY:(double)clipY
+                                   clipW:(double)clipW
+                                   clipH:(double)clipH
+                                    vidX:(double)vidX
+                                    vidY:(double)vidY
+                                    vidW:(double)vidW
+                                    vidH:(double)vidH
+                                  rotDeg:(int)rotDeg
+                                 stretch:(int)stretch
+                                 visible:(int)visible {
+    _hasCachedUnderlayRect = YES;
+    _cachedClipX = clipX;
+    _cachedClipY = clipY;
+    _cachedClipW = clipW;
+    _cachedClipH = clipH;
+    _cachedVidX = vidX;
+    _cachedVidY = vidY;
+    _cachedVidW = vidW;
+    _cachedVidH = vidH;
+    _cachedRotDeg = rotDeg;
+    _cachedStretch = stretch;
+    _cachedVisible = visible;
+
+    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
+    [self attachHostViewOnMainIfNeeded];
+    if (!self.clipView || !self.hostView) {
+        return;
+    }
+
+    UIView *webView = kuku_ios_find_active_wkwebview_on_main();
+    CGPoint originOffset = CGPointZero;
+    if (webView && webView.superview == self.clipView.superview) {
+        originOffset = webView.frame.origin;
+    }
+
+    BOOL show = (visible != 0 && clipW >= 2.0 && clipH >= 2.0 && vidW >= 2.0 && vidH >= 2.0);
+    double safeClipW = clipW >= 0.0 ? clipW : 0.0;
+    double safeClipH = clipH >= 0.0 ? clipH : 0.0;
+    double safeVidW = vidW >= 0.0 ? vidW : 0.0;
+    double safeVidH = vidH >= 0.0 ? vidH : 0.0;
+
+    int normRot = rotDeg % 360;
+    if (normRot > 180) normRot -= 360;
+    if (normRot <= -180) normRot += 360;
+    BOOL swapped = (normRot == 90 || normRot == -90);
+    CGFloat unrotW = (CGFloat)(swapped ? safeVidH : safeVidW);
+    CGFloat unrotH = (CGFloat)(swapped ? safeVidW : safeVidH);
+    CGPoint centerInClip = CGPointMake(
+        (CGFloat)((vidX - clipX) + safeVidW * 0.5),
+        (CGFloat)((vidY - clipY) + safeVidH * 0.5)
+    );
+    CGAffineTransform rotXform = (normRot != 0)
+        ? CGAffineTransformMakeRotation((CGFloat)normRot * (CGFloat)M_PI / 180.0f)
+        : CGAffineTransformIdentity;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.clipView.frame = CGRectMake(
+        originOffset.x + (CGFloat)clipX,
+        originOffset.y + (CGFloat)clipY,
+        (CGFloat)safeClipW,
+        (CGFloat)safeClipH
+    );
+    self.clipView.hidden = show ? NO : YES;
+    self.hostView.transform = CGAffineTransformIdentity;
+    self.hostView.bounds = CGRectMake(0.0f, 0.0f, unrotW, unrotH);
+    self.hostView.center = centerInClip;
+    self.hostView.transform = rotXform;
+    self.hostView.sampleLayer.videoGravity =
+        (stretch != 0) ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspect;
+    self.hostView.alpha = show ? 1.0f : 0.0f;
+    [CATransaction commit];
+}
+
+- (void)reapplyCachedUnderlayRectOnMain {
+    if (!_hasCachedUnderlayRect) {
+        return;
+    }
+    [self applyUnderlayRectOnMainWithClipX:_cachedClipX
+                                     clipY:_cachedClipY
+                                     clipW:_cachedClipW
+                                     clipH:_cachedClipH
+                                      vidX:_cachedVidX
+                                      vidY:_cachedVidY
+                                      vidW:_cachedVidW
+                                      vidH:_cachedVidH
+                                    rotDeg:_cachedRotDeg
+                                   stretch:_cachedStretch
+                                   visible:_cachedVisible];
+}
+
+- (void)applyUnderlayActiveOnMain:(BOOL)active flushClear:(BOOL)flushClear webViewHint:(UIView *)webViewHint {
+    UIView *webView = webViewHint ?: kuku_ios_find_active_wkwebview_on_main();
+    UIScrollView *scrollView = kuku_ios_webview_scrollview_on_main(webView);
+    UIView *superview = webView.superview;
+
+    if (active) {
+        [self attachHostViewOnMainIfNeeded];
+        if (webView) {
+            if (!_hasSavedWebViewColors || _savedWebView != webView) {
+                _savedWebView = webView;
+                _savedWebViewBgColor = webView.backgroundColor;
+                _savedScrollViewBgColor = scrollView ? scrollView.backgroundColor : nil;
+                _savedSuperviewBgColor = superview ? superview.backgroundColor : nil;
+                _hasSavedWebViewColors = YES;
+            }
+            // iOS WKWebView transparency: NEVER use macOS-only KVC `drawsBackground`.
+            webView.opaque = NO;
+            webView.backgroundColor = [UIColor clearColor];
+            if (scrollView) {
+                scrollView.opaque = NO;
+                scrollView.backgroundColor = [UIColor clearColor];
+            }
+            if (superview) {
+                superview.backgroundColor = [UIColor blackColor];
+            }
+        }
+        if (self.clipView && self.hostView) {
+            if (_hasCachedUnderlayRect) {
+                [self reapplyCachedUnderlayRectOnMain];
+            } else {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                self.clipView.hidden = YES;
+                self.hostView.alpha = 1.0f;
+                [CATransaction commit];
+            }
+        }
+    } else {
+        if (webView) {
+            webView.opaque = YES;
+            webView.backgroundColor = _hasSavedWebViewColors
+                ? _savedWebViewBgColor
+                : [UIColor blackColor];
+            if (scrollView) {
+                scrollView.opaque = YES;
+                scrollView.backgroundColor = _hasSavedWebViewColors
+                    ? _savedScrollViewBgColor
+                    : [UIColor blackColor];
+            }
+            if (superview && _hasSavedWebViewColors) {
+                superview.backgroundColor = _savedSuperviewBgColor;
+            }
+        }
+        BOOL keepPipVisible = (__atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0);
+        if (self.clipView && self.hostView) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (keepPipVisible) {
+                self.clipView.hidden = NO;
+                self.clipView.frame = CGRectMake(0.0f, 0.0f, 2.0f, 2.0f);
+                self.hostView.transform = CGAffineTransformIdentity;
+                self.hostView.frame = CGRectMake(0.0f, 0.0f, 2.0f, 2.0f);
+                self.hostView.alpha = 0.01f;
+            } else {
+                self.clipView.hidden = YES;
+                self.hostView.alpha = 0.0f;
+            }
+            [CATransaction commit];
+        }
+        if (flushClear) {
+            [self markDecoderNeedsResetOnFeedQueueWithRemoveImage:YES];
+        }
     }
 }
 
@@ -2248,14 +2587,21 @@ static void kuku_ios_notify_pip_active(BOOL active) {
     }
 }
 
-- (void)enqueueSampleBufferOnLayer:(CMSampleBufferRef)sb {
-    if (!sb) return;
-    AVSampleBufferDisplayLayer *layer = self.hostView.sampleLayer;
-    if (!layer) return;
+- (BOOL)enqueueSampleBufferOnFeedQueue:(CMSampleBufferRef)sb isIdr:(BOOL)isIdr {
+    if (!sb) return NO;
+    AVSampleBufferDisplayLayer *layer = [self currentSampleLayer];
+    if (!layer) return NO;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
         [layer flush];
+        _needsFlush = NO;
+        _needsKeyframe = YES;
+        _backedUpSinceMs = 0ULL;
+        __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+        if (!isIdr) {
+            return NO;
+        }
     }
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, YES);
     if (attachments && CFArrayGetCount(attachments) > 0) {
@@ -2263,11 +2609,23 @@ static void kuku_ios_notify_pip_active(BOOL active) {
             (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
         if (dict) {
             CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+            if (!isIdr) {
+                CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+            }
         }
     }
     [layer enqueueSampleBuffer:sb];
+    if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [layer flush];
+        _needsFlush = NO;
+        _needsKeyframe = YES;
+        _backedUpSinceMs = 0ULL;
+        __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+        return NO;
+    }
 #pragma clang diagnostic pop
     _hasEnqueuedAnyFrame = YES;
+    return YES;
 }
 
 - (void)enqueuePrimingBlackFrameOnMainWithWidth:(uint32_t)w height:(uint32_t)h {
@@ -2317,8 +2675,14 @@ static void kuku_ios_notify_pip_active(BOOL active) {
         CMSampleBufferRef sb = NULL;
         if (CMSampleBufferCreateReadyWithImageBuffer(
                 kCFAllocatorDefault, pb, desc, &timing, &sb) == noErr && sb) {
-            [self enqueueSampleBufferOnLayer:sb];
-            CFRelease(sb);
+            dispatch_async(_feedQueue, ^{
+                @autoreleasepool {
+                    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) == 0) {
+                        (void)[self enqueueSampleBufferOnFeedQueue:sb isIdr:YES];
+                    }
+                    CFRelease(sb);
+                }
+            });
         }
         CFRelease(desc);
     }
@@ -2369,12 +2733,26 @@ failedToStartPictureInPictureWithError:(__unused NSError *)error {
 - (void)pictureInPictureControllerDidStopPictureInPicture:
     (__unused AVPictureInPictureController *)pictureInPictureController {
     kuku_ios_notify_pip_active(NO);
+    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) {
+        kuku_run_on_main_async(^{
+            if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) {
+                [self reapplyCachedUnderlayRectOnMain];
+            }
+        });
+    }
 }
 
 - (void)pictureInPictureController:(__unused AVPictureInPictureController *)pictureInPictureController
 restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:
     (void (^)(BOOL restored))completionHandler {
     kuku_ios_notify_pip_active(NO);
+    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) {
+        kuku_run_on_main_async(^{
+            if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) {
+                [self reapplyCachedUnderlayRectOnMain];
+            }
+        });
+    }
     if (completionHandler) {
         completionHandler(YES);
     }
@@ -2401,11 +2779,13 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
     }
 }
 
-- (void)pushAnnexB:(const uint8_t *)annexB length:(size_t)len isHevc:(BOOL)isHevc {
-    if (!annexB || len < 4u) return;
+/// Runs strictly on `_feedQueue`. Returns `1` if consumed/enqueued, `2` if dropped/recovered and
+/// an immediate IDR keyframe (PLI) should be requested from the host.
+- (uint8_t)pushAnnexBOnFeedQueue:(const uint8_t *)annexB length:(size_t)len isHevc:(BOOL)isHevc {
+    if (!annexB || len < 4u) return 2u;
 
-    const uint8_t *nalPtrs[64];
-    size_t nalLens[64];
+    const uint8_t *nalPtrs[256];
+    size_t nalLens[256];
     size_t nalCount = 0;
     size_t i = 0;
     size_t curStart = SIZE_MAX;
@@ -2420,7 +2800,7 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
             }
         }
         if (scLen > 0) {
-            if (curStart != SIZE_MAX && nalCount < 64u) {
+            if (curStart != SIZE_MAX && nalCount < 256u) {
                 size_t end = i;
                 while (end > curStart && annexB[end - 1u] == 0u) end--;
                 if (end > curStart) {
@@ -2435,7 +2815,7 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
         }
         i++;
     }
-    if (curStart != SIZE_MAX && nalCount < 64u) {
+    if (curStart != SIZE_MAX && nalCount < 256u) {
         size_t end = len;
         while (end > curStart && annexB[end - 1u] == 0u) end--;
         if (end > curStart) {
@@ -2444,14 +2824,15 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
             nalCount++;
         }
     }
-    if (nalCount == 0) return;
+    if (nalCount == 0) return 2u;
 
     const uint8_t *vpsPtr = NULL; size_t vpsLen = 0;
     const uint8_t *spsPtr = NULL; size_t spsLen = 0;
     const uint8_t *ppsPtr = NULL; size_t ppsLen = 0;
     size_t vclTotalBytes = 0;
-    size_t vclIndices[64];
+    size_t vclIndices[256];
     size_t vclCount = 0;
+    BOOL isIdr = NO;
 
     for (size_t k = 0; k < nalCount; k++) {
         const uint8_t *np = nalPtrs[k];
@@ -2462,6 +2843,9 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
             if (ntype == 32u) { vpsPtr = np; vpsLen = nl; continue; }
             if (ntype == 33u) { spsPtr = np; spsLen = nl; continue; }
             if (ntype == 34u) { ppsPtr = np; ppsLen = nl; continue; }
+            if (ntype == 19u || ntype == 20u || ntype == 21u) {
+                isIdr = YES;
+            }
             if (ntype <= 31u || ntype == 39u || ntype == 40u) {
                 vclIndices[vclCount++] = k;
                 vclTotalBytes += 4u + nl;
@@ -2470,16 +2854,30 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
             uint8_t ntype = np[0] & 0x1Fu;
             if (ntype == 7u) { spsPtr = np; spsLen = nl; continue; }
             if (ntype == 8u) { ppsPtr = np; ppsLen = nl; continue; }
+            if (ntype == 5u) {
+                isIdr = YES;
+            }
             if (ntype >= 1u && ntype <= 6u) {
                 vclIndices[vclCount++] = k;
                 vclTotalBytes += 4u + nl;
             }
         }
     }
-    if (vclCount == 0 || vclTotalBytes == 0) return;
+    if (vclCount == 0 || vclTotalBytes == 0) return 1u;
 
     os_unfair_lock_lock(&_codecLock);
-    BOOL paramsChanged = (_descIsHevc != isHevc) || (_videoDesc == NULL);
+    BOOL hadPriorDesc = (_videoDesc != NULL);
+    BOOL codecSwitched = hadPriorDesc && (_descIsHevc != isHevc);
+    if (codecSwitched) {
+        CFRelease(_videoDesc);
+        _videoDesc = NULL;
+        if (_vps) { free(_vps); _vps = NULL; _vpsLen = 0; }
+        if (_sps) { free(_sps); _sps = NULL; _spsLen = 0; }
+        if (_pps) { free(_pps); _pps = NULL; _ppsLen = 0; }
+        _needsFlush = YES;
+        _needsKeyframe = YES;
+    }
+    BOOL paramsChanged = (_videoDesc == NULL);
     if (isHevc && vpsPtr) {
         if (!kuku_pip_bytes_equal(_vps, _vpsLen, vpsPtr, vpsLen)) {
             kuku_pip_replace_buf(&_vps, &_vpsLen, vpsPtr, vpsLen);
@@ -2515,16 +2913,76 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
             if (_videoDesc) CFRelease(_videoDesc);
             _videoDesc = nextDesc;
             _descIsHevc = isHevc;
+            if (hadPriorDesc) {
+                // Seamless resize / parameter-set update: flush queued frames without removing
+                // the currently displayed image to avoid any black flash.
+                _needsFlush = YES;
+            }
         }
     }
     CMVideoFormatDescriptionRef desc = _videoDesc ? (CMVideoFormatDescriptionRef)CFRetain(_videoDesc) : NULL;
     os_unfair_lock_unlock(&_codecLock);
-    if (!desc) return;
+
+    if (!desc) {
+        _needsKeyframe = YES;
+        __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+        return 2u;
+    }
+
+    AVSampleBufferDisplayLayer *layer = [self currentSampleLayer];
+    if (!layer) {
+        CFRelease(desc);
+        _needsKeyframe = YES;
+        __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+        return 2u;
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        _needsFlush = YES;
+        _needsKeyframe = YES;
+    }
+    if (_needsFlush) {
+        [layer flush];
+        _needsFlush = NO;
+        _backedUpSinceMs = 0ULL;
+    }
+    if (_needsKeyframe) {
+        if (!isIdr) {
+            CFRelease(desc);
+            __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+            return 2u;
+        }
+        _needsKeyframe = NO;
+        __atomic_store_n(&gUnderlayNeedsKeyframe, 0, __ATOMIC_RELEASE);
+    }
+    if (!layer.readyForMoreMediaData) {
+        uint64_t nowMs = kuku_rp_monotonic_ms();
+        if (_backedUpSinceMs == 0ULL) {
+            _backedUpSinceMs = nowMs;
+        }
+        if (nowMs >= _backedUpSinceMs && (nowMs - _backedUpSinceMs) > 250ULL) {
+            [layer flush];
+            _needsKeyframe = YES;
+            _backedUpSinceMs = 0ULL;
+            __atomic_store_n(&gUnderlayNeedsKeyframe, 1, __ATOMIC_RELEASE);
+            CFRelease(desc);
+            return 2u;
+        }
+        if (!isIdr) {
+            CFRelease(desc);
+            return 1u;
+        }
+    } else {
+        _backedUpSinceMs = 0ULL;
+    }
+#pragma clang diagnostic pop
 
     uint8_t *avccMem = (uint8_t *)malloc(vclTotalBytes);
     if (!avccMem) {
         CFRelease(desc);
-        return;
+        return 2u;
     }
     size_t writeOff = 0;
     for (size_t idx = 0; idx < vclCount; idx++) {
@@ -2552,7 +3010,7 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
     if (bs != kCMBlockBufferNoErr || !blockBuf) {
         free(avccMem);
         CFRelease(desc);
-        return;
+        return 2u;
     }
 
     uint64_t pts = __atomic_add_fetch(&_ptsCounter, 1ULL, __ATOMIC_RELAXED);
@@ -2575,13 +3033,17 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
     CFRelease(blockBuf);
     CFRelease(desc);
     if (ss == noErr && sb) {
-        kuku_run_on_main_async(^{
-            [self enqueueSampleBufferOnLayer:sb];
-            CFRelease(sb);
-        });
+        BOOL ok = [self enqueueSampleBufferOnFeedQueue:sb isIdr:isIdr];
+        CFRelease(sb);
+        if (ok) {
+            __atomic_store_n(&gUnderlayNeedsKeyframe, 0, __ATOMIC_RELEASE);
+            return 1u;
+        }
+        return 2u;
     } else if (sb) {
         CFRelease(sb);
     }
+    return 2u;
 }
 
 - (void)pushRgba:(const uint8_t *)rgba width:(uint32_t)w height:(uint32_t)h {
@@ -2624,9 +3086,11 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
         CMSampleBufferRef sb = NULL;
         if (CMSampleBufferCreateReadyWithImageBuffer(
                 kCFAllocatorDefault, pb, desc, &timing, &sb) == noErr && sb) {
-            kuku_run_on_main_async(^{
-                [self enqueueSampleBufferOnLayer:sb];
-                CFRelease(sb);
+            dispatch_async(_feedQueue, ^{
+                @autoreleasepool {
+                    (void)[self enqueueSampleBufferOnFeedQueue:sb isIdr:YES];
+                    CFRelease(sb);
+                }
             });
         }
         CFRelease(desc);
@@ -2635,6 +3099,151 @@ static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *
 }
 
 @end
+
+static void kuku_ios_underlay_handle_foreground_on_main(void) {
+    if (!kuku_ios_native_underlay_supported()) {
+        return;
+    }
+    KukuIosPipManager *mgr = [KukuIosPipManager shared];
+    [mgr markDecoderNeedsResetOnFeedQueueWithRemoveImage:NO];
+    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) {
+        [mgr applyUnderlayActiveOnMain:YES flushClear:NO webViewHint:nil];
+    }
+}
+
+static void kuku_ios_underlay_reset_on_webcontent_termination_on_main(UIView *webView) {
+    __atomic_store_n(&gIosUnderlayActive, 0, __ATOMIC_RELEASE);
+    if (!kuku_ios_native_underlay_supported()) {
+        return;
+    }
+    KukuIosPipManager *mgr = [KukuIosPipManager shared];
+    [mgr applyUnderlayActiveOnMain:NO flushClear:YES webViewHint:webView];
+}
+
+int kuku_ios_native_underlay_supported(void) {
+    NSOperatingSystemVersion ver = [NSProcessInfo processInfo].operatingSystemVersion;
+    return (ver.majorVersion > 0 && ver.majorVersion < 17) ? 1 : 0;
+}
+
+int kuku_ios_underlay_is_active(void) {
+    return __atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+}
+
+void kuku_ios_underlay_set_active(int active, int flush_clear) {
+    int want = (active != 0 && kuku_ios_native_underlay_supported() != 0) ? 1 : 0;
+    int prev = __atomic_exchange_n(&gIosUnderlayActive, want, __ATOMIC_ACQ_REL);
+    BOOL wantFlushClear = (flush_clear != 0);
+    if (want != 0 && prev == 0) {
+        [[KukuIosPipManager shared] markDecoderNeedsResetOnFeedQueueWithRemoveImage:NO];
+    } else if (want == 0 && wantFlushClear) {
+        [[KukuIosPipManager shared] markDecoderNeedsResetOnFeedQueueWithRemoveImage:YES];
+    }
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        [[KukuIosPipManager shared] applyUnderlayActiveOnMain:(want != 0)
+                                                   flushClear:wantFlushClear
+                                                  webViewHint:nil];
+    });
+}
+
+void kuku_ios_underlay_set_rect(
+    double clip_x,
+    double clip_y,
+    double clip_w,
+    double clip_h,
+    double vid_x,
+    double vid_y,
+    double vid_w,
+    double vid_h,
+    int rot_deg,
+    int stretch,
+    int visible
+) {
+    if (!kuku_ios_native_underlay_supported()) {
+        return;
+    }
+    kuku_run_on_main_async(^{
+        [[KukuIosPipManager shared] applyUnderlayRectOnMainWithClipX:clip_x
+                                                               clipY:clip_y
+                                                               clipW:clip_w
+                                                               clipH:clip_h
+                                                                vidX:vid_x
+                                                                vidY:vid_y
+                                                                vidW:vid_w
+                                                                vidH:vid_h
+                                                              rotDeg:rot_deg
+                                                             stretch:stretch
+                                                             visible:visible];
+    });
+}
+
+uint8_t kuku_ios_underlay_try_push_h264(
+    const uint8_t *hdr20,
+    const uint8_t *payload,
+    size_t payload_len
+) {
+    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) == 0) {
+        return 0u;
+    }
+    if (!hdr20 || !payload || payload_len < 4u) {
+        return 0u;
+    }
+    uint32_t magic = 0;
+    memcpy(&magic, hdr20, 4u);
+    if (magic != KUKU_LIVE_H264_PACKET_MAGIC) {
+        return 0u;
+    }
+    uint32_t flags = 0;
+    memcpy(&flags, hdr20 + 16u, 4u);
+    // Reject Dual YUV444 (bit 2 = 4), AV1 OBU (bit 3 = 8), and VP9 (bit 4 = 16).
+    if ((flags & (4u | 8u | 16u)) != 0u) {
+        return 0u;
+    }
+    const uint8_t *annexB = payload;
+    size_t annexLen = payload_len;
+    // Defensively strip HybridVideoPrefix when LIVE_H264_FLAG_HYBRID_MASK (bit 5 = 32) is set:
+    // wire prefix layout is [mask_len: u16 LE][color_flags: u8][grid_cols: u8][bitmap: mask_len].
+    if ((flags & 32u) != 0u) {
+        if (annexLen < 4u) {
+            return 2u;
+        }
+        uint16_t maskLen = (uint16_t)annexB[0] | ((uint16_t)annexB[1] << 8);
+        size_t skip = 4u + (size_t)maskLen;
+        if (annexLen <= skip) {
+            return 2u;
+        }
+        annexB += skip;
+        annexLen -= skip;
+    }
+    BOOL headerKey = (flags & 1u) != 0u;
+    BOOL isHevc = (flags & 2u) != 0u;
+
+    int pending = __atomic_load_n(&gUnderlayFeedPendingCount, __ATOMIC_ACQUIRE);
+    if (pending >= 8 && !headerKey) {
+        return (__atomic_load_n(&gUnderlayNeedsKeyframe, __ATOMIC_ACQUIRE) != 0) ? 2u : 1u;
+    }
+
+    NSData *payloadCopy = [NSData dataWithBytes:annexB length:annexLen];
+    if (!payloadCopy) {
+        return 2u;
+    }
+    KukuIosPipManager *mgr = [KukuIosPipManager shared];
+    __atomic_add_fetch(&gUnderlayFeedPendingCount, 1, __ATOMIC_ACQ_REL);
+    dispatch_async(mgr.feedQueue, ^{
+        @autoreleasepool {
+            if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) {
+                (void)[mgr pushAnnexBOnFeedQueue:(const uint8_t *)payloadCopy.bytes
+                                          length:payloadCopy.length
+                                          isHevc:isHevc];
+            }
+            __atomic_sub_fetch(&gUnderlayFeedPendingCount, 1, __ATOMIC_ACQ_REL);
+        }
+    });
+    if (headerKey) {
+        return 1u;
+    }
+    return (__atomic_load_n(&gUnderlayNeedsKeyframe, __ATOMIC_ACQUIRE) != 0) ? 2u : 1u;
+}
 
 void kuku_ios_pip_register_callback(kuku_ios_pip_cb_t cb) {
     gPipStateCb = cb;
@@ -2657,7 +3266,9 @@ int kuku_ios_pip_set_auto_state(int eligible, uint32_t width, uint32_t height) {
             mgr.targetH = height >= 9u ? height : 9u;
             [mgr ensurePipControllerOnMain];
             if (want != 0) {
-                [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
+                if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) == 0) {
+                    [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
+                }
             } else if (mgr.pipController && mgr.pipController.isPictureInPictureActive) {
                 [mgr.pipController stopPictureInPicture];
             }
@@ -2687,7 +3298,9 @@ int kuku_ios_pip_enter_now(uint32_t width, uint32_t height) {
             mgr.targetH = clampedH;
             [mgr ensurePipControllerOnMain];
             if (mgr.pipController) {
-                [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
+                if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) == 0) {
+                    [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
+                }
                 if (!mgr.pipController.isPictureInPictureActive) {
                     [mgr.pipController startPictureInPicture];
                 }
@@ -2699,6 +3312,7 @@ int kuku_ios_pip_enter_now(uint32_t width, uint32_t height) {
 
 void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
     if (!pkt || len < 12u) return;
+    if (__atomic_load_n(&gIosUnderlayActive, __ATOMIC_ACQUIRE) != 0) return;
     uint32_t w0 = 0;
     memcpy(&w0, pkt, 4u);
     KukuIosPipManager *mgr = [KukuIosPipManager shared];
@@ -2709,8 +3323,26 @@ void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
         // iOS `AVSampleBufferDisplayLayer` PiP only consumes single-stream H.264/HEVC Annex-B;
         // ignore Dual YUV444 (bit 2 = 4), AV1 OBU (bit 3 = 8), and VP9 (bit 4 = 16) frames.
         if ((flags & (4u | 8u | 16u)) != 0u) return;
+        const uint8_t *annexB = pkt + 20u;
+        size_t annexLen = len - 20u;
+        if ((flags & 32u) != 0u) {
+            if (annexLen < 4u) return;
+            uint16_t maskLen = (uint16_t)annexB[0] | ((uint16_t)annexB[1] << 8);
+            size_t skip = 4u + (size_t)maskLen;
+            if (annexLen <= skip) return;
+            annexB += skip;
+            annexLen -= skip;
+        }
         BOOL isHevc = (flags & 2u) != 0u;
-        [mgr pushAnnexB:pkt + 20u length:len - 20u isHevc:isHevc];
+        NSData *copy = [NSData dataWithBytes:annexB length:annexLen];
+        if (!copy) return;
+        dispatch_async(mgr.feedQueue, ^{
+            @autoreleasepool {
+                (void)[mgr pushAnnexBOnFeedQueue:(const uint8_t *)copy.bytes
+                                          length:copy.length
+                                          isHevc:isHevc];
+            }
+        });
         return;
     }
     uint32_t h = 0;
@@ -3979,6 +4611,9 @@ static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) 
     if (!terminatedWebView || ![terminatedWebView isKindOfClass:[UIView class]]) {
         return;
     }
+    // Immediately deactivate any iOS < 17 native video underlay and restore WKWebView opacity
+    // so the reloaded UI is never obstructed or left transparent.
+    kuku_ios_underlay_reset_on_webcontent_termination_on_main((UIView *)terminatedWebView);
     uint64_t nowMs = kuku_rp_monotonic_ms();
     static uint64_t sLastTermMs = 0ULL;
     static NSUInteger sTermBurst = 0u;

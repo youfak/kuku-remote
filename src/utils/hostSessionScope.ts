@@ -186,3 +186,29 @@ export function isTransferOnlyConnected(
   const scope = scopes?.[hostId];
   return Boolean(scope?.transfer && !scope.desktop && !scope.terminal);
 }
+
+export type ConnectedCardResumeDest = "stage" | "terminal" | "transfer";
+
+/**
+ * Resolves which workspace view tapping a connected device card should resume:
+ * 1. Headless (`linux_server` / `resolution[0] === 0`) targets ALWAYS resume `"terminal"`.
+ * 2. A host connected only for terminal (no active `"desktop"` channel) resumes `"terminal"`.
+ * 3. A host connected only for file transfer (no active `"desktop"` or `"terminal"`) resumes `"transfer"`.
+ * 4. Otherwise resumes `"stage"` (remote desktop).
+ */
+export function resolveConnectedHostResumeDest(
+  hostId: string,
+  target?: TargetScopeProbe | null,
+  scopes?: HostSessionScopeMap
+): ConnectedCardResumeDest {
+  if (isHeadlessTarget(target)) {
+    return "terminal";
+  }
+  if (isTerminalOnlyConnected(hostId, scopes)) {
+    return "terminal";
+  }
+  if (isTransferOnlyConnected(hostId, scopes)) {
+    return "transfer";
+  }
+  return "stage";
+}

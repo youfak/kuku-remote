@@ -31,7 +31,11 @@ export type MobilePcKeyboardLayout = "classic_2page" | "full_pc";
 
 export type MobileLongPressAction = "right_click" | "drag";
 
-export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
+export type MobileStageOrientationMode =
+  | "keep_portrait"
+  | "auto_landscape"
+  | "always_landscape"
+  | "always_portrait";
 
 export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
 
@@ -155,6 +159,8 @@ export interface StageShortcutPreferences {
   defaultPrivacyBlackoutOnConnect: boolean;
   /** Default to locking the remote host screen when disconnecting a remote session (`false` default). */
   defaultLockHostOnDisconnect: boolean;
+  /** Default to muting the remote host audio when entering a remote session (`false` default). */
+  defaultMuteHostOnConnect: boolean;
   /** Show left-edge mobile shortcut trigger handles during a mobile remote session (`true` default). */
   mobileEdgeShortcutsVisible: boolean;
   /** Collapse left-edge mobile shortcut trigger pills into a flush-left reveal tab (`false` default). */
@@ -199,7 +205,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileLongPressAction: "right_click",
   mobilePointerAcceleration: false,
   customRemoteCombos: [],
-  mobileDefaultOrientation: "keep_portrait",
+  mobileDefaultOrientation: "auto_landscape",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
   stageTopBarMode: "auto",
@@ -213,6 +219,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   clipboardFilePromptEnabled: true,
   defaultPrivacyBlackoutOnConnect: false,
   defaultLockHostOnDisconnect: false,
+  defaultMuteHostOnConnect: false,
   mobileEdgeShortcutsVisible: true,
   mobileEdgeTriggersCollapsed: false,
   mobileAutoHideToolbar: false,
@@ -301,7 +308,12 @@ export function normalizeMobileStageOrientationMode(
   val: unknown,
   fallback: MobileStageOrientationMode
 ): MobileStageOrientationMode {
-  if (val === "auto_landscape" || val === "always_landscape" || val === "keep_portrait") {
+  if (
+    val === "keep_portrait" ||
+    val === "auto_landscape" ||
+    val === "always_landscape" ||
+    val === "always_portrait"
+  ) {
     return val;
   }
   return fallback;
@@ -581,9 +593,10 @@ export function clampFloatingBallPosition(params: {
 }
 
 /**
- * Resolves the desired mobile stage orientation command without disabling OS Auto-Rotate:
- * - `"always_landscape"` -> `"landscape"` (`+90°` & `-90°` sensor landscape)
+ * Resolves the desired mobile stage orientation command:
  * - `"keep_portrait"` -> `"auto"` (starts without forcing landscape jump and follows OS Auto-Rotate `0°` / `+90°` / `-90°`)
+ * - `"always_landscape"` -> `"landscape"` (`+90°` & `-90°` sensor landscape)
+ * - `"always_portrait"` -> `"portrait"` (locks to portrait)
  * - `"auto_landscape"` -> `"auto_landscape"` for wide/desktop streams (initial landscape nudge that unlocks to full
  *   `0°` / `+90°` / `-90°` OS Auto-Rotate on physical phone rotation), or `"auto"` for portrait streams.
  */
@@ -593,8 +606,9 @@ export function resolveDesiredMobileStageOrientation(params: {
   frameWidth: number;
   frameHeight: number;
   launchOrientation?: string | null;
-}): "auto" | "auto_landscape" | "landscape" {
+}): "auto" | "auto_landscape" | "landscape" | "portrait" {
   if (params.mode === "always_landscape") return "landscape";
+  if (params.mode === "always_portrait") return "portrait";
   if (params.mode === "keep_portrait") return "auto";
 
   const launch = params.launchOrientation?.trim().toLowerCase();
@@ -810,6 +824,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.defaultLockHostOnDisconnect === "boolean"
         ? parsed.defaultLockHostOnDisconnect
         : DEFAULT_STAGE_SHORTCUT_PREFS.defaultLockHostOnDisconnect,
+    defaultMuteHostOnConnect:
+      typeof parsed.defaultMuteHostOnConnect === "boolean"
+        ? parsed.defaultMuteHostOnConnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultMuteHostOnConnect,
     mobileEdgeShortcutsVisible:
       typeof parsed.mobileEdgeShortcutsVisible === "boolean"
         ? parsed.mobileEdgeShortcutsVisible
@@ -1040,6 +1058,10 @@ export function saveStageShortcutPreferences(
       patch.defaultLockHostOnDisconnect !== undefined
         ? Boolean(patch.defaultLockHostOnDisconnect)
         : current.defaultLockHostOnDisconnect,
+    defaultMuteHostOnConnect:
+      patch.defaultMuteHostOnConnect !== undefined
+        ? Boolean(patch.defaultMuteHostOnConnect)
+        : current.defaultMuteHostOnConnect,
     mobileEdgeShortcutsVisible:
       patch.mobileEdgeShortcutsVisible !== undefined
         ? Boolean(patch.mobileEdgeShortcutsVisible)
@@ -1564,14 +1586,17 @@ export function mergeStageDisplayPreferencesFromCloud(
 export interface StageHostPrivacyPreferences {
   blackoutEnabled?: boolean;
   lockHostOnExit?: boolean;
+  muteHostOnConnect?: boolean;
   updatedAtMs: number;
 }
 
 export interface ResolvedHostPrivacyPreferences {
   blackoutEnabled: boolean;
   lockHostOnExit: boolean;
+  muteHostOnConnect: boolean;
   hasBlackoutOverride: boolean;
   hasLockOnExitOverride: boolean;
+  hasMuteOnConnectOverride: boolean;
 }
 
 export const STAGE_PRIVACY_PREFS_STORAGE_KEY = "kuku.remote.hostPrivacyPrefs.v1";
@@ -1593,7 +1618,14 @@ function normalizeHostPrivacyEntry(raw: unknown): StageHostPrivacyPreferences | 
   if (typeof obj.lockHostOnExit === "boolean") {
     entry.lockHostOnExit = obj.lockHostOnExit;
   }
-  if (entry.blackoutEnabled === undefined && entry.lockHostOnExit === undefined) {
+  if (typeof obj.muteHostOnConnect === "boolean") {
+    entry.muteHostOnConnect = obj.muteHostOnConnect;
+  }
+  if (
+    entry.blackoutEnabled === undefined &&
+    entry.lockHostOnExit === undefined &&
+    entry.muteHostOnConnect === undefined
+  ) {
     return null;
   }
   return entry;
@@ -1626,35 +1658,41 @@ export function resolveHostPrivacyPreferences(
   hostId?: string | null,
   globalPrefs?: Pick<
     StageShortcutPreferences,
-    "defaultPrivacyBlackoutOnConnect" | "defaultLockHostOnDisconnect"
+    "defaultPrivacyBlackoutOnConnect" | "defaultLockHostOnDisconnect" | "defaultMuteHostOnConnect"
   >
 ): ResolvedHostPrivacyPreferences {
   const defaultBlackout = Boolean(globalPrefs?.defaultPrivacyBlackoutOnConnect);
   const defaultLock = Boolean(globalPrefs?.defaultLockHostOnDisconnect);
+  const defaultMute = Boolean(globalPrefs?.defaultMuteHostOnConnect);
   const hid = hostId?.trim() || "";
   if (!hid) {
     return {
       blackoutEnabled: defaultBlackout,
       lockHostOnExit: defaultLock,
+      muteHostOnConnect: defaultMute,
       hasBlackoutOverride: false,
       hasLockOnExitOverride: false,
+      hasMuteOnConnectOverride: false,
     };
   }
   const map = loadHostPrivacyPreferencesMap();
   const entry = map[hid];
   const hasBlackoutOverride = typeof entry?.blackoutEnabled === "boolean";
   const hasLockOnExitOverride = typeof entry?.lockHostOnExit === "boolean";
+  const hasMuteOnConnectOverride = typeof entry?.muteHostOnConnect === "boolean";
   return {
     blackoutEnabled: hasBlackoutOverride ? Boolean(entry?.blackoutEnabled) : defaultBlackout,
     lockHostOnExit: hasLockOnExitOverride ? Boolean(entry?.lockHostOnExit) : defaultLock,
+    muteHostOnConnect: hasMuteOnConnectOverride ? Boolean(entry?.muteHostOnConnect) : defaultMute,
     hasBlackoutOverride,
     hasLockOnExitOverride,
+    hasMuteOnConnectOverride,
   };
 }
 
 export function saveHostPrivacyPreference(
   hostId: string,
-  patch: { blackoutEnabled?: boolean; lockHostOnExit?: boolean },
+  patch: { blackoutEnabled?: boolean; lockHostOnExit?: boolean; muteHostOnConnect?: boolean },
   nowMs: number = Date.now()
 ): StageHostPrivacyPreferences {
   const hid = hostId.trim();
@@ -1668,11 +1706,17 @@ export function saveHostPrivacyPreference(
     ...(typeof existing.lockHostOnExit === "boolean"
       ? { lockHostOnExit: existing.lockHostOnExit }
       : {}),
+    ...(typeof existing.muteHostOnConnect === "boolean"
+      ? { muteHostOnConnect: existing.muteHostOnConnect }
+      : {}),
     ...(typeof patch.blackoutEnabled === "boolean"
       ? { blackoutEnabled: patch.blackoutEnabled }
       : {}),
     ...(typeof patch.lockHostOnExit === "boolean"
       ? { lockHostOnExit: patch.lockHostOnExit }
+      : {}),
+    ...(typeof patch.muteHostOnConnect === "boolean"
+      ? { muteHostOnConnect: patch.muteHostOnConnect }
       : {}),
     updatedAtMs: safeNow,
   };

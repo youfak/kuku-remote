@@ -2,6 +2,68 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.068] - 2027-01-01
+
+> **Default mobile remote orientation to Smart Landscape with 4-mode selector including Lock Portrait (PR #141)** · 移动端远控屏幕方向默认改为「智能横屏」并升级为 4 档设置（PR #141）
+
+### ✨ Improvements & Architecture
+- **`mobile,settings`**: Merged community PR #141 (@star2000) and upgraded mobile remote orientation to a 4-option 2x2 selector: defaults to Smart Landscape (auto-landscape for desktop targets even when OS portrait lock is enabled, portrait for portrait targets), adds native Lock Portrait alongside Lock Landscape, and keeps Follow Device as an optional mode for backward compatibility.
+
+### 📋 中文更新说明
+- **[优化 · `mobile,settings`]** 合入社区 PR #141（@star2000）并将移动端远控屏幕方向升级为 4 档 2×2 网格选项：默认改为「智能横屏」（连横屏电脑自动横屏、连竖屏手机保持竖屏，不受系统竖屏方向锁定困扰），新增原生「锁定竖屏」与「锁定横屏」，同时保留「跟随手机方向」供习惯旧模式的用户自由切换与兼容已有配置。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@star2000](https://github.com/star2000)** ([#141](https://github.com/kukuvm/kuku-remote/pull/141)): Default mobile remote orientation to Smart Landscape and add Lock Portrait option · 默认移动端远控屏幕方向为智能横屏并新增「锁定竖屏」档位
+
+## [v0.1.9.067] - 2027-01-01
+
+> **Add globally synced device name editing across all clients, Refactor file transfer queue with pause, resume, cancel, and local folder reveal (with security & OTA hardening), Add cross-session default mute host on connect preference with per-host override (PR #139) & 1 More Updates** · 新增云端设备名称全端同步修改功能、重构文件传输队列：支持暂停、继续、取消与本机目录定位（含安全与热更加固）、新增跨会话默认静音被控端开关与单设备偏好记忆（PR #139）等 4 项更新
+
+### 🐛 Bug Fixes
+- **`touch-keymap`**: Merge community PR #140 (@star2000): forward direct touch clicks when forbidDirectTouch is off and constrain viewport zones to stageBoxRef; hardened with explicit effect deps, stageBoxRef ResizeObserver, and 0/90/-90/180 rotation-aware local rect projection.
+
+### ✨ Improvements & Architecture
+- **`devices`**: Added globally synced device renaming (PUT /v1/mesh/devices/{device_id}/name) across Desktop, Mobile, Web Controller, and KuKu Remote Lite: renames broadcast live via DirectorySnapshot to every client and converge back onto the controlled host itself, remaining authoritative across reconnects and re-logins while keeping optional local remarks.
+- **`transfer`**: Merge community PR #138 (@CyrilPeng): full-width resizable transfer queue with per-task & bulk pause/resume/cancel, folder/batch grouping, local folder reveal, and krp.file.transfer.v1 capability negotiation; hardened with macOS Finder bundle safety, Windows explorer.exe quoted raw_arg safety, transient-timeout probe retry, startup staging cleanup, L1 UI OTA legacy-shell fallback, mobile/web UI cleanup, and inline commit-unknown error details.
+- **`stage,settings`**: Merge community PR #139 (@star2000): add global 'Mute controlled device by default' preference and per-host mute override under Privacy Defaults, hardened with disconnect ref cleanup, mobile-target skip, and RPC failure rollback.
+
+### 📋 中文更新说明
+- **[优化 · `devices`]** 新增云端设备名称全端同步修改能力（PUT /v1/mesh/devices/{device_id}/name）：支持在桌面端、移动端、Web 远控与 KuKu Remote Lite 直接修改任意已绑定设备的全局名称并实时广播至账号下全部客户端与被控端本机；被控端重连或重新登录时自动保留并收敛至云端权威名称，彻底告别每次换机或重新登录都要重复命名；同时保留本地备注可选覆盖。
+- **[优化 · `transfer`]** 合入社区 PR #138（@CyrilPeng）：底部全宽可调高度传输队列、单任务/批量暂停·继续·取消、目录与多设备分发分组、本机目录定位及 krp.file.transfer.v1 能力协商；并同步补齐 macOS Finder 安全定位（防 .app 误执行）、Windows explorer.exe 引号防逗号注入、能力探测瞬时超时可重试、启动清扫残留暂存目录、L1 UI 热更旧壳兼容、移动/Web 隐藏无用目录按钮及上传回执未确认内联提示。
+- **[优化 · `stage,settings`]** 合入社区 PR #139（@star2000）：在设置「远控会话隐私默认值」新增「默认静音运行被控端」全局开关与单设备静音偏好记忆，并加固断开会话清理、移动端目标豁免与失败回滚。
+- **[修复 · `touch-keymap`]** 合入社区 PR #140（@star2000）：未勾选「屏蔽该区域直触点击」时透传直触点击事件并将视角触控区严格约束在远控画面框内，避免遮挡画面外控制按钮；同步加固 ResizeObserver 观察与 0/90/-90/180 强制旋转坐标投影消除 60Hz 布局抖动。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@CyrilPeng](https://github.com/CyrilPeng)** ([#138](https://github.com/kukuvm/kuku-remote/pull/138)): Refactor file transfer queue with pause, resume, cancel, and local folder reveal · 重构文件传输队列，支持单任务/批量暂停、继续、取消与本机目录定位
+- **[@star2000](https://github.com/star2000)** ([#139](https://github.com/kukuvm/kuku-remote/pull/139)): Add cross-session default mute host on connect preference · 新增跨会话默认静音被控端开关与单设备偏好记忆
+- **[@star2000](https://github.com/star2000)** ([#140](https://github.com/kukuvm/kuku-remote/pull/140)): Fix touch keymap viewport zone direct touch clicks and stage-box bounds · 修复触控映射视角触控区直触点击透传与画面外遮挡问题
+
+## [v0.1.9.066] - 2027-01-01
+
+> **Fix resuming terminal-only or headless connected devices from main menu opening remote desktop** · 修复终端保活返回主菜单后再次点击误进远程桌面
+
+### 🐛 Bug Fixes
+- **`ui-mobile,terminal`**: Fix tapping a connected terminal-only or headless Linux server card after returning to the main menu mistakenly opening the remote desktop stage; resume the active terminal/transfer channel consistently across mobile and desktop home views, add localized keepalive labels, and guard handleEnterVmControl against headless targets.
+
+### 📋 中文更新说明
+- **[修复 · `ui-mobile,terminal`]** 修复连接远程终端（含无头 Linux 服务器）后返回主菜单、再次点击已连接设备卡片时误跳进远程桌面「等待首帧」的问题：统一按活跃会话通道（终端/文件/桌面）恢复对应工作区，更新移动端卡片终端/文件保活提示与按钮文案，并在入口层强制拦截无头服务器永不进入桌面画面。
+
+## [v0.1.9.065] - 2027-01-01
+
+> **Fix iOS < 17 native AVSampleBufferDisplayLayer video underlay & Ubuntu Wayland EI/D-Bus pointer drag/click & Multi-Device Cloud Sync for Device Groups & Mobile Inline Grouped View** · 修复 iOS 16 原生硬件视频渲染底层与 Ubuntu Wayland 鼠标拖拽/点击异常、设备分组多端实时云同步与移动端全部设备内联分组展示
+
+### 🐛 Bug Fixes
+- **`ios,linux-wayland`**: Route iOS < 17 live H.264/HEVC video through native AVSampleBufferDisplayLayer underlay with 24-byte metadata frames to bypass iOS 16.4 WebKit WebCodecs stalls and WebContentProcess crashes; fix GNOME 46 Mutter Wayland libei split pointer-abs/button device selection, redundant click motion/duplicate-timestamp frames, and D-Bus fallback motion coalescing/button drops affecting apps like motty.
+
+### ✨ Improvements & Architecture
+- **`kuku-remote`**: 1. Added real-time multi-device cloud sync for custom device groups and per-device group assignments via account client_prefs_json with LWW + tombstone conflict resolution and automatic backfill of existing local groups. 2. Updated mobile 'All Devices' view to display collapsible custom group folders inline alongside a deduplicated 'Ungrouped' section, matching desktop sidebar behavior without requiring filter switching.
+
+### 📋 中文更新说明
+- **[修复 · `ios,linux-wayland`]** iOS < 17 改用复用自画中画的原生 AVSampleBufferDisplayLayer 硬件视频底层与 24 字节元数据帧，绕过 iOS 16.4 WebKit WebCodecs 7–16 秒解码失败与 WebContentProcess 白屏崩溃；修复 Ubuntu 24 GNOME 46 Mutter Wayland 下 libei 指针移动与按键跨虚拟设备分裂、多余同时间戳 frame 及 D-Bus 兜底无合并丢按键导致的 motty 等应用按钮点不动与拖窗卡顿。
+- **[优化 · `kuku-remote`]** 1. 新增自定义设备分组多端云同步（通过账号 client_prefs_json 实时同步分组创建/重命名/删除墓碑与设备归属关系，支持多端并发 LWW 合并与本地历史分组自动补传）；2. 移动端「全部设备」视图直接内联展示可折叠分组目录及「未分组」目录，已分组设备不再重复平铺在外层列表中，与桌面端交互逻辑保持一致。
+
 ## [v0.1.9.064] - 2026-12-31
 
 > **Complete 21/21 Windows NVENC SEH trampolines and thread-scoped VEH suppression, Auto-detect root vs rootless privileges in Linux headless installer and fix silent user-mode offline & Deduplicate custom-grouped devices in desktop sidebar and nest them under My Devices** · 补齐 Windows NVENC 全量 21 处 SEH 异常兜底与 VEH 线程抑制、Linux 无头服务器安装脚本自动识别 root / 非 root 权限并修复非管理员秒离线与修复桌面端左侧自定义分组设备重复显示并统一收纳至「我的设备」折叠区

@@ -15,12 +15,80 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Flag bit 15 (`0x8000`) in the 20-byte `LIVE_H264_PACKET_MAGIC` header's `u32` flags field
+/// (`hdr[16..20]`) indicating that the Annex-B bitstream was consumed and rendered natively
+/// in-process (e.g. iOS < 17 `AVSampleBufferDisplayLayer` underlay). The localhost WebSocket
+/// carries only a 24-byte metadata packet: `[20B header with bit 15 set][4B original payload len LE]`.
+pub const LIVE_H264_FLAG_NATIVE_RENDERED: u32 = 1 << 15;
+
+/// Optional platform-native H.264/HEVC video sink invoked zero-copy before sending Annex-B bytes
+/// over the localhost WebSocket.
+///
+/// Returns:
+/// - `0`: not consumed by native underlay (send full bitstream over WS as usual)
+/// - `1`: consumed by native underlay (emit 24-byte metadata packet over WS)
+/// - `2`: consumed/dropped AND native decoder needs an immediate IDR keyframe (PLI)
+pub type NativeH264SinkFn = fn(host_id: &str, slot: u16, hdr: &[u8; 20], payload: &[u8]) -> u8;
+
 static DOM_KEY_LIVENESS_HOOK: OnceLock<fn()> = OnceLock::new();
+static NATIVE_H264_SINK: OnceLock<NativeH264SinkFn> = OnceLock::new();
 
 /// Registers an optional platform callback invoked when a WebView DOM `HidKey` press arrives
 /// over the localhost `frame_ws` channel (used on Windows to verify low-level keyboard hook liveness).
 pub fn register_dom_key_liveness_hook(hook: fn()) {
     let _ = DOM_KEY_LIVENESS_HOOK.set(hook);
+}
+
+/// Registers an optional process-wide native H.264/HEVC video sink (used on iOS < 17 to feed
+/// `AVSampleBufferDisplayLayer` directly from Rust without pushing Annex-B into WKWebView).
+pub fn register_native_h264_sink(f: NativeH264SinkFn) {
+    let _ = NATIVE_H264_SINK.set(f);
+}
+
+/// Outcome of dispatching an H.264/HEVC frame through an optional [`NativeH264SinkFn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeH264DispatchAction {
+    /// Not consumed natively; stream the full Annex-B bitstream over WebSocket as usual.
+    PassThrough,
+    /// Consumed natively; send the 24-byte metadata packet and ACK from Rust.
+    Consumed { needs_keyframe: bool },
+}
+
+/// Pure helper evaluating a [`NativeH264SinkFn`] return code (`0` = passthrough, `1` = consumed,
+/// `2` = consumed/dropped + request immediate IDR keyframe).
+#[inline]
+pub fn evaluate_native_h264_sink(
+    sink: Option<NativeH264SinkFn>,
+    host_id: &str,
+    slot: u16,
+    hdr: &[u8; 20],
+    payload: &[u8],
+) -> NativeH264DispatchAction {
+    match sink.map(|f| f(host_id, slot, hdr, payload)).unwrap_or(0) {
+        1 => NativeH264DispatchAction::Consumed {
+            needs_keyframe: false,
+        },
+        2 => NativeH264DispatchAction::Consumed {
+            needs_keyframe: true,
+        },
+        _ => NativeH264DispatchAction::PassThrough,
+    }
+}
+
+/// Builds the 24-byte `LIVE_H264_FLAG_NATIVE_RENDERED` WebSocket metadata packet:
+/// copies the 20-byte magic header, ORs [`LIVE_H264_FLAG_NATIVE_RENDERED`] into its `u32` flags
+/// field (`bytes 16..20`), and appends the original Annex-B payload byte length as `u32 LE`
+/// (`bytes 20..24`).
+#[inline]
+pub fn build_native_rendered_meta_packet(magic_hdr: &[u8; 20], orig_payload_len: usize) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[..20].copy_from_slice(magic_hdr);
+    let prev_flags = u32::from_le_bytes([out[16], out[17], out[18], out[19]]);
+    let next_flags = prev_flags | LIVE_H264_FLAG_NATIVE_RENDERED;
+    out[16..20].copy_from_slice(&next_flags.to_le_bytes());
+    let orig_len_u32 = orig_payload_len.min(u32::MAX as usize) as u32;
+    out[20..24].copy_from_slice(&orig_len_u32.to_le_bytes());
+    out
 }
 
 use kuku_proto::{
@@ -551,6 +619,48 @@ async fn handle_ws_client(
                     }
                     break;
                 };
+                if let NativeH264DispatchAction::Consumed { needs_keyframe } =
+                    evaluate_native_h264_sink(
+                        NATIVE_H264_SINK.get().copied(),
+                        &host_id,
+                        slot,
+                        &magic_hdr,
+                        &annex_b,
+                    )
+                {
+                    if needs_keyframe {
+                        let min_kf_ms =
+                            crate::client::LatestRemoteFrameStore::effective_pli_rate_limit_ms(
+                                client.live_rtt_ms(),
+                            );
+                        if last_kf_req.elapsed() >= Duration::from_millis(min_kf_ms) {
+                            let _ = client.request_keyframe();
+                            last_kf_req = std::time::Instant::now();
+                        }
+                    }
+                    let _ = client.send_video_ack(VideoFrameAck {
+                        acked_seq: next_seq,
+                        flags: 0,
+                        render_delay_ms: 4,
+                        rx_kbps_div8: 0,
+                        jitter_ms: 0,
+                    });
+                    let meta_pkt = build_native_rendered_meta_packet(&magic_hdr, annex_b.len());
+                    burst_bytes = burst_bytes.saturating_add(meta_pkt.len());
+                    if send_binary_ws_frame(&mut write_half, &meta_pkt)
+                        .await
+                        .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
+                    last_ws_keepalive_at = std::time::Instant::now();
+                    last_seq = next_seq;
+                    if burst_bytes >= MAX_DOWNSTREAM_BURST_BYTES {
+                        break;
+                    }
+                    continue;
+                }
                 let pkt_len = magic_hdr.len().saturating_add(annex_b.len());
                 burst_bytes = burst_bytes.saturating_add(pkt_len);
                 if write_ws_binary_header_and_payload(&mut write_half, &magic_hdr, &annex_b)
@@ -2223,6 +2333,82 @@ mod tests {
         assert!(
             !should_stop_tile_burst(1, 128 * 1024, 128 * 1024),
             "must allow a second batch that lands exactly on 256 KiB"
+        );
+    }
+
+    #[test]
+    fn build_native_rendered_meta_packet_sets_bit15_and_appends_orig_len() {
+        let mut hdr = [0u8; 20];
+        hdr[0..4].copy_from_slice(&crate::LIVE_H264_PACKET_MAGIC.to_le_bytes());
+        hdr[4..8].copy_from_slice(&1920u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&1080u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&42u32.to_le_bytes());
+        // keyframe (bit 0) + HEVC (bit 1) = 3
+        hdr[16..20].copy_from_slice(&3u32.to_le_bytes());
+
+        let meta = build_native_rendered_meta_packet(&hdr, 98_765);
+        assert_eq!(meta.len(), 24);
+        assert_eq!(
+            u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]),
+            crate::LIVE_H264_PACKET_MAGIC
+        );
+        assert_eq!(u32::from_le_bytes([meta[4], meta[5], meta[6], meta[7]]), 1920);
+        assert_eq!(u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]), 1080);
+        assert_eq!(u32::from_le_bytes([meta[12], meta[13], meta[14], meta[15]]), 42);
+        let flags = u32::from_le_bytes([meta[16], meta[17], meta[18], meta[19]]);
+        assert_eq!(flags, 3u32 | LIVE_H264_FLAG_NATIVE_RENDERED);
+        assert_ne!(flags & 0x8000, 0);
+        assert_eq!(
+            u32::from_le_bytes([meta[20], meta[21], meta[22], meta[23]]),
+            98_765
+        );
+    }
+
+    #[test]
+    fn evaluate_native_h264_sink_handles_passthrough_consumed_and_idr_request() {
+        fn sink_pass(_: &str, _: u16, _: &[u8; 20], _: &[u8]) -> u8 {
+            0
+        }
+        fn sink_consumed(host_id: &str, slot: u16, _: &[u8; 20], payload: &[u8]) -> u8 {
+            if host_id == "h1" && slot == 0 && !payload.is_empty() {
+                1
+            } else {
+                0
+            }
+        }
+        fn sink_needs_idr(_: &str, _: u16, _: &[u8; 20], _: &[u8]) -> u8 {
+            2
+        }
+
+        let hdr = [0u8; 20];
+        let payload = [0u8, 0, 0, 1, 0x65];
+        assert_eq!(
+            evaluate_native_h264_sink(None, "h1", 0, &hdr, &payload),
+            NativeH264DispatchAction::PassThrough
+        );
+        assert_eq!(
+            evaluate_native_h264_sink(Some(sink_pass), "h1", 0, &hdr, &payload),
+            NativeH264DispatchAction::PassThrough
+        );
+        assert_eq!(
+            evaluate_native_h264_sink(Some(sink_consumed), "h1", 0, &hdr, &payload),
+            NativeH264DispatchAction::Consumed {
+                needs_keyframe: false
+            }
+        );
+        assert_eq!(
+            evaluate_native_h264_sink(Some(sink_consumed), "h1", 1, &hdr, &payload),
+            NativeH264DispatchAction::PassThrough
+        );
+        assert_eq!(
+            evaluate_native_h264_sink(Some(sink_consumed), "h2", 0, &hdr, &payload),
+            NativeH264DispatchAction::PassThrough
+        );
+        assert_eq!(
+            evaluate_native_h264_sink(Some(sink_needs_idr), "h1", 0, &hdr, &payload),
+            NativeH264DispatchAction::Consumed {
+                needs_keyframe: true
+            }
         );
     }
 }

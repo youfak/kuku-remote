@@ -3837,6 +3837,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           }}
         />
       </label>
+
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          cursor: "pointer",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("stage.prefDefaultMuteHostTitle")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {t("stage.prefDefaultMuteHostDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={stagePrefs.defaultMuteHostOnConnect}
+          onCheckedChange={(checked) => {
+            triggerHapticSafe("light");
+            updateStagePrefs({ defaultMuteHostOnConnect: checked });
+          }}
+        />
+      </label>
     </Card>
   );
 
@@ -12223,14 +12249,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                   {isMobile && (() => {
                     const currentOrientMode: MobileStageOrientationMode =
-                      stagePrefs.mobileDefaultOrientation ?? "keep_portrait";
+                      stagePrefs.mobileDefaultOrientation ?? "auto_landscape";
                     const orientOptions: Array<{
                       mode: MobileStageOrientationMode;
                       label: string;
                     }> = [
-                      { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                       { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
+                      { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                       { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
+                      { mode: "always_portrait", label: t("kuku.mobileDefaultOrientLockPortrait") },
                     ];
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
@@ -12253,7 +12280,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           role="group"
                           aria-label={t("kuku.mobileDefaultOrientTitle")}
                           style={{
-                            display: "flex",
+                            display: "grid",
+                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                             gap: 6,
                             background: "var(--bg-subbox)",
                             padding: 3,

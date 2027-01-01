@@ -170,3 +170,151 @@ export function partitionSidebarCustomGroups<TMy, TVm, TBookmark, TManager>(para
     showUngroupedSubfolder: ungroupedMyDevices.length > 0 && customGroupBuckets.length > 0,
   };
 }
+
+export interface DashboardCustomGroupBucket<TVm, TDesktop, TPhone, TDiscovered, TBookmark> {
+  group: SidebarCustomGroupDef;
+  vmEntries: TVm[];
+  desktopEntries: TDesktop[];
+  phoneEntries: TPhone[];
+  discoveredEntries: TDiscovered[];
+  bookmarkEntries: TBookmark[];
+  totalCount: number;
+}
+
+export interface DashboardCustomGroupPartition<TVm, TDesktop, TPhone, TDiscovered, TBookmark> {
+  customGroupBuckets: DashboardCustomGroupBucket<TVm, TDesktop, TPhone, TDiscovered, TBookmark>[];
+  ungroupedVmEntries: TVm[];
+  ungroupedDesktopEntries: TDesktop[];
+  ungroupedPhoneEntries: TPhone[];
+  ungroupedDiscoveredEntries: TDiscovered[];
+  ungroupedBookmarkEntries: TBookmark[];
+  ungroupedTotalCount: number;
+  showUngroupedSection: boolean;
+}
+
+/**
+ * Partitions mobile / dashboard "All Devices" items across user-defined custom groups and
+ * ungrouped buckets so custom groups appear inline as collapsible sections (matching the
+ * desktop sidebar hierarchy) and grouped devices are never duplicated in the ungrouped list.
+ */
+export function partitionDashboardCustomGroups<TVm, TDesktop, TPhone, TDiscovered, TBookmark>(params: {
+  customGroups: readonly SidebarCustomGroupDef[];
+  vmEntries: readonly TVm[];
+  desktopEntries: readonly TDesktop[];
+  phoneEntries: readonly TPhone[];
+  discoveredEntries: readonly TDiscovered[];
+  bookmarkEntries: readonly TBookmark[];
+  getVmId: (item: TVm) => string;
+  getDesktopId: (item: TDesktop) => string;
+  getPhoneId: (item: TPhone) => string;
+  getDiscoveredId: (item: TDiscovered) => string;
+  getBookmarkId: (item: TBookmark) => string;
+  isDeviceInGroup: (deviceId: string, groupId: string) => boolean;
+  hasSearchQuery?: boolean;
+}): DashboardCustomGroupPartition<TVm, TDesktop, TPhone, TDiscovered, TBookmark> {
+  const {
+    customGroups,
+    vmEntries,
+    desktopEntries,
+    phoneEntries,
+    discoveredEntries,
+    bookmarkEntries,
+    getVmId,
+    getDesktopId,
+    getPhoneId,
+    getDiscoveredId,
+    getBookmarkId,
+    isDeviceInGroup,
+    hasSearchQuery = false,
+  } = params;
+
+  if (customGroups.length === 0) {
+    const ungroupedTotalCount =
+      vmEntries.length +
+      desktopEntries.length +
+      phoneEntries.length +
+      discoveredEntries.length +
+      bookmarkEntries.length;
+    return {
+      customGroupBuckets: [],
+      ungroupedVmEntries: [...vmEntries],
+      ungroupedDesktopEntries: [...desktopEntries],
+      ungroupedPhoneEntries: [...phoneEntries],
+      ungroupedDiscoveredEntries: [...discoveredEntries],
+      ungroupedBookmarkEntries: [...bookmarkEntries],
+      ungroupedTotalCount,
+      showUngroupedSection: false,
+    };
+  }
+
+  const assignedDeviceIds = new Set<string>();
+  const allBuckets: DashboardCustomGroupBucket<TVm, TDesktop, TPhone, TDiscovered, TBookmark>[] =
+    customGroups.map((group) => {
+      const grpVm = vmEntries.filter((item) => isDeviceInGroup(getVmId(item), group.id));
+      const grpDesktop = desktopEntries.filter((item) =>
+        isDeviceInGroup(getDesktopId(item), group.id)
+      );
+      const grpPhone = phoneEntries.filter((item) => isDeviceInGroup(getPhoneId(item), group.id));
+      const grpDiscovered = discoveredEntries.filter((item) =>
+        isDeviceInGroup(getDiscoveredId(item), group.id)
+      );
+      const grpBookmark = bookmarkEntries.filter((item) =>
+        isDeviceInGroup(getBookmarkId(item), group.id)
+      );
+      for (const item of grpVm) assignedDeviceIds.add(getVmId(item));
+      for (const item of grpDesktop) assignedDeviceIds.add(getDesktopId(item));
+      for (const item of grpPhone) assignedDeviceIds.add(getPhoneId(item));
+      for (const item of grpDiscovered) assignedDeviceIds.add(getDiscoveredId(item));
+      for (const item of grpBookmark) assignedDeviceIds.add(getBookmarkId(item));
+      return {
+        group,
+        vmEntries: grpVm,
+        desktopEntries: grpDesktop,
+        phoneEntries: grpPhone,
+        discoveredEntries: grpDiscovered,
+        bookmarkEntries: grpBookmark,
+        totalCount:
+          grpVm.length +
+          grpDesktop.length +
+          grpPhone.length +
+          grpDiscovered.length +
+          grpBookmark.length,
+      };
+    });
+
+  const customGroupBuckets = hasSearchQuery
+    ? allBuckets.filter((bucket) => bucket.totalCount > 0)
+    : allBuckets;
+
+  const ungroupedVmEntries = vmEntries.filter((item) => !assignedDeviceIds.has(getVmId(item)));
+  const ungroupedDesktopEntries = desktopEntries.filter(
+    (item) => !assignedDeviceIds.has(getDesktopId(item))
+  );
+  const ungroupedPhoneEntries = phoneEntries.filter(
+    (item) => !assignedDeviceIds.has(getPhoneId(item))
+  );
+  const ungroupedDiscoveredEntries = discoveredEntries.filter(
+    (item) => !assignedDeviceIds.has(getDiscoveredId(item))
+  );
+  const ungroupedBookmarkEntries = bookmarkEntries.filter(
+    (item) => !assignedDeviceIds.has(getBookmarkId(item))
+  );
+
+  const ungroupedTotalCount =
+    ungroupedVmEntries.length +
+    ungroupedDesktopEntries.length +
+    ungroupedPhoneEntries.length +
+    ungroupedDiscoveredEntries.length +
+    ungroupedBookmarkEntries.length;
+
+  return {
+    customGroupBuckets,
+    ungroupedVmEntries,
+    ungroupedDesktopEntries,
+    ungroupedPhoneEntries,
+    ungroupedDiscoveredEntries,
+    ungroupedBookmarkEntries,
+    ungroupedTotalCount,
+    showUngroupedSection: ungroupedTotalCount > 0 && customGroupBuckets.length > 0,
+  };
+}
